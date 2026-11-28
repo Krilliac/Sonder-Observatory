@@ -116,7 +116,8 @@ function grouped<A>(groups: Map<string, A>, key: string, make: () => A): A {
 }
 
 function mapValues<A, T>(groups: Map<string, A>, f: (a: A) => T): Record<string, T> {
-    const out: Record<string, T> = {};
+    // No prototype: a model or session named "__proto__" must be an own key, not the prototype setter.
+    const out = Object.create(null) as Record<string, T>;
     for (const [k, v] of groups) {
         out[k] = f(v);
     }
