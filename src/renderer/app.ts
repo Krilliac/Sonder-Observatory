@@ -27,6 +27,8 @@ import type { ObservatoryPanel } from "./panels";
 import { parseLaunchParams, secretParamWarning, urlWithoutSecrets } from "./params";
 import { ProducersPanel } from "./producersPanel";
 import { RecordingLoader, type LoadedRecording } from "./recordingLoader";
+import { confirmDiscardLive } from "./replaceConfirm";
+import { discardDialogText, unsavedLiveEvents, type SaveMark } from "./sessionGuard";
 import { sessionPhase } from "./sessionPhase";
 import { readShortcutsEnabled, ShortcutsDialog, writeShortcutsEnabled } from "./shortcuts";
 import { mountSplitter } from "./splitter";
@@ -105,6 +107,10 @@ export class ObservatoryApp {
     private stripStamp = "";
     /** Last export result or failure, shown in #warnings until the next load. */
     private exportNotice: string | null = null;
+    /** Ingested count at the last whole-session .sobs save of this session (sessionGuard.ts); null when never saved. */
+    private saveMark: SaveMark | null = null;
+    /** True from the moment the discard question opens until its answer has been carried out. */
+    private discardPending = false;
 
     constructor(root: HTMLElement, panels: readonly ObservatoryPanel[] = [], options: AppOptions = {}) {
         this.root = root;
@@ -120,6 +126,7 @@ export class ObservatoryApp {
                 this.loader.supersede();
                 this.notices = [];
                 if (this.store.source !== "live") {
+                    this.saveMark = null;
                     this.selectedId = null;
                     this.setFollow(true);
                 }
@@ -132,7 +139,7 @@ export class ObservatoryApp {
             onQueueRender: () => this.queueRender(),
         });
         this.loader = new RecordingLoader({
-            afterLiveStopped: (load) => this.live.afterLiveStopped(load),
+            afterLiveStopped: (load) => this.guardLiveDiscard(false, () => this.live.afterLiveStopped(load)),
             onLoaded: (loaded, source, label) => this.applyLoaded(loaded, source, label),
             onNotice: (message) => {
                 this.notices = [message];
@@ -264,6 +271,7 @@ export class ObservatoryApp {
             openFile: (file) => this.loader.openFile(file),
             loadFixture: () => this.loadFixture(),
             saveRecording: () => this.saveRecording(),
+            closeSession: () => this.closeSession(),
             openExport: () => this.exportDialog?.open(formatViewRangeText(this.cursor, this.filterClass, this.filterText)),
             openShortcuts: () => this.shortcuts?.open(),
             cancelLoad: () => this.loader.cancel(),
@@ -337,6 +345,7 @@ export class ObservatoryApp {
     private applyLoaded(loaded: LoadedRecording, source: "fixture" | "file", label: string): void {
         this.notices = [];
         this.exportNotice = null;
+        this.saveMark = null;
         this.store.reset(source, label, loaded.manifest, loaded.truncated ?? null);
         // One append = one ordering pass; SessionStore no longer spreads into push().
         this.store.append(loaded.events);
@@ -357,13 +366,82 @@ export class ObservatoryApp {
         void this.exportAs({ format: "sobs", scope: "session" });
     }
 
-    /** Runs an export through exportWithConfirmation (never exportSession directly). */
-    private async exportAs(choice: ExportChoice): Promise<void> {
-        const notice = await executeConfirmedExport(choice, this.store.events, () => buildViewRange(this.cursor, this.filterClass, this.filterText));
+    /**
+     * Runs an export through exportWithConfirmation (never exportSession directly).
+     * Resolves true when a file was written. A whole-session .sobs save moves the
+     * save mark to the count taken before the export started, so an event that
+     * arrives while it runs still counts as unsaved.
+     */
+    private async exportAs(choice: ExportChoice): Promise<boolean> {
+        const ingested = this.store.events.length + this.store.droppedByRetention;
+        const { notice, saved } = await executeConfirmedExport(choice, this.store.events, () => buildViewRange(this.cursor, this.filterClass, this.filterText));
+        if (saved && choice.format === "sobs" && choice.scope === "session") {
+            this.saveMark = { ingested };
+        }
         if (notice !== null) {
             this.exportNotice = notice;
             this.render();
         }
+        return saved;
+    }
+
+    /**
+     * Runs `proceed` (which replaces or closes the session) at once unless live
+     * events would be lost; then it asks first (replaceConfirm.ts). Producers keep
+     * streaming while the question is open. Cancel does nothing; "save" continues
+     * only if the whole-session save wrote a file (the export notice says why
+     * not). A request that arrives while one is pending is dropped.
+     */
+    private guardLiveDiscard(closing: boolean, proceed: () => void): void {
+        const events = unsavedLiveEvents({ source: this.store.source, ingested: this.store.events.length + this.store.droppedByRetention }, this.saveMark);
+        if (events === 0) {
+            proceed();
+            return;
+        }
+        if (this.discardPending) {
+            return;
+        }
+        this.discardPending = true;
+        const producers = this.live.connections.length + this.live.closedCount;
+        void confirmDiscardLive(discardDialogText({ events, producers, closing }))
+            .then(async (answer) => {
+                if (answer === "cancel") {
+                    return;
+                }
+                if (answer === "save" && !(await this.exportAs({ format: "sobs", scope: "session" }))) {
+                    return;
+                }
+                proceed();
+            })
+            .finally(() => {
+                this.discardPending = false;
+            });
+    }
+
+    /** Ends the session and returns to Start: no source, no producers, no filters, no selection. */
+    private closeSession(): void {
+        this.guardLiveDiscard(true, () => {
+            this.loader.supersede();
+            this.live.afterLiveStopped(() => {
+                this.store.reset("none", "");
+                this.saveMark = null;
+                this.notices = [];
+                this.exportNotice = null;
+                this.navNotice = null;
+                this.selectedId = null;
+                this.highlighted = new Set();
+                this.filterText = "";
+                this.filterClass = "all";
+                byId<HTMLInputElement>("filter-text").value = "";
+                byId<HTMLSelectElement>("filter-class").value = "all";
+                this.rebuildCursor();
+                this.setFollow(true);
+                this.render();
+                const title = byId("onboarding-title");
+                title.tabIndex = -1;
+                title.focus();
+            });
+        });
     }
 
     /** Label of the current source for the Compare tab ("live: …", a file name or the fixture). */
@@ -567,6 +645,7 @@ export class ObservatoryApp {
         }
         loading.hidden = phase !== "loading";
         byId("analysis").hidden = phase !== "session";
+        byId("close-session-btn").hidden = phase !== "session";
     }
 
     /** Metric strip: redrawn only when the cursor or the session changes. */

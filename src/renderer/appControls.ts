@@ -18,6 +18,7 @@ export interface AppControlHandlers {
     loadFixture(): void;
     saveRecording(): void;
     openExport(): void;
+    closeSession(): void;
     openShortcuts(): void;
     cancelLoad(): void;
     togglePlay(): void;
@@ -86,6 +87,7 @@ export function bindAppControls(handlers: AppControlHandlers): void {
     byId<HTMLButtonElement>("fixture-btn").addEventListener("click", () => handlers.loadFixture());
     byId<HTMLButtonElement>("save-btn").addEventListener("click", () => handlers.saveRecording());
     byId<HTMLButtonElement>("export-btn").addEventListener("click", () => handlers.openExport());
+    byId<HTMLButtonElement>("close-session-btn").addEventListener("click", () => handlers.closeSession());
     byId<HTMLButtonElement>("shortcuts-btn").addEventListener("click", () => handlers.openShortcuts());
     byId<HTMLButtonElement>("load-cancel").addEventListener("click", () => handlers.cancelLoad());
     byId<HTMLButtonElement>("play-btn").addEventListener("click", () => handlers.togglePlay());
@@ -151,22 +153,30 @@ export function formatViewRangeText(cursor: ReplayCursor, filterClass: EventClas
     return `As in the Events table: ${pos}${filters}.`;
 }
 
+/** What an export came to: the line for #warnings (null when there was nothing to export) and whether a file was written. */
+export interface ExportOutcome {
+    notice: string | null;
+    saved: boolean;
+}
+
 /** Runs an export through exportWithConfirmation (never exportSession directly). */
 export async function executeConfirmedExport(
     choice: ExportChoice,
     events: readonly ObservatoryEvent[],
     viewRange: () => ExportRange,
-): Promise<string | null> {
+): Promise<ExportOutcome> {
     if (events.length === 0) {
-        return null;
+        return { notice: null, saved: false };
     }
     const range: ExportRange = choice.scope === "view" ? viewRange() : {};
     const label = EXPORT_FORMATS[choice.format].label;
     try {
         const { confirmSensitiveExport, exportWithConfirmation } = await import("../export");
         const saved = await exportWithConfirmation(choice.format, { events, range: isFullRange(range) ? {} : range }, confirmSensitiveExport);
-        return saved ? `Exported ${label}: ${saved.name}` : `${label} export cancelled; nothing was written.`;
+        return saved
+            ? { notice: `Exported ${label}: ${saved.name}`, saved: true }
+            : { notice: `${label} export cancelled; nothing was written.`, saved: false };
     } catch (error) {
-        return `${label} export failed: ${(error as Error)?.message ?? String(error)}`;
+        return { notice: `${label} export failed: ${(error as Error)?.message ?? String(error)}`, saved: false };
     }
 }

@@ -2,7 +2,7 @@ import { statSync } from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
 import { generateEvents, writeFixture } from "../scripts/gen-large-fixture.mjs";
 import { startFakeLiveProducer } from "../scripts/fake-live-producer.mjs";
-import { FIXTURE_EVENTS, inspectorEventId, openFixture, scrubTo, showView } from "./helpers";
+import { discardLiveIfAsked, FIXTURE_EVENTS, inspectorEventId, openFixture, scrubTo, showView } from "./helpers";
 
 interface FileControl {
     hold: boolean;
@@ -271,7 +271,10 @@ test("paused live appends retain UI time; Follow resumes before recording replac
             const counts = /(\d+)\/(\d+) events/.exec(label);
             return counts?.[1] === counts?.[2];
         }).toBe(true);
-        await loadFile(page, "after-live");
+        // The live session is unsaved, so the app asks before it replaces it (slice 2).
+        await page.locator("#file-input").setInputFiles({ name: "after-live.ndjson", mimeType: "application/x-ndjson", buffer: recording("after-live") });
+        await discardLiveIfAsked(page);
+        await expect(page.locator("#source-badge")).toContainText("recording · after-live.ndjson");
         await expectEnd(page, 20);
         await frames(page);
         await expectEnd(page, 20);

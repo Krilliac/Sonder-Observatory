@@ -124,6 +124,7 @@ export function buildAppLayout(deps: AppLayoutDeps): HTMLElement {
                     text: "Export…",
                     title: "Export a report, summary, JSON or recording range",
                 }),
+                h("button", { id: "close-session-btn", type: "button", hidden: true, text: "Close session" }),
                 h("button", { id: "theme-toggle", type: "button", class: "toggle", text: "Theme" }),
                 h("button", { id: "shortcuts-btn", type: "button", class: "toggle", "aria-haspopup": "dialog", text: "Shortcuts", title: "Keyboard shortcuts (?)" }),
             ),
