@@ -24,6 +24,8 @@ async function endAndPause(page: Page): Promise<void> {
 }
 
 test("real Compare tab retains complete large totals while bounding rendered rows and replacing its source", async ({ page }, testInfo) => {
+    // Loads a 131,072-event fixture twice: 18-28 s on healthy runners, so the default 30 s left no margin.
+    test.setTimeout(90_000);
     const count = 131072, errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
     const text = fixtureText(count), fixture = testInfo.outputPath("compare-minimum-131072.ndjson");
