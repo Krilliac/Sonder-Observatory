@@ -26,6 +26,7 @@ export interface AppControlHandlers {
     jumpToError(dir: 1 | -1): void;
     setFollowFromCheck(checked: boolean): void;
     scrubTo(value: number): void;
+    toggleDock(): void;
     setFilterText(text: string): void;
     setFilterClass(cls: EventClass | "all"): void;
     onTableKey(ev: KeyboardEvent): void;
@@ -102,6 +103,7 @@ export function bindAppControls(handlers: AppControlHandlers): void {
     byId<HTMLInputElement>("scrubber").addEventListener("input", (ev) => {
         handlers.scrubTo(Number((ev.target as HTMLInputElement).value));
     });
+    byId<HTMLButtonElement>("dock-size-btn").addEventListener("click", () => handlers.toggleDock());
     byId<HTMLInputElement>("filter-text").addEventListener("input", (ev) => {
         handlers.setFilterText((ev.target as HTMLInputElement).value.trim().toLowerCase());
     });

@@ -34,6 +34,7 @@ import { readShortcutsEnabled, ShortcutsDialog, writeShortcutsEnabled } from "./
 import { mountSplitter } from "./splitter";
 import { currentSessionStatus, renderHeaderStatus, renderWarningsRegion } from "./statusChrome";
 import { safeStorage, type ThemeController } from "./theme";
+import { readDockPref, resolveDockSize, scrubberValueText, withDockChoice, writeDockPref, type DockPref, type DockSize } from "./timeDock";
 import { getEventIndex, TRACKS } from "./timelineModel";
 import { TimelineView } from "./timelineView";
 import { ViewTabsController } from "./viewTabs";
@@ -111,6 +112,11 @@ export class ObservatoryApp {
     private saveMark: SaveMark | null = null;
     /** True from the moment the discard question opens until its answer has been carried out. */
     private discardPending = false;
+    /** The viewer's stored dock choice per view group (timeDock.ts); read once in start(). */
+    private dockPref: DockPref = { overview: null, other: null };
+    /** Size the dock was last drawn at; render() resolves it again on every pass. */
+    private dockSize: DockSize = "strip";
+    private scrubberText = "";
 
     constructor(root: HTMLElement, panels: readonly ObservatoryPanel[] = [], options: AppOptions = {}) {
         this.root = root;
@@ -221,6 +227,7 @@ export class ObservatoryApp {
             this.view = view.id;
         }
         mountSplitter(byId("split"), byId("split-handle"), this.storage);
+        this.dockPref = readDockPref(this.storage);
         this.bindControls();
         this.theme?.bindToggle(byId<HTMLButtonElement>("theme-toggle"));
         this.theme?.onChange(() => {
@@ -312,6 +319,7 @@ export class ObservatoryApp {
                 this.render();
             },
             toggleTheme: () => this.theme?.toggle(),
+            toggleDock: () => this.toggleDock(),
         });
     }
 
@@ -324,6 +332,52 @@ export class ObservatoryApp {
         if (changed && view === "events") {
             this.eventTable?.revealSelection();
         }
+    }
+
+    /**
+     * #dock-size-btn: opens or closes the timeline tracks and stores the choice
+     * for the current view's group. Compare has no tracks (its button is disabled).
+     */
+    private toggleDock(): void {
+        if (this.view === "compare") {
+            return;
+        }
+        this.dockPref = withDockChoice(this.dockPref, this.view, this.dockSize === "tracks" ? "strip" : "tracks");
+        writeDockPref(this.storage, this.dockPref);
+        this.render();
+    }
+
+    /**
+     * Resolves the dock size for the current view and viewport and writes it to
+     * the DOM (only what changed). The panel is shown before the caller draws
+     * into it: a hidden container has clientWidth 0.
+     */
+    private applyDockSize(): DockSize {
+        const size = resolveDockSize(this.dockPref, this.view, { width: window.innerWidth, height: window.innerHeight });
+        this.dockSize = size;
+        const dock = byId("time-dock");
+        if (dock.dataset.size !== size) {
+            dock.dataset.size = size;
+        }
+        const panel = byId("timeline-panel");
+        if (panel.hidden !== (size === "strip")) {
+            panel.hidden = size === "strip";
+        }
+        const button = byId<HTMLButtonElement>("dock-size-btn");
+        const expanded = size === "tracks" ? "true" : "false";
+        if (button.getAttribute("aria-expanded") !== expanded) {
+            button.setAttribute("aria-expanded", expanded);
+        }
+        const compare = this.view === "compare";
+        if (button.disabled !== compare) {
+            button.disabled = compare;
+            if (compare) {
+                button.title = "Compare reads whole recordings, not the replay cursor, so the timeline tracks are not shown here.";
+            } else {
+                button.removeAttribute("title");
+            }
+        }
+        return size;
     }
 
     private setSidebar(open: boolean): void {
@@ -613,8 +667,15 @@ export class ObservatoryApp {
         );
         this.renderStrip(visible, metrics);
         this.viewTabs.render(this.view, visible);
+        const analysis = byId("analysis");
+        if (analysis.dataset.view !== this.view) {
+            analysis.dataset.view = this.view;
+        }
         if (this.view === "overview") {
             renderOverviewCards(metrics, this.cursor.events, this.cursor.visibleCount(), this.store);
+        }
+        // The tracks are drawn exactly when the dock shows them, on any view; never into the hidden panel.
+        if (this.applyDockSize() === "tracks") {
             this.renderTimeline(metrics);
         }
         this.renderReplay();
@@ -698,7 +759,14 @@ export class ObservatoryApp {
         const cursorRel = this.cursor.position;
         const scrubber = byId<HTMLInputElement>("scrubber");
         scrubber.value = String(this.cursor.durationNs > 0 ? Math.round((cursorRel / this.cursor.durationNs) * 1000) : 1000);
-        byId("cursor-label").textContent = `${fmtRelNs(cursorRel)} / ${fmtRelNs(this.cursor.durationNs)} · ${this.cursor.visibleCount()}/${this.cursor.events.length} events`;
+        const visible = this.cursor.visibleCount();
+        const total = this.cursor.events.length;
+        byId("cursor-label").textContent = `${fmtRelNs(cursorRel)} / ${fmtRelNs(this.cursor.durationNs)} · ${visible}/${total} events`;
+        const valueText = scrubberValueText({ cursorNs: cursorRel, durationNs: this.cursor.durationNs, visible, total });
+        if (valueText !== this.scrubberText) {
+            this.scrubberText = valueText;
+            scrubber.setAttribute("aria-valuetext", valueText);
+        }
     }
 
     private renderTable(): void {

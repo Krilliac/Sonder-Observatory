@@ -183,23 +183,52 @@ export function buildAppLayout(deps: AppLayoutDeps): HTMLElement {
                             h("button", { id: `tab-${v.id}`, type: "button", role: "tab", class: "tab", "aria-controls": `view-${v.id}`, text: v.title }),
                         ),
                     ),
+                    // The time dock is above every view: transport, scrubber, and the tracks when its size is "tracks"
+                    // (timeDock.ts; app.ts sets data-size, the button state and the panel's hidden attribute).
                     h(
-                        "div",
-                        { id: "replay-bar", class: "replay-bar", role: "group", "aria-label": "Replay controls" },
+                        "section",
+                        { id: "time-dock", class: "time-dock", "data-size": "strip", "aria-label": "Replay and timeline" },
                         h(
                             "div",
-                            { class: "replay-controls" },
-                            h("button", { id: "play-btn", type: "button", text: "Play" }),
-                            h("label", { for: "speed-select", text: "Speed" }),
-                            h("select", { id: "speed-select" }, ...SPEEDS.map((s) => h("option", { value: s, selected: s === 1, text: `${s}×` }))),
-                            h("button", { id: "prev-error-btn", type: "button", text: "Previous error" }),
-                            h("button", { id: "next-error-btn", type: "button", text: "Next error" }),
-                            h("label", { class: "check" }, h("input", { id: "follow-check", type: "checkbox", checked: true }), " Follow latest"),
-                            // The mode is a fact about the transport, so it is said here and nowhere else.
-                            h("span", { id: "mode-chip", class: "chip", "data-tone": "idle" }),
-                            h("span", { id: "cursor-label", class: "mono cursor-label" }),
+                            { id: "replay-bar", class: "replay-bar", role: "group", "aria-label": "Replay controls" },
+                            h(
+                                "div",
+                                { class: "replay-controls" },
+                                h("button", { id: "play-btn", type: "button", text: "Play" }),
+                                h("label", { for: "speed-select", text: "Speed" }),
+                                h("select", { id: "speed-select" }, ...SPEEDS.map((s) => h("option", { value: s, selected: s === 1, text: `${s}×` }))),
+                                h("button", { id: "prev-error-btn", type: "button", text: "Previous error" }),
+                                h("button", { id: "next-error-btn", type: "button", text: "Next error" }),
+                                h("label", { class: "check" }, h("input", { id: "follow-check", type: "checkbox", checked: true }), " Follow latest"),
+                            ),
+                            h(
+                                "div",
+                                { class: "dock-status" },
+                                // The mode is a fact about the transport, so it is said here and nowhere else.
+                                h("span", { id: "mode-chip", class: "chip", "data-tone": "idle" }),
+                                h("span", { id: "cursor-label", class: "mono cursor-label" }),
+                                h("button", {
+                                    id: "dock-size-btn",
+                                    type: "button",
+                                    class: "toggle",
+                                    "aria-expanded": "false",
+                                    "aria-controls": "timeline-panel",
+                                    text: "Timeline",
+                                }),
+                            ),
                         ),
-                        h("input", { id: "scrubber", type: "range", min: 0, max: 1000, value: 1000, step: 1, "aria-label": "Replay position" }),
+                        h(
+                            "div",
+                            { class: "dock-scrub" },
+                            h("input", { id: "scrubber", type: "range", min: 0, max: 1000, value: 1000, step: 1, "aria-label": "Replay position" }),
+                        ),
+                        h(
+                            "section",
+                            { id: "timeline-panel", class: "panel timeline-panel", "aria-labelledby": "timeline-title", hidden: true },
+                            h("div", { class: "panel-head" }, h("h2", { id: "timeline-title", text: "Timeline" }), timelineLegend()),
+                            timeline,
+                            h("p", { id: "timeline-summary", class: "timeline-summary muted" }),
+                        ),
                     ),
                     h(
                         "div",
@@ -210,14 +239,9 @@ export function buildAppLayout(deps: AppLayoutDeps): HTMLElement {
                             h(
                                 "div",
                                 { id: "view-overview", class: "view view-overview", role: "tabpanel", "aria-labelledby": "tab-overview" },
-                                h("section", { id: "cards", class: "cards", "aria-label": "Metrics" }),
-                                h(
-                                    "section",
-                                    { class: "panel timeline-panel", "aria-labelledby": "timeline-title" },
-                                    h("div", { class: "panel-head" }, h("h2", { id: "timeline-title", text: "Timeline" }), timelineLegend()),
-                                    timeline,
-                                    h("p", { id: "timeline-summary", class: "timeline-summary muted" }),
-                                ),
+                                // Focusable: with the timeline in the dock the cards are the only content of the scrolling column on
+                                // Overview, and a scrolling region needs a keyboard stop (axe scrollable-region-focusable).
+                                h("section", { id: "cards", class: "cards", tabindex: 0, "aria-label": "Metrics" }),
                             ),
                             h(
                                 "div",

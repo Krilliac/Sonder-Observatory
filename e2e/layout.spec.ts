@@ -15,13 +15,18 @@ import { openFixture, shot } from "./helpers";
  * | A. 1440x1000, #split top                 | 374    | <= 330  | <= 325  | <= 240  |
  * | B. 1280x720, #split height               | 330    | >= 370  | >= 370  | >= 450  |
  * | C. 420x800, #split top                   | 865    | <= 760  | <= 750  | <= 420  |
+ * | D. 1440x1000, Overview, #timeline bottom | > 1000 | n/a     | <= 1000 | <= 1000 |
  * | E. 1440x1000, .topbar height             | 82     | <= 52   | <= 52   | <= 52   |
  * | F. 1440x1000, #synthetic-banner height   | 52     | <= 32   | <= 32   | <= 32   |
+ *
+ * The constants below are the slice 4 column. Row D is the one measure taken on
+ * Overview: before slice 4 the top of #timeline was at y=951 of 1000.
  */
 const BUDGET = {
-    /** A */ splitTopWide: 330,
+    /** A */ splitTopWide: 325,
     /** B */ splitHeightLaptop: 370,
-    /** C */ splitTopNarrow: 760,
+    /** C */ splitTopNarrow: 750,
+    /** D */ timelineBottomWide: 1000,
     /** E */ topbarHeightWide: 52,
     /** F */ bannerHeightWide: 32,
 } as const;
@@ -138,6 +143,18 @@ test.describe("layout budget", () => {
     test(`C: 420x800, #split starts at or above ${BUDGET.splitTopNarrow}`, async ({ page }) => {
         await openEvents(page, NARROW);
         expect((await box(page, "#split")).y).toBeLessThanOrEqual(BUDGET.splitTopNarrow);
+    });
+
+    test(`D: 1440x1000, Overview: #timeline ends at or above ${BUDGET.timelineBottomWide}`, async ({ page }) => {
+        await page.setViewportSize(WIDE);
+        await openFixture(page);
+        await expect(page.locator("#view-overview")).toBeVisible();
+        await expect(page.locator("#timeline svg")).toBeVisible();
+        const timeline = await box(page, "#timeline");
+        // Nine tracks of 20 px plus 8 px of padding (timelineGeometry): the measure is of a drawn timeline.
+        expect(timeline.height).toBeGreaterThanOrEqual(188);
+        expect(timeline.y).toBeGreaterThanOrEqual(0);
+        expect(timeline.y + timeline.height).toBeLessThanOrEqual(BUDGET.timelineBottomWide);
     });
 
     test(`E: 1440x1000, the app bar is at most ${BUDGET.topbarHeightWide} tall`, async ({ page }) => {

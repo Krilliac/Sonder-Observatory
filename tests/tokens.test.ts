@@ -87,6 +87,7 @@ describe("design tokens", () => {
             "../src/renderer/routeBadges.css",
             "../src/renderer/replaceConfirm.css",
             "../src/renderer/shell.css",
+            "../src/renderer/timeDock.css",
             "../src/inference3d/inference3d.css",
         ]) {
             const css = read(file).replace(/\/\*[\s\S]*?\*\//g, "");
