@@ -64,7 +64,7 @@
 #shell .badges > *,
 #shell #source-badge {
     flex: 0 1 auto;
-    min-width: 4ch; /* floor: an ellipsis always shows, so there is a hover target */
+    min-width: 2ch; /* floor: an ellipsis always shows, so there is a hover target */
     max-width: 100%;
     white-space: nowrap;
     overflow: hidden;
@@ -79,11 +79,11 @@
 
 /* The source badge sits in a slot with a large shrink factor (100), so it
    gives up width much faster than the capture badge (down to an ellipsis)
-   when the row is full. Both shrink together; neither goes to zero width. */
+   when the row is full. Both shrink together; neither goes to zero width (2ch: a wider floor overflowed the bar at 1360 px with Linux fonts). */
 #shell .source-slot {
     display: flex;
     flex: 0 100 auto;
-    min-width: 4ch;
+    min-width: 2ch;
     max-width: max-content;
     overflow: visible;
 }
