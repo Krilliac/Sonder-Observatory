@@ -64,7 +64,7 @@
 #shell .badges > *,
 #shell #source-badge {
     flex: 0 1 auto;
-    min-width: 2ch; /* below the pill's own padding, see the note on .source-slot */
+    min-width: 0; /* the pill's padding is the real floor, see the note on .source-slot */
     max-width: 100%;
     white-space: nowrap;
     overflow: hidden;
@@ -84,12 +84,12 @@
    plus the 2 px border (border-box), with a content box of 0. So the pill
    never disappears and stays a hover target (the full text is in the title),
    but no ellipsis shows at that width, only a clipped fragment of the text.
-   The 2ch floor (about 15 px) is below that 26 px, so it does not bind; a
-   floor above the padding (4ch, 3ch) overflowed the bar under Linux fonts. */
+   An explicit min-width (2ch) would sit below that 26 px and not bind; one
+   above the padding (3ch, 4ch) overflowed the bar under Linux fonts. */
 #shell .source-slot {
     display: flex;
     flex: 0 100 auto;
-    min-width: 2ch; /* does not bind, see above */
+    min-width: 0; /* see above */
     max-width: max-content;
     overflow: visible;
 }
