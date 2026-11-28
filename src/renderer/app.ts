@@ -43,6 +43,7 @@ import { discardDialogText, unsavedLiveEvents, type SaveMark } from "./sessionGu
 import { sessionPhase } from "./sessionPhase";
 import { readShortcutsEnabled, ShortcutsDialog, writeShortcutsEnabled } from "./shortcuts";
 import { mountSplitter } from "./splitter";
+import type { SessionStatus } from "./sessionStatus";
 import { currentSessionStatus, renderHeaderStatus, renderWarningsRegion } from "./statusChrome";
 import { safeStorage, type ThemeController } from "./theme";
 import { readDockPref, resolveDockSize, scrubberValueText, withDockChoice, writeDockPref, type DockPref, type DockSize } from "./timeDock";
@@ -750,15 +751,16 @@ export class ObservatoryApp {
         const visible = this.cursor.visibleEvents();
         // Equal to deriveMetrics(visible), from the incremental index.
         const metrics = this.cursor.metrics();
+        // One status per render: the header chips and the onboarding line both read it.
+        const status = currentSessionStatus(this.store, this.live.connections, this.live.closedCount);
         renderHeaderStatus({
             store: this.store,
-            connections: this.live.connections,
-            closedCount: this.live.closedCount,
+            status,
             follow: this.follow,
             playing: this.playing,
             speed: this.speed,
         });
-        this.renderSources();
+        this.renderSources(status);
         this.live.renderConnectConfirm();
         this.warningsText = renderWarningsRegion(
             {
@@ -796,7 +798,7 @@ export class ObservatoryApp {
     }
 
     /** Exactly one of #onboarding (start, waiting), #main-loading (loading) and #analysis (session) is shown. */
-    private renderSources(): void {
+    private renderSources(status: SessionStatus): void {
         this.producersPanel?.update(this.live.producerCardModels());
         const loadingLabel = this.loader.loading;
         const phase = sessionPhase({
@@ -808,7 +810,7 @@ export class ObservatoryApp {
         if (shell.dataset.phase !== phase) {
             shell.dataset.phase = phase;
         }
-        this.onboarding?.setStatus(currentSessionStatus(this.store, this.live.connections, this.live.closedCount).waiting);
+        this.onboarding?.setStatus(status.waiting);
         this.onboarding?.setVisible(phase === "start" || phase === "waiting");
         const loading = byId("main-loading");
         const loadingText = phase === "loading" ? `Loading ${loadingLabel ?? ""}…` : "";
