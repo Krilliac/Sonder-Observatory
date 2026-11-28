@@ -65,7 +65,7 @@ export interface LiveIngestStatus {
     received: number;
     /** Events handed to the sink. */
     appended: number;
-    /** Events discarded because the buffer was full. */
+    /** Events discarded because the buffer was full or the sink kept failing. */
     dropped: number;
     /** Lines/frames that failed JSON parsing, adaptation or validation. */
     rejected: number;
@@ -111,6 +111,19 @@ export interface LiveIngestOptions {
     reconnect?: boolean;
     /** Give up after this many consecutive attempts without valid events. Default Infinity. */
     maxRetries?: number;
+    /**
+     * Abandon a connection attempt (discovery plus transport open) that has
+     * not opened after this long, then retry with backoff. Default
+     * DEFAULT_CONNECT_TIMEOUT_MS (30 s); 0 or Infinity disables it.
+     */
+    connectTimeoutMs?: number;
+    /**
+     * Abandon an open connection that delivered nothing (no frame, chunk or
+     * heartbeat) for this long, then reconnect. Default
+     * DEFAULT_IDLE_TIMEOUT_MS (45 s, three 15 s producer keepalives); 0 or
+     * Infinity disables it, for a producer that sends no heartbeats.
+     */
+    idleTimeoutMs?: number;
     backoff?: BackoffOptions;
     /** Ask the producer to resume after lastEventId. Default true. */
     resume?: boolean;
@@ -167,6 +180,32 @@ export const DEFAULT_BUFFER_MAX_BYTES = 16 * 1024 * 1024;
 /** Default per-connection size/complexity limit violation cap before disconnecting. */
 export const DEFAULT_MAX_LIMIT_VIOLATIONS = 10;
 
+/** Default time a connection attempt may take before it is abandoned and retried. */
+export const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
+
+/** Default silence on an open connection before it is treated as half-open (3 x the 15 s keepalive). */
+export const DEFAULT_IDLE_TIMEOUT_MS = 45_000;
+
+/** Retries of one batch after sink.append failed, before the batch is discarded and counted as dropped. */
+export const MAX_SINK_RETRIES = 3;
+
+/** Base delay between sink retries; retry n waits n times this (or the flush interval if longer). */
+const SINK_RETRY_DELAY_MS = 250;
+
+/** Largest delay setTimeout honours (2^31 - 1 ms). */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/** A watchdog timeout in ms; 0 means disabled (0, negative or Infinity given). */
+function watchdogTimeout(value: number | undefined, fallback: number): number {
+    if (value === undefined || Number.isNaN(value)) {
+        return fallback;
+    }
+    if (!Number.isFinite(value) || value <= 0) {
+        return 0;
+    }
+    return Math.min(Math.max(1, Math.floor(value)), MAX_TIMER_MS);
+}
+
 /**
  * Upper bound for a producer's SSE `retry:` hint. setTimeout treats delays
  * above 2^31-1 ms as 0, so an unclamped hint could force a reconnect loop.
@@ -222,6 +261,8 @@ export class LiveIngestClient {
     private readonly highWaterBytes: number;
     private readonly lowWaterBytes: number;
     private readonly maxLimitViolations: number;
+    private readonly connectTimeoutMs: number;
+    private readonly idleTimeoutMs: number;
     private readonly listeners = new Set<(s: LiveIngestStatus) => void>();
     private readonly statusValue: LiveIngestStatus;
     private handle: TransportHandle | null = null;
@@ -239,6 +280,16 @@ export class LiveIngestClient {
     private retryTimer: ReturnType<typeof setTimeout> | null = null;
     private flushTimer: ReturnType<typeof setTimeout> | null = null;
     private flushing: Promise<void> | null = null;
+    /** Connect-timeout timer until the transport opens, idle watchdog afterwards. */
+    private watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+    private connectionOpen = false;
+    /** Date.now() of the last frame, chunk or heartbeat on the open connection. */
+    private lastActivityAt = 0;
+    /** A drained batch whose sink.append failed; retried before anything new is drained. */
+    private retryBatch: ObservatoryEvent[] | null = null;
+    private sinkFailures = 0;
+    /** Events discarded after sink.append failed MAX_SINK_RETRIES retries in a row. */
+    private sinkDropped = 0;
     private capacityWaiters: (() => void)[] = [];
     private pendingRejected: RejectedLine[] = [];
     private lineCounter = 0;
@@ -268,6 +319,8 @@ export class LiveIngestClient {
         this.lowWaterBytes = Number.isFinite(maxBytes) ? Math.floor(maxBytes * 0.25) : Number.POSITIVE_INFINITY;
         const rawViolations = options.maxLimitViolations ?? DEFAULT_MAX_LIMIT_VIOLATIONS;
         this.maxLimitViolations = Number.isFinite(rawViolations) ? Math.max(1, Math.floor(rawViolations)) : DEFAULT_MAX_LIMIT_VIOLATIONS;
+        this.connectTimeoutMs = watchdogTimeout(options.connectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS);
+        this.idleTimeoutMs = watchdogTimeout(options.idleTimeoutMs, DEFAULT_IDLE_TIMEOUT_MS);
         this.discoveryUrl = discoveryUrlFor(options);
         const endpoint = checkedEndpoint(options);
         this.kind = this.discoveryUrl === null ? endpoint.kind : null;
@@ -327,7 +380,6 @@ export class LiveIngestClient {
         this.stopped = false;
         // An explicit start is a new retry run; automatic reconnects stay in connect().
         this.failures = 0;
-        this.limitViolations = 0;
         this.backoff.reset();
         this.connect();
     }
@@ -337,6 +389,7 @@ export class LiveIngestClient {
         this.stopped = true;
         this.generation += 1;
         this.clearRetry();
+        this.clearWatchdog();
         this.abortDiscovery();
         const handle = this.handle;
         this.handle = null;
@@ -355,7 +408,9 @@ export class LiveIngestClient {
         while (this.flushing) {
             await this.flushing;
         }
-        while (this.buffer.size > 0 || this.pendingRejected.length > 0) {
+        // Terminates even with a sink that always fails: a batch is retried
+        // at most MAX_SINK_RETRIES times, then discarded and counted.
+        while (this.hasPendingWork()) {
             await this.flushOnce();
         }
     }
@@ -372,6 +427,11 @@ export class LiveIngestClient {
         const lastEventId = resume ? this.statusValue.lastEventId : null;
         this.gotDataSinceOpen = false;
         this.serverRetryMs = null;
+        // The violation cap is per connection: a long-lived session must not
+        // be cut off for good by violations spread over many reconnects.
+        this.limitViolations = 0;
+        this.connectionOpen = false;
+        this.armWatchdog(this.connectTimeoutMs, generation);
         this.update({
             state: this.everOpened || this.statusValue.attempts > 0 ? "reconnecting" : "connecting",
             attempts: this.statusValue.attempts + 1,
@@ -412,6 +472,7 @@ export class LiveIngestClient {
             const reason = fetched.error ?? "discovery failed";
             if (fetched.status !== null && fetched.status >= 200 && fetched.status < 300) {
                 this.stopped = true;
+                this.clearWatchdog();
                 this.update({ state: "failed", lastError: reason, retryInMs: null });
                 return;
             }
@@ -424,6 +485,7 @@ export class LiveIngestClient {
         });
         if (!selected.ok || selected.url === null || selected.transport === null) {
             this.stopped = true;
+            this.clearWatchdog();
             this.update({ state: "failed", lastError: selected.message ?? "no usable stream", retryInMs: null });
             return;
         }
@@ -445,6 +507,9 @@ export class LiveIngestClient {
                 }
                 const reopened = this.everOpened;
                 this.everOpened = true;
+                this.connectionOpen = true;
+                this.lastActivityAt = Date.now();
+                this.armWatchdog(this.idleTimeoutMs, generation);
                 this.update({
                     state: "open",
                     transport: kind,
@@ -486,6 +551,11 @@ export class LiveIngestClient {
                 }
                 this.emit();
             },
+            onActivity: () => {
+                if (current()) {
+                    this.lastActivityAt = Date.now();
+                }
+            },
             onClose: (reason, failed) => {
                 if (!current()) {
                     return;
@@ -515,6 +585,8 @@ export class LiveIngestClient {
     }
 
     private onDisconnected(reason: string, failed: boolean): void {
+        this.clearWatchdog();
+        this.connectionOpen = false;
         this.releaseWaiters();
         if (this.stopped) {
             return;
@@ -539,6 +611,63 @@ export class LiveIngestClient {
             this.retryTimer = null;
             this.connect();
         }, delay);
+    }
+
+    private armWatchdog(ms: number, generation: number): void {
+        this.clearWatchdog();
+        if (ms <= 0) {
+            return;
+        }
+        this.watchdogTimer = setTimeout(() => {
+            this.watchdogTimer = null;
+            this.onWatchdog(generation);
+        }, ms);
+    }
+
+    private clearWatchdog(): void {
+        if (this.watchdogTimer !== null) {
+            clearTimeout(this.watchdogTimer);
+            this.watchdogTimer = null;
+        }
+    }
+
+    /**
+     * One timer serves both phases, so the per-frame cost of the idle check
+     * is a timestamp write, not a timer reset. Before the transport opens it
+     * is the connect timeout; afterwards it re-arms for whatever is left of
+     * the idle window since the last activity.
+     */
+    private onWatchdog(generation: number): void {
+        if (generation !== this.generation || this.stopped) {
+            return;
+        }
+        if (!this.connectionOpen) {
+            this.abandon(`no connection after ${Math.round(this.connectTimeoutMs / 1000)} s`);
+            return;
+        }
+        const now = Date.now();
+        if (this.capacityWaiters.length > 0) {
+            // HTTP pause mode: this client stopped reading, so the silence is its own.
+            this.lastActivityAt = now;
+        }
+        const idle = now - this.lastActivityAt;
+        if (idle >= this.idleTimeoutMs) {
+            this.abandon(`no data or heartbeat for ${Math.round(this.idleTimeoutMs / 1000)} s`);
+            return;
+        }
+        // Math.max guards a wall clock that was set backwards.
+        this.armWatchdog(this.idleTimeoutMs - Math.max(0, idle), generation);
+    }
+
+    /** Drops a connection (or attempt) that produced no close event and reconnects with backoff. */
+    private abandon(reason: string): void {
+        // Late callbacks of the abandoned attempt (a discovery fetch, a socket close) are ignored.
+        this.generation += 1;
+        this.abortDiscovery();
+        const handle = this.handle;
+        this.handle = null;
+        handle?.close();
+        this.onDisconnected(reason, true);
     }
 
     private clearRetry(): void {
@@ -643,7 +772,7 @@ export class LiveIngestClient {
         if (trackEventId) {
             this.recordCursor(event.event_id, streamOfEvent(event));
         }
-        this.statusValue.dropped = this.buffer.dropped;
+        this.statusValue.dropped = this.buffer.dropped + this.sinkDropped;
         this.statusValue.buffered = this.buffer.size;
     }
 
@@ -762,6 +891,7 @@ export class LiveIngestClient {
         this.stopped = true;
         this.generation += 1;
         this.clearRetry();
+        this.clearWatchdog();
         this.abortDiscovery();
         const handle = this.handle;
         this.handle = null;
@@ -803,14 +933,25 @@ export class LiveIngestClient {
         if (this.flushTimer !== null || this.flushing) {
             return;
         }
+        // A batch waiting for a sink retry backs off instead of hammering a failing sink.
+        const delay =
+            this.retryBatch !== null
+                ? Math.max(this.flushIntervalMs, SINK_RETRY_DELAY_MS * this.sinkFailures)
+                : this.flushIntervalMs;
+        const reschedule = () => {
+            if (this.hasPendingWork()) {
+                this.scheduleFlush();
+            }
+        };
         this.flushTimer = setTimeout(() => {
             this.flushTimer = null;
-            void this.flushOnce().then(() => {
-                if (this.buffer.size > 0 || this.pendingRejected.length > 0) {
-                    this.scheduleFlush();
-                }
-            });
-        }, this.flushIntervalMs);
+            // flushOnce is written not to reject; if it ever does, flushing must still go on.
+            void this.flushOnce().then(reschedule, reschedule);
+        }, delay);
+    }
+
+    private hasPendingWork(): boolean {
+        return this.buffer.size > 0 || this.pendingRejected.length > 0 || this.retryBatch !== null;
     }
 
     private flushOnce(): Promise<void> {
@@ -827,18 +968,31 @@ export class LiveIngestClient {
                     this.statusValue.lastError = `sink error: ${(error as Error).message}`;
                 }
             }
-            const batch = this.buffer.drain(this.batchSize);
+            // A batch the sink refused goes first, so order is kept and nothing new is drained past it.
+            const batch = this.retryBatch ?? this.buffer.drain(this.batchSize);
+            this.retryBatch = null;
             if (batch.length > 0) {
                 try {
                     await this.options.sink.append(batch);
                     this.statusValue.appended += batch.length;
                     this.statusValue.batches += 1;
+                    this.sinkFailures = 0;
                 } catch (error) {
-                    this.statusValue.lastError = `sink error: ${(error as Error).message}`;
+                    const message = error instanceof Error ? error.message : String(error);
+                    this.sinkFailures += 1;
+                    if (this.sinkFailures > MAX_SINK_RETRIES) {
+                        // Give up on this batch, but never silently: it is counted as dropped.
+                        this.sinkFailures = 0;
+                        this.sinkDropped += batch.length;
+                        this.statusValue.lastError = `sink error: ${message} (discarded ${batch.length} events after ${MAX_SINK_RETRIES} retries)`;
+                    } else {
+                        this.retryBatch = batch;
+                        this.statusValue.lastError = `sink error: ${message}`;
+                    }
                 }
             }
             this.statusValue.buffered = this.buffer.size;
-            this.statusValue.dropped = this.buffer.dropped;
+            this.statusValue.dropped = this.buffer.dropped + this.sinkDropped;
             if (this.isAtOrBelowLowWater() || this.buffer.size === 0) {
                 this.releaseWaiters();
             }
@@ -864,6 +1018,10 @@ export class LiveIngestClient {
     private releaseWaiters(): void {
         const waiters = this.capacityWaiters;
         this.capacityWaiters = [];
+        if (waiters.length > 0) {
+            // Reading resumes now; the pause was not the producer's silence.
+            this.lastActivityAt = Date.now();
+        }
         for (const resolve of waiters) {
             resolve();
         }
@@ -874,14 +1032,20 @@ export class LiveIngestClient {
     private update(patch: Partial<LiveIngestStatus>): void {
         Object.assign(this.statusValue, patch);
         this.statusValue.buffered = this.buffer.size;
-        this.statusValue.dropped = this.buffer.dropped;
+        this.statusValue.dropped = this.buffer.dropped + this.sinkDropped;
         this.emit();
     }
 
     private emit(): void {
         const snapshot = this.status;
         for (const listener of this.listeners) {
-            listener(snapshot);
+            try {
+                listener(snapshot);
+            } catch {
+                // A faulty status listener must not break reconnects or flushing (callers
+                // of emit include the retry scheduling and the flush loop), nor starve
+                // the other listeners.
+            }
         }
     }
 }

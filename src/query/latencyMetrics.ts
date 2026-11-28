@@ -45,7 +45,8 @@ export function latencyByProducer(
         list.push(s.endNs! - s.startNs);
         durationsByProducer.set(s.producer, list);
     }
-    const requestLatencyByProducer: Record<string, LatencyStats> = {};
+    // No prototype: a producer named "__proto__" must be an own key, not the prototype setter.
+    const requestLatencyByProducer = Object.create(null) as Record<string, LatencyStats>;
     for (const [producer, durations] of durationsByProducer) {
         requestLatencyByProducer[producer] = latencyStats(durations);
     }
