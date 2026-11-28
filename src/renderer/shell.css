@@ -193,24 +193,6 @@
     }
 }
 
-/* -------------------------------------------------- transport mode chip */
-
-/* #mode-chip sits before #cursor-label and takes over its push to the right;
-   an empty chip is not drawn (styles.css), and the label keeps its own. */
-#replay-bar #mode-chip {
-    margin-left: auto;
-}
-
-#replay-bar #mode-chip:not(:empty) + .cursor-label {
-    margin-left: 0;
-}
-
-@media (max-width: 900px) {
-    #replay-bar #mode-chip {
-        margin-left: 0;
-    }
-}
-
 /* ---------------------------------------------------------------- view bar */
 
 /* One row above the dock: the tab rail takes the width and scrolls inside
