@@ -155,4 +155,26 @@ describe("DiscardGuard", () => {
         await settle();
         expect(next.calls.proceed).toHaveBeenCalledTimes(1);
     });
+    it("an error thrown by proceed surfaces and never also runs declined; the guard is freed", async () => {
+        const guard = new DiscardGuard();
+        const { calls, req } = request(Promise.resolve("discard"));
+        calls.proceed.mockImplementation(() => {
+            throw new Error("load failed");
+        });
+        await expect(guard.run(req)).rejects.toThrow("load failed");
+        expect(calls.declined).not.toHaveBeenCalled();
+        const next = request(Promise.resolve("discard"));
+        await guard.run(next.req);
+        expect(next.calls.proceed).toHaveBeenCalledTimes(1);
+    });
+
+    it("an error thrown by declined surfaces and declined runs only once", async () => {
+        const { calls, req } = request(Promise.resolve("cancel"));
+        calls.declined.mockImplementation(() => {
+            throw new Error("cancel failed");
+        });
+        await expect(new DiscardGuard().run(req)).rejects.toThrow("cancel failed");
+        expect(calls.declined).toHaveBeenCalledTimes(1);
+        expect(calls.proceed).not.toHaveBeenCalled();
+    });
 });

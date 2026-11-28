@@ -664,7 +664,8 @@ test.describe("view tabs", () => {
             const tab = document.querySelector("#view-tabs [role=tab][aria-selected=true]")!.getBoundingClientRect();
             return { left: tab.left - rail.left, right: rail.right - tab.right };
         });
-        expect(gaps.right).toBeGreaterThanOrEqual(16);
+        // 16px fade + 2px focus outline + 1px offset: the ring must clear the fade.
+        expect(gaps.right).toBeGreaterThanOrEqual(19);
     });
 
     test("1440 wide: the tabs and the Metrics toggle share one row", async ({ page }) => {

@@ -5,6 +5,8 @@
  * loses whatever arrived since the last whole-session .sobs save.
  */
 
+import type { DiscardAnswer } from "./replaceConfirm";
+
 /** The ingested count (retained + dropped by retention) at the last whole-session .sobs save. */
 export interface SaveMark {
     ingested: number;
@@ -56,7 +58,7 @@ export function discardDialogText(info: { events: number; producers: number; clo
     };
 }
 
-export type GuardAnswer = "save" | "discard" | "cancel";
+export type GuardAnswer = DiscardAnswer;
 
 export interface DiscardGuardRun {
     /** Unsaved live events (unsavedLiveEvents); 0 proceeds without asking. */
@@ -78,28 +80,30 @@ export interface DiscardGuardRun {
 export class DiscardGuard {
     private pending = false;
 
-    run(req: DiscardGuardRun): void {
+    /** The returned promise settles once proceed or declined has run, and rejects if either throws. */
+    run(req: DiscardGuardRun): Promise<void> {
         if (req.events === 0) {
             req.proceed();
-            return;
+            return Promise.resolve();
         }
         if (this.pending) {
             req.declined?.();
-            return;
+            return Promise.resolve();
         }
         this.pending = true;
-        void req
+        // Only the decision (the dialog and the save) can fail into "declined". proceed/declined run
+        // once, outside that chain, so an error thrown by either still surfaces as a rejection.
+        return req
             .ask(discardDialogText({ events: req.events, producers: req.producers, closing: req.closing }))
-            .then(async (answer) => {
-                if (answer === "cancel" || (answer === "save" && !(await req.save()))) {
-                    req.declined?.();
-                    return;
+            .then(async (answer) => (answer === "cancel" ? false : answer === "save" ? await req.save() : true))
+            .catch(() => false)
+            .then((go) => {
+                try {
+                    if (go) req.proceed();
+                    else req.declined?.();
+                } finally {
+                    this.pending = false;
                 }
-                req.proceed();
-            })
-            .catch(() => req.declined?.())
-            .finally(() => {
-                this.pending = false;
             });
     }
 }

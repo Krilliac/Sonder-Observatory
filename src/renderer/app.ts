@@ -135,7 +135,7 @@ export class ObservatoryApp {
     private exportNotice: string | null = null;
     /** Ingested count at the last whole-session .sobs save of this session (sessionGuard.ts); null when never saved. */
     private saveMark: SaveMark | null = null;
-    /** True from the moment the discard question opens until its answer has been carried out. */
+    /** Serialises the discard question: one dialog at a time, and exactly one of proceed/declined per request. */
     private readonly discardGuard = new DiscardGuard();
     /** The viewer's stored dock choice per view group (timeDock.ts); read once in start(). */
     private dockPref: DockPref = { overview: null, other: null };
@@ -546,7 +546,7 @@ export class ObservatoryApp {
      * (and `declined` runs for it).
      */
     private guardLiveDiscard(closing: boolean, proceed: () => void, declined?: () => void): void {
-        this.discardGuard.run({
+        void this.discardGuard.run({
             events: unsavedLiveEvents({ source: this.store.source, ingested: this.store.events.length + this.store.droppedByRetention }, this.saveMark),
             producers: this.live.connections.length + this.live.closedCount,
             closing,
