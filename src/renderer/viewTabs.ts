@@ -58,6 +58,8 @@ export class ViewTabsController {
     /** 3D Inference tab (src/inference3d, with three.js): its own lazy chunk, loaded on first use. */
     private inference3d: Inference3DPanel | null = null;
     private inference3dLoading = false;
+    /** The one warning element of the 3D tab: reused for every failed update, so failures do not pile up nodes. */
+    private inference3dWarning: HTMLElement | null = null;
 
     constructor(panels: readonly ObservatoryPanel[], hooks: ViewTabsHooks) {
         this.panels = panels;
@@ -207,8 +209,13 @@ export class ViewTabsController {
                 healthStamp: health.stamp,
                 relativeTime: (ns) => fmtRelNs(ns - cursor.originNs),
             });
+            this.inference3dWarning?.remove();
         } catch (error) {
-            container.append(h("p", { class: "warning", text: `3D view failed: ${(error as Error).message}` }));
+            const warning = (this.inference3dWarning ??= h("p", { class: "warning" }));
+            warning.textContent = `3D view failed: ${(error as Error).message}`;
+            if (warning.parentNode !== container) {
+                container.append(warning);
+            }
         }
     }
 
