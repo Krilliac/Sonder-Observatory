@@ -78,10 +78,32 @@ function setStatusText(el: HTMLElement, text: string, tone?: string): void {
     }
 }
 
+/** Sets or removes a tooltip, only when it changed. */
+function setTitle(el: HTMLElement, title: string): void {
+    if (title === "") {
+        if (el.hasAttribute("title")) {
+            el.removeAttribute("title");
+        }
+    } else if (el.title !== title) {
+        el.title = title;
+    }
+}
+
+/**
+ * #capture-badge tone: "none" and "unspecified" declare no captured text;
+ * any other declared policy means producers are sending text.
+ */
+function captureTone(policy: string): "idle" | "warn" {
+    return policy === "none" || policy === "unspecified" ? "idle" : "warn";
+}
+
 export function renderHeaderStatus(input: HeaderStatusInput): void {
     const s = input.store;
     const status = currentSessionStatus(s, input.connections, input.closedCount);
-    setStatusText(byId("source-badge"), status.source);
+    const source = byId("source-badge");
+    setStatusText(source, status.source);
+    // The badge is one line with an ellipsis (shell.css); the tooltip has the whole label.
+    setTitle(source, status.source);
     setStatusText(byId("conn-chip"), status.conn.text, status.conn.tone);
     setStatusText(byId("live-status"), status.live.text, status.live.tone);
     renderModeChip(input);
@@ -95,14 +117,22 @@ export function renderHeaderStatus(input: HeaderStatusInput): void {
     if (banner.textContent !== bannerText) {
         banner.textContent = bannerText;
     }
-    byId("capture-badge").textContent = `text capture: ${s.capturePolicy}`;
+    // One line with an ellipsis (shell.css); the tooltip has the whole sentence.
+    setTitle(banner, bannerText);
+    const policy = s.capturePolicy;
+    setStatusText(byId("capture-badge"), `text capture: ${policy}`, captureTone(policy));
     const save = byId<HTMLButtonElement>("save-btn");
     save.disabled = s.events.length === 0;
     byId<HTMLButtonElement>("export-btn").disabled = s.events.length === 0;
-    save.textContent =
-        s.source === "live"
-            ? `Save live session (${s.events.length} events${s.droppedByRetention > 0 ? `, ${s.droppedByRetention} older dropped` : ""})`
-            : `Save (${RECORDING_EXTENSION})`;
+    // The label never changes, so the bar does not reflow while a live session streams; the detail is the tooltip.
+    const saveLabel = `Save (${RECORDING_EXTENSION})`;
+    if (save.textContent !== saveLabel) {
+        save.textContent = saveLabel;
+    }
+    setTitle(
+        save,
+        s.source === "live" ? `Save live session (${s.events.length} events${s.droppedByRetention > 0 ? `, ${s.droppedByRetention} older dropped` : ""})` : "",
+    );
     byId<HTMLButtonElement>("play-btn").textContent = input.playing ? "Pause" : "Play";
 }
 

@@ -1,0 +1,216 @@
+/* App bar, notices and the Sources demo block (UX redesign slice 3).
+   Imported by appLayout.ts, so it is bundled before styles.css: every rule
+   here is scoped under an id and wins on specificity, not on order.
+   Colours come from design/tokens.json only (tests/tokens.test.ts). */
+
+/* ---------------------------------------------------------------- app bar */
+
+/* One row at 1440: brand, Sources, status group, spacer, actions.
+   Flat surface: no gradient, no shadow, one hairline. */
+#shell .topbar {
+    position: relative;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2) var(--space-4);
+    padding: var(--space-4) var(--space-6);
+    background: var(--color-surface);
+    border-bottom: 1px solid var(--color-border);
+    z-index: 5;
+    /* A grid item of .shell: without this a long one-line notice or status
+       row would widen the shell's only column past the viewport. */
+    min-width: 0;
+}
+
+#shell .topbar h1 {
+    font-size: var(--font-size-lg);
+    font-weight: var(--font-weight-bold);
+    letter-spacing: -0.02em;
+    white-space: nowrap;
+}
+
+/* Below 1600 px the title is kept for assistive technology only (the
+   declarations of .sr-only, styles.css); the brand mark stays visible. */
+@media (max-width: 1599px) {
+    #shell .topbar h1 {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip: rect(0 0 0 0);
+    }
+}
+
+/* Status group: connection chip, source, synthetic, capture (and the desktop
+   shell's #mode-badge). It takes the space the actions leave; only the source
+   badge gives way. */
+#shell .badges {
+    flex: 1 1 0;
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: var(--space-3);
+    min-width: 0;
+}
+
+#shell .badges > * {
+    flex: none;
+    white-space: nowrap;
+}
+
+#shell #source-badge {
+    flex: 0 1 auto;
+    min-width: 6ch;
+    max-width: 220px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    overflow-wrap: normal;
+}
+
+/* Text is being captured: the badge says so in words; the tone repeats it. */
+#shell #capture-badge[data-tone="warn"] {
+    color: var(--color-textWarning);
+    border-color: color-mix(in srgb, var(--color-warning) 70%, var(--color-border));
+    background: color-mix(in srgb, var(--color-warning) 10%, var(--color-surface));
+}
+
+#shell .actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-3);
+    margin-left: auto;
+}
+
+/* Below 1360 px, and in the desktop shell (which adds a Recent menu), the
+   status group is a second row under the brand and the actions. The two rows
+   are packed tighter than the single one, so the bar stays under 68 px. */
+@media (max-width: 1359px) {
+    #shell .topbar {
+        padding-block: var(--space-2);
+        row-gap: var(--space-1);
+    }
+
+    #shell .badges {
+        order: 3;
+        flex: 1 0 100%;
+        flex-wrap: wrap;
+    }
+}
+
+#shell .topbar:has(#recent-select) .badges {
+    order: 3;
+    flex: 1 0 100%;
+    flex-wrap: wrap;
+}
+
+/* Below 900 px the status items flow after Sources and the actions take a
+   row (or two) of their own. Nothing is hidden behind a menu. */
+@media (max-width: 900px) {
+    #shell .topbar {
+        padding: var(--space-3) var(--space-4);
+        gap: var(--space-2) var(--space-3);
+    }
+
+    #shell .badges,
+    #shell .topbar:has(#recent-select) .badges {
+        display: contents;
+    }
+
+    /* Items wrap before they shrink; one that is wider than the bar on its
+       own (a long capture policy) is clipped instead of widening the page. */
+    #shell .badges > * {
+        flex: 0 1 auto;
+        min-width: 0;
+        max-width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    #shell .actions {
+        flex: 1 0 100%;
+        margin-left: 0;
+        gap: var(--space-2);
+    }
+
+    #shell .actions button,
+    #shell .actions .button-like {
+        padding: var(--space-2) var(--space-4);
+    }
+}
+
+/* ---------------------------------------------------------------- notices */
+
+/* Also a grid item of .shell; see .topbar. */
+#shell .notices {
+    min-width: 0;
+}
+
+#shell .banner {
+    border: 1px solid var(--color-warning);
+    background: color-mix(in srgb, var(--color-warning) 12%, var(--color-surface));
+    border-radius: var(--radius-md);
+    padding: var(--space-3) var(--space-5);
+}
+
+/* One 28 px line with an ellipsis; statusChrome.ts puts the whole sentence in
+   the title. No display here, so [hidden] keeps working. */
+#shell #synthetic-banner {
+    height: 28px;
+    padding: 0 var(--space-5);
+    font-size: var(--font-size-sm);
+    line-height: 26px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* Two lines at most where one line shows too little. */
+@media (max-width: 900px) {
+    #shell #synthetic-banner:not([hidden]) {
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+        line-clamp: 2;
+        height: auto;
+        padding: var(--space-1) var(--space-5);
+        line-height: 18px;
+        white-space: normal;
+    }
+}
+
+/* -------------------------------------------------- transport mode chip */
+
+/* #mode-chip sits before #cursor-label and takes over its push to the right;
+   an empty chip is not drawn (styles.css), and the label keeps its own. */
+#replay-bar #mode-chip {
+    margin-left: auto;
+}
+
+#replay-bar #mode-chip:not(:empty) + .cursor-label {
+    margin-left: 0;
+}
+
+@media (max-width: 900px) {
+    #replay-bar #mode-chip {
+        margin-left: 0;
+    }
+}
+
+/* ------------------------------------------------------ Sources: demo data */
+
+#shell .sources-demo-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+}
+
+/* ------------------------------------------------------------ live regions */
+
+/* Off-screen status text (#live-status). Pinned to the corner so the
+   absolutely positioned box never adds to the page's scroll size. */
+#shell #live-regions {
+    top: 0;
+    left: 0;
+}

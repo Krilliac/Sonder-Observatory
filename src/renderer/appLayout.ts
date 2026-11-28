@@ -9,6 +9,7 @@ import { h } from "./dom";
 import { RECORDING_FILE_EXTENSIONS } from "./dropZone";
 import type { ObservatoryPanel } from "./panels";
 import { TRACKS } from "./timelineModel";
+import "./shell.css";
 
 export const SPEEDS = [0.25, 0.5, 1, 2, 4, 8] as const;
 
@@ -103,11 +104,9 @@ export function buildAppLayout(deps: AppLayoutDeps): HTMLElement {
                 "div",
                 { class: "badges" },
                 h("span", { id: "conn-chip", class: "chip", "data-tone": "idle" }),
-                h("span", { id: "mode-chip", class: "chip", "data-tone": "idle" }),
                 h("span", { id: "source-badge", class: "badge" }),
                 h("span", { id: "synthetic-badge", class: "badge badge-synthetic", hidden: true, text: "SYNTHETIC DATA" }),
-                h("span", { id: "capture-badge", class: "badge" }),
-                h("span", { id: "live-status", class: "badge conn", role: "status", "data-tone": "idle" }),
+                h("span", { id: "capture-badge", class: "badge", "data-tone": "idle" }),
             ),
             h(
                 "div",
@@ -115,7 +114,6 @@ export function buildAppLayout(deps: AppLayoutDeps): HTMLElement {
                 // The input comes first so CSS can show its keyboard focus on the visible label.
                 h("input", { id: "file-input", type: "file", accept: RECORDING_FILE_EXTENSIONS.join(","), class: "sr-only" }),
                 h("label", { id: "file-open", class: "button-like", for: "file-input", text: "Open recording…" }),
-                h("button", { id: "fixture-btn", type: "button", text: "Synthetic demo" }),
                 h("button", { id: "save-btn", type: "button", text: `Save (${RECORDING_EXTENSION})` }),
                 h("button", {
                     id: "export-btn",
@@ -150,7 +148,23 @@ export function buildAppLayout(deps: AppLayoutDeps): HTMLElement {
         h(
             "div",
             { class: "workspace" },
-            h("aside", { id: "sidebar", class: "sidebar", "aria-label": "Producers and sources" }, producersElement, connectionElement),
+            h(
+                "aside",
+                { id: "sidebar", class: "sidebar", "aria-label": "Producers and sources" },
+                producersElement,
+                connectionElement,
+                h(
+                    "section",
+                    { id: "sources-demo", class: "side-section", "aria-labelledby": "sources-demo-title" },
+                    h(
+                        "div",
+                        { class: "sources-demo-head" },
+                        h("h2", { id: "sources-demo-title", text: "Demo data" }),
+                        h("span", { class: "tag tag-synthetic", text: "SYNTHETIC" }),
+                    ),
+                    h("button", { id: "fixture-btn", type: "button", text: "Synthetic demo" }),
+                ),
+            ),
             h(
                 "main",
                 { id: "main", class: "main" },
@@ -180,6 +194,8 @@ export function buildAppLayout(deps: AppLayoutDeps): HTMLElement {
                             h("button", { id: "prev-error-btn", type: "button", text: "Previous error" }),
                             h("button", { id: "next-error-btn", type: "button", text: "Next error" }),
                             h("label", { class: "check" }, h("input", { id: "follow-check", type: "checkbox", checked: true }), " Follow latest"),
+                            // The mode is a fact about the transport, so it is said here and nowhere else.
+                            h("span", { id: "mode-chip", class: "chip", "data-tone": "idle" }),
                             h("span", { id: "cursor-label", class: "mono cursor-label" }),
                         ),
                         h("input", { id: "scrubber", type: "range", min: 0, max: 1000, value: 1000, step: 1, "aria-label": "Replay position" }),
@@ -264,5 +280,7 @@ export function buildAppLayout(deps: AppLayoutDeps): HTMLElement {
                 ),
             ),
         ),
+        // Announced, not drawn: #conn-chip is the one visible wording of the connection.
+        h("div", { id: "live-regions", class: "sr-only" }, h("span", { id: "live-status", role: "status", "data-tone": "idle" })),
     );
 }

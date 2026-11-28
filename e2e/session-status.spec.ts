@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { startFakeLiveProducer, type FakeLiveProducer } from "../scripts/fake-live-producer.mjs";
+import { generateEvents } from "../scripts/gen-large-fixture.mjs";
 import { confirmQueryConnects, openFixture } from "./helpers";
 
 /**
@@ -90,5 +91,52 @@ test.describe("session status and phases", () => {
         await expect(page.locator("#onboarding")).toBeVisible();
         await expect(page.locator("#source-badge")).toHaveText("no data");
         await expect(page.locator("#conn-chip")).toHaveText("");
+    });
+
+    test("(e) the Save label and width stay fixed while a live session streams", async ({ page }, testInfo) => {
+        // 120 distinct, content-free synthetic events over 24 s (as e2e/session-lifecycle.spec.ts), so the session grows during the test.
+        const base = generateEvents(2, 19).next().value!;
+        const events = Array.from({ length: 120 }, (_, index) => ({
+            ...base,
+            event_id: `save_label_${index}`,
+            sequence: index,
+            mono_ns: 1_000_000_000 + index * 200_000_000,
+            session_id: "synthetic_save_label",
+            attributes: { synthetic: true, text_capture: "none" },
+        }));
+        const streaming = await startFakeLiveProducer({
+            role: "runtime",
+            events,
+            corsOrigins: [new URL(String(testInfo.project.use.baseURL)).origin],
+            pace: "timeline",
+        });
+        try {
+            await page.goto(`./?fixture=0&connect=${encodeURIComponent(streaming.urls.base)}`);
+            await confirmQueryConnects(page);
+            const save = page.locator("#save-btn");
+            const sample = async () => ({
+                total: Number(/\/(\d+) events/.exec(await page.locator("#cursor-label").innerText())?.[1] ?? 0),
+                text: await save.textContent(),
+                title: (await save.getAttribute("title")) ?? "",
+                width: (await save.boundingBox())!.width,
+            });
+            await expect.poll(async () => (await sample()).total).toBeGreaterThanOrEqual(3);
+            await expect(page.locator("#source-badge")).toHaveText(/^live/);
+            const first = await sample();
+            await page.waitForTimeout(1000);
+            const second = await sample();
+
+            // The session really grew between the samples, so a label that counted events would have changed.
+            expect(second.total).toBeGreaterThan(first.total);
+            expect(first.text).toBe("Save (.sobs)");
+            expect(second.text).toBe("Save (.sobs)");
+            expect(second.width).toBe(first.width);
+            // The live detail moved to the tooltip, and it does follow the session.
+            expect(first.title).toMatch(/^Save live session \(\d+ events\)$/);
+            expect(second.title).toMatch(/^Save live session \(\d+ events\)$/);
+            expect(second.title).not.toBe(first.title);
+        } finally {
+            await streaming.close();
+        }
     });
 });
