@@ -91,7 +91,7 @@
    size, the status takes what is left and the cursor label is cut with an
    ellipsis (its whole text is in the DOM; the mode chip keeps its size). Under
    900 px the rule above already gives the status its own row. */
-@container time-dock (min-width: 901px) {
+@container time-dock (width > 900px) {
     #analysis #replay-bar {
         flex-wrap: nowrap;
     }

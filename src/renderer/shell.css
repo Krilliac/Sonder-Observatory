@@ -45,9 +45,10 @@
    shell's #mode-badge). It takes the space the actions leave and never paints
    outside it. It is one line at every width and in every font: nothing wraps
    to a second line (a wider fallback font used to push the last badge down
-   and grow the bar). When the items do not fit, the source slot gives way
-   first, then the capture policy, each cut with an ellipsis; the connection
-   chip, the synthetic marker and the mode badge keep their size. */
+   and grow the bar). When the items do not fit, the source slot and the
+   capture policy both give way (the slot is biased to shrink about 100 times
+   faster), each cut with an ellipsis; the connection chip, the synthetic
+   marker and the mode badge keep their size. */
 #shell .badges {
     flex: 1 1 0;
     display: flex;
@@ -63,7 +64,7 @@
 #shell .badges > *,
 #shell #source-badge {
     flex: 0 1 auto;
-    min-width: 0;
+    min-width: 0; /* the pill's padding is the real floor, see the note on .source-slot */
     max-width: 100%;
     white-space: nowrap;
     overflow: hidden;
@@ -76,12 +77,19 @@
     flex: none;
 }
 
-/* The source badge sits in a slot with a large shrink factor, so it is the
-   first item to give up width (down to an ellipsis) when the row is full. */
+/* The source badge sits in a slot with a large shrink factor (100), so it
+   gives up width much faster than the capture badge when the row is full.
+   Both shrink together. Measured with Linux fonts at 1360 px (partly
+   connected): both pills end at 26 px, which is their 2 x --space-5 padding
+   plus the 2 px border (border-box), with a content box of 0. So the pill
+   never disappears and stays a hover target (the full text is in the title),
+   but no ellipsis shows at that width, only a clipped fragment of the text.
+   An explicit min-width (2ch) would sit below that 26 px and not bind; one
+   above the padding (3ch, 4ch) overflowed the bar under Linux fonts. */
 #shell .source-slot {
     display: flex;
     flex: 0 100 auto;
-    min-width: 0;
+    min-width: 0; /* see above */
     max-width: max-content;
     overflow: visible;
 }
@@ -188,24 +196,6 @@
         padding: var(--space-1) var(--space-5);
         line-height: 18px;
         white-space: normal;
-    }
-}
-
-/* -------------------------------------------------- transport mode chip */
-
-/* #mode-chip sits before #cursor-label and takes over its push to the right;
-   an empty chip is not drawn (styles.css), and the label keeps its own. */
-#replay-bar #mode-chip {
-    margin-left: auto;
-}
-
-#replay-bar #mode-chip:not(:empty) + .cursor-label {
-    margin-left: 0;
-}
-
-@media (max-width: 900px) {
-    #replay-bar #mode-chip {
-        margin-left: 0;
     }
 }
 
