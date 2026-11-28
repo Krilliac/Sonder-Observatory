@@ -248,7 +248,7 @@ export class ObservatoryApp {
             this.selectedId = event ? event.event_id : this.selectedId;
             this.render();
         });
-        this.timeStrip = new TimeStripView(byId<HTMLCanvasElement>("time-strip"));
+        this.timeStrip = new TimeStripView(byId<HTMLCanvasElement>("time-strip"), () => this.queueRender());
         this.eventTable = new EventTable(byId("table-wrap"), (e) => this.select(e));
         const view = VIEWS.find((v) => v.id === params.view);
         if (view) {

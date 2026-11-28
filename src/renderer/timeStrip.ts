@@ -185,7 +185,31 @@ export class TimeStripView {
     private palette: StripPalette | null = null;
     private stamp: StripStamp | null = null;
 
-    constructor(private readonly canvas: HTMLCanvasElement) {}
+    /** CSS size from the ResizeObserver (or the first read); null until known. Avoids a layout read per frame. */
+    private size: { width: number; height: number } | null = null;
+    private observing = false;
+
+    /**
+     * `onResize` runs after the observed size changed, so the owner can schedule a render
+     * (the next render picks the new size up). Without ResizeObserver the size is read per render.
+     */
+    constructor(
+        private readonly canvas: HTMLCanvasElement,
+        onResize?: () => void,
+    ) {
+        if (typeof ResizeObserver === "function") {
+            // The strip has no padding or border (timeDock.css), so the content box is clientWidth x clientHeight.
+            new ResizeObserver((entries) => {
+                const entry = entries[entries.length - 1];
+                if (!entry) {
+                    return;
+                }
+                this.size = { width: entry.contentRect.width, height: entry.contentRect.height };
+                onResize?.();
+            }).observe(canvas);
+            this.observing = true;
+        }
+    }
 
     /** Re-reads the colours on the next frame (after a theme change). */
     invalidatePalette(): void {
@@ -194,8 +218,13 @@ export class TimeStripView {
 
     render(state: TimeStripState): void {
         const canvas = this.canvas;
-        const width = Math.floor(canvas.clientWidth);
-        const height = Math.floor(canvas.clientHeight);
+        // clientWidth/clientHeight force a synchronous layout (render runs right after the cursor label and
+        // scrubber are written). With an observer, read them once and then use its reports.
+        if (!this.observing || this.size === null) {
+            this.size = { width: canvas.clientWidth, height: canvas.clientHeight };
+        }
+        const width = Math.floor(this.size.width);
+        const height = Math.floor(this.size.height);
         if (width <= 0 || height <= 0) {
             // Not laid out (no session on screen): nothing to draw into, and nothing is stamped,
             // so the first render with a size draws.

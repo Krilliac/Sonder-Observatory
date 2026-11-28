@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { drawTimeStrip, MAX_EVIDENCE_MARKS, stripMarks, stripModel, TimeStripView, type StripMarks, type StripModel, type StripPalette } from "../../src/renderer/timeStrip";
 import { columnOf, getEventIndex, TRACKS, type Buckets } from "../../src/renderer/timelineModel";
 import { at } from "../helpers";
@@ -309,5 +309,76 @@ describe("TimeStripView", () => {
         const withError = [...events, at(300, "inference.failed")];
         new TimeStripView(element).render({ events: withError, selectedId: null, highlighted: new Set() });
         expect(canvas.dataset.errorColumns).toBe("1");
+    });
+
+    describe("with a ResizeObserver", () => {
+        interface FakeObserver {
+            callback: ResizeObserverCallback;
+            observed: Element[];
+        }
+        const observers: FakeObserver[] = [];
+        class FakeResizeObserver {
+            readonly state: FakeObserver;
+            constructor(callback: ResizeObserverCallback) {
+                this.state = { callback, observed: [] };
+                observers.push(this.state);
+            }
+            observe(target: Element): void {
+                this.state.observed.push(target);
+            }
+            disconnect(): void {}
+            unobserve(): void {}
+        }
+        const resize = (canvas: object, width: number, height: number) => {
+            const entry = { target: canvas, contentRect: { width, height } } as unknown as ResizeObserverEntry;
+            for (const o of observers) {
+                o.callback([entry], o as unknown as ResizeObserver);
+            }
+        };
+
+        afterEach(() => {
+            observers.length = 0;
+            vi.unstubAllGlobals();
+        });
+
+        it("does not read the layout size on every render, and follows the observer on resize", () => {
+            vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+            const events = largeEvents(5_000);
+            const ctx = fakeContext();
+            let reads = 0;
+            const canvas = {
+                get clientWidth() {
+                    reads += 1;
+                    return 900;
+                },
+                get clientHeight() {
+                    reads += 1;
+                    return 28;
+                },
+                width: 300,
+                height: 150,
+                dataset: {} as Record<string, string>,
+                getContext: (kind: string) => (kind === "2d" ? ctx : null),
+            };
+            const onResize = vi.fn();
+            const view = new TimeStripView(canvas as unknown as HTMLCanvasElement, onResize);
+            expect(observers).toHaveLength(1);
+            expect(observers[0]!.observed).toEqual([canvas]);
+            const state = { events, selectedId: null, highlighted: new Set<string>() };
+
+            view.render(state);
+            const afterFirst = reads;
+            for (let i = 0; i < 20; i += 1) {
+                view.render({ ...state, selectedId: events[i]!.event_id });
+            }
+            expect(reads).toBe(afterFirst);
+            expect(canvas.width).toBe(900);
+
+            resize(canvas, 600, 28);
+            expect(onResize).toHaveBeenCalledTimes(1);
+            view.render(state);
+            expect(reads).toBe(afterFirst);
+            expect(canvas.width).toBe(600);
+        });
     });
 });
