@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { createServer, type AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
@@ -86,6 +87,20 @@ describe("legacy fake producer (scripts/fake-producer.mjs)", () => {
         });
     }
 
+    // A loopback port the OS reports free right now. A random number in a fixed
+    // range can land on a port that is in use or inside a Windows excluded port
+    // range (EACCES), and then the producer exits 1 before it listens.
+    function freePort(): Promise<number> {
+        return new Promise((resolve, reject) => {
+            const probe = createServer();
+            probe.once("error", reject);
+            probe.listen(0, "127.0.0.1", () => {
+                const { port } = probe.address() as AddressInfo;
+                probe.close(() => resolve(port));
+            });
+        });
+    }
+
     function connect(url: string, origin?: string): Promise<"open" | "refused"> {
         const ws = new WebSocket(url, origin ? { origin } : {});
         return new Promise((resolve) => {
@@ -108,7 +123,7 @@ describe("legacy fake producer (scripts/fake-producer.mjs)", () => {
     }, 20_000);
 
     it("refuses a cross-origin page but accepts the Observatory origin and non-browser clients", async () => {
-        const port = 20_000 + Math.floor(Math.random() * 20_000);
+        const port = await freePort();
         const r = await start(["--port", String(port)]);
         expect(r.code).toBeNull();
         const url = `ws://127.0.0.1:${port}`;
