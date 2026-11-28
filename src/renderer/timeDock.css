@@ -87,22 +87,87 @@
 
 /* ----------------------------------------------------------------- scrubber */
 
-/* A 28 px row of its own, the range at full width. */
+/* A 28 px row of its own. The whole-session strip (canvas#time-strip,
+   timeStrip.ts) is drawn under the range, and the range is the only control:
+   its track is transparent and its thumb is the cursor, so a press anywhere
+   on the row seeks. */
 #analysis #time-dock .dock-scrub {
-    display: flex;
-    align-items: center;
+    position: relative;
     height: 28px;
-    padding: 0 var(--space-4);
     border-top: 1px solid color-mix(in srgb, var(--color-border) 60%, transparent);
 }
 
+/* Inset by half the thumb on each side: the thumb's centre travels between
+   those two points, so a strip column and the thumb at the same time line
+   up. A canvas is a replaced element, so it needs a width and a height (its
+   own would be its bitmap's). */
+#analysis #time-dock #time-strip {
+    position: absolute;
+    top: 0;
+    left: 2px;
+    width: calc(100% - 4px);
+    height: 100%;
+    pointer-events: none;
+}
+
 #analysis #time-dock #scrubber {
+    position: absolute;
+    inset: 0;
     width: 100%;
+    height: 100%;
     margin: 0;
     padding: 0;
     border: none;
+    border-radius: 0;
     background: transparent;
-    accent-color: var(--color-primary);
+    cursor: pointer;
+    -webkit-appearance: none;
+    appearance: none;
+}
+
+/* The standard ring, drawn inside the row so the dock's edge does not cut it. */
+#analysis #time-dock #scrubber:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: -2px;
+}
+
+#analysis #time-dock #scrubber::-webkit-slider-runnable-track {
+    height: 100%;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+}
+
+#analysis #time-dock #scrubber::-moz-range-track {
+    height: 100%;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+}
+
+#analysis #time-dock #scrubber::-moz-range-progress {
+    background: transparent;
+}
+
+/* The cursor: a 4 px bar the full height of the row. */
+#analysis #time-dock #scrubber::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 4px;
+    height: 100%;
+    border: none;
+    border-radius: 0;
+    background: var(--color-text);
+    box-shadow: none;
+}
+
+#analysis #time-dock #scrubber::-moz-range-thumb {
+    width: 4px;
+    height: 100%;
+    border: none;
+    border-radius: 0;
+    background: var(--color-text);
+    box-shadow: none;
 }
 
 /* ------------------------------------------------------------------- tracks */

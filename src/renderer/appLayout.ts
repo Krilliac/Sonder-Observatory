@@ -244,6 +244,8 @@ export function buildAppLayout(deps: AppLayoutDeps): HTMLElement {
                         h(
                             "div",
                             { class: "dock-scrub" },
+                            // The whole session under the range (timeStrip.ts): decorative, the range is the control.
+                            h("canvas", { id: "time-strip", class: "time-strip", "aria-hidden": "true" }),
                             h("input", { id: "scrubber", type: "range", min: 0, max: 1000, value: 1000, step: 1, "aria-label": "Replay position" }),
                         ),
                         h(

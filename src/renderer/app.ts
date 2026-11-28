@@ -47,6 +47,7 @@ import { safeStorage, type ThemeController } from "./theme";
 import { readDockPref, resolveDockSize, scrubberValueText, withDockChoice, writeDockPref, type DockPref, type DockSize } from "./timeDock";
 import { getEventIndex, TRACKS } from "./timelineModel";
 import { TimelineView } from "./timelineView";
+import { TimeStripView } from "./timeStrip";
 import { ViewTabsController } from "./viewTabs";
 
 export interface AppOptions {
@@ -109,6 +110,7 @@ export class ObservatoryApp {
     private warningsText = "";
     private summaryText = "";
     private timelineView: TimelineView | null = null;
+    private timeStrip: TimeStripView | null = null;
     private eventTable: EventTable | null = null;
     private connectionPanel: ConnectionPanel | null = null;
     private producersPanel: ProducersPanel | null = null;
@@ -233,6 +235,7 @@ export class ObservatoryApp {
             this.selectedId = event ? event.event_id : this.selectedId;
             this.render();
         });
+        this.timeStrip = new TimeStripView(byId<HTMLCanvasElement>("time-strip"));
         this.eventTable = new EventTable(byId("table-wrap"), (e) => this.select(e));
         const view = VIEWS.find((v) => v.id === params.view);
         if (view) {
@@ -248,6 +251,7 @@ export class ObservatoryApp {
         this.theme?.bindToggle(byId<HTMLButtonElement>("theme-toggle"));
         this.theme?.onChange(() => {
             this.timelineView?.invalidatePalette();
+            this.timeStrip?.invalidatePalette();
             this.viewTabs.invalidatePalette();
             this.render();
         });
@@ -841,6 +845,8 @@ export class ObservatoryApp {
             this.scrubberText = valueText;
             scrubber.setAttribute("aria-valuetext", valueText);
         }
+        // Redraws only when the session, the selection, the evidence, the width or the theme changed (timeStrip.ts).
+        this.timeStrip?.render({ events: this.cursor.events, selectedId: this.selectedId, highlighted: this.highlighted });
     }
 
     private renderTable(): void {
