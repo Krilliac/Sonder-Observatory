@@ -64,7 +64,7 @@
 #shell .badges > *,
 #shell #source-badge {
     flex: 0 1 auto;
-    min-width: 2ch; /* floor: an ellipsis always shows, so there is a hover target */
+    min-width: 2ch; /* below the pill's own padding, see the note on .source-slot */
     max-width: 100%;
     white-space: nowrap;
     overflow: hidden;
@@ -78,12 +78,18 @@
 }
 
 /* The source badge sits in a slot with a large shrink factor (100), so it
-   gives up width much faster than the capture badge (down to an ellipsis)
-   when the row is full. Both shrink together; neither goes to zero width (2ch: a wider floor overflowed the bar at 1360 px with Linux fonts). */
+   gives up width much faster than the capture badge when the row is full.
+   Both shrink together. Measured with Linux fonts at 1360 px (partly
+   connected): both pills end at 26 px, which is their 2 x --space-5 padding
+   plus the 2 px border (border-box), with a content box of 0. So the pill
+   never disappears and stays a hover target (the full text is in the title),
+   but no ellipsis shows at that width, only a clipped fragment of the text.
+   The 2ch floor (about 15 px) is below that 26 px, so it does not bind; a
+   floor above the padding (4ch, 3ch) overflowed the bar under Linux fonts. */
 #shell .source-slot {
     display: flex;
     flex: 0 100 auto;
-    min-width: 2ch;
+    min-width: 2ch; /* does not bind, see above */
     max-width: max-content;
     overflow: visible;
 }

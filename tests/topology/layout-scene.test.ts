@@ -66,7 +66,22 @@ describe("buildScene", () => {
         const critic = scene.nodes.find((n) => n.id === "agent:agt_critic")!;
         expect(critic.badge).toBe(STATUS_STYLE.cancelled.badge);
         expect(critic.diagnosticCount).toBe(1);
-        expect(critic.ariaLabel).toContain("status cancelled");
+        expect(critic.ariaLabel).toContain("cancelled");
+    });
+
+    it("starts every node's accessible name with its visible text (WCAG 2.5.3)", () => {
+        const scene = buildScene(full, layout);
+        expect(scene.nodes.length).toBeGreaterThan(0);
+        for (const n of scene.nodes) {
+            const warning = n.diagnosticCount > 0 ? ` ⚠ ${n.diagnosticCount}` : "";
+            expect(n.ariaLabel.startsWith(`${n.label} ${n.sublabel}${warning}, `), n.ariaLabel).toBe(true);
+            // Not repeated after the visible part: the sublabel already says role and status.
+            expect(n.ariaLabel.slice(`${n.label} ${n.sublabel}${warning}`.length)).not.toMatch(/status |role /);
+            if (n.diagnosticCount > 0) {
+                expect(n.ariaLabel).toContain(`${n.diagnosticCount} diagnostics`);
+            }
+        }
+        expect(scene.nodes.some((n) => n.diagnosticCount > 0)).toBe(true);
     });
 
     it("marks selection, failed and superseded edges", () => {

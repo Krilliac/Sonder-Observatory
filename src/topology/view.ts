@@ -261,7 +261,10 @@ export class TopologyPanel {
             const badge = svg("text", { x: n.x, y: n.y + 4, "text-anchor": "middle", "font-size": 12, fill: "var(--text, #E2E8F0)", "aria-hidden": "true" });
             badge.textContent = n.badge;
             const label = svg("text", { x: n.x, y: n.y + n.r + 14, "text-anchor": "middle", "font-size": 11, fill: "var(--text, #E2E8F0)" });
-            // The trailing space keeps the words of the stacked texts apart in the element's visible text (WCAG 2.5.3 matching).
+            // axe (label-content-name-mismatch) joins the group's text nodes without separators and compares
+            // whitespace-split tokens with the accessible name. The label is always followed by the sublabel,
+            // so it always ends in a space; the sublabel is followed by the warning text only when there are
+            // diagnostics, so it gets a space only then (no stray trailing space otherwise).
             label.textContent = `${n.label} `;
             const sub = svg("text", { x: n.x, y: n.y + n.r + 27, "text-anchor": "middle", "font-size": 10, fill: "var(--muted, #94A3B8)" });
             sub.textContent = n.diagnosticCount > 0 ? `${n.sublabel} ` : n.sublabel;
