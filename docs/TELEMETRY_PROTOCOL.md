@@ -355,6 +355,10 @@ refuses discovery documents over 64 KiB; producers serve both directly.
   hosts, macOS/Windows clock sources after sleep, and Windows Python before
   3.13 are not comparable. `node_id` is the OS hostname; `wall_time` is RFC
   3339 UTC with milliseconds and `Z`.
+- `mono_ns` is an integer from 0 to 2^53 - 1 (9007199254740991). An event
+  above that is rejected. A since-boot clock passes it after about 104 days
+  of host uptime, and from then on every event from that host is rejected
+  until the host restarts (docs/telemetry-schema.md, "Clock range").
 
 ### Resume
 

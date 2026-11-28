@@ -400,7 +400,9 @@ replaces its array on every append":
 - **Retention** is per producer stream: a late event is dropped only when it
   is at or before the last event evicted from its own producer
   (`mono_ns` is each host's own clock). `validateEvent` rejects a `mono_ns`
-  that is not a safe integer.
+  above 2^53 - 1, the schema's `maximum`. On a since-boot clock that is every
+  event from a host up for more than about 104 days
+  (docs/telemetry-schema.md, "Clock range").
 - **Rendering** (`src/renderer/renderPolicy.ts`). Renders caused by live data
   (batches, connection status) go through `LiveRenderThrottle`: at most one
   per `LIVE_RENDER_INTERVAL_MS` (150 ms), none while the page is hidden, one

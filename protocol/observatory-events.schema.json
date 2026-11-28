@@ -20,7 +20,12 @@
     "sequence": { "type": "integer", "minimum": 0 },
     "event_type": { "type": "string", "minLength": 1 },
     "wall_time": { "type": "string", "format": "date-time" },
-    "mono_ns": { "type": "integer", "minimum": 0 },
+    "mono_ns": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "Host monotonic clock in nanoseconds. The maximum is 2^53 - 1, the largest integer an IEEE 754 double holds exactly; a since-boot clock passes it after about 104 days of host uptime. An event above the maximum is rejected, not rounded (docs/telemetry-schema.md, Clock)."
+    },
     "session_id": { "type": "string", "minLength": 1 },
     "run_id": { "type": ["string", "null"] },
     "request_id": { "type": ["string", "null"] },

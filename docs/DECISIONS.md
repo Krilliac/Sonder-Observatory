@@ -408,3 +408,38 @@ in the shared number space (not possible while samples consume numbers).
 Landing order: Observatory first (it accepts producers with and without
 `producer.stream`), then Sonder-Inference; a new Inference against an older
 Observatory fails sample id checks and can show a false gap per connection.
+
+## 2026-11-28 - mono_ns range (maximum 2^53 - 1)
+
+`mono_ns` was `{type: integer, minimum: 0}` and Observatory accepted any
+value, noting that one above 2^53 loses precision in a JS number. Replay
+order, the per-producer retention watermark and every duration are computed
+from that number.
+
+Decision: the envelope schema gains `maximum: 9007199254740991` (2^53 - 1)
+on `mono_ns`, and `validateEvent` rejects an event above it. The schema id
+stays `sonder.observatory.event/1`. This tightens v1: an event that was
+valid before is now rejected.
+
+Consequence, stated in docs/telemetry-schema.md ("Clock range") and pinned by
+`tests/mono-ns-range.test.ts`: on a since-boot clock (`steady_clock` on Linux
+and Windows) the maximum is reached after 104 days and 6 hours of host
+uptime. From then on every event from that host is rejected, live and in
+recordings, until the host restarts. A live connection stays open and shows
+its rejected count and the reason; it is not treated as a limit violation.
+
+Not taken: keep accepting such values and show a precision warning. The
+loss just above the maximum is small (values step by 2 ns up to 2^54, about
+208 days, then by 4 ns), and `sequence` breaks ties within a producer, so
+that reading would keep long-uptime hosts visible. It stays available to the
+owners; it needs the warning to be shown per producer and the retention
+watermark to tolerate equal times.
+
+Open:
+- Whether a producer whose every event is out of range should get its own
+  connection state or message instead of an open connection with a rising
+  rejected count (`src/ingest/live/client.ts`).
+- Sonder-Inference `docs/TELEMETRY.md` and Sonder Runtime's telemetry
+  document do not state the maximum yet.
+- Whether `/2` should carry the clock in a form without this range (for
+  example a per-producer origin declared in discovery, or a string).

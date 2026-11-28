@@ -251,8 +251,12 @@ export function validateEvent(value: unknown): ValidationResult {
             addIssue({ path: key, message: "must be an integer >= 0" });
         } else if (key === "mono_ns" && !Number.isSafeInteger(value[key])) {
             // Replay order subtracts and compares mono_ns: past 2^53 - 1 distinct
-            // times collapse to one double (docs/telemetry-schema.md).
-            addIssue({ path: key, message: "must be a safe integer (at most 2^53 - 1)" });
+            // times collapse to one double. The schema's `maximum`; what it means
+            // for a long-uptime host is in docs/telemetry-schema.md ("Clock range").
+            addIssue({
+                path: key,
+                message: "must be at most 2^53 - 1 (9007199254740991 ns, about 104 days of host uptime on a since-boot clock)",
+            });
         }
     }
 
