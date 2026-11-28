@@ -12,13 +12,23 @@ import { ReplayCursor } from "../replay/controller";
 import { streamKey } from "../replay/order";
 import { SessionStore } from "../replay/session";
 import { bindAppControls, buildViewRange, executeConfirmedExport, formatViewRangeText } from "./appControls";
-import { buildAppLayout, FIXTURE_LABEL, persistSidebarOpen, readInitialSidebarOpen, VIEWS, type ViewId } from "./appLayout";
+import {
+    buildAppLayout,
+    FIXTURE_LABEL,
+    NARROW_QUERY,
+    persistSidebarOpen,
+    readInitialSidebarOpen,
+    readWideSidebarOpen,
+    VIEWS,
+    type ViewId,
+} from "./appLayout";
 import { ConnectionPanel } from "./connectionPanel";
 import { byId } from "./dom";
 import { EventTable } from "./eventTable";
 import { ExportDialog, type ExportChoice } from "./exportDialog";
 import { fmtRelNs } from "./format";
 import { LiveController } from "./liveController";
+import { metricsShown, readMetricsPref, withMetricsChoice, writeMetricsPref, type MetricsPref } from "./metricsPref";
 import { renderMetricStrip, stripItems } from "./metricStrip";
 import { errorSearchStart, findMatching, timelineSummaryText } from "./navigation";
 import { Onboarding } from "./onboarding";
@@ -117,6 +127,8 @@ export class ObservatoryApp {
     /** Size the dock was last drawn at; render() resolves it again on every pass. */
     private dockSize: DockSize = "strip";
     private scrubberText = "";
+    /** The viewer's stored metric strip choice per view group (metricsPref.ts); read once in start(). */
+    private metricsPref: MetricsPref = { overview: null, other: null };
 
     constructor(root: HTMLElement, panels: readonly ObservatoryPanel[] = [], options: AppOptions = {}) {
         this.root = root;
@@ -228,7 +240,11 @@ export class ObservatoryApp {
         }
         mountSplitter(byId("split"), byId("split-handle"), this.storage);
         this.dockPref = readDockPref(this.storage);
+        this.metricsPref = readMetricsPref(this.storage);
         this.bindControls();
+        // Crossing into the narrow layout collapses Sources (stacked above the view it would take the first
+        // screen); crossing back restores the wide choice. Neither is the viewer's choice, so neither is stored.
+        window.matchMedia?.(NARROW_QUERY).addEventListener("change", (ev) => this.applySidebar(ev.matches ? false : readWideSidebarOpen(this.storage)));
         this.theme?.bindToggle(byId<HTMLButtonElement>("theme-toggle"));
         this.theme?.onChange(() => {
             this.timelineView?.invalidatePalette();
@@ -275,6 +291,7 @@ export class ObservatoryApp {
     private bindControls(): void {
         bindAppControls({
             toggleSidebar: () => this.setSidebar(byId("shell").classList.contains("sidebar-collapsed")),
+            toggleMetrics: () => this.toggleMetrics(),
             openFile: (file) => this.loader.openFile(file),
             loadFixture: () => this.loadFixture(),
             saveRecording: () => this.saveRecording(),
@@ -329,8 +346,52 @@ export class ObservatoryApp {
         const changed = view !== this.view;
         this.view = view;
         this.render();
+        if (changed) {
+            // The tabs are one scrolling row at every width: keep the active one on screen.
+            byId(`tab-${view}`).scrollIntoView({ block: "nearest", inline: "nearest" });
+        }
         if (changed && view === "events") {
             this.eventTable?.revealSelection();
+        }
+    }
+
+    /**
+     * #metrics-toggle: shows or hides the metric strip and stores the choice for
+     * the current view's group. Compare never shows it (its button is disabled).
+     */
+    private toggleMetrics(): void {
+        if (this.view === "compare") {
+            return;
+        }
+        this.metricsPref = withMetricsChoice(this.metricsPref, this.view, !metricsShown(this.metricsPref, this.view));
+        writeMetricsPref(this.storage, this.metricsPref);
+        this.render();
+    }
+
+    /**
+     * Writes whether the strip is shown on the current view to the DOM (only
+     * what changed). The strip's content is not touched: renderStrip keeps it
+     * current while it is hidden.
+     */
+    private applyMetricsShown(): void {
+        const shown = metricsShown(this.metricsPref, this.view);
+        const strip = byId("metric-strip");
+        if (strip.hidden !== !shown) {
+            strip.hidden = !shown;
+        }
+        const button = byId<HTMLButtonElement>("metrics-toggle");
+        const pressed = shown ? "true" : "false";
+        if (button.getAttribute("aria-pressed") !== pressed) {
+            button.setAttribute("aria-pressed", pressed);
+        }
+        const compare = this.view === "compare";
+        if (button.disabled !== compare) {
+            button.disabled = compare;
+            if (compare) {
+                button.title = "Compare reads whole recordings, not the replay cursor, so the cursor-scoped metric strip is not shown here.";
+            } else {
+                button.removeAttribute("title");
+            }
         }
     }
 
@@ -380,10 +441,22 @@ export class ObservatoryApp {
         return size;
     }
 
+    /**
+     * Opens or closes Sources at the viewer's request. The choice is stored only
+     * in the wide layout: the stored value is the wide choice, and what is done
+     * below NARROW_QUERY lasts until the width changes tier.
+     */
     private setSidebar(open: boolean): void {
+        this.applySidebar(open);
+        if (!(window.matchMedia?.(NARROW_QUERY).matches ?? false)) {
+            persistSidebarOpen(this.storage, open);
+        }
+    }
+
+    /** Sources open or closed in the DOM, without storing anything. */
+    private applySidebar(open: boolean): void {
         byId("shell").classList.toggle("sidebar-collapsed", !open);
         byId("sidebar-toggle").setAttribute("aria-expanded", open ? "true" : "false");
-        persistSidebarOpen(this.storage, open);
         this.queueRender();
     }
 
@@ -671,6 +744,7 @@ export class ObservatoryApp {
         if (analysis.dataset.view !== this.view) {
             analysis.dataset.view = this.view;
         }
+        this.applyMetricsShown();
         if (this.view === "overview") {
             renderOverviewCards(metrics, this.cursor.events, this.cursor.visibleCount(), this.store);
         }

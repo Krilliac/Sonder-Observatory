@@ -107,6 +107,48 @@ UX decisions:
   nothing scrolls the page sideways at 420 px (wide tables scroll inside
   their own box).
 
+## Shell layout
+
+The order of the shell after the 2026-11 redesign (slices 1 to 5), top to
+bottom. The chrome above the view has a height budget that
+`e2e/layout.spec.ts` measures on Events with the synthetic fixture.
+
+1. **App bar**: mark, Sources toggle, connection chip, source, synthetic and
+   capture badges, then the actions. One row at 1360 px and wider; the status
+   group wraps to a second row below that and the actions to a third below
+   900 px. Nothing is behind a menu.
+2. **Notices**: the synthetic notice is one line (two at most below 900 px)
+   with the full sentence in its tooltip.
+3. **View bar**: the six view tabs in one row at every width. Where they do
+   not fit, the tab rail scrolls sideways inside itself; keyboard focus and a
+   view change bring the active tab on screen. The **Metrics** toggle sits at
+   the end of the bar, outside the tablist.
+4. **Time dock**: transport, scrubber and, when **Timeline** is open, the
+   nine tracks. It is above every view.
+5. **Metric strip**: the six key metrics at the replay cursor. It is not
+   permanent chrome: shown on Overview and hidden on the other views unless
+   the viewer asks for it with **Metrics**. The choice is kept per viewer for
+   two groups, Overview and the other cursor views, in localStorage
+   (`sonder-observatory.metrics`, try/catch). Compare never shows it and
+   disables the toggle, because the strip is scoped to the cursor and
+   Compare reads whole recordings. The strip is rendered and kept current
+   while it is hidden.
+6. **View and inspector**, split by the resizable handle.
+
+The bands from the view bar down are 8 px apart.
+
+Sources below 900 px: the sidebar starts closed whatever is stored, and
+crossing below 900 px closes it, because stacked above the view it takes the
+whole first screen. It still opens from the **Sources** toggle. The stored
+choice is the wide-layout choice only: nothing done below 900 px is stored,
+and crossing back above 900 px restores it (open when nothing is stored).
+
+Budget (final): at 1440x1000 the view starts at or above y=240; at 1280x720
+the view is at least 450 px tall; at 420x800 the view starts at or above
+y=420 and the first table row is on the first screen; the app bar is at most
+52 px and the synthetic notice at most 32 px tall at 1440 wide. A missed
+budget is fixed in the layout, never by raising the number.
+
 ## Overview
 
 Primary dashboard:

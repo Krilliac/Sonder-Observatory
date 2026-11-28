@@ -27,6 +27,7 @@ export interface AppControlHandlers {
     setFollowFromCheck(checked: boolean): void;
     scrubTo(value: number): void;
     toggleDock(): void;
+    toggleMetrics(): void;
     setFilterText(text: string): void;
     setFilterClass(cls: EventClass | "all"): void;
     onTableKey(ev: KeyboardEvent): void;
@@ -104,6 +105,7 @@ export function bindAppControls(handlers: AppControlHandlers): void {
         handlers.scrubTo(Number((ev.target as HTMLInputElement).value));
     });
     byId<HTMLButtonElement>("dock-size-btn").addEventListener("click", () => handlers.toggleDock());
+    byId<HTMLButtonElement>("metrics-toggle").addEventListener("click", () => handlers.toggleMetrics());
     byId<HTMLInputElement>("filter-text").addEventListener("input", (ev) => {
         handlers.setFilterText((ev.target as HTMLInputElement).value.trim().toLowerCase());
     });

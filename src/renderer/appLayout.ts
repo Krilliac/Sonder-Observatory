@@ -30,18 +30,30 @@ export const SIDEBAR_STORAGE_KEY = "sonder-observatory.sidebar";
 export const NARROW_QUERY = "(max-width: 900px)";
 export const FIXTURE_LABEL = "synthetic fixture (fixtures/synthetic-session.ndjson)";
 
-export function readInitialSidebarOpen(storage: Storage | null): boolean {
-    const narrow = window.matchMedia?.(NARROW_QUERY).matches ?? false;
-    let sidebarOpen = !narrow;
+/**
+ * The stored Sources choice. It is the choice for wide layouts only: nothing
+ * done below NARROW_QUERY is stored. Open when nothing (readable) is stored.
+ */
+export function readWideSidebarOpen(storage: Storage | null): boolean {
     try {
         const stored = storage?.getItem(SIDEBAR_STORAGE_KEY);
         if (stored === "open" || stored === "closed") {
-            sidebarOpen = stored === "open";
+            return stored === "open";
         }
     } catch {
-        // Storage unavailable: use the width-based default.
+        // Storage unavailable: use the default.
     }
-    return sidebarOpen;
+    return true;
+}
+
+/**
+ * Sources starts closed whenever the narrow query matches, whatever is
+ * stored: stacked above the view it takes the whole first screen. Otherwise
+ * the stored wide choice applies.
+ */
+export function readInitialSidebarOpen(storage: Storage | null): boolean {
+    const narrow = window.matchMedia?.(NARROW_QUERY).matches ?? false;
+    return narrow ? false : readWideSidebarOpen(storage);
 }
 
 export function persistSidebarOpen(storage: Storage | null, open: boolean): void {
@@ -175,13 +187,25 @@ export function buildAppLayout(deps: AppLayoutDeps): HTMLElement {
                 h(
                     "div",
                     { id: "analysis", class: "analysis" },
-                    h("section", { id: "metric-strip", class: "metric-strip", "aria-label": "Key metrics at the replay cursor" }),
                     h(
                         "div",
-                        { class: "tabs", role: "tablist", "aria-label": "Views" },
-                        ...VIEWS.map((v) =>
-                            h("button", { id: `tab-${v.id}`, type: "button", role: "tab", class: "tab", "aria-controls": `view-${v.id}`, text: v.title }),
+                        { class: "view-bar" },
+                        h(
+                            "div",
+                            { class: "tabs", role: "tablist", "aria-label": "Views" },
+                            ...VIEWS.map((v) =>
+                                h("button", { id: `tab-${v.id}`, type: "button", role: "tab", class: "tab", "aria-controls": `view-${v.id}`, text: v.title }),
+                            ),
                         ),
+                        // Beside the tablist, not in it: a tablist may only own tabs. app.ts sets the pressed and disabled state.
+                        h("button", {
+                            id: "metrics-toggle",
+                            type: "button",
+                            class: "toggle",
+                            "aria-pressed": "false",
+                            "aria-controls": "metric-strip",
+                            text: "Metrics",
+                        }),
                     ),
                     // The time dock is above every view: transport, scrubber, and the tracks when its size is "tracks"
                     // (timeDock.ts; app.ts sets data-size, the button state and the panel's hidden attribute).
@@ -230,6 +254,9 @@ export function buildAppLayout(deps: AppLayoutDeps): HTMLElement {
                             h("p", { id: "timeline-summary", class: "timeline-summary muted" }),
                         ),
                     ),
+                    // Below the dock and off the permanent chrome: hidden unless metricsPref.ts says it is shown.
+                    // It is rendered and kept current either way (app.ts renderStrip).
+                    h("section", { id: "metric-strip", class: "metric-strip", "aria-label": "Key metrics at the replay cursor", hidden: true }),
                     h(
                         "div",
                         { id: "split", class: "split" },

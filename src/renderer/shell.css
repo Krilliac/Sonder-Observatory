@@ -201,6 +201,59 @@
     }
 }
 
+/* ---------------------------------------------------------------- view bar */
+
+/* One row above the dock: the tab rail takes the width and scrolls inside
+   itself (views.css); the Metrics toggle keeps its place at the end, outside
+   the tablist. The bands of #analysis (view bar, dock, metric strip, split)
+   are 8 px apart (.analysis gap, styles.css). */
+#analysis .view-bar {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    flex: none;
+    min-width: 0;
+}
+
+#analysis .view-bar .tabs {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+#analysis #metrics-toggle {
+    flex: none;
+}
+
+/* Pressed reads like an open disclosure (.toggle[aria-expanded="true"], styles.css). */
+#analysis #metrics-toggle[aria-pressed="true"] {
+    border-color: var(--color-primary);
+    background: color-mix(in srgb, var(--color-primary) 15%, var(--color-elevated));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-primary) 35%, transparent);
+}
+
+/* ------------------------------------------------- transport, phone width */
+
+/* In a dock under 480 px the two groups of the transport (timeDock.css) stop
+   being boxes and their items flow as one wrapping line, so "Follow latest",
+   the mode and Timeline share the second row and the cursor label takes the
+   third, instead of four rows. Scoped one id deeper than timeDock.css, so it
+   wins whichever of the two files is bundled first. The label is not
+   focusable, so moving it last does not change the Tab order. */
+@container time-dock (max-width: 480px) {
+    #shell #analysis #replay-bar {
+        gap: var(--space-2);
+    }
+
+    #shell #analysis #replay-bar .replay-controls,
+    #shell #analysis #replay-bar .dock-status {
+        display: contents;
+    }
+
+    #shell #analysis #replay-bar .cursor-label {
+        order: 1;
+    }
+}
+
 /* ------------------------------------------------------ Sources: demo data */
 
 #shell .sources-demo-head {

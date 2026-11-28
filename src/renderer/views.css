@@ -1,10 +1,15 @@
 /* Styles for the diagnostics and agents views and the panels wired into
    them. Colours are design tokens only (see styles.css). */
 
-/* View tabs: sleek segmented pill rail */
+/* View tabs: sleek segmented pill rail. One row at every width: where the six
+   tabs do not fit, the rail scrolls sideways (keyboard focus, a click on a
+   cut-off tab and a view change all bring the tab on screen; app.ts setView).
+   No scrollbar is drawn: it would add its height to the permanent chrome. */
 .tabs {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
     gap: var(--space-2);
     padding: var(--space-2);
     background: color-mix(in srgb, var(--color-surface) 82%, var(--color-background));
@@ -14,6 +19,7 @@
 }
 
 .tab {
+    flex: none;
     border-radius: var(--radius-md);
     background: transparent;
     border-color: transparent;

@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { expect, test, type Page } from "@playwright/test";
 import { startFakeLiveProducer, type FakeLiveProducer } from "../scripts/fake-live-producer.mjs";
-import { openFixture, shot } from "./helpers";
+import { openFixture, scrubTo, shot } from "./helpers";
 
 /**
  * Chrome height budget (UX redesign P1). Every measure is taken on the Events
@@ -19,13 +19,14 @@ import { openFixture, shot } from "./helpers";
  * | E. 1440x1000, .topbar height             | 82     | <= 52   | <= 52   | <= 52   |
  * | F. 1440x1000, #synthetic-banner height   | 52     | <= 32   | <= 32   | <= 32   |
  *
- * The constants below are the slice 4 column. Row D is the one measure taken on
- * Overview: before slice 4 the top of #timeline was at y=951 of 1000.
+ * The constants below are the slice 5 column, which is final. Row D is the one
+ * measure taken on Overview: before slice 4 the top of #timeline was at y=951
+ * of 1000.
  */
 const BUDGET = {
-    /** A */ splitTopWide: 325,
-    /** B */ splitHeightLaptop: 370,
-    /** C */ splitTopNarrow: 750,
+    /** A */ splitTopWide: 240,
+    /** B */ splitHeightLaptop: 450,
+    /** C */ splitTopNarrow: 420,
     /** D */ timelineBottomWide: 1000,
     /** E */ topbarHeightWide: 52,
     /** F */ bannerHeightWide: 32,
@@ -143,6 +144,33 @@ test.describe("layout budget", () => {
     test(`C: 420x800, #split starts at or above ${BUDGET.splitTopNarrow}`, async ({ page }) => {
         await openEvents(page, NARROW);
         expect((await box(page, "#split")).y).toBeLessThanOrEqual(BUDGET.splitTopNarrow);
+    });
+
+    test("C: 420x800, the first event row is on the first screen", async ({ page }) => {
+        await openEvents(page, NARROW);
+        // The budget is not met by pushing the view away. The table is virtualized and follows the latest
+        // event, so the first row in the DOM is overscan scrolled above the table's own window; the row
+        // measured is the first one the table shows: the first below its header row.
+        const rows = page.locator("[data-testid=event-row]");
+        await expect(rows.first()).toBeAttached();
+        const shown = await page.evaluate(() => {
+            const headBottom = document.querySelector("#table-wrap thead th")!.getBoundingClientRect().bottom;
+            const all = [...document.querySelectorAll("[data-testid=event-row]")];
+            return { index: all.findIndex((el) => el.getBoundingClientRect().top >= headBottom - 0.5), count: all.length, headBottom };
+        });
+        expect(shown.count, "event rows in the document").toBeGreaterThan(0);
+        expect(shown.index, "a row below the table header").toBeGreaterThanOrEqual(0);
+        const row = rows.nth(shown.index);
+        await expect(row).toBeVisible();
+        // On screen (the table is wider than 420 px and scrolls sideways inside itself, so not all of the
+        // row's width can be), and its whole height is between the table header and the bottom of the screen.
+        await expect(row).toBeInViewport();
+        const rowBox = await row.boundingBox();
+        expect(rowBox!.height).toBeGreaterThan(0);
+        expect(rowBox!.y).toBeGreaterThanOrEqual(shown.headBottom - 0.5);
+        expect(rowBox!.y + rowBox!.height).toBeLessThanOrEqual(NARROW.height);
+        // The table's header row is on the first screen too.
+        expect(shown.headBottom).toBeLessThanOrEqual(NARROW.height);
     });
 
     test(`D: 1440x1000, Overview: #timeline ends at or above ${BUDGET.timelineBottomWide}`, async ({ page }) => {
@@ -390,4 +418,254 @@ test.describe("demo data", () => {
         await button.scrollIntoViewIfNeeded();
         await expect(button).toBeVisible();
     });
+});
+
+const METRICS_KEY = "sonder-observatory.metrics";
+const SIDEBAR_KEY = "sonder-observatory.sidebar";
+const P50_SUB = '#metric-strip [data-metric="latency-p50"] .strip-sub';
+
+function stored(page: Page, key: string): Promise<string | null> {
+    return page.evaluate((k) => window.localStorage.getItem(k), key);
+}
+
+test.describe("metric strip", () => {
+    test("Overview: the strip is shown with six cards, below the dock, and the toggle is pressed", async ({ page }) => {
+        await page.setViewportSize(WIDE);
+        await openFixture(page);
+        const strip = page.locator("#metric-strip");
+        await expect(strip).toBeVisible();
+        await expect(strip.locator(".strip-card")).toHaveCount(6);
+        for (const card of await strip.locator(".strip-card").all()) {
+            await expect(card).toBeVisible();
+        }
+        const toggle = page.locator("#metrics-toggle");
+        await expect(toggle).toHaveText("Metrics");
+        await expect(toggle).toBeEnabled();
+        await expect(toggle).toHaveAttribute("aria-pressed", "true");
+        await expect(toggle).toHaveAttribute("aria-controls", "metric-strip");
+        // The toggle is in the view bar next to the tablist, never inside it: a tablist may only own tabs.
+        await expect(page.locator("#analysis > .view-bar > [role=tablist]")).toHaveCount(1);
+        await expect(page.locator("#analysis > .view-bar > #metrics-toggle")).toHaveCount(1);
+        await expect(page.locator("[role=tablist] #metrics-toggle")).toHaveCount(0);
+        await expect(page.locator("[role=tablist] > [role=tab]")).toHaveCount(6);
+        await expect(page.locator("[role=tablist] > :not([role=tab])")).toHaveCount(0);
+        // Bands of #analysis in order: view bar, dock, strip, split.
+        const order = await page.evaluate(() => [...document.getElementById("analysis")!.children].map((el) => el.id || el.className));
+        expect(order).toEqual(["view-bar", "time-dock", "metric-strip", "split"]);
+        const [dock, stripBox, split] = await Promise.all([box(page, "#time-dock"), box(page, "#metric-strip"), box(page, "#split")]);
+        expect(stripBox.y).toBeGreaterThanOrEqual(dock.y + dock.height);
+        expect(split.y).toBeGreaterThanOrEqual(stripBox.y + stripBox.height);
+    });
+
+    test("Events: hidden by default; the toggle shows it, the choice survives a reload and leaves Overview alone", async ({ page }) => {
+        await openEvents(page, WIDE);
+        const strip = page.locator("#metric-strip");
+        const toggle = page.locator("#metrics-toggle");
+        await expect(strip).toBeHidden();
+        await expect(toggle).toBeEnabled();
+        await expect(toggle).toHaveAttribute("aria-pressed", "false");
+        // Hidden, not removed: the six cards are in the document.
+        await expect(strip.locator(".strip-card")).toHaveCount(6);
+        expect(await stored(page, METRICS_KEY)).toBeNull();
+        const splitBefore = (await box(page, "#split")).y;
+
+        await toggle.click();
+        await expect(strip).toBeVisible();
+        await expect(toggle).toHaveAttribute("aria-pressed", "true");
+        await expect(strip.locator(".strip-card").first()).toBeVisible();
+        expect((await box(page, "#split")).y).toBeGreaterThan(splitBefore);
+        expect(JSON.parse((await stored(page, METRICS_KEY)) ?? "null")).toEqual({ overview: null, other: true });
+
+        await page.reload();
+        await expect(page.locator("#view-events")).toBeVisible();
+        await expect(strip).toBeVisible();
+        await expect(toggle).toHaveAttribute("aria-pressed", "true");
+
+        // The other cursor views share the choice; Overview keeps its own default.
+        await page.getByRole("tab", { name: "Diagnostics", exact: true }).click();
+        await expect(page.locator("#view-diagnostics")).toBeVisible();
+        await expect(strip).toBeVisible();
+        await page.getByRole("tab", { name: "Overview", exact: true }).click();
+        await expect(page.locator("#view-overview")).toBeVisible();
+        await expect(strip).toBeVisible();
+        await expect(toggle).toHaveAttribute("aria-pressed", "true");
+
+        // Hiding it on Overview is stored for Overview only.
+        await toggle.click();
+        await expect(strip).toBeHidden();
+        await expect(toggle).toHaveAttribute("aria-pressed", "false");
+        expect(JSON.parse((await stored(page, METRICS_KEY)) ?? "null")).toEqual({ overview: false, other: true });
+        await page.getByRole("tab", { name: "Events", exact: true }).click();
+        await expect(page.locator("#view-events")).toBeVisible();
+        await expect(strip).toBeVisible();
+
+        // And hiding it again on Events restores the Events budget.
+        await toggle.click();
+        await expect(strip).toBeHidden();
+        expect((await box(page, "#split")).y).toBe(splitBefore);
+        expect(JSON.parse((await stored(page, METRICS_KEY)) ?? "null")).toEqual({ overview: false, other: false });
+    });
+
+    test("Events: the hidden strip stays current as the cursor moves", async ({ page }) => {
+        await openEvents(page, WIDE);
+        const strip = page.locator("#metric-strip");
+        const sub = page.locator(P50_SUB);
+        await expect(strip).toBeHidden();
+        const atEnd = (await sub.textContent()) ?? "";
+        expect(atEnd).toMatch(/\d+ finished requests/);
+        await scrubTo(page, 500);
+        await expect(page.locator("#follow-check")).not.toBeChecked();
+        // Read while hidden: the text moved with the cursor (so the comparison below is not of a constant).
+        await expect(sub).not.toHaveText(atEnd);
+        await expect(strip).toBeHidden();
+        const whileHidden = (await sub.textContent()) ?? "";
+        expect(whileHidden).toMatch(/\d+ finished requests/);
+        await page.locator("#metrics-toggle").click();
+        await expect(strip).toBeVisible();
+        await expect(sub).toBeVisible();
+        await expect(sub).toHaveText(whileHidden);
+    });
+
+    test("Compare: the toggle is disabled, says why, and the strip is hidden whatever is stored", async ({ page }) => {
+        await openEvents(page, WIDE);
+        const strip = page.locator("#metric-strip");
+        const toggle = page.locator("#metrics-toggle");
+        await toggle.click();
+        await expect(strip).toBeVisible();
+        await page.getByRole("tab", { name: "Compare", exact: true }).click();
+        await expect(page.locator("#view-compare")).toBeVisible();
+        await expect(toggle).toBeDisabled();
+        await expect(toggle).toHaveAttribute("aria-pressed", "false");
+        await expect(toggle).toHaveAttribute("title", /Compare reads whole recordings/);
+        await expect(strip).toBeHidden();
+        // Leaving Compare gives the control back, with the stored choice.
+        await page.getByRole("tab", { name: "Events", exact: true }).click();
+        await expect(page.locator("#view-events")).toBeVisible();
+        await expect(toggle).toBeEnabled();
+        expect(await toggle.getAttribute("title")).toBeNull();
+        await expect(toggle).toHaveAttribute("aria-pressed", "true");
+        await expect(strip).toBeVisible();
+    });
+});
+
+test.describe("Sources at narrow widths", () => {
+    const TABLET = { width: 800, height: 1000 };
+
+    test("crossing below 900 px collapses Sources; crossing back opens it again", async ({ page }) => {
+        await openEvents(page, WIDE);
+        const sidebar = page.locator("#sidebar");
+        const toggle = page.locator("#sidebar-toggle");
+        await expect(sidebar).toBeVisible();
+        await expect(toggle).toHaveAttribute("aria-expanded", "true");
+
+        await page.setViewportSize(TABLET);
+        await expect(sidebar).toBeHidden();
+        await expect(toggle).toHaveAttribute("aria-expanded", "false");
+        expect((await box(page, "#split")).y).toBeLessThan(500);
+        // Collapsing for the width is not a choice: nothing was stored.
+        expect(await stored(page, SIDEBAR_KEY)).toBeNull();
+
+        await page.setViewportSize(WIDE);
+        await expect(sidebar).toBeVisible();
+        await expect(toggle).toHaveAttribute("aria-expanded", "true");
+    });
+
+    test("a stored 'open' does not stack Sources above the view at 800 wide, and is kept for wide", async ({ page }) => {
+        await openEvents(page, WIDE);
+        const sidebar = page.locator("#sidebar");
+        const toggle = page.locator("#sidebar-toggle");
+        // Close and open at 1440: the wide choice "open" is now stored.
+        await toggle.click();
+        await expect(sidebar).toBeHidden();
+        await toggle.click();
+        await expect(sidebar).toBeVisible();
+        expect(await stored(page, SIDEBAR_KEY)).toBe("open");
+
+        await page.setViewportSize(TABLET);
+        await page.reload();
+        await expect(page.locator("#view-events")).toBeVisible();
+        await expect(sidebar).toBeHidden();
+        await expect(toggle).toHaveAttribute("aria-expanded", "false");
+        expect((await box(page, "#split")).y).toBeLessThan(500);
+
+        // Sources still opens on request at this width, without changing the wide choice.
+        await toggle.click();
+        await expect(sidebar).toBeVisible();
+        await expect(toggle).toHaveAttribute("aria-expanded", "true");
+        await toggle.click();
+        await expect(sidebar).toBeHidden();
+        expect(await stored(page, SIDEBAR_KEY)).toBe("open");
+
+        await page.setViewportSize(WIDE);
+        await expect(sidebar).toBeVisible();
+        await expect(toggle).toHaveAttribute("aria-expanded", "true");
+    });
+
+    test("a stored 'closed' stays closed on the way back to wide", async ({ page }) => {
+        await openEvents(page, WIDE);
+        const sidebar = page.locator("#sidebar");
+        await page.locator("#sidebar-toggle").click();
+        await expect(sidebar).toBeHidden();
+        expect(await stored(page, SIDEBAR_KEY)).toBe("closed");
+        await page.setViewportSize(TABLET);
+        await expect(sidebar).toBeHidden();
+        await page.setViewportSize(WIDE);
+        await expect(page.locator("#view-events")).toBeVisible();
+        await expect(sidebar).toBeHidden();
+        await expect(page.locator("#sidebar-toggle")).toHaveAttribute("aria-expanded", "false");
+    });
+});
+
+test.describe("view tabs", () => {
+    test("420 wide: the tabs are one row and End brings Compare on screen", async ({ page }) => {
+        await openEvents(page, NARROW);
+        const tabs = await box(page, ".tabs");
+        expect(tabs.height).toBeLessThanOrEqual(48);
+        // One row: every tab has the same top.
+        const tops = await page.locator("[role=tablist] > [role=tab]").evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().top)));
+        expect(tops).toHaveLength(6);
+        expect(new Set(tops).size).toBe(1);
+        const compare = page.getByRole("tab", { name: "Compare", exact: true });
+        // Six tabs do not fit 420 px, so the row scrolls: Compare starts off screen.
+        await expect(compare).not.toBeInViewport({ ratio: 1 });
+        await page.getByRole("tab", { name: "Events", exact: true }).focus();
+        await page.keyboard.press("End");
+        await expect(compare).toBeFocused();
+        await expect(compare).toHaveAttribute("aria-selected", "true");
+        await expect(compare).toBeInViewport({ ratio: 1 });
+        // And back: Home brings Overview on screen again.
+        await page.keyboard.press("Home");
+        await expect(page.getByRole("tab", { name: "Overview", exact: true })).toBeInViewport({ ratio: 1 });
+        // The page itself still does not scroll sideways.
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+        // The Metrics toggle keeps its place beside the scrolling row.
+        await expect(page.locator("#metrics-toggle")).toBeInViewport({ ratio: 1 });
+    });
+
+    test("1440 wide: the tabs and the Metrics toggle share one row", async ({ page }) => {
+        await openEvents(page, WIDE);
+        const [tabs, toggle, bar] = await Promise.all([box(page, ".tabs"), box(page, "#metrics-toggle"), box(page, ".view-bar")]);
+        expect(bar.height).toBeLessThanOrEqual(48);
+        expect(toggle.x).toBeGreaterThanOrEqual(tabs.x + tabs.width);
+        expect(toggle.y).toBeGreaterThanOrEqual(bar.y);
+        expect(toggle.y + toggle.height).toBeLessThanOrEqual(bar.y + bar.height + 0.5);
+    });
+});
+
+test.describe("shell screenshots", () => {
+    for (const viewport of [WIDE, LAPTOP, NARROW]) {
+        for (const view of ["overview", "events"] as const) {
+            for (const theme of ["dark", "light"] as const) {
+                test(`screenshot: ${view} at ${viewport.width}x${viewport.height}, ${theme}`, async ({ page }, testInfo) => {
+                    await page.setViewportSize(viewport);
+                    await openFixture(page, `view=${view}&theme=${theme}`);
+                    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+                    await expect(page.locator(`#view-${view}`)).toBeVisible();
+                    await shot(page, testInfo, `layout-shell-${view}-${viewport.width}x${viewport.height}-${theme}`);
+                    // The shot is of a drawn view, not of a loading shell.
+                    await expect(page.locator(view === "overview" ? "#cards article.card" : "[data-testid=event-row]").first()).toBeVisible();
+                });
+            }
+        }
+    }
 });
