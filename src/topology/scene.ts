@@ -177,9 +177,10 @@ export function buildScene(graph: TopologyGraph, layout: TopologyLayout, options
             badge: status.badge,
             diagnosticCount: n.diagnostics.length,
             selected: selection?.kind === "node" && selection.id === n.id,
-            ariaLabel: `${style.label} ${n.label}, ${n.role ? `role ${n.role}, ` : ""}status ${n.status}, ${n.evidence.length} evidence events${
-                n.diagnostics.length ? `, ${n.diagnostics.length} diagnostics` : ""
-            }`,
+            // WCAG 2.5.3: the name starts with the visible text (label, sublabel, warning count).
+            ariaLabel: `${[n.label, sub, n.diagnostics.length ? `⚠ ${n.diagnostics.length}` : ""].filter(Boolean).join(" ")}, ${style.label}, ${
+                n.role ? `role ${n.role}, ` : ""
+            }status ${n.status}, ${n.evidence.length} evidence events${n.diagnostics.length ? `, ${n.diagnostics.length} diagnostics` : ""}`,
         });
     }
 
