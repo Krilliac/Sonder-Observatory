@@ -1,6 +1,6 @@
 import type { ObservatoryEvent } from "../protocol/events";
 import { createIdentityKeys, scopedRequestKey } from "../query/identity";
-import { isOrdered, onPrefixExtended } from "../replay/lookup";
+import { isOrdered, isPureExtension, onPrefixExtended } from "../replay/lookup";
 import { streamKey } from "../replay/order";
 
 /**
@@ -313,9 +313,19 @@ function getCorrelationIndex(events: readonly ObservatoryEvent[]): CorrelationIn
 }
 
 // A store append after its last event keeps every position, so the index is shared.
-onPrefixExtended((previous, next) => {
+// A merged batch or a retention drop moves positions: the next array gets a new index.
+onPrefixExtended((previous, next, change) => {
     const index = indexes.get(previous);
-    if (index && !indexes.has(next)) {
+    if (!index) {
+        return;
+    }
+    if (!isPureExtension(change)) {
+        if (previous === next) {
+            indexes.delete(next);
+        }
+        return;
+    }
+    if (!indexes.has(next)) {
         indexes.set(next, index);
     }
 });

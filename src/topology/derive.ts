@@ -1,5 +1,5 @@
 import type { ObservatoryEvent } from "../protocol/events";
-import { isOrdered, onPrefixExtended } from "../replay/lookup";
+import { isOrdered, isPureExtension, onPrefixExtended } from "../replay/lookup";
 import { orderEvents } from "../replay/order";
 import {
     edgeId,
@@ -745,9 +745,20 @@ export class TopologyTimeline {
 const timelines = new WeakMap<readonly ObservatoryEvent[], TopologyTimeline>();
 
 // Store appends after its last event: the new array extends the old one.
-onPrefixExtended((previous, next) => {
+// A merged batch or a retention drop changes what the builder already applied:
+// the next array gets a new timeline.
+onPrefixExtended((previous, next, change) => {
     const t = timelines.get(previous);
-    if (t && !timelines.has(next)) {
+    if (!t) {
+        return;
+    }
+    if (!isPureExtension(change)) {
+        if (previous === next) {
+            timelines.delete(next);
+        }
+        return;
+    }
+    if (!timelines.has(next)) {
         timelines.set(next, t.extendTo(next));
     }
 });

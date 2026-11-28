@@ -103,8 +103,10 @@ export interface ObservatoryEvent {
     /** RFC 3339 / ISO 8601 date-time (UTC recommended). */
     wall_time: string;
     /**
-     * Monotonic producer timestamp in nanoseconds. Parsed from JSON as a
-     * number; values above 2^53 lose precision (about 104 days of uptime).
+     * Monotonic producer timestamp in nanoseconds, 0 to 2^53 - 1 (the
+     * schema's `maximum`). Parsed from JSON as a number; `validateEvent`
+     * rejects a value above that (about 104 days of uptime on a since-boot
+     * clock) instead of rounding it.
      */
     mono_ns: number;
     session_id: string;

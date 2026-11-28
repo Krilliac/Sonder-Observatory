@@ -40,6 +40,22 @@ function validPage(index: number): void {
     }
 }
 
+/**
+ * Identity of a findings list for display: lists with equal signatures render
+ * the same panel, so a live re-run that found nothing new can leave the DOM
+ * (and keyboard focus) alone.
+ */
+export function findingsSignature(findings: readonly Finding[]): string {
+    const parts: string[] = [];
+    for (const f of findings) {
+        const evidence = f.evidenceEventIds;
+        parts.push(
+            JSON.stringify([f.id, f.severity, f.startNs, f.summary, f.provenance, evidence.length, evidence[0] ?? "", evidence[evidence.length - 1] ?? ""]),
+        );
+    }
+    return parts.join("\n");
+}
+
 export class FindingsController {
     private findings: Finding[] = [];
     private byId = new Map<string, Finding>();

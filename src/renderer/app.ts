@@ -27,6 +27,7 @@ import type { ObservatoryPanel } from "./panels";
 import { parseLaunchParams, secretParamWarning, urlWithoutSecrets } from "./params";
 import { ProducersPanel } from "./producersPanel";
 import { RecordingLoader, type LoadedRecording } from "./recordingLoader";
+import { browserRenderEnvironment, FrameLoop, LiveRenderThrottle, LIVE_PANEL_REFRESH_MS, refreshDue } from "./renderPolicy";
 import { readShortcutsEnabled, ShortcutsDialog, writeShortcutsEnabled } from "./shortcuts";
 import { mountSplitter } from "./splitter";
 import { renderHeaderStatus, renderWarningsRegion } from "./statusChrome";
@@ -60,7 +61,13 @@ export class ObservatoryApp {
     private readonly root: HTMLElement;
     private readonly store = new SessionStore();
     private cursor = new ReplayCursor([]);
-    private cursorSource: readonly ObservatoryEvent[] = this.cursor.events;
+    /** `store.version` the cursor was built for (-1: never). */
+    private cursorVersion = -1;
+    private readonly renderEnv = browserRenderEnvironment();
+    /** Renders caused by live data: a few per second, none while the page is hidden. */
+    private readonly liveRenders = new LiveRenderThrottle(() => this.render(), this.renderEnv);
+    /** Replay playback frames (one chain at a time). */
+    private readonly playback = new FrameLoop((now) => this.tick(now), this.renderEnv);
     private readonly storage: Storage | null;
     private readonly theme: ThemeController | null;
     /** Live producers (src/ingest/live/manager.ts) and query-connect confirmation. */
@@ -92,6 +99,10 @@ export class ObservatoryApp {
     /** Event ids highlighted in timeline/table (diagnostics or topology evidence). */
     private highlighted = new Set<string>();
     private inspectorStamp = "";
+    /** `store.version` and time of the last inspector build, and whether a refresh is already scheduled. */
+    private inspectorVersion = -1;
+    private inspectorBuiltAt = Number.NEGATIVE_INFINITY;
+    private inspectorRefreshArmed = false;
     private warningsText = "";
     private summaryText = "";
     private timelineView: TimelineView | null = null;
@@ -111,10 +122,9 @@ export class ObservatoryApp {
         this.theme = options.theme ?? null;
         this.storage = options.storage !== undefined ? options.storage : safeStorage();
         this.live = new LiveController(this.store, {
-            onAppend: () => {
-                this.rebuildCursor();
-                this.queueRender();
-            },
+            // The cursor follows the store on the next render (syncCursor): reading
+            // the store's events here would pin a snapshot per batch.
+            onAppend: () => this.liveRenders.request(),
             onBeforeAddProducer: () => {
                 this.loader.supersede();
                 this.notices = [];
@@ -128,7 +138,8 @@ export class ObservatoryApp {
                 this.connectionPanel?.fill(input, focus);
             },
             onRender: () => this.render(),
-            onQueueRender: () => this.queueRender(),
+            // Connection status and health updates arrive at the producers' rate.
+            onQueueRender: () => this.liveRenders.request(),
         });
         this.loader = new RecordingLoader({
             afterLiveStopped: (load) => this.live.afterLiveStopped(load),
@@ -160,6 +171,7 @@ export class ObservatoryApp {
             selectEvent: (event) => this.select(event),
             seekTo: (event) => this.seekTo(event),
             onRender: () => this.render(),
+            onLiveRender: () => this.liveRenders.request(),
         });
     }
 
@@ -223,6 +235,12 @@ export class ObservatoryApp {
         this.live.subscribe();
         this.loader.mountDropTarget(window, document);
         window.addEventListener("resize", () => this.queueRender());
+        // Live renders are held back while the page is hidden: catch up when it shows again.
+        document.addEventListener("visibilitychange", () => {
+            if (!document.hidden) {
+                this.liveRenders.resume();
+            }
+        });
         if (params.autoConnect.length > 0) {
             this.connectProducers(params.autoConnect.map((url) => ({ url })));
         }
@@ -376,8 +394,8 @@ export class ObservatoryApp {
 
     private rebuildCursor(): void {
         const previous = this.cursor.position;
+        this.cursorVersion = this.store.version;
         this.cursor = new ReplayCursor(this.store.events);
-        this.cursorSource = this.store.events;
         this.cursor.seek(this.follow ? this.cursor.durationNs : previous);
         this.viewTabs.markDataChanged();
     }
@@ -402,14 +420,18 @@ export class ObservatoryApp {
                 this.cursor.seek(0);
             }
             this.lastFrame = performance.now();
-            requestAnimationFrame((t) => this.tick(t));
+            // start() supersedes a chain a quick Play, Pause, Play left scheduled.
+            this.playback.start();
+        } else {
+            this.playback.stop();
         }
         this.render();
     }
 
-    private tick(now: number): void {
+    /** One playback frame; false ends the loop. */
+    private tick(now: number): boolean {
         if (!this.playing) {
-            return;
+            return false;
         }
         this.cursor.advance(now - this.lastFrame, this.speed);
         this.lastFrame = now;
@@ -417,9 +439,7 @@ export class ObservatoryApp {
             this.playing = false;
         }
         this.render();
-        if (this.playing) {
-            requestAnimationFrame((t) => this.tick(t));
-        }
+        return this.playing;
     }
 
     private select(event: ObservatoryEvent | undefined): void {
@@ -499,14 +519,19 @@ export class ObservatoryApp {
         });
     }
 
-    /** The manager may reset the store (first producer over a recording) before any event arrives. */
+    /**
+     * Rebuilds the cursor when the store changed since it was built: live
+     * batches, and the manager resetting the store (first producer over a
+     * recording) before any event arrives.
+     */
     private syncCursor(): void {
-        if (this.cursorSource !== this.store.events) {
+        if (this.cursorVersion !== this.store.version) {
             this.rebuildCursor();
         }
     }
 
     private render(): void {
+        this.liveRenders.noteRendered();
         this.syncCursor();
         const visible = this.cursor.visibleEvents();
         // Equal to deriveMetrics(visible), from the incremental index.
@@ -539,7 +564,11 @@ export class ObservatoryApp {
             this.renderTimeline(metrics);
         }
         this.renderReplay();
-        this.renderTable();
+        if (this.view === "events") {
+            // The table belongs to the Events tab: a hidden table is not
+            // filtered, measured or painted (stepEvent renders it on demand).
+            this.renderTable();
+        }
         this.renderInspectorPanel();
         this.viewTabs.renderExtraPanels(this.view, visible);
     }
@@ -557,7 +586,7 @@ export class ObservatoryApp {
 
     /** Metric strip: redrawn only when the cursor or the session changes. */
     private renderStrip(visible: readonly ObservatoryEvent[], metrics: Metrics): void {
-        const stamp = `${this.store.events.length}|${visible.length}|${this.cursor.originNs}`;
+        const stamp = `${this.store.version}|${visible.length}|${this.cursor.originNs}`;
         if (stamp === this.stripStamp) {
             return;
         }
@@ -627,14 +656,41 @@ export class ObservatoryApp {
         byId("table-count").textContent = `${counts.shown} shown · ${counts.atCursor} at cursor`;
     }
 
-    /** Rebuilt only when the selection or the session changes, so its buttons keep focus. */
+    /**
+     * Rebuilt when the selection or the session changes, so its buttons keep
+     * focus. New live events alone only make it stale (its related events and
+     * request span may have grown): it is then rebuilt at most every
+     * LIVE_PANEL_REFRESH_MS, and never while the user has focus, a text
+     * selection or a pressed pointer in it, because a rebuild replaces its DOM.
+     */
     private renderInspectorPanel(): void {
-        const stamp = `${this.selectedId ?? ""}|${this.store.events.length}|${this.cursor.originNs}|${this.store.source}`;
-        if (stamp === this.inspectorStamp) {
+        const stamp = `${this.selectedId ?? ""}|${this.cursor.originNs}|${this.store.source}|${this.store.generation}`;
+        const panel = byId("inspector");
+        const version = this.store.version;
+        const changed = stamp !== this.inspectorStamp;
+        const stale = version !== this.inspectorVersion;
+        if (!changed && !stale) {
+            return;
+        }
+        const selection = document.getSelection();
+        const busy =
+            panel.contains(document.activeElement) ||
+            panel.matches(":active") ||
+            (selection !== null && !selection.isCollapsed && selection.anchorNode !== null && panel.contains(selection.anchorNode));
+        if (!refreshDue({ changed, stale, sinceBuiltMs: this.renderEnv.now() - this.inspectorBuiltAt, busy })) {
+            // Still stale: look again later even if no other render happens.
+            if (!this.inspectorRefreshArmed) {
+                this.inspectorRefreshArmed = true;
+                this.renderEnv.setTimer(() => {
+                    this.inspectorRefreshArmed = false;
+                    this.liveRenders.request();
+                }, LIVE_PANEL_REFRESH_MS);
+            }
             return;
         }
         this.inspectorStamp = stamp;
-        const panel = byId("inspector");
+        this.inspectorVersion = version;
+        this.inspectorBuiltAt = this.renderEnv.now();
         const selected = this.selectedId ? this.store.events.find((e) => e.event_id === this.selectedId) : undefined;
         panel.replaceChildren(
             ...renderInspector(selected, this.store.events, {
