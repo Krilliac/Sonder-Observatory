@@ -43,6 +43,7 @@ import { discardDialogText, unsavedLiveEvents, type SaveMark } from "./sessionGu
 import { sessionPhase } from "./sessionPhase";
 import { readShortcutsEnabled, ShortcutsDialog, writeShortcutsEnabled } from "./shortcuts";
 import { mountSplitter } from "./splitter";
+import { mountOverflowFade } from "./tabFade";
 import type { SessionStatus } from "./sessionStatus";
 import { currentSessionStatus, renderHeaderStatus, renderWarningsRegion } from "./statusChrome";
 import { safeStorage, type ThemeController } from "./theme";
@@ -258,6 +259,7 @@ export class ObservatoryApp {
         this.dockPref = readDockPref(this.storage);
         this.metricsPref = readMetricsPref(this.storage);
         this.bindControls();
+        mountOverflowFade(document.querySelector<HTMLElement>(".tabs") ?? byId("view-agents"));
         // Crossing into the narrow layout collapses Sources (stacked above the view it would take the first
         // screen); crossing back restores the wide choice. Neither is the viewer's choice, so neither is stored.
         window.matchMedia?.(NARROW_QUERY).addEventListener("change", (ev) => this.applySidebar(ev.matches ? false : readWideSidebarOpen(this.storage)));
