@@ -642,6 +642,31 @@ test.describe("view tabs", () => {
         await expect(page.locator("#metrics-toggle")).toBeInViewport({ ratio: 1 });
     });
 
+    test("420 wide: the rail fades only on the sides with hidden tabs, and a scrolled-to tab clears the fade", async ({ page }) => {
+        await openEvents(page, NARROW);
+        const rail = page.locator("#view-tabs");
+        await expect(rail).toHaveAttribute("data-fade-end", "");
+        await expect(rail).not.toHaveAttribute("data-fade-start", "");
+        await page.getByRole("tab", { name: "Events", exact: true }).focus();
+        await page.keyboard.press("End");
+        await expect(rail).toHaveAttribute("data-fade-start", "");
+        await expect(rail).not.toHaveAttribute("data-fade-end", "");
+        // Walking right from the first tab scrolls each cut-off tab in: it must land clear of the fade (16 px), not inside it.
+        await page.keyboard.press("Home");
+        for (let i = 0; i < 4; i += 1) {
+            await page.keyboard.press("ArrowRight");
+        }
+        const focused = page.locator("#view-tabs [role=tab][aria-selected=true]");
+        await expect(focused).toBeFocused();
+        await expect(focused).toBeInViewport({ ratio: 1 });
+        const gaps = await page.evaluate(() => {
+            const rail = document.getElementById("view-tabs")!.getBoundingClientRect();
+            const tab = document.querySelector("#view-tabs [role=tab][aria-selected=true]")!.getBoundingClientRect();
+            return { left: tab.left - rail.left, right: rail.right - tab.right };
+        });
+        expect(gaps.right).toBeGreaterThanOrEqual(16);
+    });
+
     test("1440 wide: the tabs and the Metrics toggle share one row", async ({ page }) => {
         await openEvents(page, WIDE);
         const [tabs, toggle, bar] = await Promise.all([box(page, ".tabs"), box(page, "#metrics-toggle"), box(page, ".view-bar")]);

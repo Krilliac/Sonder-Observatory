@@ -36,6 +36,14 @@
     mask-image: linear-gradient(to right, transparent, var(--color-surface) var(--space-6), var(--color-surface) calc(100% - var(--space-6)), transparent);
 }
 
+/* While a fade is showing, keep a scrolled-to tab clear of it: the scroll padding must
+   cover the fade (--space-6) plus the focus ring's room, or the tab's near edge and its
+   focus ring would draw inside the fade. */
+.tabs[data-fade-start],
+.tabs[data-fade-end] {
+    scroll-padding-inline: calc(var(--space-6) + var(--space-2));
+}
+
 .tab {
     flex: none;
     border-radius: var(--radius-md);

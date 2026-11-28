@@ -39,7 +39,7 @@ import { ProducersPanel } from "./producersPanel";
 import { RecordingLoader, type LoadedRecording } from "./recordingLoader";
 import { browserRenderEnvironment, FrameLoop, LiveRenderThrottle, LIVE_PANEL_REFRESH_MS, refreshDue } from "./renderPolicy";
 import { confirmDiscardLive } from "./replaceConfirm";
-import { discardDialogText, unsavedLiveEvents, type SaveMark } from "./sessionGuard";
+import { DiscardGuard, unsavedLiveEvents, type SaveMark } from "./sessionGuard";
 import { sessionPhase } from "./sessionPhase";
 import { readShortcutsEnabled, ShortcutsDialog, writeShortcutsEnabled } from "./shortcuts";
 import { mountSplitter } from "./splitter";
@@ -136,7 +136,7 @@ export class ObservatoryApp {
     /** Ingested count at the last whole-session .sobs save of this session (sessionGuard.ts); null when never saved. */
     private saveMark: SaveMark | null = null;
     /** True from the moment the discard question opens until its answer has been carried out. */
-    private discardPending = false;
+    private readonly discardGuard = new DiscardGuard();
     /** The viewer's stored dock choice per view group (timeDock.ts); read once in start(). */
     private dockPref: DockPref = { overview: null, other: null };
     /** Size the dock was last drawn at; render() resolves it again on every pass. */
@@ -259,7 +259,7 @@ export class ObservatoryApp {
         this.dockPref = readDockPref(this.storage);
         this.metricsPref = readMetricsPref(this.storage);
         this.bindControls();
-        mountOverflowFade(document.querySelector<HTMLElement>(".tabs") ?? byId("view-agents"));
+        mountOverflowFade(byId("view-tabs"));
         // Crossing into the narrow layout collapses Sources (stacked above the view it would take the first
         // screen); crossing back restores the wide choice. Neither is the viewer's choice, so neither is stored.
         window.matchMedia?.(NARROW_QUERY).addEventListener("change", (ev) => this.applySidebar(ev.matches ? false : readWideSidebarOpen(this.storage)));
@@ -546,32 +546,15 @@ export class ObservatoryApp {
      * (and `declined` runs for it).
      */
     private guardLiveDiscard(closing: boolean, proceed: () => void, declined?: () => void): void {
-        const events = unsavedLiveEvents({ source: this.store.source, ingested: this.store.events.length + this.store.droppedByRetention }, this.saveMark);
-        if (events === 0) {
-            proceed();
-            return;
-        }
-        if (this.discardPending) {
-            declined?.();
-            return;
-        }
-        this.discardPending = true;
-        const producers = this.live.connections.length + this.live.closedCount;
-        void confirmDiscardLive(discardDialogText({ events, producers, closing }))
-            .then(async (answer) => {
-                if (answer === "cancel") {
-                    declined?.();
-                    return;
-                }
-                if (answer === "save" && !(await this.exportAs({ format: "sobs", scope: "session" }))) {
-                    declined?.();
-                    return;
-                }
-                proceed();
-            })
-            .finally(() => {
-                this.discardPending = false;
-            });
+        this.discardGuard.run({
+            events: unsavedLiveEvents({ source: this.store.source, ingested: this.store.events.length + this.store.droppedByRetention }, this.saveMark),
+            producers: this.live.connections.length + this.live.closedCount,
+            closing,
+            ask: confirmDiscardLive,
+            save: () => this.exportAs({ format: "sobs", scope: "session" }),
+            proceed,
+            declined,
+        });
     }
 
     /** Ends the session and returns to Start: no source, no producers, no filters, no selection. */

@@ -55,3 +55,51 @@ export function discardDialogText(info: { events: number; producers: number; clo
         discard: closing ? "Close without saving" : "Replace without saving",
     };
 }
+
+export type GuardAnswer = "save" | "discard" | "cancel";
+
+export interface DiscardGuardRun {
+    /** Unsaved live events (unsavedLiveEvents); 0 proceeds without asking. */
+    events: number;
+    producers: number;
+    closing: boolean;
+    ask(text: DiscardDialogText): Promise<GuardAnswer>;
+    /** Saves the whole session; resolves true only if a file was written. */
+    save(): Promise<boolean>;
+    proceed(): void;
+    /** Runs instead of `proceed` when the replacement does not happen (Cancel, failed save, a dialog already open, a rejection). */
+    declined?(): void;
+}
+
+/**
+ * Serialises the replace/close confirmation: at most one dialog at a time.
+ * Exactly one of `proceed` and `declined` runs per request.
+ */
+export class DiscardGuard {
+    private pending = false;
+
+    run(req: DiscardGuardRun): void {
+        if (req.events === 0) {
+            req.proceed();
+            return;
+        }
+        if (this.pending) {
+            req.declined?.();
+            return;
+        }
+        this.pending = true;
+        void req
+            .ask(discardDialogText({ events: req.events, producers: req.producers, closing: req.closing }))
+            .then(async (answer) => {
+                if (answer === "cancel" || (answer === "save" && !(await req.save()))) {
+                    req.declined?.();
+                    return;
+                }
+                req.proceed();
+            })
+            .catch(() => req.declined?.())
+            .finally(() => {
+                this.pending = false;
+            });
+    }
+}

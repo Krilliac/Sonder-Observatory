@@ -16,7 +16,7 @@ function hooks(afterLiveStopped: RecordingLoaderHooks["afterLiveStopped"]): Reco
 }
 
 describe("RecordingLoader.openStreamAfterLive", () => {
-    it("cancels the stream when the replace confirmation does not proceed (Cancel or a dialog already open)", async () => {
+    it("cancels the stream when the guard calls the declined hook", async () => {
         const { stream, cancelled } = trackedStream();
         const loader = new RecordingLoader(hooks((_load, declined) => declined?.()));
         loader.openStreamAfterLive(stream, "big.sobs");
