@@ -1,0 +1,57 @@
+/**
+ * What replacing or closing the current session would lose (UX redesign
+ * slice 2, P5). Pure: no DOM, no store. Only a live session can lose data,
+ * because a recording or the fixture can be opened again; a live session
+ * loses whatever arrived since the last whole-session .sobs save.
+ */
+
+/** The ingested count (retained + dropped by retention) at the last whole-session .sobs save. */
+export interface SaveMark {
+    ingested: number;
+}
+
+/**
+ * Events that would be lost: 0 unless the source is live.
+ * ingested = store.events.length + store.droppedByRetention.
+ * A mark ahead of the count is stale (it belongs to an earlier session), so it is ignored.
+ */
+export function unsavedLiveEvents(now: { source: string; ingested: number }, mark: SaveMark | null): number {
+    if (now.source !== "live") {
+        return 0;
+    }
+    const ingested = Math.max(0, now.ingested);
+    if (mark === null || mark.ingested > ingested) {
+        return ingested;
+    }
+    return ingested - Math.max(0, mark.ingested);
+}
+
+export interface DiscardDialogText {
+    title: string;
+    body: string;
+    cancel: string;
+    save: string;
+    discard: string;
+}
+
+/**
+ * Wording of the confirmation. `producers` counts the producer cards (live
+ * and disconnected); with none left there is nothing to disconnect, so the
+ * sentence names only the events.
+ */
+export function discardDialogText(info: { events: number; producers: number; closing: boolean }): DiscardDialogText {
+    const { events, producers, closing } = info;
+    const subject = `${events} event${events === 1 ? "" : "s"}`;
+    const from = producers > 0 ? ` from ${producers} producer${producers === 1 ? "" : "s"}` : "";
+    const verb = events === 1 ? "has" : "have";
+    const action = closing ? "Closing" : "Opening another source";
+    const disconnects = producers > 0 ? `disconnects ${producers === 1 ? "it" : "them"} and ` : "";
+    const lost = events === 1 ? "that event" : "those events";
+    return {
+        title: closing ? "Close the live session?" : "Replace the live session?",
+        body: `${subject}${from} ${verb} not been saved. ${action} ${disconnects}discards ${lost}.`,
+        cancel: "Cancel",
+        save: closing ? "Save, then close" : "Save, then replace",
+        discard: closing ? "Close without saving" : "Replace without saving",
+    };
+}

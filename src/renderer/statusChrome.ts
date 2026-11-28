@@ -8,6 +8,7 @@ import type { SessionStore } from "../replay/session";
 import { byId, h } from "./dom";
 import { producersInSession, syntheticBannerText } from "./navigation";
 import { producerCardModel } from "./producersPanel";
+import { sessionStatus, type SessionStatus } from "./sessionStatus";
 
 export interface HeaderStatusInput {
     store: SessionStore;
@@ -27,39 +28,27 @@ export interface WarningsInput {
     exportNotice: string | null;
 }
 
-export function liveSummary(connections: readonly ProducerConnection[], closedCount: number): { label: string; tone: string } {
-    if (connections.length === 0) {
-        return closedCount > 0 ? { label: "disconnected", tone: "idle" } : { label: "not connected", tone: "idle" };
-    }
-    const counts = new Map<string, number>();
-    for (const c of connections) {
-        const word = producerCardModel(c).state;
-        counts.set(word, (counts.get(word) ?? 0) + 1);
-    }
-    const label = [...counts.entries()].map(([word, n]) => `${n} ${word}`).join(" · ");
-    const tone = counts.has("failed") ? "error" : counts.has("connecting") || counts.has("reconnecting") ? "warn" : "ok";
-    return { label, tone };
+/**
+ * The connection wording for the current session (sessionStatus.ts). The
+ * header and the onboarding status both read this, so they cannot disagree.
+ */
+export function currentSessionStatus(store: SessionStore, connections: readonly ProducerConnection[], closedCount: number): SessionStatus {
+    return sessionStatus({
+        source: store.source,
+        sourceLabel: store.sourceLabel,
+        truncated: store.truncatedRecording !== null,
+        states: connections.map((c) => producerCardModel(c).state),
+        closedCount,
+    });
 }
 
 /**
- * Header status chips (design board "Status indicators"): the connection
- * and whether the view follows live data or replays. Words carry the
- * state; the dot colour only repeats it.
+ * Header mode chip (design board "Status indicators"): whether the view
+ * follows live data or replays. Words carry the state; the dot colour only
+ * repeats it.
  */
-function renderChips(input: HeaderStatusInput, liveTone: string): void {
-    const conn = byId("conn-chip");
+function renderModeChip(input: HeaderStatusInput): void {
     const mode = byId("mode-chip");
-    const n = input.connections.length;
-    let connText = "";
-    let connTone = "idle";
-    if (n > 0) {
-        connTone = liveTone === "ok" ? "ok" : liveTone;
-        connText = liveTone === "ok" ? `Connected · ${n} producer${n === 1 ? "" : "s"}` : liveTone === "error" ? "Connection failed" : "Connecting";
-    } else if (input.closedCount > 0) {
-        connText = "Disconnected";
-    } else if (input.store.source === "file" || input.store.source === "fixture") {
-        connText = "Offline · recording";
-    }
     let modeText = "";
     let modeTone = "idle";
     if (input.store.events.length > 0) {
@@ -73,28 +62,51 @@ function renderChips(input: HeaderStatusInput, liveTone: string): void {
             modeText = input.follow ? "Replay · at end" : "Replay · paused at cursor";
         }
     }
-    if (conn.textContent !== connText || conn.dataset.tone !== connTone) {
-        conn.textContent = connText;
-        conn.dataset.tone = connTone;
-    }
     if (mode.textContent !== modeText || mode.dataset.tone !== modeTone) {
         mode.textContent = modeText;
         mode.dataset.tone = modeTone;
     }
 }
 
+/** Writes text and tone only when they changed (#live-status is a live region). */
+function setStatusText(el: HTMLElement, text: string, tone?: string): void {
+    if (el.textContent !== text) {
+        el.textContent = text;
+    }
+    if (tone !== undefined && el.dataset.tone !== tone) {
+        el.dataset.tone = tone;
+    }
+}
+
+/** Sets or removes a tooltip, only when it changed. */
+function setTitle(el: HTMLElement, title: string): void {
+    if (title === "") {
+        if (el.hasAttribute("title")) {
+            el.removeAttribute("title");
+        }
+    } else if (el.title !== title) {
+        el.title = title;
+    }
+}
+
+/**
+ * #capture-badge tone: "none" and "unspecified" declare no captured text;
+ * any other declared policy means producers are sending text.
+ */
+function captureTone(policy: string): "idle" | "warn" {
+    return policy === "none" || policy === "unspecified" ? "idle" : "warn";
+}
+
 export function renderHeaderStatus(input: HeaderStatusInput): void {
     const s = input.store;
-    const liveCount = input.connections.length + input.closedCount;
-    const sourceText =
-        s.source === "none"
-            ? liveCount > 0
-                ? "connecting…"
-                : "no data"
-            : s.source === "live"
-              ? `live · ${liveCount} producer${liveCount === 1 ? "" : "s"}`
-              : `${s.source === "file" ? "recording" : "fixture"}${s.truncatedRecording ? " (partial)" : ""} · ${s.sourceLabel}`;
-    byId("source-badge").textContent = sourceText;
+    const status = currentSessionStatus(s, input.connections, input.closedCount);
+    const source = byId("source-badge");
+    setStatusText(source, status.source);
+    // The badge is one line with an ellipsis (shell.css); the tooltip has the whole label.
+    setTitle(source, status.source);
+    setStatusText(byId("conn-chip"), status.conn.text, status.conn.tone);
+    setStatusText(byId("live-status"), status.live.text, status.live.tone);
+    renderModeChip(input);
     const producers = producersInSession(s.events);
     const syntheticNames = producers.filter((p) => p.synthetic).map((p) => p.name);
     const synthetic = s.manifest?.synthetic === true || syntheticNames.length > 0;
@@ -105,19 +117,26 @@ export function renderHeaderStatus(input: HeaderStatusInput): void {
     if (banner.textContent !== bannerText) {
         banner.textContent = bannerText;
     }
-    byId("capture-badge").textContent = `text capture: ${s.capturePolicy}`;
-    const status = byId("live-status");
-    const live = liveSummary(input.connections, input.closedCount);
-    status.textContent = `live: ${live.label}`;
-    status.dataset.tone = live.tone;
-    renderChips(input, live.tone);
+    // One line with an ellipsis (shell.css); the tooltip has the whole sentence.
+    setTitle(banner, bannerText);
+    const policy = s.capturePolicy;
+    const capture = byId("capture-badge");
+    const captureText = `text capture: ${policy}`;
+    setStatusText(capture, captureText, captureTone(policy));
+    // A long declared policy is cut with an ellipsis where the bar is narrow (shell.css); the tooltip has all of it.
+    setTitle(capture, captureText);
     const save = byId<HTMLButtonElement>("save-btn");
     save.disabled = s.events.length === 0;
     byId<HTMLButtonElement>("export-btn").disabled = s.events.length === 0;
-    save.textContent =
-        s.source === "live"
-            ? `Save live session (${s.events.length} events${s.droppedByRetention > 0 ? `, ${s.droppedByRetention} older dropped` : ""})`
-            : `Save (${RECORDING_EXTENSION})`;
+    // The label never changes, so the bar does not reflow while a live session streams; the detail is the tooltip.
+    const saveLabel = `Save (${RECORDING_EXTENSION})`;
+    if (save.textContent !== saveLabel) {
+        save.textContent = saveLabel;
+    }
+    setTitle(
+        save,
+        s.source === "live" ? `Save live session (${s.events.length} events${s.droppedByRetention > 0 ? `, ${s.droppedByRetention} older dropped` : ""})` : "",
+    );
     byId<HTMLButtonElement>("play-btn").textContent = input.playing ? "Pause" : "Play";
 }
 

@@ -12,13 +12,23 @@ import { ReplayCursor } from "../replay/controller";
 import { streamKey } from "../replay/order";
 import { SessionStore } from "../replay/session";
 import { bindAppControls, buildViewRange, executeConfirmedExport, formatViewRangeText } from "./appControls";
-import { buildAppLayout, FIXTURE_LABEL, persistSidebarOpen, readInitialSidebarOpen, VIEWS, type ViewId } from "./appLayout";
+import {
+    buildAppLayout,
+    FIXTURE_LABEL,
+    NARROW_QUERY,
+    persistSidebarOpen,
+    readInitialSidebarOpen,
+    readWideSidebarOpen,
+    VIEWS,
+    type ViewId,
+} from "./appLayout";
 import { ConnectionPanel } from "./connectionPanel";
 import { byId } from "./dom";
 import { EventTable } from "./eventTable";
 import { ExportDialog, type ExportChoice } from "./exportDialog";
 import { fmtRelNs } from "./format";
 import { LiveController } from "./liveController";
+import { metricsShown, readMetricsPref, withMetricsChoice, writeMetricsPref, type MetricsPref } from "./metricsPref";
 import { renderMetricStrip, stripItems } from "./metricStrip";
 import { errorSearchStart, findMatching, timelineSummaryText } from "./navigation";
 import { Onboarding } from "./onboarding";
@@ -28,12 +38,17 @@ import { parseLaunchParams, secretParamWarning, urlWithoutSecrets } from "./para
 import { ProducersPanel } from "./producersPanel";
 import { RecordingLoader, type LoadedRecording } from "./recordingLoader";
 import { browserRenderEnvironment, FrameLoop, LiveRenderThrottle, LIVE_PANEL_REFRESH_MS, refreshDue } from "./renderPolicy";
+import { confirmDiscardLive } from "./replaceConfirm";
+import { discardDialogText, unsavedLiveEvents, type SaveMark } from "./sessionGuard";
+import { sessionPhase } from "./sessionPhase";
 import { readShortcutsEnabled, ShortcutsDialog, writeShortcutsEnabled } from "./shortcuts";
 import { mountSplitter } from "./splitter";
-import { renderHeaderStatus, renderWarningsRegion } from "./statusChrome";
+import { currentSessionStatus, renderHeaderStatus, renderWarningsRegion } from "./statusChrome";
 import { safeStorage, type ThemeController } from "./theme";
+import { readDockPref, resolveDockSize, scrubberValueText, withDockChoice, writeDockPref, type DockPref, type DockSize } from "./timeDock";
 import { getEventIndex, TRACKS } from "./timelineModel";
 import { TimelineView } from "./timelineView";
+import { TimeStripView } from "./timeStrip";
 import { ViewTabsController } from "./viewTabs";
 
 export interface AppOptions {
@@ -106,6 +121,7 @@ export class ObservatoryApp {
     private warningsText = "";
     private summaryText = "";
     private timelineView: TimelineView | null = null;
+    private timeStrip: TimeStripView | null = null;
     private eventTable: EventTable | null = null;
     private connectionPanel: ConnectionPanel | null = null;
     private producersPanel: ProducersPanel | null = null;
@@ -115,6 +131,17 @@ export class ObservatoryApp {
     private stripStamp = "";
     /** Last export result or failure, shown in #warnings until the next load. */
     private exportNotice: string | null = null;
+    /** Ingested count at the last whole-session .sobs save of this session (sessionGuard.ts); null when never saved. */
+    private saveMark: SaveMark | null = null;
+    /** True from the moment the discard question opens until its answer has been carried out. */
+    private discardPending = false;
+    /** The viewer's stored dock choice per view group (timeDock.ts); read once in start(). */
+    private dockPref: DockPref = { overview: null, other: null };
+    /** Size the dock was last drawn at; render() resolves it again on every pass. */
+    private dockSize: DockSize = "strip";
+    private scrubberText = "";
+    /** The viewer's stored metric strip choice per view group (metricsPref.ts); read once in start(). */
+    private metricsPref: MetricsPref = { overview: null, other: null };
 
     constructor(root: HTMLElement, panels: readonly ObservatoryPanel[] = [], options: AppOptions = {}) {
         this.root = root;
@@ -129,6 +156,7 @@ export class ObservatoryApp {
                 this.loader.supersede();
                 this.notices = [];
                 if (this.store.source !== "live") {
+                    this.saveMark = null;
                     this.selectedId = null;
                     this.setFollow(true);
                 }
@@ -142,7 +170,7 @@ export class ObservatoryApp {
             onQueueRender: () => this.liveRenders.request(),
         });
         this.loader = new RecordingLoader({
-            afterLiveStopped: (load) => this.live.afterLiveStopped(load),
+            afterLiveStopped: (load) => this.guardLiveDiscard(false, () => this.live.afterLiveStopped(load)),
             onLoaded: (loaded, source, label) => this.applyLoaded(loaded, source, label),
             onNotice: (message) => {
                 this.notices = [message];
@@ -219,16 +247,23 @@ export class ObservatoryApp {
             this.selectedId = event ? event.event_id : this.selectedId;
             this.render();
         });
+        this.timeStrip = new TimeStripView(byId<HTMLCanvasElement>("time-strip"));
         this.eventTable = new EventTable(byId("table-wrap"), (e) => this.select(e));
         const view = VIEWS.find((v) => v.id === params.view);
         if (view) {
             this.view = view.id;
         }
         mountSplitter(byId("split"), byId("split-handle"), this.storage);
+        this.dockPref = readDockPref(this.storage);
+        this.metricsPref = readMetricsPref(this.storage);
         this.bindControls();
+        // Crossing into the narrow layout collapses Sources (stacked above the view it would take the first
+        // screen); crossing back restores the wide choice. Neither is the viewer's choice, so neither is stored.
+        window.matchMedia?.(NARROW_QUERY).addEventListener("change", (ev) => this.applySidebar(ev.matches ? false : readWideSidebarOpen(this.storage)));
         this.theme?.bindToggle(byId<HTMLButtonElement>("theme-toggle"));
         this.theme?.onChange(() => {
             this.timelineView?.invalidatePalette();
+            this.timeStrip?.invalidatePalette();
             this.viewTabs.invalidatePalette();
             this.render();
         });
@@ -278,9 +313,11 @@ export class ObservatoryApp {
     private bindControls(): void {
         bindAppControls({
             toggleSidebar: () => this.setSidebar(byId("shell").classList.contains("sidebar-collapsed")),
+            toggleMetrics: () => this.toggleMetrics(),
             openFile: (file) => this.loader.openFile(file),
             loadFixture: () => this.loadFixture(),
             saveRecording: () => this.saveRecording(),
+            closeSession: () => this.closeSession(),
             openExport: () => this.exportDialog?.open(formatViewRangeText(this.cursor, this.filterClass, this.filterText)),
             openShortcuts: () => this.shortcuts?.open(),
             cancelLoad: () => this.loader.cancel(),
@@ -321,6 +358,7 @@ export class ObservatoryApp {
                 this.render();
             },
             toggleTheme: () => this.theme?.toggle(),
+            toggleDock: () => this.toggleDock(),
         });
     }
 
@@ -330,15 +368,117 @@ export class ObservatoryApp {
         const changed = view !== this.view;
         this.view = view;
         this.render();
+        if (changed) {
+            // The tabs are one scrolling row at every width: keep the active one on screen.
+            byId(`tab-${view}`).scrollIntoView({ block: "nearest", inline: "nearest" });
+        }
         if (changed && view === "events") {
             this.eventTable?.revealSelection();
         }
     }
 
+    /**
+     * #metrics-toggle: shows or hides the metric strip and stores the choice for
+     * the current view's group. Compare never shows it (its button is disabled).
+     */
+    private toggleMetrics(): void {
+        if (this.view === "compare") {
+            return;
+        }
+        this.metricsPref = withMetricsChoice(this.metricsPref, this.view, !metricsShown(this.metricsPref, this.view));
+        writeMetricsPref(this.storage, this.metricsPref);
+        this.render();
+    }
+
+    /**
+     * Writes whether the strip is shown on the current view to the DOM (only
+     * what changed). The strip's content is not touched: renderStrip keeps it
+     * current while it is hidden.
+     */
+    private applyMetricsShown(): void {
+        const shown = metricsShown(this.metricsPref, this.view);
+        const strip = byId("metric-strip");
+        if (strip.hidden !== !shown) {
+            strip.hidden = !shown;
+        }
+        const button = byId<HTMLButtonElement>("metrics-toggle");
+        const pressed = shown ? "true" : "false";
+        if (button.getAttribute("aria-pressed") !== pressed) {
+            button.setAttribute("aria-pressed", pressed);
+        }
+        const compare = this.view === "compare";
+        if (button.disabled !== compare) {
+            button.disabled = compare;
+            if (compare) {
+                button.title = "Compare reads whole recordings, not the replay cursor, so the cursor-scoped metric strip is not shown here.";
+            } else {
+                button.removeAttribute("title");
+            }
+        }
+    }
+
+    /**
+     * #dock-size-btn: opens or closes the timeline tracks and stores the choice
+     * for the current view's group. Compare has no tracks (its button is disabled).
+     */
+    private toggleDock(): void {
+        if (this.view === "compare") {
+            return;
+        }
+        this.dockPref = withDockChoice(this.dockPref, this.view, this.dockSize === "tracks" ? "strip" : "tracks");
+        writeDockPref(this.storage, this.dockPref);
+        this.render();
+    }
+
+    /**
+     * Resolves the dock size for the current view and viewport and writes it to
+     * the DOM (only what changed). The panel is shown before the caller draws
+     * into it: a hidden container has clientWidth 0.
+     */
+    private applyDockSize(): DockSize {
+        const size = resolveDockSize(this.dockPref, this.view, { width: window.innerWidth, height: window.innerHeight });
+        this.dockSize = size;
+        const dock = byId("time-dock");
+        if (dock.dataset.size !== size) {
+            dock.dataset.size = size;
+        }
+        const panel = byId("timeline-panel");
+        if (panel.hidden !== (size === "strip")) {
+            panel.hidden = size === "strip";
+        }
+        const button = byId<HTMLButtonElement>("dock-size-btn");
+        const expanded = size === "tracks" ? "true" : "false";
+        if (button.getAttribute("aria-expanded") !== expanded) {
+            button.setAttribute("aria-expanded", expanded);
+        }
+        const compare = this.view === "compare";
+        if (button.disabled !== compare) {
+            button.disabled = compare;
+            if (compare) {
+                button.title = "Compare reads whole recordings, not the replay cursor, so the timeline tracks are not shown here.";
+            } else {
+                button.removeAttribute("title");
+            }
+        }
+        return size;
+    }
+
+    /**
+     * Opens or closes Sources at the viewer's request. The choice is stored only
+     * in the wide layout: the stored value is the wide choice, and what is done
+     * below NARROW_QUERY lasts until the width changes tier.
+     */
     private setSidebar(open: boolean): void {
+        this.applySidebar(open);
+        if (!(window.matchMedia?.(NARROW_QUERY).matches ?? false)) {
+            persistSidebarOpen(this.storage, open);
+        }
+    }
+
+    /** Sources open or closed in the DOM, without storing anything. */
+    private applySidebar(open: boolean): void {
         byId("shell").classList.toggle("sidebar-collapsed", !open);
         byId("sidebar-toggle").setAttribute("aria-expanded", open ? "true" : "false");
-        persistSidebarOpen(this.storage, open);
         this.queueRender();
     }
 
@@ -354,6 +494,7 @@ export class ObservatoryApp {
     private applyLoaded(loaded: LoadedRecording, source: "fixture" | "file", label: string): void {
         this.notices = [];
         this.exportNotice = null;
+        this.saveMark = null;
         this.store.reset(source, label, loaded.manifest, loaded.truncated ?? null);
         // One append = one ordering pass; SessionStore no longer spreads into push().
         this.store.append(loaded.events);
@@ -374,13 +515,82 @@ export class ObservatoryApp {
         void this.exportAs({ format: "sobs", scope: "session" });
     }
 
-    /** Runs an export through exportWithConfirmation (never exportSession directly). */
-    private async exportAs(choice: ExportChoice): Promise<void> {
-        const notice = await executeConfirmedExport(choice, this.store.events, () => buildViewRange(this.cursor, this.filterClass, this.filterText));
+    /**
+     * Runs an export through exportWithConfirmation (never exportSession directly).
+     * Resolves true when a file was written. A whole-session .sobs save moves the
+     * save mark to the count taken before the export started, so an event that
+     * arrives while it runs still counts as unsaved.
+     */
+    private async exportAs(choice: ExportChoice): Promise<boolean> {
+        const ingested = this.store.events.length + this.store.droppedByRetention;
+        const { notice, saved } = await executeConfirmedExport(choice, this.store.events, () => buildViewRange(this.cursor, this.filterClass, this.filterText));
+        if (saved && choice.format === "sobs" && choice.scope === "session") {
+            this.saveMark = { ingested };
+        }
         if (notice !== null) {
             this.exportNotice = notice;
             this.render();
         }
+        return saved;
+    }
+
+    /**
+     * Runs `proceed` (which replaces or closes the session) at once unless live
+     * events would be lost; then it asks first (replaceConfirm.ts). Producers keep
+     * streaming while the question is open. Cancel does nothing; "save" continues
+     * only if the whole-session save wrote a file (the export notice says why
+     * not). A request that arrives while one is pending is dropped.
+     */
+    private guardLiveDiscard(closing: boolean, proceed: () => void): void {
+        const events = unsavedLiveEvents({ source: this.store.source, ingested: this.store.events.length + this.store.droppedByRetention }, this.saveMark);
+        if (events === 0) {
+            proceed();
+            return;
+        }
+        if (this.discardPending) {
+            return;
+        }
+        this.discardPending = true;
+        const producers = this.live.connections.length + this.live.closedCount;
+        void confirmDiscardLive(discardDialogText({ events, producers, closing }))
+            .then(async (answer) => {
+                if (answer === "cancel") {
+                    return;
+                }
+                if (answer === "save" && !(await this.exportAs({ format: "sobs", scope: "session" }))) {
+                    return;
+                }
+                proceed();
+            })
+            .finally(() => {
+                this.discardPending = false;
+            });
+    }
+
+    /** Ends the session and returns to Start: no source, no producers, no filters, no selection. */
+    private closeSession(): void {
+        this.guardLiveDiscard(true, () => {
+            this.loader.supersede();
+            this.live.afterLiveStopped(() => {
+                this.store.reset("none", "");
+                this.saveMark = null;
+                this.notices = [];
+                this.exportNotice = null;
+                this.navNotice = null;
+                this.selectedId = null;
+                this.highlighted = new Set();
+                this.filterText = "";
+                this.filterClass = "all";
+                byId<HTMLInputElement>("filter-text").value = "";
+                byId<HTMLSelectElement>("filter-class").value = "all";
+                this.rebuildCursor();
+                this.setFollow(true);
+                this.render();
+                const title = byId("onboarding-title");
+                title.tabIndex = -1;
+                title.focus();
+            });
+        });
     }
 
     /** Label of the current source for the Compare tab ("live: …", a file name or the fixture). */
@@ -559,8 +769,16 @@ export class ObservatoryApp {
         );
         this.renderStrip(visible, metrics);
         this.viewTabs.render(this.view, visible);
+        const analysis = byId("analysis");
+        if (analysis.dataset.view !== this.view) {
+            analysis.dataset.view = this.view;
+        }
+        this.applyMetricsShown();
         if (this.view === "overview") {
             renderOverviewCards(metrics, this.cursor.events, this.cursor.visibleCount(), this.store);
+        }
+        // The tracks are drawn exactly when the dock shows them, on any view; never into the hidden panel.
+        if (this.applyDockSize() === "tracks") {
             this.renderTimeline(metrics);
         }
         this.renderReplay();
@@ -573,15 +791,29 @@ export class ObservatoryApp {
         this.viewTabs.renderExtraPanels(this.view, visible);
     }
 
-    private hasSource(): boolean {
-        return this.store.source !== "none" || this.live.hasAny() || this.loader.loading !== null;
-    }
-
+    /** Exactly one of #onboarding (start, waiting), #main-loading (loading) and #analysis (session) is shown. */
     private renderSources(): void {
         this.producersPanel?.update(this.live.producerCardModels());
-        const empty = !this.hasSource();
-        this.onboarding?.setVisible(empty);
-        byId("analysis").hidden = empty;
+        const loadingLabel = this.loader.loading;
+        const phase = sessionPhase({
+            source: this.store.source,
+            loading: loadingLabel !== null,
+            connectionCount: this.live.connections.length + this.live.closedCount,
+        });
+        const shell = byId("shell");
+        if (shell.dataset.phase !== phase) {
+            shell.dataset.phase = phase;
+        }
+        this.onboarding?.setStatus(currentSessionStatus(this.store, this.live.connections, this.live.closedCount).waiting);
+        this.onboarding?.setVisible(phase === "start" || phase === "waiting");
+        const loading = byId("main-loading");
+        const loadingText = phase === "loading" ? `Loading ${loadingLabel ?? ""}…` : "";
+        if (loading.textContent !== loadingText) {
+            loading.textContent = loadingText;
+        }
+        loading.hidden = phase !== "loading";
+        byId("analysis").hidden = phase !== "session";
+        byId("close-session-btn").hidden = phase !== "session";
     }
 
     /** Metric strip: redrawn only when the cursor or the session changes. */
@@ -634,7 +866,16 @@ export class ObservatoryApp {
         const cursorRel = this.cursor.position;
         const scrubber = byId<HTMLInputElement>("scrubber");
         scrubber.value = String(this.cursor.durationNs > 0 ? Math.round((cursorRel / this.cursor.durationNs) * 1000) : 1000);
-        byId("cursor-label").textContent = `${fmtRelNs(cursorRel)} / ${fmtRelNs(this.cursor.durationNs)} · ${this.cursor.visibleCount()}/${this.cursor.events.length} events`;
+        const visible = this.cursor.visibleCount();
+        const total = this.cursor.events.length;
+        byId("cursor-label").textContent = `${fmtRelNs(cursorRel)} / ${fmtRelNs(this.cursor.durationNs)} · ${visible}/${total} events`;
+        const valueText = scrubberValueText({ cursorNs: cursorRel, durationNs: this.cursor.durationNs, visible, total });
+        if (valueText !== this.scrubberText) {
+            this.scrubberText = valueText;
+            scrubber.setAttribute("aria-valuetext", valueText);
+        }
+        // Redraws only when the session, the selection, the evidence, the width or the theme changed (timeStrip.ts).
+        this.timeStrip?.render({ events: this.cursor.events, selectedId: this.selectedId, highlighted: this.highlighted });
     }
 
     private renderTable(): void {

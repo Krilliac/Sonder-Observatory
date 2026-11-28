@@ -1,0 +1,223 @@
+/* Time dock (UX redesign slice 4): transport, scrubber and the timeline
+   tracks in one surface above every view. Imported by timeDock.ts, so it is
+   bundled before styles.css: every rule here is scoped under #analysis and
+   wins on specificity, not on order. Colours come from design/tokens.json
+   only (tests/tokens.test.ts). */
+
+/* One flat surface: a hairline, no gradient, no shadow. It is a size
+   container so the transport wraps on the dock's own width (the Sources
+   sidebar changes it without changing the viewport). */
+#analysis #time-dock {
+    container-type: inline-size;
+    container-name: time-dock;
+    flex: none;
+    min-width: 0;
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-lg);
+}
+
+/* ---------------------------------------------------------------- transport */
+
+/* One 40 px row: controls left, status right. If the two groups do not fit
+   one line (a long mode, a narrow dock) the status takes the next one, still
+   pushed right. */
+#analysis #replay-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2) var(--space-4);
+    min-height: 40px;
+    padding: var(--space-2) var(--space-4);
+}
+
+#analysis #replay-bar .replay-controls,
+#analysis #replay-bar .dock-status {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    min-width: 0;
+}
+
+/* Compact controls: the row has to hold both groups in a 944 px dock
+   (1280 wide with Sources open; e2e/layout.spec.ts row B). Heights stay
+   32 px, so every target keeps its size. */
+#analysis #replay-bar button,
+#analysis #replay-bar select,
+#analysis #replay-bar .chip {
+    padding-left: var(--space-4);
+    padding-right: var(--space-4);
+}
+
+/* The checkbox is an input, so styles.css gives it the 32 px control height;
+   with the browser's own 3 px margin above and below that made the row 38 px.
+   It keeps that height and a clear 8 px to the button before it (4 px here
+   plus the gap), which is what its 24 px target needs (WCAG 2.5.8). */
+#analysis #replay-bar #follow-check {
+    margin: 0 0 0 var(--space-2);
+}
+
+#analysis #replay-bar .dock-status {
+    margin-left: auto;
+    justify-content: flex-end;
+}
+
+/* The status group places its own items: shell.css pushed the chip right
+   when it was a direct item of the controls row. */
+#analysis #replay-bar .dock-status #mode-chip,
+#analysis #replay-bar .dock-status .cursor-label {
+    margin-left: 0;
+}
+
+#analysis #replay-bar .cursor-label {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+/* Narrow dock: always two rows, the status under the controls and read from
+   the left, so the dock does not change height as the mode text changes. */
+@container time-dock (max-width: 900px) {
+    #analysis #replay-bar .dock-status {
+        flex-basis: 100%;
+        margin-left: 0;
+        justify-content: flex-start;
+    }
+}
+
+/* Wide dock: the transport stays one row in any font. A wider fallback font
+   made the two groups 60 px too long for a 944 px dock and the status wrapped
+   to a second row (+36 px, taken from the views). Here the controls keep their
+   size, the status takes what is left and the cursor label is cut with an
+   ellipsis (its whole text is in the DOM; the mode chip keeps its size). Under
+   900 px the rule above already gives the status its own row. */
+@container time-dock (min-width: 901px) {
+    #analysis #replay-bar {
+        flex-wrap: nowrap;
+    }
+
+    #analysis #replay-bar .replay-controls {
+        flex: none;
+    }
+
+    #analysis #replay-bar .dock-status {
+        flex: 1 1 0;
+        flex-wrap: nowrap;
+    }
+
+    #analysis #replay-bar .dock-status #mode-chip,
+    #analysis #replay-bar .dock-status button {
+        flex: none;
+        white-space: nowrap;
+    }
+
+    #analysis #replay-bar .cursor-label {
+        flex: 0 1 auto;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+}
+
+/* ----------------------------------------------------------------- scrubber */
+
+/* A 28 px row of its own. The whole-session strip (canvas#time-strip,
+   timeStrip.ts) is drawn under the range, and the range is the only control:
+   its track is transparent and its thumb is the cursor, so a press anywhere
+   on the row seeks. */
+#analysis #time-dock .dock-scrub {
+    position: relative;
+    height: 28px;
+    border-top: 1px solid color-mix(in srgb, var(--color-border) 60%, transparent);
+}
+
+/* Inset by half the thumb on each side: the thumb's centre travels between
+   those two points, so a strip column and the thumb at the same time line
+   up. A canvas is a replaced element, so it needs a width and a height (its
+   own would be its bitmap's). */
+#analysis #time-dock #time-strip {
+    position: absolute;
+    top: 0;
+    left: 2px;
+    width: calc(100% - 4px);
+    height: 100%;
+    pointer-events: none;
+}
+
+#analysis #time-dock #scrubber {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    cursor: pointer;
+    -webkit-appearance: none;
+    appearance: none;
+}
+
+/* The standard ring, drawn inside the row so the dock's edge does not cut it. */
+#analysis #time-dock #scrubber:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: -2px;
+}
+
+#analysis #time-dock #scrubber::-webkit-slider-runnable-track {
+    height: 100%;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+}
+
+#analysis #time-dock #scrubber::-moz-range-track {
+    height: 100%;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+}
+
+#analysis #time-dock #scrubber::-moz-range-progress {
+    background: transparent;
+}
+
+/* The cursor: a 4 px bar the full height of the row. */
+#analysis #time-dock #scrubber::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 4px;
+    height: 100%;
+    border: none;
+    border-radius: 0;
+    background: var(--color-text);
+    box-shadow: none;
+}
+
+#analysis #time-dock #scrubber::-moz-range-thumb {
+    width: 4px;
+    height: 100%;
+    border: none;
+    border-radius: 0;
+    background: var(--color-text);
+    box-shadow: none;
+}
+
+/* ------------------------------------------------------------------- tracks */
+
+/* The timeline panel is part of the dock's surface, not a card inside it.
+   No display here, so [hidden] keeps working while the dock is the strip. */
+#analysis #time-dock #timeline-panel {
+    padding: var(--space-4);
+    background: none;
+    border: none;
+    border-top: 1px solid color-mix(in srgb, var(--color-border) 60%, transparent);
+    border-radius: 0;
+    box-shadow: none;
+}
+
+#analysis #time-dock #timeline-panel .panel-head {
+    gap: var(--space-2) var(--space-4);
+    margin-bottom: var(--space-3);
+}

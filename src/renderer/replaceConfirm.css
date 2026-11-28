@@ -1,0 +1,31 @@
+/*
+ * Replace / close confirmation (src/renderer/replaceConfirm.ts) and the
+ * Close session button. The dialog surface, border and backdrop come from
+ * .dialog in styles.css; this file is bundled before styles.css, so every
+ * rule here carries more specificity than the one it has to beat.
+ */
+.dialog.replace-confirm {
+    max-width: min(520px, calc(100vw - 32px));
+}
+
+.dialog.replace-confirm h2 {
+    margin: 0 0 var(--space-4);
+    font-size: var(--font-size-lg);
+}
+
+.dialog.replace-confirm p {
+    margin: 0 0 var(--space-6);
+    line-height: 1.5;
+}
+
+.dialog.replace-confirm .replace-confirm-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: var(--space-4);
+}
+
+/* button { display: inline-flex } in styles.css would otherwise show a [hidden] button. */
+#shell #close-session-btn[hidden] {
+    display: none;
+}

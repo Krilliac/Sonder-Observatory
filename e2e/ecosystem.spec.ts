@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type APIRequestContext, type Locator, type Page, type TestInfo } from "@playwright/test";
-import { confirmQueryConnectsIfPrompted, shot, showView } from "./helpers";
+import { confirmQueryConnectsIfPrompted, discardLiveIfAsked, shot, showView } from "./helpers";
 
 /**
  * Cross-repo ecosystem proof (docs/integration/ecosystem-e2e.md): a real
@@ -260,6 +260,8 @@ test.describe("Sonder ecosystem (live Runtime + Sonder-Inference)", () => {
         expect(roles).toMatchObject({ "sonder-runtime": "runtime", "sonder-inference": "inference" });
 
         await page.locator("#file-input").setInputFiles(saved);
+        // Saved just above, so no question is expected; guarded in case an event arrived after the save.
+        await discardLiveIfAsked(page);
         await expect(page.locator("#source-badge")).toContainText("recording");
         await expect(page.locator("#cursor-label")).toContainText(`${total}/${total} events`);
         await expect(page.locator("#synthetic-banner")).toContainText("sonder-inference");

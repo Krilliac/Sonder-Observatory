@@ -64,6 +64,18 @@ export async function confirmQueryConnectsIfPrompted(page: Page): Promise<void> 
     }
 }
 
+/**
+ * Answers the "Replace the live session?" dialog with "Replace without saving"
+ * if it is open. The dialog opens synchronously with the replace request, so
+ * call this right after the step that asks for another source.
+ */
+export async function discardLiveIfAsked(page: Page): Promise<void> {
+    const discard = page.getByRole("dialog", { name: "Replace the live session?" }).getByRole("button", { name: "Replace without saving", exact: true });
+    if (await discard.isVisible()) {
+        await discard.click();
+    }
+}
+
 /** Inspector's event_id row value. */
 export function inspectorEventId(page: Page): Locator {
     return page.locator("#inspector dl.kv dt", { hasText: /^event_id$/ }).locator("xpath=following-sibling::dd[1]");

@@ -257,24 +257,7 @@ kbd {
     overflow: hidden;
 }
 
-.topbar {
-    position: relative;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-3) var(--space-4);
-    padding: var(--space-4) var(--space-6);
-    background: linear-gradient(
-        180deg,
-        color-mix(in srgb, var(--color-surface) 94%, var(--color-elevated)),
-        var(--color-surface)
-    );
-    border-bottom: 1px solid color-mix(in srgb, var(--color-border) 88%, var(--color-primary));
-    box-shadow:
-        inset 0 1px 0 color-mix(in srgb, var(--color-text) 6%, transparent),
-        0 4px 20px color-mix(in srgb, var(--neutral-n900) 24%, transparent);
-    z-index: 5;
-}
+/* The app bar (.topbar, .badges, .actions) and .banner are in shell.css. */
 
 .brand {
     display: flex;
@@ -287,34 +270,6 @@ kbd {
     line-height: 0;
     border-radius: var(--radius-md);
     filter: drop-shadow(0 2px 8px color-mix(in srgb, var(--semantic-activation) 28%, transparent));
-}
-
-.topbar h1 {
-    font-size: var(--font-size-lg);
-    font-weight: var(--font-weight-bold);
-    letter-spacing: -0.02em;
-    white-space: nowrap;
-}
-
-/* Status badges get their own line under the brand and the actions. */
-.badges {
-    order: 3;
-    flex: 1 0 100%;
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-3);
-    align-items: center;
-    min-width: 0;
-    padding-top: var(--space-2);
-    border-top: 1px solid color-mix(in srgb, var(--color-border) 55%, transparent);
-}
-
-.actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-3);
-    align-items: center;
-    margin-left: auto;
 }
 
 .toggle[aria-expanded="true"] {
@@ -363,13 +318,6 @@ kbd {
 
 .notices > :first-child:not([hidden]) {
     margin-top: var(--space-4);
-}
-
-.banner {
-    border: 1px solid var(--color-warning);
-    background: color-mix(in srgb, var(--color-warning) 12%, var(--color-surface));
-    border-radius: var(--radius-md);
-    padding: var(--space-3) var(--space-5);
 }
 
 .connect-confirm[hidden] {
@@ -967,6 +915,25 @@ kbd {
     margin: var(--space-3) 0 var(--space-6);
 }
 
+/* What the connections tried so far came to; shown above the cards while no event has arrived. */
+.onboarding-status:not([hidden]) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-3);
+    margin: 0 0 var(--space-5);
+    padding: var(--space-3) var(--space-4);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+    background: var(--color-background);
+}
+
+/* A first load with nothing on screen yet; the progress bar is in #load-status. */
+.main-loading {
+    margin: 0;
+    padding: var(--space-7);
+}
+
 .onboarding-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
@@ -1054,33 +1021,13 @@ kbd {
     display: none;
 }
 
-.replay-bar {
-    background: linear-gradient(
-        180deg,
-        color-mix(in srgb, var(--color-surface) 95%, var(--color-elevated)),
-        var(--color-surface)
-    );
-    border: 1px solid var(--color-border);
-    border-radius: var(--radius-lg);
-    padding: var(--space-4) var(--space-5);
-    box-shadow:
-        inset 0 1px 0 color-mix(in srgb, var(--color-text) 5%, transparent),
-        0 4px 16px color-mix(in srgb, var(--neutral-n900) 18%, transparent);
-}
+/* The transport, the scrubber and the timeline panel are laid out in timeDock.css. */
 
-.replay-controls,
 .filters {
     display: flex;
     flex-wrap: wrap;
     gap: var(--space-3);
     align-items: center;
-}
-
-.cursor-label {
-    margin-left: auto;
-}
-
-.filters {
     margin-left: auto;
 }
 
@@ -1088,15 +1035,6 @@ kbd {
     display: inline-flex;
     gap: var(--space-2);
     align-items: center;
-}
-
-#scrubber {
-    width: 100%;
-    margin-top: var(--space-3);
-    padding: 0;
-    border: none;
-    background: transparent;
-    accent-color: var(--color-primary);
 }
 
 .split {
@@ -1181,11 +1119,18 @@ kbd {
     gap: var(--space-4);
 }
 
-/* Metric strip (above the tabs): jewel-like telemetry cards with glowing sparklines. */
+/* Metric strip (below the time dock, shown per view: metricsPref.ts): jewel-like
+   telemetry cards with glowing sparklines. */
 .metric-strip {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
     gap: var(--space-3);
+    flex: none;
+}
+
+/* Hidden but still rendered: the grid display above would otherwise show it. */
+.metric-strip[hidden] {
+    display: none;
 }
 
 .strip-card {
@@ -1428,8 +1373,13 @@ kbd {
     background: var(--color-text);
 }
 
+/* The drawing has a pixel width, set on the next render after a resize. Until
+   then it is clipped here, so a drawing made for a wider window cannot widen
+   the page for a frame when the window narrows (the narrow layout does not
+   clip at the shell). */
 .timeline {
     border-radius: var(--radius-md);
+    overflow: hidden;
 }
 
 .timeline svg {
@@ -1724,16 +1674,8 @@ button.link {
         overflow: visible;
     }
 
-    .topbar {
-        padding: var(--space-4);
-    }
-
     .notices {
         padding: 0 var(--space-4);
-    }
-
-    .actions {
-        margin-left: 0;
     }
 
     .workspace {
@@ -1762,10 +1704,6 @@ button.link {
 
     .inspector {
         max-height: none;
-    }
-
-    .cursor-label {
-        margin-left: 0;
     }
 }
 
