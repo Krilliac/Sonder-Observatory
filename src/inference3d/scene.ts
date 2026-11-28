@@ -240,7 +240,22 @@ export interface SceneOptions {
     reducedMotion: boolean;
     onPick(entityId: string | null): void;
     onFrame?(labels: ProjectedLabel[]): void;
+    /** The WebGL context was lost: nothing draws until it is restored (the panel shows its 2D fallback). */
+    onContextLost?(): void;
+    /** The WebGL context is back and the scene draws again. */
+    onContextRestored?(): void;
 }
+
+export interface RendererOptions {
+    /**
+     * GPU hint for the WebGL context. Unset (the browser default) on purpose: "high-performance" moves the view
+     * to the discrete GPU, which has to be measured before it becomes the default.
+     */
+    powerPreference?: WebGLPowerPreference;
+}
+
+/** Shortest time between two scene updates (10 Hz); updates in between coalesce into the newest model. */
+export const SCENE_UPDATE_INTERVAL_MS = 100;
 
 interface Pulsing {
     material: LineBasicMaterial;
@@ -248,26 +263,48 @@ interface Pulsing {
     base: number;
 }
 
-const tmp = new Vector3();
+/** Unit-sized geometries shared by every object of a shape; objects scale them. */
+type GeometryKind = "plane" | "planeEdges" | "line" | "box" | "boxEdges" | "sphere" | "chunk";
 
-function disposeObject(obj: Object3D): void {
-    obj.traverse((o) => {
-        const mesh = o as Mesh;
-        mesh.geometry?.dispose();
-        const m = mesh.material as Material | Material[] | undefined;
-        if (Array.isArray(m)) {
-            m.forEach((x) => x.dispose());
-        } else {
-            m?.dispose();
-        }
-    });
+const tmp = new Vector3();
+const UNIT_X = new Vector3(1, 0, 0);
+
+/** Opacity steps of shared materials: ages fade in buckets so entities of one colour share a material. */
+const OPACITY_STEPS = 16;
+
+function quantize(value: number, steps: number): number {
+    return Math.round(value * steps) / steps;
+}
+
+function makeGeometry(kind: GeometryKind): BufferGeometry {
+    // The source geometry of an EdgesGeometry never reaches the GPU, so it needs no dispose.
+    switch (kind) {
+        case "plane":
+            return new PlaneGeometry(1, 1);
+        case "planeEdges":
+            return new EdgesGeometry(new PlaneGeometry(1, 1));
+        case "line":
+            return new BufferGeometry().setFromPoints([new Vector3(0, 0, 0), new Vector3(1, 0, 0)]);
+        case "box":
+            return new BoxGeometry(1, 1, 1);
+        case "boxEdges":
+            return new EdgesGeometry(new BoxGeometry(1, 1, 1));
+        case "sphere":
+            return new SphereGeometry(1, 20, 14);
+        case "chunk":
+            return new SphereGeometry(1, 10, 8);
+    }
 }
 
 /** Creates the WebGL renderer, or returns null when WebGL is unavailable. */
-export function createRenderer(canvas: HTMLCanvasElement): WebGLRenderer | null {
+export function createRenderer(canvas: HTMLCanvasElement, options: RendererOptions = {}): WebGLRenderer | null {
     try {
-        // three.js r163+ renders with WebGL 2 only.
-        const context = canvas.getContext("webgl2", { antialias: true, alpha: true });
+        // three.js r163+ renders with WebGL 2 only. The context is created here, so the GPU hint goes here too.
+        const attributes: WebGLContextAttributes = { antialias: true, alpha: true };
+        if (options.powerPreference !== undefined) {
+            attributes.powerPreference = options.powerPreference;
+        }
+        const context = canvas.getContext("webgl2", attributes);
         if (!context) {
             return null;
         }
@@ -277,6 +314,15 @@ export function createRenderer(canvas: HTMLCanvasElement): WebGLRenderer | null 
     }
 }
 
+/**
+ * Owns the renderer it is given, the camera controls and every scene object, geometry and material; `dispose`
+ * releases them all and loses the WebGL context. Main thread only.
+ *
+ * The scene is updated in place: one object per entity (keyed by entity id), unit geometries shared per shape
+ * and materials shared per colour/opacity key, so an update with the same entities allocates and frees no GPU
+ * resource and no shader program is released. Updates are throttled to `SCENE_UPDATE_INTERVAL_MS`, and nothing
+ * runs (no scene work, timer or frame) while the scene is inactive or its context is lost.
+ */
 export class InferenceScene {
     private readonly renderer: WebGLRenderer;
     private readonly canvas: HTMLCanvasElement;
@@ -287,20 +333,77 @@ export class InferenceScene {
     private readonly raycaster = new Raycaster();
     private readonly pickables: Object3D[] = [];
     private readonly positions = new Map<string, Vector3>();
+    /** Scene objects by entity key; all are direct children of `root`. */
+    private readonly objects = new Map<string, Object3D>();
+    /** Keys used by the update in progress. */
+    private readonly seen = new Set<string>();
+    private readonly geometries = new Map<GeometryKind, BufferGeometry>();
+    private readonly materials = new Map<string, Material>();
     private pulsing: Pulsing[] = [];
+    private hasPulse = false;
     private labels: { id: string; text: string; kind: ProjectedLabel["kind"]; at: Vector3 }[] = [];
     private selectionMarker: LineSegments | null = null;
+    private selectionDirty = false;
     private palette: ScenePalette;
     private readonly options: SceneOptions;
     private reducedMotion: boolean;
     private active = false;
+    private contextLost = false;
+    private disposed = false;
     private frame = 0;
     private raf = 0;
+    /** Newest model not yet in the scene (inactive, context lost, or inside the throttle interval). */
+    private pending: PipelineModel | null = null;
+    private cooldown: ReturnType<typeof setTimeout> | null = null;
+    /** Shared resources may be unreferenced; they are disposed at the next throttle tick. */
+    private sweepDue = false;
     private layout: SceneLayout | null = null;
     private selected: string | null = null;
     private home = { position: new Vector3(), target: new Vector3() };
     private downAt: { x: number; y: number } | null = null;
     private userMoved = false;
+    private sizeDirty = true;
+    private clientW = 0;
+    private clientH = 0;
+    /** Canvas box in CSS pixels, read when the size changes (not per frame). */
+    private viewW = 0;
+    private viewH = 0;
+    private readonly resizeObserver: ResizeObserver | null;
+
+    private readonly onWheel = (ev: WheelEvent): void => {
+        if (ev.ctrlKey || ev.metaKey) {
+            ev.preventDefault();
+            this.nudge(ev.deltaY < 0 ? "in" : "out");
+        }
+    };
+    private readonly onPointerDown = (ev: PointerEvent): void => {
+        this.downAt = { x: ev.clientX, y: ev.clientY };
+    };
+    private readonly onPointerUp = (ev: PointerEvent): void => {
+        // A drag orbits the camera; only a click (little movement) picks.
+        const d = this.downAt;
+        this.downAt = null;
+        if (d && Math.hypot(ev.clientX - d.x, ev.clientY - d.y) < 5) {
+            this.options.onPick(this.pickAt(ev.clientX, ev.clientY));
+        }
+    };
+    private readonly onContextLost = (ev: Event): void => {
+        // Without preventDefault the browser never restores the context.
+        ev.preventDefault();
+        this.contextLost = true;
+        this.halt();
+        this.options.onContextLost?.();
+    };
+    private readonly onContextRestored = (): void => {
+        this.contextLost = false;
+        this.sizeDirty = true;
+        this.options.onContextRestored?.();
+        this.resume();
+    };
+    private readonly onControlsChange = (): void => this.requestRender();
+    private readonly onControlsStart = (): void => {
+        this.userMoved = true;
+    };
 
     constructor(renderer: WebGLRenderer, palette: ScenePalette, options: SceneOptions) {
         this.renderer = renderer;
@@ -318,31 +421,23 @@ export class InferenceScene {
         this.controls.enableDamping = !this.reducedMotion;
         // The wheel scrolls the page; Ctrl/Cmd + wheel zooms (and the Zoom buttons), so the canvas never traps scrolling.
         this.controls.enableZoom = false;
-        this.canvas.addEventListener(
-            "wheel",
-            (ev) => {
-                if (ev.ctrlKey || ev.metaKey) {
-                    ev.preventDefault();
-                    this.nudge(ev.deltaY < 0 ? "in" : "out");
-                }
-            },
-            { passive: false },
-        );
-        this.controls.addEventListener("change", () => this.requestRender());
-        this.controls.addEventListener("start", () => {
-            this.userMoved = true;
-        });
-        this.canvas.addEventListener("pointerdown", (ev) => {
-            this.downAt = { x: ev.clientX, y: ev.clientY };
-        });
-        this.canvas.addEventListener("pointerup", (ev) => {
-            // A drag orbits the camera; only a click (little movement) picks.
-            const d = this.downAt;
-            this.downAt = null;
-            if (d && Math.hypot(ev.clientX - d.x, ev.clientY - d.y) < 5) {
-                this.options.onPick(this.pickAt(ev.clientX, ev.clientY));
-            }
-        });
+        this.canvas.addEventListener("wheel", this.onWheel, { passive: false });
+        // A moving camera (drag, damping) asks for its next frame itself; no render loop is needed for it.
+        this.controls.addEventListener("change", this.onControlsChange);
+        this.controls.addEventListener("start", this.onControlsStart);
+        this.canvas.addEventListener("pointerdown", this.onPointerDown);
+        this.canvas.addEventListener("pointerup", this.onPointerUp);
+        this.canvas.addEventListener("webglcontextlost", this.onContextLost);
+        this.canvas.addEventListener("webglcontextrestored", this.onContextRestored);
+        if (typeof ResizeObserver === "function") {
+            this.resizeObserver = new ResizeObserver(() => {
+                this.sizeDirty = true;
+                this.requestRender();
+            });
+            this.resizeObserver.observe(this.canvas);
+        } else {
+            this.resizeObserver = null;
+        }
     }
 
     get webglVersion(): number {
@@ -360,14 +455,18 @@ export class InferenceScene {
         this.requestRender();
     }
 
-    /** Starts or stops rendering (the view is hidden, or the page is in the background). */
+    /** Starts or stops all scene work (the view is hidden, or the page is in the background). No-op when unchanged. */
     setActive(active: boolean): void {
-        this.active = active;
-        this.syncLoop();
-        if (active) {
-            this.resize();
-            this.requestRender();
+        if (active === this.active || this.disposed) {
+            return;
         }
+        this.active = active;
+        if (!active) {
+            this.halt();
+            return;
+        }
+        this.resize();
+        this.resume();
     }
 
     /** Draw calls and triangles of the last rendered frame (renderer.info; tests use it to see that WebGL drew). */
@@ -376,57 +475,253 @@ export class InferenceScene {
         return { calls: r.calls, triangles: r.triangles, frames: r.frame };
     }
 
+    /** True while the render loop runs (something pulses); a still scene draws single frames on demand. */
     get animating(): boolean {
         return this.raf !== 0;
     }
 
+    /** True between a lost WebGL context and its restore. */
+    get isContextLost(): boolean {
+        return this.contextLost;
+    }
+
+    /** Re-reads the canvas size now (the canvas was shown, or the window was resized). */
     resize(): void {
+        this.sizeDirty = true;
+        this.syncSize();
+    }
+
+    /**
+     * Applies a changed canvas size. With a ResizeObserver the size is read only after it reported a change;
+     * without one the client size is compared each frame. The canvas rect is read only when the size changed.
+     */
+    private syncSize(): void {
+        if (this.resizeObserver && !this.sizeDirty) {
+            return;
+        }
         const w = this.canvas.clientWidth;
         const h = this.canvas.clientHeight;
         if (w === 0 || h === 0) {
             return;
         }
-        const size = this.renderer.getSize(new Vector2());
-        if (size.x !== w || size.y !== h) {
-            this.renderer.setSize(w, h, false);
-            this.camera.aspect = w / h;
-            this.camera.updateProjectionMatrix();
+        this.sizeDirty = false;
+        if (w === this.clientW && h === this.clientH) {
+            return;
+        }
+        this.clientW = w;
+        this.clientH = h;
+        const rect = this.canvas.getBoundingClientRect();
+        this.viewW = rect.width;
+        this.viewH = rect.height;
+        this.renderer.setSize(w, h, false);
+        this.camera.aspect = w / h;
+        this.camera.updateProjectionMatrix();
+    }
+
+    private canWork(): boolean {
+        return this.active && !this.contextLost && !this.disposed;
+    }
+
+    /** Stops the loop, the pending frame and the throttle timer; the pending model and sweep are kept. */
+    private halt(): void {
+        this.syncLoop();
+        if (this.frame !== 0) {
+            cancelAnimationFrame(this.frame);
+            this.frame = 0;
+        }
+        if (this.cooldown !== null) {
+            clearTimeout(this.cooldown);
+            this.cooldown = null;
         }
     }
 
-    /** Rebuilds the scene for a new model (cheap: the model is small and bounded). */
+    /** Catches up after becoming active or getting the context back. */
+    private resume(): void {
+        if (!this.canWork()) {
+            return;
+        }
+        if (this.pending) {
+            this.flush();
+        } else {
+            if (this.selectionDirty) {
+                this.drawSelection();
+            }
+            if (this.sweepDue) {
+                this.arm();
+            }
+        }
+        this.syncLoop();
+        this.requestRender();
+    }
+
+    /**
+     * Shows a new model. The newest model replaces any model still waiting; it reaches the scene at once when
+     * the scene is active and the throttle interval has passed, else at the next tick or on activation.
+     */
     update(model: PipelineModel, selected: string | null): void {
+        if (this.disposed) {
+            return;
+        }
+        this.pending = model;
+        if (selected !== this.selected) {
+            this.selected = selected;
+            this.selectionDirty = true;
+        }
+        if (this.canWork() && this.cooldown === null) {
+            this.flush();
+        }
+    }
+
+    private flush(): void {
+        const model = this.pending;
+        if (!model) {
+            return;
+        }
+        this.pending = null;
+        this.apply(model);
+        this.arm();
+    }
+
+    /** Starts the throttle interval. Its tick disposes what the last update left unused, then applies a waiting model. */
+    private arm(): void {
+        if (this.cooldown !== null) {
+            return;
+        }
+        this.cooldown = setTimeout(() => {
+            this.cooldown = null;
+            if (!this.canWork()) {
+                return;
+            }
+            // Deferred to here so the replacement materials have been drawn first: a shader program whose last
+            // user is disposed before its successor is drawn would be deleted and compiled again.
+            this.sweep();
+            if (this.pending) {
+                this.flush();
+            }
+        }, SCENE_UPDATE_INTERVAL_MS);
+    }
+
+    private geometry(kind: GeometryKind): BufferGeometry {
+        let g = this.geometries.get(kind);
+        if (!g) {
+            g = makeGeometry(kind);
+            this.geometries.set(kind, g);
+        }
+        return g;
+    }
+
+    /** Shared material for a key; `make` runs only for a key not seen yet. */
+    private material<T extends Material>(key: string, make: () => T): T {
+        let m = this.materials.get(key) as T | undefined;
+        if (!m) {
+            m = make();
+            this.materials.set(key, m);
+        }
+        return m;
+    }
+
+    private lineMaterial(color: string, opacity: number): LineBasicMaterial {
+        return this.material(`line|${color}|${opacity}`, () => new LineBasicMaterial({ color, transparent: opacity < 1, opacity }));
+    }
+
+    private standardMaterial(color: string, emissiveIntensity: number, opacity: number): MeshStandardMaterial {
+        return this.material(
+            `std|${color}|${emissiveIntensity}|${opacity}`,
+            () =>
+                new MeshStandardMaterial({
+                    color,
+                    ...(emissiveIntensity > 0 ? { emissive: new Color(color), emissiveIntensity } : {}),
+                    transparent: opacity < 1,
+                    opacity,
+                }),
+        );
+    }
+
+    /** The object of an entity key: the existing one, or a new one added to the scene. */
+    private object<T extends Object3D>(key: string, make: () => T): T {
+        let k = key;
+        while (this.seen.has(k)) {
+            // Two entities with one id in a model still get an object each.
+            k += "+";
+        }
+        this.seen.add(k);
+        let o = this.objects.get(k) as T | undefined;
+        if (!o) {
+            o = make();
+            this.objects.set(k, o);
+            this.root.add(o);
+        }
+        return o;
+    }
+
+    private mesh(key: string, kind: GeometryKind, material: Material): Mesh {
+        const m = this.object(`mesh:${key}`, () => new Mesh(this.geometry(kind), material));
+        m.material = material;
+        return m;
+    }
+
+    private segments(key: string, kind: GeometryKind, material: Material): LineSegments {
+        const s = this.object(`segments:${key}`, () => new LineSegments(this.geometry(kind), material));
+        s.material = material;
+        return s;
+    }
+
+    /** A straight line from `a` to `b`: the shared unit line, moved, turned and stretched. */
+    private line(key: string, a: Vector3, b: Vector3, material: Material): void {
+        const l = this.object(`line:${key}`, () => new Line(this.geometry("line"), material));
+        l.material = material;
+        const length = a.distanceTo(b);
+        l.visible = length > 1e-6;
+        if (!l.visible) {
+            return;
+        }
+        l.position.copy(a);
+        l.scale.set(length, 1, 1);
+        l.quaternion.setFromUnitVectors(UNIT_X, tmp.copy(b).sub(a).divideScalar(length));
+    }
+
+    private pickable(o: Object3D, entityId: string, priority: number): void {
+        o.userData.entityId = entityId;
+        o.userData.pickPriority = priority;
+        this.pickables.push(o);
+    }
+
+    /**
+     * Brings the scene to `model` in place: existing objects are moved and restyled, new entities get an object,
+     * and objects of vanished entities are removed. The model is small and bounded, so the pass itself is cheap;
+     * it allocates only small vectors and, for a new colour/opacity key, one material.
+     */
+    private apply(model: PipelineModel): void {
         const before = this.layout ? `${this.layout.planes.length}|${this.layout.lanes.length}` : "";
-        this.selected = selected;
-        disposeObject(this.root);
-        this.root.clear();
+        this.seen.clear();
         this.pickables.length = 0;
         this.positions.clear();
         this.pulsing = [];
         this.labels = [];
-        this.selectionMarker = null;
         const layout = layoutScene(model);
         this.layout = layout;
         const p = this.palette;
         const now = model.nowNs ?? 0;
-        const halfH = Math.max(4.5, layout.height + 1.2) / 2;
+        const planeHeight = Math.max(4.5, layout.height + 1.2);
+        const halfH = planeHeight / 2;
 
         // Node bands (behind the lanes).
         for (const b of layout.bands) {
-            const w = layout.xMax - layout.xMin + 7.5;
-            const band = new Mesh(
-                new PlaneGeometry(w, b.yMax - b.yMin + 0.3),
-                new MeshBasicMaterial({ color: p.border, transparent: true, opacity: 0.12, depthWrite: false }),
+            // Materials are looked up where they are used: one made for nothing would be created and swept per update.
+            const bandMaterial = this.material(
+                `band|${p.border}`,
+                () => new MeshBasicMaterial({ color: p.border, transparent: true, opacity: 0.12, depthWrite: false }),
             );
+            const band = this.mesh(`band:${b.nodeId}`, "plane", bandMaterial);
+            band.scale.set(layout.xMax - layout.xMin + 7.5, b.yMax - b.yMin + 0.3, 1);
             band.position.set((layout.xMin - 6 + layout.xMax + 1.5) / 2, (b.yMin + b.yMax) / 2, -PLANE_DEPTH / 2 - 0.05);
-            this.root.add(band);
             this.labels.push({ id: `node:${b.nodeId}`, text: b.nodeId, kind: "node", at: new Vector3(layout.xMin - 5.5, b.yMax, 0) });
         }
         // Lane guides.
         for (const lane of layout.lanes) {
-            const g = new BufferGeometry().setFromPoints([new Vector3(layout.xMin - 5.5, lane.y, 0), new Vector3(layout.xMax + 1, lane.y, 0)]);
-            this.root.add(new Line(g, new LineBasicMaterial({ color: p.border, transparent: true, opacity: 0.55 })));
-            this.labels.push({ id: `lane:${lane.key}`, text: lane.label, kind: "lane", at: new Vector3(layout.xMin - 5.5, lane.y, 0) });
+            const from = new Vector3(layout.xMin - 5.5, lane.y, 0);
+            this.line(`lane:${lane.key}`, from, new Vector3(layout.xMax + 1, lane.y, 0), this.lineMaterial(p.border, 0.55));
+            this.labels.push({ id: `lane:${lane.key}`, text: lane.label, kind: "lane", at: from });
         }
 
         // Stage and layer planes: fill + outline; the outline pulses at the stage event rate.
@@ -438,25 +733,32 @@ export class InferenceScene {
             const isLayer = plane.stage === "layers";
             const color = isLayer ? p.cyan : plane.stage === "route" ? p.purple : p.primary;
             const rms = layer?.activationRms ?? null;
-            const fillOpacity = isLayer ? 0.05 + (rms !== null && maxRms > 0 ? 0.22 * (rms / maxRms) : 0.06) : 0.07;
-            const geo = new PlaneGeometry(PLANE_DEPTH, Math.max(4.5, layout.height + 1.2));
-            const fill = new Mesh(geo, new MeshBasicMaterial({ color, transparent: true, opacity: fillOpacity, side: DoubleSide, depthWrite: false }));
+            const fillOpacity = quantize(isLayer ? 0.05 + (rms !== null && maxRms > 0 ? 0.22 * (rms / maxRms) : 0.06) : 0.07, 100);
+            const fill = this.mesh(
+                `plane:${plane.id}`,
+                "plane",
+                this.material(
+                    `fill|${color}|${fillOpacity}`,
+                    () => new MeshBasicMaterial({ color, transparent: true, opacity: fillOpacity, side: DoubleSide, depthWrite: false }),
+                ),
+            );
             fill.rotation.y = Math.PI / 2;
+            fill.scale.set(PLANE_DEPTH, planeHeight, 1);
             fill.position.set(plane.x, 0, 0);
-            fill.userData.entityId = plane.id;
-            fill.userData.pickPriority = 0;
-            this.root.add(fill);
-            this.pickables.push(fill);
-            const edgeMat = new LineBasicMaterial({ color, transparent: true, opacity: 0.5 });
-            const edges = new LineSegments(new EdgesGeometry(geo), edgeMat);
+            this.pickable(fill, plane.id, 0);
+            // The outline's opacity is animated per plane, so each plane keeps a material of its own.
+            const edgeMaterial = this.material(`edge|${plane.id}`, () => new LineBasicMaterial({ transparent: true, opacity: 0.5 }));
+            edgeMaterial.color.set(color);
+            const edges = this.segments(`plane:${plane.id}`, "planeEdges", edgeMaterial);
             edges.rotation.y = Math.PI / 2;
-            edges.position.copy(fill.position);
-            this.root.add(edges);
+            edges.scale.set(PLANE_DEPTH, planeHeight, 1);
+            edges.position.set(plane.x, 0, 0);
             const rate = isLayer ? (layer?.ratePerSec ?? 0) : (stageRate.get(plane.id) ?? 0);
-            this.pulsing.push({ material: edgeMat, hz: pulseHz(rate), base: rate > 0 ? 0.75 : 0.4 });
+            this.pulsing.push({ material: edgeMaterial, hz: pulseHz(rate), base: rate > 0 ? 0.75 : 0.4 });
             this.positions.set(plane.id, new Vector3(plane.x, halfH, 0));
             this.labels.push({ id: plane.id, text: plane.label, kind: isLayer ? "layer" : "stage", at: new Vector3(plane.x, halfH + 0.3, PLANE_DEPTH / 2) });
         }
+        this.hasPulse = this.pulsing.some((pulse) => pulse.hz > 0);
 
         // Operators: small boxes above their layer plane (only when reported).
         const planeX = new Map(layout.planes.map((pl) => [tupleKey("stream-layer", pl.stream ?? "", String(pl.layer ?? -1)), pl.x]));
@@ -470,12 +772,10 @@ export class InferenceScene {
             const k = opsByLayer.get(opKey) ?? 0;
             opsByLayer.set(opKey, k + 1);
             const color = /attention/i.test(op.operator) ? p.purple : /mlp|ffn|feed/i.test(op.operator) ? p.cyan : p.muted;
-            const box = new Mesh(new BoxGeometry(0.35, 0.35, 0.35), new MeshStandardMaterial({ color, emissive: new Color(color), emissiveIntensity: 0.35 }));
+            const box = this.mesh(`operator:${op.id}`, "box", this.standardMaterial(color, 0.35, 1));
+            box.scale.setScalar(0.35);
             box.position.set(x, halfH - 0.4, -PLANE_DEPTH / 2 + 0.6 + k * 0.55);
-            box.userData.entityId = op.id;
-            box.userData.pickPriority = 2;
-            this.root.add(box);
-            this.pickables.push(box);
+            this.pickable(box, op.id, 2);
             this.positions.set(op.id, box.position.clone());
         }
 
@@ -492,22 +792,18 @@ export class InferenceScene {
             const tone = pool.level === "critical" ? p.error : pool.level === "high" ? p.warning : p.primary;
             const cx = kvX + k * 1.4;
             const cz = -PLANE_DEPTH / 2 + 0.8;
-            const shell = new LineSegments(
-                new EdgesGeometry(new BoxGeometry(1, h, 1)),
-                new LineBasicMaterial({ color: tone, transparent: true, opacity: 0.8 }),
-            );
+            const shell = this.segments(`kv:${pool.id}`, "boxEdges", this.lineMaterial(tone, 0.8));
+            shell.scale.set(1, h, 1);
             shell.position.set(cx, (band.yMin + band.yMax) / 2, cz);
-            this.root.add(shell);
             const fillH = Math.max(0.02, h * frac);
-            const fill = new Mesh(new BoxGeometry(0.96, fillH, 0.96), new MeshStandardMaterial({ color: tone, transparent: true, opacity: 0.55 }));
+            const fill = this.mesh(`kvfill:${pool.id}`, "box", this.standardMaterial(tone, 0, 0.55));
+            fill.scale.set(0.96, fillH, 0.96);
             fill.position.set(cx, band.yMin + 0.15 + fillH / 2, cz);
             // The whole volume is the pick target.
-            const hit = new Mesh(new BoxGeometry(1, h, 1), new MeshBasicMaterial({ visible: false }));
+            const hit = this.mesh(`kvhit:${pool.id}`, "box", this.material("hit", () => new MeshBasicMaterial({ visible: false })));
+            hit.scale.set(1, h, 1);
             hit.position.copy(shell.position);
-            hit.userData.entityId = pool.id;
-            hit.userData.pickPriority = 2;
-            this.root.add(fill, hit);
-            this.pickables.push(hit);
+            this.pickable(hit, pool.id, 2);
             this.positions.set(pool.id, shell.position.clone());
         }
 
@@ -519,7 +815,6 @@ export class InferenceScene {
             const cell = `${r.laneKey}|${r.stage}`;
             cellCount.set(cell, (cellCount.get(cell) ?? 0) + 1);
         }
-        const sphere = new SphereGeometry(1, 20, 14);
         for (const r of model.requests) {
             const cell = `${r.laneKey}|${r.stage}`;
             const n = cellCount.get(cell)!;
@@ -531,25 +826,12 @@ export class InferenceScene {
             const y = (laneY.get(r.laneKey) ?? 0) + ((i % 3) - 1) * 0.18;
             const runtime = r.role === "runtime" || r.producer === "sonder-runtime";
             const color = requestColor(r, p, runtime);
-            const opacity = r.state === "active" ? 1 : ageOpacity((now - (r.endNs ?? r.lastNs)) / 1e6, REQUEST_FADE_MS, 0.3);
-            const mesh = new Mesh(
-                sphere,
-                new MeshStandardMaterial({
-                    color,
-                    emissive: new Color(color),
-                    emissiveIntensity: r.state === "active" ? 0.45 : 0.2,
-                    transparent: opacity < 1,
-                    opacity,
-                }),
-            );
-            const radius = requestRadius(r);
-            mesh.scale.setScalar(radius);
+            const active = r.state === "active";
+            const opacity = active ? 1 : quantize(ageOpacity((now - (r.endNs ?? r.lastNs)) / 1e6, REQUEST_FADE_MS, 0.3), OPACITY_STEPS);
+            const mesh = this.mesh(`request:${r.id}`, "sphere", this.standardMaterial(color, active ? 0.45 : 0.2, opacity));
+            mesh.scale.setScalar(requestRadius(r));
             mesh.position.set(x, y, z);
-            mesh.userData.entityId = r.id;
-            mesh.userData.pickPriority = 3;
-            mesh.userData.shared = true;
-            this.root.add(mesh);
-            this.pickables.push(mesh);
+            this.pickable(mesh, r.id, 3);
             this.positions.set(r.id, mesh.position.clone());
         }
 
@@ -558,15 +840,13 @@ export class InferenceScene {
             const a = this.positions.get(link.from);
             const b = this.positions.get(link.to);
             if (a && b) {
-                const g = new BufferGeometry().setFromPoints([a, b]);
-                this.root.add(new Line(g, new LineBasicMaterial({ color: p.purple, transparent: true, opacity: 0.55 })));
+                this.line(`link:${link.from}>${link.to}`, a, b, this.lineMaterial(p.purple, 0.55));
             }
         }
 
         // Output events (chunks/tokens): drift from decode toward output as they age, fading out.
         const decodeX = layout.stageX.decode ?? 0;
         const outputX = layout.stageX.output ?? decodeX + STAGE_GAP;
-        const chunkGeo = new SphereGeometry(1, 10, 8);
         model.chunks.forEach((c, i) => {
             const ageMs = (now - c.ns) / 1e6;
             if (ageMs > CHUNK_FADE_MS) {
@@ -574,63 +854,123 @@ export class InferenceScene {
             }
             const t = Math.min(1, Math.max(0, ageMs / CHUNK_FADE_MS));
             const y = (c.laneKey ? laneY.get(c.laneKey) : undefined) ?? 0;
-            const m = new Mesh(chunkGeo, new MeshBasicMaterial({ color: p.cyan, transparent: true, opacity: ageOpacity(ageMs, CHUNK_FADE_MS, 0.12) }));
+            const opacity = quantize(ageOpacity(ageMs, CHUNK_FADE_MS, 0.12), OPACITY_STEPS);
+            const m = this.mesh(
+                `chunk:${c.id}`,
+                "chunk",
+                this.material(`chunk|${p.cyan}|${opacity}`, () => new MeshBasicMaterial({ color: p.cyan, transparent: true, opacity })),
+            );
             m.scale.setScalar(Math.min(0.2, 0.05 + 0.012 * Math.sqrt(c.bytes ?? 1)));
             m.position.set(decodeX + 0.9 + (outputX - decodeX - 1.4) * t, y + (((i * 37) % 9) - 4) * 0.08, (((i * 53) % 11) - 5) * 0.28);
-            m.userData.entityId = c.id;
-            m.userData.pickPriority = 1;
-            m.userData.shared = true;
-            this.root.add(m);
-            this.pickables.push(m);
+            this.pickable(m, c.id, 1);
             this.positions.set(c.id, m.position.clone());
         });
 
         // Output distribution: probability bars of the latest token with alternatives (only when reported).
         const latest = [...model.tokens].reverse().find((t) => t.alternatives && t.alternatives.length > 0) ?? null;
         if (latest?.alternatives) {
+            const barMaterial = this.standardMaterial(p.warning, 0.3, 1);
             latest.alternatives.slice(0, 5).forEach((a, i) => {
                 const len = Math.max(0.05, a.probability * 3);
-                const bar = new Mesh(
-                    new BoxGeometry(len, 0.28, 0.28),
-                    new MeshStandardMaterial({ color: p.warning, emissive: new Color(p.warning), emissiveIntensity: 0.3 }),
-                );
+                const bar = this.mesh(`bar:${i}`, "box", barMaterial);
+                bar.scale.set(len, 0.28, 0.28);
                 bar.position.set(outputX + 1.2 + len / 2, halfH - 0.6 - i * 0.45, PLANE_DEPTH / 2 - 0.6);
-                bar.userData.entityId = latest.id;
-                bar.userData.pickPriority = 2;
-                this.root.add(bar);
-                this.pickables.push(bar);
+                this.pickable(bar, latest.id, 2);
             });
             this.positions.set(latest.id, new Vector3(outputX + 1.8, halfH - 0.6, PLANE_DEPTH / 2 - 0.6));
         }
+
+        // Objects of entities that are gone.
+        for (const [key, o] of this.objects) {
+            if (!this.seen.has(key)) {
+                this.root.remove(o);
+                this.objects.delete(key);
+            }
+        }
+        this.sweepDue = true;
 
         this.drawSelection();
         // Re-frame when the pipeline's shape changes (new lanes or layer planes), unless the user moved the camera.
         if (before !== `${layout.planes.length}|${layout.lanes.length}` && !this.userMoved) {
             this.frameCamera();
         }
+        this.syncLoop();
         this.requestRender();
     }
 
+    /** Disposes the shared geometries and materials that no object in the scene uses any more. */
+    private sweep(): void {
+        if (!this.sweepDue) {
+            return;
+        }
+        this.sweepDue = false;
+        const used = new Set<BufferGeometry | Material>();
+        for (const o of this.root.children) {
+            const mesh = o as Mesh;
+            if (mesh.geometry) {
+                used.add(mesh.geometry);
+            }
+            const m = mesh.material as Material | Material[] | undefined;
+            if (Array.isArray(m)) {
+                m.forEach((x) => used.add(x));
+            } else if (m) {
+                used.add(m);
+            }
+        }
+        for (const [key, g] of this.geometries) {
+            if (!used.has(g)) {
+                g.dispose();
+                this.geometries.delete(key);
+            }
+        }
+        for (const [key, m] of this.materials) {
+            if (!used.has(m)) {
+                m.dispose();
+                this.materials.delete(key);
+            }
+        }
+    }
+
     setSelected(id: string | null): void {
-        this.selected = id;
+        if (id !== this.selected) {
+            this.selected = id;
+            this.selectionDirty = true;
+        }
+        if (!this.canWork()) {
+            // Drawn on activation (or with the next model).
+            return;
+        }
         this.drawSelection();
+        if (this.sweepDue) {
+            this.arm();
+        }
         this.requestRender();
     }
 
     private drawSelection(): void {
-        if (this.selectionMarker) {
-            this.root.remove(this.selectionMarker);
-            disposeObject(this.selectionMarker);
-            this.selectionMarker = null;
-        }
+        this.selectionDirty = false;
         const at = this.selected ? this.positions.get(this.selected) : undefined;
         if (!at) {
+            if (this.selectionMarker) {
+                this.root.remove(this.selectionMarker);
+                this.selectionMarker = null;
+                this.sweepDue = true;
+            }
             return;
         }
-        const marker = new LineSegments(new EdgesGeometry(new BoxGeometry(1.1, 1.1, 1.1)), new LineBasicMaterial({ color: this.palette.selected }));
+        const material = this.lineMaterial(this.palette.selected, 1);
+        let marker = this.selectionMarker;
+        if (!marker) {
+            marker = new LineSegments(this.geometry("boxEdges"), material);
+            marker.scale.setScalar(1.1);
+            this.selectionMarker = marker;
+            this.root.add(marker);
+        }
+        if (marker.material !== material) {
+            marker.material = material;
+            this.sweepDue = true;
+        }
         marker.position.copy(at);
-        this.selectionMarker = marker;
-        this.root.add(marker);
     }
 
     /** Frames the whole pipeline from a front-left, slightly raised viewpoint. */
@@ -683,8 +1023,11 @@ export class InferenceScene {
 
     /** Topmost pickable entity under a client point. */
     pickAt(clientX: number, clientY: number): string | null {
+        // Per click, not per frame: the rect is read fresh so a scrolled page picks correctly.
         const rect = this.canvas.getBoundingClientRect();
         const ndc = new Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
+        // Objects moved by an update have no world matrix until the next frame draws them.
+        this.root.updateMatrixWorld();
         this.raycaster.setFromCamera(ndc, this.camera);
         const hits = this.raycaster.intersectObjects(this.pickables, false);
         if (hits.length === 0) {
@@ -695,26 +1038,23 @@ export class InferenceScene {
         return (hits[0]!.object.userData.entityId as string) ?? null;
     }
 
-    /** Client coordinates of an entity (tests and label placement). */
+    /** Client coordinates of an entity (tests; reads the canvas rect, so not for per-frame use). */
     screenPoint(id: string): { x: number; y: number } | null {
         const at = this.positions.get(id);
         if (!at) {
             return null;
         }
-        return this.project(at);
-    }
-
-    private project(at: Vector3): { x: number; y: number } | null {
-        const rect = this.canvas.getBoundingClientRect();
         tmp.copy(at).project(this.camera);
         if (tmp.z > 1) {
             return null;
         }
+        const rect = this.canvas.getBoundingClientRect();
         return { x: rect.left + ((tmp.x + 1) / 2) * rect.width, y: rect.top + ((1 - tmp.y) / 2) * rect.height };
     }
 
+    /** Asks for one frame. No-op while a frame is already coming (requested, or the render loop runs). */
     requestRender(): void {
-        if (this.frame !== 0 || !this.active) {
+        if (this.frame !== 0 || this.raf !== 0 || !this.canWork()) {
             return;
         }
         this.frame = requestAnimationFrame(() => {
@@ -723,9 +1063,15 @@ export class InferenceScene {
         });
     }
 
+    /** The render loop runs only while something animates on its own: a pulsing plane outline. */
     private syncLoop(): void {
-        const want = this.active && !this.reducedMotion;
+        const want = this.canWork() && !this.reducedMotion && this.hasPulse;
         if (want && this.raf === 0) {
+            if (this.frame !== 0) {
+                // The loop draws the next frame; a single frame on top of it would draw twice.
+                cancelAnimationFrame(this.frame);
+                this.frame = 0;
+            }
             const loop = (t: number) => {
                 this.raf = requestAnimationFrame(loop);
                 this.draw(t);
@@ -737,9 +1083,14 @@ export class InferenceScene {
         }
     }
 
+    /** One frame. Per frame: no allocation besides the label array handed to `onFrame`, and no layout read. */
     private draw(t: number): void {
-        this.resize();
+        if (!this.canWork()) {
+            return;
+        }
+        this.syncSize();
         if (!this.reducedMotion) {
+            // With damping a still-moving camera dispatches "change", which requests the next frame.
             this.controls.update();
         }
         for (const pulse of this.pulsing) {
@@ -748,31 +1099,53 @@ export class InferenceScene {
         }
         this.renderer.render(this.scene, this.camera);
         if (this.options.onFrame) {
+            const w = this.viewW;
+            const h = this.viewH;
             this.options.onFrame(
                 this.labels.map((l) => {
-                    const at = this.project(l.at);
-                    const rect = this.canvas.getBoundingClientRect();
-                    return {
-                        id: l.id,
-                        text: l.text,
-                        kind: l.kind,
-                        x: at ? at.x - rect.left : 0,
-                        y: at ? at.y - rect.top : 0,
-                        visible: at !== null && at.x >= rect.left && at.x <= rect.right && at.y >= rect.top && at.y <= rect.bottom,
-                    };
+                    tmp.copy(l.at).project(this.camera);
+                    const inFront = tmp.z <= 1;
+                    const x = inFront ? ((tmp.x + 1) / 2) * w : 0;
+                    const y = inFront ? ((1 - tmp.y) / 2) * h : 0;
+                    return { id: l.id, text: l.text, kind: l.kind, x, y, visible: inFront && x >= 0 && x <= w && y >= 0 && y <= h };
                 }),
             );
         }
     }
 
+    /** Stops everything, removes every listener, frees every GPU resource and gives the WebGL context back. */
     dispose(): void {
-        this.setActive(false);
-        if (this.frame !== 0) {
-            cancelAnimationFrame(this.frame);
-            this.frame = 0;
+        if (this.disposed) {
+            return;
         }
+        this.active = false;
+        this.halt();
+        this.disposed = true;
+        this.pending = null;
+        this.canvas.removeEventListener("wheel", this.onWheel);
+        this.canvas.removeEventListener("pointerdown", this.onPointerDown);
+        this.canvas.removeEventListener("pointerup", this.onPointerUp);
+        this.canvas.removeEventListener("webglcontextlost", this.onContextLost);
+        this.canvas.removeEventListener("webglcontextrestored", this.onContextRestored);
+        this.resizeObserver?.disconnect();
+        this.controls.removeEventListener("change", this.onControlsChange);
+        this.controls.removeEventListener("start", this.onControlsStart);
         this.controls.dispose();
-        disposeObject(this.root);
+        this.root.clear();
+        this.objects.clear();
+        this.pickables.length = 0;
+        this.selectionMarker = null;
+        this.pulsing = [];
+        for (const g of this.geometries.values()) {
+            g.dispose();
+        }
+        this.geometries.clear();
+        for (const m of this.materials.values()) {
+            m.dispose();
+        }
+        this.materials.clear();
         this.renderer.dispose();
+        // Dropping the last reference does not free a WebGL context promptly; browsers also cap live contexts.
+        this.renderer.forceContextLoss();
     }
 }

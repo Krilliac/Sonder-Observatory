@@ -124,11 +124,24 @@ export class Inference3DPanel {
     private readonly memo = new UpdateMemo();
     private selected: string | null = null;
     private rows = new Map<string, EntityRow>();
-    private byId = new Map<string, ObservatoryEvent>();
+    private readonly byId = new Map<string, ObservatoryEvent>();
     private byIdSource: readonly ObservatoryEvent[] | null = null;
+    /** How many events of `byIdSource` are indexed, and the first and last of them (to recognise an append). */
+    private byIdCount = 0;
+    private byIdFirst: ObservatoryEvent | null = null;
+    private byIdLast: ObservatoryEvent | null = null;
     private active = false;
     private readonly motion: MediaQueryList | null;
     private labelStamp = "";
+    private readonly onMotionChange = (): void => {
+        this.scene?.setReducedMotion(this.reducedMotion());
+        this.renderMotionNote();
+    };
+    private readonly onVisibilityChange = (): void => this.scene?.setActive(this.active && !document.hidden);
+    private readonly onWindowResize = (): void => {
+        this.scene?.resize();
+        this.scene?.requestRender();
+    };
 
     constructor(cb: Inference3DCallbacks) {
         this.cb = cb;
@@ -224,17 +237,16 @@ export class Inference3DPanel {
                 reducedMotion: this.reducedMotion(),
                 onPick: (id) => this.select(id),
                 onFrame: (labels) => this.placeLabels(labels),
+                onContextLost: () => this.showFallback(true),
+                onContextRestored: () => this.showFallback(false),
             });
         } else {
             this.canvas.hidden = true;
             this.fallback.hidden = false;
         }
-        this.motion?.addEventListener?.("change", () => {
-            this.scene?.setReducedMotion(this.reducedMotion());
-            this.renderMotionNote();
-        });
-        document.addEventListener("visibilitychange", () => this.scene?.setActive(this.active && !document.hidden));
-        window.addEventListener("resize", () => this.scene?.requestRender());
+        this.motion?.addEventListener?.("change", this.onMotionChange);
+        document.addEventListener("visibilitychange", this.onVisibilityChange);
+        window.addEventListener("resize", this.onWindowResize);
         this.renderMotionNote();
         window.__observatory3d = {
             webgl: this.webgl,
@@ -255,10 +267,50 @@ export class Inference3DPanel {
         this.motionNote.textContent = !this.webgl ? "" : this.reducedMotion() ? "Motion paused (reduced motion): pulses are shown as brightness." : "";
     }
 
-    /** The tab became visible or hidden: rendering runs only while visible. */
+    /** The tab became visible or hidden: the scene works only while visible. Called per app render; no-op when unchanged. */
     setActive(active: boolean): void {
+        if (active === this.active) {
+            return;
+        }
         this.active = active;
         this.scene?.setActive(active && !document.hidden);
+    }
+
+    /**
+     * WebGL context lost: the canvas would stay blank, so the 2D summary takes its place until the context is
+     * back. The scene keeps its newest model and draws it on restore.
+     */
+    private showFallback(lost: boolean): void {
+        this.canvas.hidden = lost;
+        this.labels.hidden = lost;
+        this.fallback.hidden = !lost;
+        if (lost && this.model) {
+            renderFallbackTable(this.fallback, this.model);
+        }
+    }
+
+    /**
+     * Keeps the event-id index in step with the session. The store replaces its array on every change; an
+     * in-order append keeps the indexed events (same objects) as a prefix, so only the new tail is added. Any
+     * other change (another recording, eviction, an out-of-order merge, a redacted copy) rebuilds the index.
+     */
+    private indexEvents(all: readonly ObservatoryEvent[]): void {
+        const n = this.byIdCount;
+        if (all === this.byIdSource && all.length === n) {
+            return;
+        }
+        const appended = n > 0 && all.length > n && all[0] === this.byIdFirst && all[n - 1] === this.byIdLast;
+        if (!appended) {
+            this.byId.clear();
+        }
+        for (let i = appended ? n : 0; i < all.length; i += 1) {
+            const e = all[i]!;
+            this.byId.set(e.event_id, e);
+        }
+        this.byIdSource = all;
+        this.byIdCount = all.length;
+        this.byIdFirst = all[0] ?? null;
+        this.byIdLast = all[all.length - 1] ?? null;
     }
 
     /** Re-reads the theme colours (theme toggle). */
@@ -273,10 +325,17 @@ export class Inference3DPanel {
         if (!this.memo.changed(input)) {
             return;
         }
-        if (this.byIdSource !== input.all || this.byId.size !== input.all.length) {
-            this.byIdSource = input.all;
-            this.byId = new Map(input.all.map((e) => [e.event_id, e]));
+        try {
+            this.render(input);
+        } catch (error) {
+            // The memo already recorded this input; forget it so a failed update is retried, not skipped.
+            this.memo.invalidate();
+            throw error;
         }
+    }
+
+    private render(input: Inference3DInput): void {
+        this.indexEvents(input.all);
         const model = derivePipeline(input.visible, { nowNs: input.nowNs, health: input.health, declaredLevels: input.declaredLevels });
         this.model = model;
         this.rows = buildEntityRows(model, input.visible, input.relativeTime);
@@ -296,6 +355,9 @@ export class Inference3DPanel {
         renderPipelineSummary(this.summary, this.canvas, model);
         if (this.scene) {
             this.scene.update(model, this.rows.has(this.selected ?? "") ? this.selected : null);
+            if (this.scene.isContextLost) {
+                renderFallbackTable(this.fallback, model);
+            }
         } else {
             renderFallbackTable(this.fallback, model);
         }
@@ -325,8 +387,14 @@ export class Inference3DPanel {
         this.labelStamp = placeProjectedLabels(this.labels, labels, this.labelStamp);
     }
 
+    /** Removes the listeners this panel added and releases the scene with its WebGL context. */
     dispose(): void {
+        this.motion?.removeEventListener?.("change", this.onMotionChange);
+        document.removeEventListener("visibilitychange", this.onVisibilityChange);
+        window.removeEventListener("resize", this.onWindowResize);
+        this.active = false;
         this.scene?.dispose();
+        this.scene = null;
         if (window.__observatory3d) {
             delete window.__observatory3d;
         }

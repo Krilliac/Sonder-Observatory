@@ -142,6 +142,7 @@ afterEach(() => {
 describe("3D scene GPU churn: in-place update (3D-1)", () => {
     it("keeps every geometry and material and disposes none when the entity set is unchanged", () => {
         const h = makeScene();
+        h.scene.setActive(true);
         const model = baseModel();
         h.scene.update(model, null);
         const first = resources(h.root());
@@ -163,6 +164,7 @@ describe("3D scene GPU churn: in-place update (3D-1)", () => {
 
     it("adds only the new entity's objects and leaves every existing object in place", () => {
         const h = makeScene();
+        h.scene.setActive(true);
         const model = baseModel();
         h.scene.update(model, null);
         const before = resources(h.root());
@@ -183,6 +185,7 @@ describe("3D scene GPU churn: in-place update (3D-1)", () => {
 
     it("removes a vanished entity and disposes exactly the resources nothing references any more", () => {
         const h = makeScene();
+        h.scene.setActive(true);
         const model = withExtraRequest(baseModel(), "request:extra-removed");
         h.scene.update(model, null);
         vi.advanceTimersByTime(250);
