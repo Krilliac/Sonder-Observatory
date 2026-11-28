@@ -72,6 +72,35 @@ export function estimateEventBytes(event: ObservatoryEvent): number {
     total += CONTAINER_OVERHEAD_BYTES + (p.name.length + p.version.length + p.node_id.length) * 2;
     if (typeof p.instance_id === "string") total += p.instance_id.length * 2;
     if (typeof p.role === "string") total += p.role.length * 2;
+    if (typeof p.stream === "string") total += p.stream.length * 2;
+    // The schema allows additional producer and sampling properties; they are
+    // retained with the event, so they count toward the byte budget.
+    for (const key in p) {
+        if (!Object.prototype.hasOwnProperty.call(p, key)) {
+            continue;
+        }
+        if (
+            key === "name" ||
+            key === "version" ||
+            key === "node_id" ||
+            key === "instance_id" ||
+            key === "role" ||
+            key === "synthetic" ||
+            key === "stream"
+        ) {
+            continue;
+        }
+        total += STRING_HEADER_BYTES + key.length * 2 + estimateValueBytes(p[key], 0);
+    }
+    const sampling = event.sampling;
+    if (typeof sampling === "object" && sampling !== null) {
+        for (const key in sampling) {
+            if (!Object.prototype.hasOwnProperty.call(sampling, key) || key === "level" || key === "sampled") {
+                continue;
+            }
+            total += STRING_HEADER_BYTES + key.length * 2 + estimateValueBytes(sampling[key], 0);
+        }
+    }
     total += estimateValueBytes(event.attributes, 0);
     // Include unknown additive top-level fields if present.
     for (const key in event) {
