@@ -170,7 +170,7 @@ export class ObservatoryApp {
             onQueueRender: () => this.liveRenders.request(),
         });
         this.loader = new RecordingLoader({
-            afterLiveStopped: (load) => this.guardLiveDiscard(false, () => this.live.afterLiveStopped(load)),
+            afterLiveStopped: (load, declined) => this.guardLiveDiscard(false, () => this.live.afterLiveStopped(load), declined),
             onLoaded: (loaded, source, label) => this.applyLoaded(loaded, source, label),
             onNotice: (message) => {
                 this.notices = [message];
@@ -537,17 +537,19 @@ export class ObservatoryApp {
     /**
      * Runs `proceed` (which replaces or closes the session) at once unless live
      * events would be lost; then it asks first (replaceConfirm.ts). Producers keep
-     * streaming while the question is open. Cancel does nothing; "save" continues
+     * streaming while the question is open. Cancel runs `declined` (if given); "save" continues
      * only if the whole-session save wrote a file (the export notice says why
-     * not). A request that arrives while one is pending is dropped.
+     * not; otherwise `declined` runs). A request that arrives while one is pending is dropped
+     * (and `declined` runs for it).
      */
-    private guardLiveDiscard(closing: boolean, proceed: () => void): void {
+    private guardLiveDiscard(closing: boolean, proceed: () => void, declined?: () => void): void {
         const events = unsavedLiveEvents({ source: this.store.source, ingested: this.store.events.length + this.store.droppedByRetention }, this.saveMark);
         if (events === 0) {
             proceed();
             return;
         }
         if (this.discardPending) {
+            declined?.();
             return;
         }
         this.discardPending = true;
@@ -555,9 +557,11 @@ export class ObservatoryApp {
         void confirmDiscardLive(discardDialogText({ events, producers, closing }))
             .then(async (answer) => {
                 if (answer === "cancel") {
+                    declined?.();
                     return;
                 }
                 if (answer === "save" && !(await this.exportAs({ format: "sobs", scope: "session" }))) {
+                    declined?.();
                     return;
                 }
                 proceed();
