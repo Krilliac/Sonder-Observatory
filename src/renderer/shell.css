@@ -45,9 +45,10 @@
    shell's #mode-badge). It takes the space the actions leave and never paints
    outside it. It is one line at every width and in every font: nothing wraps
    to a second line (a wider fallback font used to push the last badge down
-   and grow the bar). When the items do not fit, the source slot gives way
-   first, then the capture policy, each cut with an ellipsis; the connection
-   chip, the synthetic marker and the mode badge keep their size. */
+   and grow the bar). When the items do not fit, the source slot and the
+   capture policy both give way (the slot is biased to shrink about 100 times
+   faster), each cut with an ellipsis; the connection chip, the synthetic
+   marker and the mode badge keep their size. */
 #shell .badges {
     flex: 1 1 0;
     display: flex;
@@ -63,7 +64,7 @@
 #shell .badges > *,
 #shell #source-badge {
     flex: 0 1 auto;
-    min-width: 0;
+    min-width: 4ch; /* floor: an ellipsis always shows, so there is a hover target */
     max-width: 100%;
     white-space: nowrap;
     overflow: hidden;
@@ -76,12 +77,13 @@
     flex: none;
 }
 
-/* The source badge sits in a slot with a large shrink factor, so it is the
-   first item to give up width (down to an ellipsis) when the row is full. */
+/* The source badge sits in a slot with a large shrink factor (100), so it
+   gives up width much faster than the capture badge (down to an ellipsis)
+   when the row is full. Both shrink together; neither goes to zero width. */
 #shell .source-slot {
     display: flex;
     flex: 0 100 auto;
-    min-width: 0;
+    min-width: 4ch;
     max-width: max-content;
     overflow: visible;
 }
