@@ -27,9 +27,10 @@ import type { ObservatoryPanel } from "./panels";
 import { parseLaunchParams, secretParamWarning, urlWithoutSecrets } from "./params";
 import { ProducersPanel } from "./producersPanel";
 import { RecordingLoader, type LoadedRecording } from "./recordingLoader";
+import { sessionPhase } from "./sessionPhase";
 import { readShortcutsEnabled, ShortcutsDialog, writeShortcutsEnabled } from "./shortcuts";
 import { mountSplitter } from "./splitter";
-import { renderHeaderStatus, renderWarningsRegion } from "./statusChrome";
+import { currentSessionStatus, renderHeaderStatus, renderWarningsRegion } from "./statusChrome";
 import { safeStorage, type ThemeController } from "./theme";
 import { getEventIndex, TRACKS } from "./timelineModel";
 import { TimelineView } from "./timelineView";
@@ -544,15 +545,28 @@ export class ObservatoryApp {
         this.viewTabs.renderExtraPanels(this.view, visible);
     }
 
-    private hasSource(): boolean {
-        return this.store.source !== "none" || this.live.hasAny() || this.loader.loading !== null;
-    }
-
+    /** Exactly one of #onboarding (start, waiting), #main-loading (loading) and #analysis (session) is shown. */
     private renderSources(): void {
         this.producersPanel?.update(this.live.producerCardModels());
-        const empty = !this.hasSource();
-        this.onboarding?.setVisible(empty);
-        byId("analysis").hidden = empty;
+        const loadingLabel = this.loader.loading;
+        const phase = sessionPhase({
+            source: this.store.source,
+            loading: loadingLabel !== null,
+            connectionCount: this.live.connections.length + this.live.closedCount,
+        });
+        const shell = byId("shell");
+        if (shell.dataset.phase !== phase) {
+            shell.dataset.phase = phase;
+        }
+        this.onboarding?.setStatus(currentSessionStatus(this.store, this.live.connections, this.live.closedCount).waiting);
+        this.onboarding?.setVisible(phase === "start" || phase === "waiting");
+        const loading = byId("main-loading");
+        const loadingText = phase === "loading" ? `Loading ${loadingLabel ?? ""}…` : "";
+        if (loading.textContent !== loadingText) {
+            loading.textContent = loadingText;
+        }
+        loading.hidden = phase !== "loading";
+        byId("analysis").hidden = phase !== "session";
     }
 
     /** Metric strip: redrawn only when the cursor or the session changes. */

@@ -59,6 +59,10 @@ export class Onboarding {
     private readonly status: HTMLElement;
     private readonly results: HTMLUListElement;
     private readonly findBtn: HTMLButtonElement;
+    /** #onboarding-status: what the connections tried so far came to (sessionStatus().waiting). */
+    private readonly sessionStatus: HTMLElement;
+    private readonly sessionStatusText: HTMLElement;
+    private readonly sessionStatusBtn: HTMLButtonElement;
     private run = 0;
 
     constructor(private readonly callbacks: OnboardingCallbacks) {
@@ -72,11 +76,17 @@ export class Onboarding {
         open.addEventListener("click", () => callbacks.onOpenRecording());
         const demo = h("button", { id: "demo-btn", type: "button", text: "Load synthetic demo" });
         demo.addEventListener("click", () => callbacks.onLoadDemo());
+        this.sessionStatusText = h("span", { class: "onboarding-status-text" });
+        this.sessionStatusBtn = h("button", { type: "button", class: "small", hidden: true, text: "Show in Sources" });
+        this.sessionStatusBtn.addEventListener("click", () => callbacks.onShowSources());
+        // Not a live region: #live-status announces the connection.
+        this.sessionStatus = h("div", { id: "onboarding-status", class: "onboarding-status", hidden: true }, this.sessionStatusText, this.sessionStatusBtn);
         this.element = h(
             "section",
             { id: "onboarding", class: "onboarding", "aria-labelledby": "onboarding-title", hidden: true },
             h("h2", { id: "onboarding-title", text: "No data yet" }),
             h("p", { class: "lead", text: "Watch a Sonder producer live, replay a recording, or explore the synthetic demo." }),
+            this.sessionStatus,
             h(
                 "div",
                 { class: "onboarding-grid" },
@@ -112,6 +122,21 @@ export class Onboarding {
 
     setVisible(visible: boolean): void {
         this.element.hidden = !visible;
+    }
+
+    /** Patches the status block in place; the cards are never rebuilt. */
+    setStatus(status: { text: string; offerSources: boolean } | null): void {
+        const text = status?.text ?? "";
+        if (this.sessionStatusText.textContent !== text) {
+            this.sessionStatusText.textContent = text;
+        }
+        const offer = status?.offerSources === true;
+        if (this.sessionStatusBtn.hidden === offer) {
+            this.sessionStatusBtn.hidden = !offer;
+        }
+        if (this.sessionStatus.hidden !== (status === null)) {
+            this.sessionStatus.hidden = status === null;
+        }
     }
 
     async discover(): Promise<void> {

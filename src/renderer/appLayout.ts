@@ -154,6 +154,8 @@ export function buildAppLayout(deps: AppLayoutDeps): HTMLElement {
                 "main",
                 { id: "main", class: "main" },
                 onboardingElement,
+                // Shown only while a first load runs with nothing on screen; #load-status carries the progressbar.
+                h("p", { id: "main-loading", class: "main-loading muted", hidden: true }),
                 h(
                     "div",
                     { id: "analysis", class: "analysis" },
