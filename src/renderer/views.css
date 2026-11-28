@@ -10,6 +10,9 @@
     flex-wrap: nowrap;
     overflow-x: auto;
     scrollbar-width: none;
+    /* Home, End and a view change land the tab inside the rail with its padding
+       visible, not flush with the scrollport edge (that left a sub-pixel clip). */
+    scroll-padding-inline: var(--space-3);
     gap: var(--space-2);
     padding: var(--space-2);
     background: color-mix(in srgb, var(--color-surface) 82%, var(--color-background));

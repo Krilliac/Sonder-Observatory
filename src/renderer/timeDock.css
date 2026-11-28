@@ -85,6 +85,40 @@
     }
 }
 
+/* Wide dock: the transport stays one row in any font. A wider fallback font
+   made the two groups 60 px too long for a 944 px dock and the status wrapped
+   to a second row (+36 px, taken from the views). Here the controls keep their
+   size, the status takes what is left and the cursor label is cut with an
+   ellipsis (its whole text is in the DOM; the mode chip keeps its size). Under
+   900 px the rule above already gives the status its own row. */
+@container time-dock (min-width: 901px) {
+    #analysis #replay-bar {
+        flex-wrap: nowrap;
+    }
+
+    #analysis #replay-bar .replay-controls {
+        flex: none;
+    }
+
+    #analysis #replay-bar .dock-status {
+        flex: 1 1 0;
+        flex-wrap: nowrap;
+    }
+
+    #analysis #replay-bar .dock-status #mode-chip,
+    #analysis #replay-bar .dock-status button {
+        flex: none;
+        white-space: nowrap;
+    }
+
+    #analysis #replay-bar .cursor-label {
+        flex: 0 1 auto;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+}
+
 /* ----------------------------------------------------------------- scrubber */
 
 /* A 28 px row of its own. The whole-session strip (canvas#time-strip,

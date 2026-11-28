@@ -43,13 +43,15 @@
 
 /* Status group: connection chip, source, synthetic, capture (and the desktop
    shell's #mode-badge). It takes the space the actions leave and never paints
-   outside it: the source badge gives way first, and items that still do not
-   fit on the group's line wrap to a second line inside the group, so the bar
-   grows taller instead of covering the actions. */
+   outside it. It is one line at every width and in every font: nothing wraps
+   to a second line (a wider fallback font used to push the last badge down
+   and grow the bar). When the items do not fit, the source slot gives way
+   first, then the capture policy, each cut with an ellipsis; the connection
+   chip, the synthetic marker and the mode badge keep their size. */
 #shell .badges {
     flex: 1 1 0;
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
     gap: var(--space-1) var(--space-3);
     min-width: 0;
@@ -68,12 +70,18 @@
     text-overflow: ellipsis;
 }
 
-/* The source badge sits in a slot that counts as 6ch when the row decides
-   what fits (so the badge shrinks before anything wraps) and then grows back
-   to the badge's own width, never past it. */
+#shell .badges > #conn-chip,
+#shell .badges > #synthetic-badge,
+#shell .badges > #mode-badge {
+    flex: none;
+}
+
+/* The source badge sits in a slot with a large shrink factor, so it is the
+   first item to give up width (down to an ellipsis) when the row is full. */
 #shell .source-slot {
     display: flex;
-    flex: 1 1 6ch;
+    flex: 0 100 auto;
+    min-width: 0;
     max-width: max-content;
     overflow: visible;
 }
