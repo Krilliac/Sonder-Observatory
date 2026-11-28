@@ -3,7 +3,7 @@
  * findings, Agents topology, and registered extra overview panels.
  */
 import type { ComparePanel } from "../compare/panel";
-import { FindingsController, renderFindingsPanel, runDiagnostics } from "../diagnostics";
+import { findingsSignature, FindingsController, renderFindingsPanel, runDiagnostics } from "../diagnostics";
 import type { Inference3DPanel } from "../inference3d/inference3dPanel";
 import type { HealthBackend } from "../ingest/live/health";
 import type { ObservatoryEvent } from "../protocol/events";
@@ -14,6 +14,7 @@ import { VIEWS, type ViewId } from "./appLayout";
 import { byId, h } from "./dom";
 import { fmtRelNs } from "./format";
 import type { ObservatoryPanel, PanelContext } from "./panels";
+import { LIVE_PANEL_REFRESH_MS, refreshDue } from "./renderPolicy";
 
 export interface ViewTabsHooks {
     getStore(): SessionStore;
@@ -27,6 +28,8 @@ export interface ViewTabsHooks {
     selectEvent(event: ObservatoryEvent): void;
     seekTo(event: ObservatoryEvent): void;
     onRender(): void;
+    /** A render owed to live data: throttled, and held back while the page is hidden. */
+    onLiveRender(): void;
 }
 
 export class ViewTabsController {
@@ -36,6 +39,13 @@ export class ViewTabsController {
     private findingsDirty = true;
     private findingsVersion = 0;
     private diagStamp = "";
+    /** Last diagnostics run: its findings' signature, when it ran and for which store generation. */
+    private findingsSignature = "";
+    private findingsRunAt = Number.NEGATIVE_INFINITY;
+    private findingsGeneration = -1;
+    private findingsRetryArmed = false;
+    /** Controller revision the panel was last built for (a later one means the user changed something). */
+    private diagRevision = -1;
     private readonly topology: TopologyPanel;
     private topologyDirty = true;
     /**
@@ -215,17 +225,48 @@ export class ViewTabsController {
         this.topology.setTime(this.hooks.isFollow() ? null : cursor.originNs + cursor.position);
     }
 
-    /** Findings are recomputed over the whole session when it changes (fine for M1-sized sessions). */
+    /**
+     * Findings are recomputed over the whole session when it changes. A live
+     * session changes many times a second, so there they are re-run at most
+     * every LIVE_PANEL_REFRESH_MS, and the panel is rebuilt only when the
+     * findings differ. A rebuild caused by live data puts keyboard focus back
+     * on the control that had it; only a user action (select, page, filter)
+     * moves focus to the selected finding.
+     */
     private renderDiagnostics(): void {
         const container = byId("view-diagnostics");
         if (container.hidden) {
             return;
         }
         const store = this.hooks.getStore();
+        const userChanged = this.diag.revision !== this.diagRevision;
         if (this.findingsDirty) {
-            this.findingsDirty = false;
-            this.findingsVersion += 1;
-            this.diag.setFindings(runDiagnostics(store.events));
+            const now = performance.now();
+            const due = refreshDue({
+                changed: store.source !== "live" || store.generation !== this.findingsGeneration,
+                stale: true,
+                sinceBuiltMs: now - this.findingsRunAt,
+                busy: false,
+            });
+            if (due) {
+                this.findingsDirty = false;
+                this.findingsRunAt = now;
+                this.findingsGeneration = store.generation;
+                const findings = runDiagnostics(store.events);
+                const signature = findingsSignature(findings);
+                if (signature !== this.findingsSignature || this.findingsVersion === 0) {
+                    this.findingsSignature = signature;
+                    this.findingsVersion += 1;
+                    this.diag.setFindings(findings);
+                }
+            } else if (!this.findingsRetryArmed) {
+                // Still dirty: run again later even if no other render happens.
+                this.findingsRetryArmed = true;
+                setTimeout(() => {
+                    this.findingsRetryArmed = false;
+                    this.hooks.onLiveRender();
+                }, LIVE_PANEL_REFRESH_MS);
+            }
         }
         const cursor = this.hooks.getCursor();
         const stamp = `${this.findingsVersion}|${this.diag.revision}|${store.synthetic}|${cursor.originNs}`;
@@ -233,7 +274,8 @@ export class ViewTabsController {
             return;
         }
         this.diagStamp = stamp;
-        const hadFocus = container.contains(document.activeElement);
+        const focused = container.contains(document.activeElement) ? (document.activeElement as HTMLElement) : null;
+        const focusKey = focused?.dataset.focusKey ?? null;
         const origin = cursor.originNs;
         container.replaceChildren(
             ...renderFindingsPanel(this.diag, {
@@ -242,8 +284,23 @@ export class ViewTabsController {
                 synthetic: store.synthetic,
             }),
         );
-        if (hadFocus) {
-            (container.querySelector<HTMLElement>(".diag-finding.selected") ?? container.querySelector<HTMLElement>(".diag-finding"))?.focus();
+        this.diagRevision = this.diag.revision;
+        if (focused) {
+            let target: HTMLElement | null = null;
+            if (!userChanged && focusKey !== null) {
+                // Live data rebuilt the panel under the user: same control, no scroll.
+                for (const el of container.querySelectorAll<HTMLElement>("[data-focus-key]")) {
+                    if (el.dataset.focusKey === focusKey) {
+                        target = el;
+                        break;
+                    }
+                }
+            }
+            if (target) {
+                target.focus({ preventScroll: true });
+            } else {
+                (container.querySelector<HTMLElement>(".diag-finding.selected") ?? container.querySelector<HTMLElement>(".diag-finding"))?.focus();
+            }
         }
     }
 }

@@ -52,7 +52,7 @@ function pager<T>(state: FindingsPage<T>, kind: "findings" | "evidence", change:
     const nav = h("nav", { class: "panel-head diag-pagination", "aria-label": `Diagnostic ${kind} pages` });
     const labels = [["First", 0], ["Previous", state.index - 1], ["Next", state.index + 1], ["Last", state.pages - 1]] as const;
     for (const [label, index] of labels) {
-        const button = h("button", { type: "button", text: label, "aria-label": `${label} ${kind} page` });
+        const button = h("button", { type: "button", text: label, "aria-label": `${label} ${kind} page`, "data-focus-key": `page:${kind}:${label}` });
         button.disabled = index < 0 || index >= state.pages || index === state.index;
         button.addEventListener("click", () => { change(index); opts.onChange(); });
         nav.append(button);
@@ -66,7 +66,8 @@ function evidenceList(f: Finding, controller: FindingsController, opts: Findings
     const state = controller.evidencePage();
     const list = h("ul", { class: "diag-evidence", id: evidenceId(f), "aria-label": `Evidence for ${f.kind}` });
     for (const id of state.items) {
-        const button = h("button", { type: "button", class: "link mono", text: id });
+        // data-focus-key: lets the host put focus back on the same control after a rebuild.
+        const button = h("button", { type: "button", class: "link mono", text: id, "data-focus-key": `evidence:${id}` });
         button.addEventListener("click", () => { controller.inspectEvidence(id); opts.onChange(); });
         list.append(h("li", {}, button));
     }
@@ -102,6 +103,7 @@ export function renderFindingsPanel(controller: FindingsController, opts: Findin
             type: "button",
             class: `diag-finding sev-${sevClass}${isSel ? " selected" : ""}`,
             "aria-expanded": isSel ? "true" : "false",
+            "data-focus-key": `finding:${f.id}`,
         };
         if (isSel) {
             attrs["aria-current"] = "true";

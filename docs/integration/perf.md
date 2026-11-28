@@ -358,3 +358,62 @@ against frozen full evidence `8b68a13311b2…`. **Local full-browser and overall
 local qualification were not accepted for this run. Hosted results must be
 assessed separately on the actual published revision; these local receipts
 establish no hosted-pass or merge-readiness claim.**
+
+## Live history: cost per batch (perf/live-append-ingest, 2026-11-28)
+
+A long live session used to slow down because every batch rebuilt work over
+the whole history. What changed, and the contract that replaced "the store
+replaces its array on every append":
+
+- **Storage** (`src/replay/session.ts`). The store owns one history array and
+  changes it in place: an in-order batch is pushed, a batch from a second
+  producer is merged into the tail it interleaves with, and a retention drop
+  removes the front (amortised: one drop per tenth of the window). `events`
+  hands the array out as an immutable snapshot; the first change after that
+  copies it once. So a snapshot a view holds never changes and its identity
+  still changes exactly when the history does, but the copy happens once per
+  read-then-change cycle (per render), not once per batch, and not at all
+  while nothing reads (a hidden page). `version` and `eventCount` give a
+  change stamp and the size without pinning a snapshot; `generation` changes
+  on `reset()`.
+- **History changes** (`src/replay/lookup.ts`). Every change is reported to
+  `onPrefixExtended` listeners with a `HistoryChange`: `dropped` events left
+  the front, and the first `stable` events of the new array are the old ones.
+  A plain in-order append is `isPureExtension(change)`. The two arrays passed
+  are the same object when no view had been handed the old one.
+- **Indexes.** The metrics index rewinds to `stable` with a bounded undo
+  journal (`METRICS_REWIND_WINDOW` events) and indexes only the tail again;
+  the sparse indexes (prefill/decode, execution routes, GPU, node GPU;
+  `src/query/sparseEventIndex.ts`) truncate to `stable` and shift after a
+  drop; the timeline event index reuses its predecessor up to `stable`. The
+  request lifecycle accumulator, the topology timeline and the inspector's
+  correlation index follow in-order appends only and are rebuilt on demand
+  after a merge or a drop. The metrics index is rebuilt after a drop.
+- **Retention** is per producer stream: a late event is dropped only when it
+  is at or before the last event evicted from its own producer
+  (`mono_ns` is each host's own clock). `validateEvent` rejects a `mono_ns`
+  that is not a safe integer.
+- **Rendering** (`src/renderer/renderPolicy.ts`). Renders caused by live data
+  (batches, connection status) go through `LiveRenderThrottle`: at most one
+  per `LIVE_RENDER_INTERVAL_MS` (150 ms), none while the page is hidden, one
+  catch-up render when it shows again. Renders the user causes are immediate.
+  The event table is rendered only while the Events tab is shown. The
+  inspector and the Diagnostics findings are refreshed by live data at most
+  every `LIVE_PANEL_REFRESH_MS` (2 s); the inspector not at all while the
+  user has focus, a text selection or a pressed pointer in it, and
+  Diagnostics rebuilds its panel only when the findings differ and puts
+  keyboard focus back on the control that had it. Replay playback runs
+  through `FrameLoop`, one frame chain at a time.
+
+Tests: `tests/perf/live-append.test.ts` (cost ratio at 50k vs 250k events,
+notifications, watermark, validation), `tests/perf/live-history.test.ts`
+(every index against a from-scratch derivation across merges and drops with
+three producers; events indexed per render at 100k and 250k; history copies;
+rewind window; drop amortisation) and `tests/renderer/renderPolicy.test.ts`.
+The bounded-cost assertions use counters (`MetricsIndex.indexedEvents`,
+`rewinds`, `rebuilds`, `SessionStore.historyCopies`), not wall-clock.
+
+Still linear per render (not per batch) after this change: the snapshot copy
+itself, `getEventIndex` (copies the typed arrays), `producersInSession`,
+`classCounts`, an active event filter, and, after a merged batch, the
+lifecycle, topology and correlation indexes when their view is shown.

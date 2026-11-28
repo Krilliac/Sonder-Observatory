@@ -249,6 +249,10 @@ export function validateEvent(value: unknown): ValidationResult {
             addIssue({ path: key, message: "is required" });
         } else if (!isNonNegativeInteger(value[key])) {
             addIssue({ path: key, message: "must be an integer >= 0" });
+        } else if (key === "mono_ns" && !Number.isSafeInteger(value[key])) {
+            // Replay order subtracts and compares mono_ns: past 2^53 - 1 distinct
+            // times collapse to one double (docs/telemetry-schema.md).
+            addIssue({ path: key, message: "must be a safe integer (at most 2^53 - 1)" });
         }
     }
 

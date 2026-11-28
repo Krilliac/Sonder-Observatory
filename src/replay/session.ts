@@ -10,7 +10,7 @@ import type { RejectedLine } from "../recording/ndjson";
 import { isSyntheticProducer, type RecordingManifest } from "../recording/sobs";
 import { deriveRequestLifecycles, type RequestLifecycle } from "./lifecycle";
 import { markOrdered, notifyPrefixExtended } from "./lookup";
-import { sequenceStreamKey } from "../query/identity";
+import { createIdentityKeys, tupleKey } from "../query/identity";
 import { compareEvents, type SequenceGap } from "./order";
 
 export type SourceKind = "none" | "fixture" | "file" | "live";
@@ -28,6 +28,14 @@ export const DEFAULT_MAX_LIVE_BYTES = 256 * 1024 * 1024;
 
 /** Rejected lines kept for display in a live session (all are counted). */
 export const MAX_LIVE_REJECTED_KEPT = 1000;
+
+/**
+ * Producer streams whose retention watermark is remembered. Stream identities
+ * come from producer-supplied strings, so the map is bounded: past this many
+ * the least recently evicted stream is forgotten (a replay of its evicted
+ * events would then be re-admitted once and evicted again).
+ */
+export const MAX_EVICTION_WATERMARKS = 4096;
 
 export interface SessionStoreOptions {
     /** Event-count retention limit for live sessions. Default DEFAULT_MAX_LIVE_EVENTS. */
@@ -48,20 +56,53 @@ interface StreamSequences {
     gaps: { from: number; to: number }[];
 }
 
-const syntheticCache = new WeakMap<readonly ObservatoryEvent[], boolean>();
-const capturePolicyCache = new WeakMap<readonly ObservatoryEvent[], string>();
+/** Ordering key of an evicted event (never holds event attributes). */
+interface EvictionWatermark {
+    mono_ns: number;
+    sequence: number;
+    event_id: string;
+}
+
+function declaresCapturePolicy(e: ObservatoryEvent): boolean {
+    return (
+        (e.event_type === "session.started" || e.event_type === "session.created") &&
+        typeof e.attributes.text_capture === "string"
+    );
+}
 
 function capturePolicyOf(events: readonly ObservatoryEvent[]): string {
     const policies = new Set<string>();
     for (const e of events) {
-        if (
-            (e.event_type === "session.started" || e.event_type === "session.created") &&
-            typeof e.attributes.text_capture === "string"
-        ) {
-            policies.add(e.attributes.text_capture);
+        if (declaresCapturePolicy(e)) {
+            policies.add(e.attributes.text_capture as string);
         }
     }
     return policies.size > 0 ? [...policies].join(",") : "unspecified";
+}
+
+/**
+ * `sequenceStreamKey` for a run of events, reusing the key while consecutive
+ * events come from the same counter (a batch is nearly always one producer),
+ * so tracking a batch does not build a key string per event. One per pass.
+ */
+function createSequenceKeys(): (e: ObservatoryEvent) => string {
+    const keys = createIdentityKeys();
+    let lastBase = "";
+    let lastNamed = "";
+    let lastKey = "";
+    return (e) => {
+        const base = keys.stream(e);
+        const named = e.producer.stream;
+        if (typeof named !== "string" || named === "") {
+            return base;
+        }
+        if (lastKey === "" || base !== lastBase || named !== lastNamed) {
+            lastBase = base;
+            lastNamed = named;
+            lastKey = tupleKey("stream-seq", base, named);
+        }
+        return lastKey;
+    };
 }
 
 /** First index in sorted `events` whose event sorts after `e`. */
@@ -87,6 +128,19 @@ function upperBound(events: readonly ObservatoryEvent[], e: ObservatoryEvent): n
  * id set, sorted among themselves and merged into the ordered history (an
  * in-order batch is a plain append), and sequence gaps are tracked per
  * stream as events arrive. The history is never re-sorted as a whole.
+ *
+ * Storage and cost. The history is one array owned by the store. append()
+ * changes it in place (cost: the batch plus the tail it interleaves with, and
+ * an amortised retention drop) for as long as no consumer has been handed the
+ * array. `events` hands it out as an immutable snapshot; the first change
+ * after that copies it once, so a snapshot a view holds never changes and
+ * views may cache per array identity. That is one copy per read-then-change
+ * cycle (per render), not per batch. `version` counts changes without reading
+ * the array, and every change is reported through replay/lookup.ts with the
+ * prefix it left alone.
+ *
+ * Ownership: the store owns its history and per-event sizes; events are
+ * shared by reference with the caller of append(). Main thread only.
  */
 export class SessionStore {
     source: SourceKind = "none";
@@ -95,7 +149,6 @@ export class SessionStore {
     rejected: RejectedLine[] = [];
     /** Every rejected line, including those not kept in `rejected`. */
     rejectedCount = 0;
-    events: ObservatoryEvent[] = [];
     duplicates = 0;
     /**
      * Live events not kept because of the retention limit: the oldest events
@@ -108,20 +161,70 @@ export class SessionStore {
     readonly maxLiveBytes: number;
     readonly maxRecordingEvents: number;
     readonly maxRecordingBytes: number;
+    /** The history, in replay order. Changed in place only while `shared` is false. */
+    private items: ObservatoryEvent[] = [];
+    /** True once `items` was handed out by `events`: the next change copies it first. */
+    private shared = false;
+    private changes = 0;
+    private resets = 0;
+    private copies = 0;
     private eventSizes: number[] = [];
     private retainedBytesCount = 0;
     private seen = new Set<string>();
     private streams = new Map<string, StreamSequences>();
     private gapsCache: SequenceGap[] | null = [];
-    /** Ordering watermark of the last event evicted by retention (never holds event attributes). */
-    private evictedUpTo: { mono_ns: number; sequence: number; event_id: string } | null = null;
+    /**
+     * Per producer stream, the ordering key of its last event evicted by
+     * retention, least recently evicted first. Per stream, not global:
+     * `mono_ns` is each host's own monotonic clock, so one producer's clock
+     * says nothing about another's events.
+     */
+    private evictedUpTo = new Map<string, EvictionWatermark>();
+    /** null: unknown, recomputed from the history on the next read. */
+    private syntheticKnown: boolean | null = false;
+    private capturePolicyKnown: string | null = "unspecified";
 
     constructor(options: SessionStoreOptions = {}) {
         this.maxLiveEvents = Math.max(1, Math.floor(options.maxLiveEvents ?? DEFAULT_MAX_LIVE_EVENTS));
         this.maxLiveBytes = Math.max(1, Math.floor(options.maxLiveBytes ?? DEFAULT_MAX_LIVE_BYTES));
         this.maxRecordingEvents = Math.max(1, Math.floor(options.maxRecordingEvents ?? MAX_RECORDING_EVENTS));
         this.maxRecordingBytes = Math.max(1, Math.floor(options.maxRecordingBytes ?? MAX_RECORDING_HEAP_BYTES));
-        markOrdered(this.events);
+        markOrdered(this.items);
+    }
+
+    /**
+     * The history in replay order, as an immutable snapshot: the array a
+     * caller gets is never changed afterwards (the store copies before its
+     * next change), and its identity changes exactly when the history does.
+     * Code that only needs the size or a change stamp should read
+     * `eventCount` / `version`, which do not pin a snapshot.
+     */
+    get events(): ObservatoryEvent[] {
+        this.shared = true;
+        return this.items;
+    }
+
+    /** Number of retained events (same as `events.length`, without taking a snapshot). */
+    get eventCount(): number {
+        return this.items.length;
+    }
+
+    /** Increases on every history change (append, retention drop, reset). */
+    get version(): number {
+        return this.changes;
+    }
+
+    /**
+     * Times the history was copied because a snapshot was held (bounded-cost
+     * tests): at most one per read-then-change cycle, never one per batch.
+     */
+    get historyCopies(): number {
+        return this.copies;
+    }
+
+    /** Increases on every reset(): a different session, not more of the same one. */
+    get generation(): number {
+        return this.resets;
     }
 
     /** Estimated JS heap bytes retained by `events`. */
@@ -141,16 +244,21 @@ export class SessionStore {
         this.truncatedRecording = truncated;
         this.rejected = [];
         this.rejectedCount = 0;
-        this.events = [];
+        this.items = [];
+        this.shared = false;
+        this.changes += 1;
+        this.resets += 1;
         this.eventSizes = [];
         this.retainedBytesCount = 0;
-        markOrdered(this.events);
+        markOrdered(this.items);
         this.duplicates = 0;
         this.droppedByRetention = 0;
         this.seen = new Set();
         this.streams = new Map();
         this.gapsCache = [];
-        this.evictedUpTo = null;
+        this.evictedUpTo = new Map();
+        this.syntheticKnown = false;
+        this.capturePolicyKnown = "unspecified";
     }
 
     /** Per-stream sequence gaps among retained events (all events for files). */
@@ -172,6 +280,8 @@ export class SessionStore {
         let freshSizes: number[] = [];
         let freshBytes = 0;
         const enforceRecordingBudget = this.source === "file" || this.source === "fixture";
+        // Stream keys are only needed once retention has evicted something.
+        const watermarkKeys = this.evictedUpTo.size > 0 ? createIdentityKeys() : null;
         // A loop, not push(...events): spreading overflows the call stack for
         // very large recordings (~120k+ items in Chromium).
         for (const e of events) {
@@ -179,18 +289,19 @@ export class SessionStore {
                 this.duplicates += 1;
                 continue;
             }
-            if (
-                this.evictedUpTo !== null &&
-                compareEvents(e, this.evictedUpTo as ObservatoryEvent) <= 0
-            ) {
-                // Older than the retained window: keeping it would reopen
-                // history that was already dropped from the view.
-                this.droppedByRetention += 1;
-                continue;
+            if (watermarkKeys !== null) {
+                const mark = this.evictedUpTo.get(watermarkKeys.stream(e));
+                if (mark !== undefined && compareEvents(e, mark as ObservatoryEvent) <= 0) {
+                    // At or before what retention already dropped from this
+                    // producer: keeping it would reopen history that was
+                    // already dropped from the view.
+                    this.droppedByRetention += 1;
+                    continue;
+                }
             }
             const size = estimateEventBytes(e);
             if (enforceRecordingBudget) {
-                const countNow = this.events.length + fresh.length;
+                const countNow = this.items.length + fresh.length;
                 const bytesNow = this.retainedBytesCount + freshBytes;
                 if (countNow >= this.maxRecordingEvents) {
                     this.truncatedRecording ??= describeRecordingTruncation(
@@ -239,79 +350,104 @@ export class SessionStore {
             fresh = sortedEvents;
             freshSizes = sortedSizes;
         }
-        // `events` is replaced, never mutated: views cache derived data per
-        // array identity (navigation, timelineModel, the replay cursor). The
-        // copy is linear; only the new batch is sorted.
-        const old = this.events;
-        const oldSizes = this.eventSizes;
-        const last = old[old.length - 1];
-        const at = last === undefined || compareEvents(last, fresh[0]!) <= 0 ? old.length : upperBound(old, fresh[0]!);
+        let freshPolicy = false;
+        for (const e of fresh) {
+            if (this.syntheticKnown === false && isSyntheticProducer(e.producer)) {
+                this.syntheticKnown = true;
+            }
+            freshPolicy ||= declaresCapturePolicy(e);
+        }
+        const previous = this.items;
+        const previousLength = previous.length;
+        const last = previous[previousLength - 1];
+        // First position the batch touches: everything before it stays as it is.
+        const at = last === undefined || compareEvents(last, fresh[0]!) <= 0 ? previousLength : upperBound(previous, fresh[0]!);
         let next: ObservatoryEvent[];
-        let nextSizes: number[];
-        if (at === old.length) {
-            // Fast path for in-order appends: let V8 bulk-copy both backing stores.
-            next = old.concat(fresh);
-            nextSizes = oldSizes.concat(freshSizes);
+        let sizes = this.eventSizes;
+        if (previousLength === 0) {
+            // The batch is the history: adopt its arrays (the store built them).
+            next = fresh;
+            sizes = freshSizes;
+        } else if (this.shared && at === previousLength) {
+            // A view holds `previous`: copy once, with V8's bulk copy.
+            next = previous.concat(fresh);
+            for (let k = 0; k < freshSizes.length; k += 1) {
+                sizes.push(freshSizes[k]!);
+            }
         } else {
-            next = old.slice(0, at);
-            nextSizes = oldSizes.slice(0, at);
-            // Merge the sorted batch into the tail it overlaps.
-            let i = at;
+            // The part of the history the batch interleaves with (empty for an
+            // in-order batch). A snapshot a view holds is copied, never cut.
+            const tail = this.shared ? previous.slice(at) : previous.splice(at);
+            const tailSizes = sizes.splice(at);
+            next = this.shared ? previous.slice(0, at) : previous;
+            let i = 0;
             let j = 0;
-            while (i < old.length && j < fresh.length) {
-                if (compareEvents(old[i]!, fresh[j]!) <= 0) {
-                    next.push(old[i]!);
-                    nextSizes.push(oldSizes[i]!);
+            while (i < tail.length && j < fresh.length) {
+                if (compareEvents(tail[i]!, fresh[j]!) <= 0) {
+                    next.push(tail[i]!);
+                    sizes.push(tailSizes[i]!);
                     i += 1;
                 } else {
                     next.push(fresh[j]!);
-                    nextSizes.push(freshSizes[j]!);
+                    sizes.push(freshSizes[j]!);
                     j += 1;
                 }
             }
-            while (i < old.length) {
-                next.push(old[i]!);
-                nextSizes.push(oldSizes[i]!);
+            while (i < tail.length) {
+                next.push(tail[i]!);
+                sizes.push(tailSizes[i]!);
                 i += 1;
             }
             while (j < fresh.length) {
                 next.push(fresh[j]!);
-                nextSizes.push(freshSizes[j]!);
+                sizes.push(freshSizes[j]!);
                 j += 1;
             }
         }
+        if (next !== previous) {
+            // Deduplicated and in replay order: derived views may skip
+            // re-sorting and cache per array (replay/lookup.ts).
+            markOrdered(next);
+            if (previousLength > 0) {
+                this.copies += 1;
+            }
+        }
+        // `next` is the store's own from here on: nothing else has seen it.
+        this.items = next;
+        this.eventSizes = sizes;
+        this.shared = false;
+        this.changes += 1;
         const totalBytes = this.retainedBytesCount + freshBytes;
-        const drop = this.retentionDrop(nextSizes, totalBytes);
-        // The store's arrays are deduplicated, in replay order and never
-        // mutated: derived views may skip re-sorting and cache per array
-        // (replay/lookup.ts).
-        markOrdered(next);
+        const drop = this.retentionDrop(sizes, totalBytes);
         if (drop > 0) {
-            const evicted = this.evict(next, nextSizes, totalBytes, drop);
-            this.events = evicted.events;
-            this.eventSizes = evicted.sizes;
-            this.retainedBytesCount = evicted.bytes;
-            markOrdered(this.events);
+            this.retainedBytesCount = this.evict(next, sizes, totalBytes, drop);
             // Live sequence history must follow the retained window, including
             // streams whose last event was evicted.
             this.streams = new Map();
             this.gapsCache = [];
-            for (const e of this.events) {
-                this.trackSequence(e);
+            const sequenceKey = createSequenceKeys();
+            for (const e of next) {
+                this.trackSequence(e, sequenceKey(e));
             }
+            // What was evicted may have been the only synthetic or policy event.
+            if (this.syntheticKnown === true) {
+                this.syntheticKnown = null;
+            }
+            this.capturePolicyKnown = null;
         } else {
-            this.events = next;
-            this.eventSizes = nextSizes;
             this.retainedBytesCount = totalBytes;
+            const sequenceKey = createSequenceKeys();
             for (const e of fresh) {
-                this.trackSequence(e);
+                this.trackSequence(e, sequenceKey(e));
             }
-            if (at === old.length && old.length > 0) {
-                // In-order batch: `next` starts with every event of `old`, so
-                // incremental indexes extend instead of rebuilding.
-                notifyPrefixExtended(old, next);
+            if (freshPolicy) {
+                this.capturePolicyKnown = null;
             }
         }
+        // Tell incremental indexes what survived: they extend past an in-order
+        // batch, rewind to `stable` for a merged one and rebase after a drop.
+        const dropped = Math.min(drop, at);
+        notifyPrefixExtended(previous, next, { previousLength, dropped, stable: at - dropped });
     }
 
     addRejected(lines: readonly RejectedLine[]): void {
@@ -342,13 +478,10 @@ export class SessionStore {
         if (this.manifest?.synthetic === true) {
             return true;
         }
-        // The viewer asks on every render; the store's arrays are never mutated.
-        let cached = syntheticCache.get(this.events);
-        if (cached === undefined) {
-            cached = this.events.some((e) => isSyntheticProducer(e.producer));
-            syntheticCache.set(this.events, cached);
-        }
-        return cached;
+        // The viewer asks on every render: kept per batch, rescanned only
+        // after retention evicted events while a synthetic one was retained.
+        this.syntheticKnown ??= this.items.some((e) => isSyntheticProducer(e.producer));
+        return this.syntheticKnown;
     }
 
     /**
@@ -375,13 +508,10 @@ export class SessionStore {
      * (`session.started` or Sonder-Inference's `session.created`).
      */
     get capturePolicy(): string {
-        // The header shows it on every render; cached per (immutable) events array.
-        let cached = capturePolicyCache.get(this.events);
-        if (cached === undefined) {
-            cached = capturePolicyOf(this.events);
-            capturePolicyCache.set(this.events, cached);
-        }
-        return cached;
+        // The header shows it on every render: rescanned only after a batch
+        // that declared a policy, or after retention evicted events.
+        this.capturePolicyKnown ??= capturePolicyOf(this.items);
+        return this.capturePolicyKnown;
     }
 
     /** Live sessions only: how many oldest events to evict (down to 90% of count/byte limits, amortised). */
@@ -409,38 +539,41 @@ export class SessionStore {
         return drop;
     }
 
-    /** Drops the `drop` oldest of `events` and records them as dropped by retention. */
-    private evict(
-        events: ObservatoryEvent[],
-        sizes: number[],
-        totalBytes: number,
-        drop: number,
-    ): { events: ObservatoryEvent[]; sizes: number[]; bytes: number } {
+    /**
+     * Removes the `drop` oldest of `events` in place (the store's own array,
+     * never a snapshot a view holds), records them as dropped by retention and
+     * returns the retained byte estimate.
+     */
+    private evict(events: ObservatoryEvent[], sizes: number[], totalBytes: number, drop: number): number {
         let removedBytes = 0;
+        const keys = createIdentityKeys();
         for (let k = 0; k < drop; k += 1) {
-            this.seen.delete(events[k]!.event_id);
+            const e = events[k]!;
+            this.seen.delete(e.event_id);
             removedBytes += sizes[k]!;
+            // Replay order within a stream: the last one evicted is its watermark.
+            const stream = keys.stream(e);
+            this.evictedUpTo.delete(stream);
+            this.evictedUpTo.set(stream, { mono_ns: e.mono_ns, sequence: e.sequence, event_id: e.event_id });
         }
-        const watermark = events[drop - 1]!;
-        this.evictedUpTo = {
-            mono_ns: watermark.mono_ns,
-            sequence: watermark.sequence,
-            event_id: watermark.event_id,
-        };
+        for (const stream of this.evictedUpTo.keys()) {
+            if (this.evictedUpTo.size <= MAX_EVICTION_WATERMARKS) {
+                break;
+            }
+            this.evictedUpTo.delete(stream);
+        }
+        events.splice(0, drop);
+        sizes.splice(0, drop);
         this.droppedByRetention += drop;
-        return {
-            events: events.slice(drop),
-            sizes: sizes.slice(drop),
-            bytes: Math.max(0, totalBytes - removedBytes),
-        };
+        return Math.max(0, totalBytes - removedBytes);
     }
 
     /**
      * Same result as findSequenceGaps over the retained events, kept
      * incrementally: a stream's gaps are the unseen numbers in [min, max].
+     * `key` is the event's sequenceStreamKey.
      */
-    private trackSequence(e: ObservatoryEvent): void {
-        const key = sequenceStreamKey(e);
+    private trackSequence(e: ObservatoryEvent, key: string): void {
         const seq = e.sequence;
         const s = this.streams.get(key);
         if (s === undefined) {

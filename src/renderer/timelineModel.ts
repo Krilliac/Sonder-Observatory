@@ -4,7 +4,9 @@
  * - `getEventIndex` precomputes, once per events array, each event's class
  *   (Uint8Array) and time relative to the first event (Float64Array). The
  *   result is cached in a WeakMap keyed by the (immutable, replaced-on-append)
- *   events array, so the timeline and the event table share one pass.
+ *   events array, so the timeline and the event table share one pass. The
+ *   index of a store array reuses the part of its predecessor's index that
+ *   the store change left alone and classifies only the rest.
  * - `bucketize` is the level-of-detail step: it counts events per
  *   (track, pixel column) over a time range. Its cost is O(events in range)
  *   and it does not depend on the replay cursor, so `TimelineLod` caches it
@@ -14,7 +16,7 @@
  */
 import type { ObservatoryEvent } from "../protocol/events";
 import { classifyEvent, EVENT_CLASSES, type EventClass } from "../query/classify";
-import { onPrefixExtended } from "../replay/lookup";
+import { isPureExtension, onPrefixExtended } from "../replay/lookup";
 
 export const TRACKS: readonly EventClass[] = EVENT_CLASSES;
 const TRACK_INDEX = new Map<EventClass, number>(TRACKS.map((c, i) => [c, i]));
@@ -41,17 +43,39 @@ interface IdPositions {
     built: number;
 }
 
+/** Nearest indexed ancestor of a store array, and how much of it still describes that array. */
+interface ParentLink {
+    index: EventIndex;
+    /** The array's first `usable` events are the ancestor's first `usable` events. */
+    usable: number;
+    /** Only in-order appends since the ancestor: event_id positions are shared too. */
+    extension: boolean;
+}
+
 const indexCache = new WeakMap<readonly ObservatoryEvent[], EventIndex>();
 const idCache = new WeakMap<EventIndex, IdPositions>();
-/** Nearest indexed ancestor of a store array that extends it (possibly several appends back). */
-const parents = new WeakMap<readonly ObservatoryEvent[], EventIndex>();
+/** Nearest indexed ancestor of a store array (possibly several changes back). */
+const parents = new WeakMap<readonly ObservatoryEvent[], ParentLink>();
 
-// Live appends after the last event: the next index copies this one and classifies only the tail.
-onPrefixExtended((previous, next) => {
-    const parent = indexCache.get(previous) ?? parents.get(previous);
-    if (parent && !indexCache.has(next)) {
-        parents.set(next, parent);
+// Store changes: the next index copies the unchanged prefix of this one and
+// classifies only the rest. A retention drop moves the time origin and every
+// position, so the next index is built from scratch (drops are amortised).
+onPrefixExtended((previous, next, change) => {
+    const cached = indexCache.get(previous);
+    const link: ParentLink | undefined = cached ? { index: cached, usable: cached.rel.length, extension: true } : parents.get(previous);
+    if (previous === next) {
+        // Changed in place: nothing built for this array describes it any more.
+        indexCache.delete(next);
+        parents.delete(next);
     }
+    if (!link || change.dropped > 0 || indexCache.has(next)) {
+        return;
+    }
+    parents.set(next, {
+        index: link.index,
+        usable: Math.min(link.usable, change.stable),
+        extension: link.extension && isPureExtension(change),
+    });
 });
 
 /** Builds (or returns the cached) class/time index for events in replay order. */
@@ -65,11 +89,12 @@ export function getEventIndex(events: readonly ObservatoryEvent[]): EventIndex {
     const rel = new Float64Array(n);
     const cls = new Uint8Array(n);
     let start = 0;
-    const parent = parents.get(events);
-    if (parent && parent.originNs === originNs && parent.rel.length <= n) {
-        rel.set(parent.rel);
-        cls.set(parent.cls);
-        start = parent.rel.length;
+    const link = parents.get(events);
+    const parent = link?.index;
+    if (link && parent && parent.originNs === originNs && link.usable <= n) {
+        rel.set(link.usable === parent.rel.length ? parent.rel : parent.rel.subarray(0, link.usable));
+        cls.set(link.usable === parent.cls.length ? parent.cls : parent.cls.subarray(0, link.usable));
+        start = link.usable;
     }
     for (let i = start; i < n; i += 1) {
         const e = events[i]!;
@@ -79,7 +104,8 @@ export function getEventIndex(events: readonly ObservatoryEvent[]): EventIndex {
     const index: EventIndex = { events, originNs, durationNs: n > 0 ? rel[n - 1]! : 0, rel, cls };
     indexCache.set(events, index);
     parents.delete(events);
-    if (parent && start > 0) {
+    // A merged batch moves the positions after it: only in-order extensions share the id map.
+    if (link && parent && link.extension && start > 0) {
         let ids = idCache.get(parent);
         if (!ids) {
             ids = { map: new Map(), built: 0 };

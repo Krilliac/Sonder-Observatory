@@ -20,7 +20,7 @@
  */
 import type { ObservatoryEvent } from "../protocol/events";
 import { createIdentityKeys, tupleKey } from "../query/identity";
-import { isOrdered, onPrefixExtended } from "./lookup";
+import { isOrdered, isPureExtension, onPrefixExtended } from "./lookup";
 import { orderEvents, streamKey } from "./order";
 
 export type RequestActivePhase = "queued" | "prefill" | "decode";
@@ -327,10 +327,22 @@ class RequestLifecycleAccumulator {
 const lifecycleCache = new WeakMap<readonly ObservatoryEvent[], { acc: RequestLifecycleAccumulator; snapshot: RequestLifecycle[] | null }>();
 
 // Share the accumulator across in-order live appends so each batch only scans its tail.
-// Eviction / out-of-order merges do NOT fire onPrefixExtended, so evicted requests are GC'd cleanly.
-onPrefixExtended((previous, next) => {
+// The accumulator cannot take events back out: after a retention drop, or a batch merged
+// before the point it has read up to, the next array gets a new one (evicted requests are
+// then collected with the old one).
+onPrefixExtended((previous, next, change) => {
     const entry = lifecycleCache.get(previous);
-    if (entry && !lifecycleCache.has(next)) {
+    if (!entry) {
+        return;
+    }
+    const follows = isPureExtension(change) || (change.dropped === 0 && entry.acc.processed <= change.stable);
+    if (!follows) {
+        if (previous === next) {
+            lifecycleCache.delete(next);
+        }
+        return;
+    }
+    if (previous === next || !lifecycleCache.has(next)) {
         lifecycleCache.set(next, { acc: entry.acc, snapshot: null });
     }
 });
