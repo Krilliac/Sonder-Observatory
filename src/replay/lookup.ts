@@ -33,7 +33,14 @@ export function isOrdered(events: Events): boolean {
 export interface HistoryChange {
     /** Length of `previous` before the change. */
     readonly previousLength: number;
-    /** Events removed from the front of `previous` (live retention). */
+    /**
+     * Events of the unchanged prefix of `previous` that live retention removed
+     * from the front. This is every removed event unless the drop reached past
+     * that prefix into new or moved events (a batch that sorts ahead of the
+     * retained history); then it is the prefix length, which is less than the
+     * number removed, and `stable` is 0. Read `stable === 0` as "nothing
+     * carried over", not `dropped` as the count that left the front.
+     */
     readonly dropped: number;
     /**
      * Length of the prefix of `next` the change left alone: `next[i]` is the

@@ -446,6 +446,8 @@ export class SessionStore {
         }
         // Tell incremental indexes what survived: they extend past an in-order
         // batch, rewind to `stable` for a merged one and rebase after a drop.
+        // A drop that reaches past the unchanged prefix (drop > at) leaves
+        // nothing stable; `dropped` then counts the prefix only (HistoryChange).
         const dropped = Math.min(drop, at);
         notifyPrefixExtended(previous, next, { previousLength, dropped, stable: at - dropped });
     }
