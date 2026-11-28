@@ -82,9 +82,18 @@ export function notifyPrefixExtended(previous: Events, next: Events, change?: Hi
  * `next`: it returns true when the index now describes `next` (it extended,
  * rewound to `change.stable` or shifted by `change.dropped`), or false,
  * leaving the index untouched, when it cannot follow; `next` then gets a new
- * index on first use. After a change that is not a plain extension the older
- * arrays of the history stop sharing the index, so a stale holder of one of
- * them gets a new index instead of answers about `next`.
+ * index on first use.
+ *
+ * The arrays of a history share one index only across plain extensions (each
+ * is a prefix of the next). After any other change the older arrays stop
+ * sharing it, so a stale holder of one of them gets a new index instead of
+ * answers about `next`:
+ * - the index followed the change: it now describes `next` only;
+ * - it could not follow and the array was changed in place (`previous ===
+ *   next`): the index may read that array, which no longer starts with the
+ *   older ones, so it is retired for every array.
+ * When it could not follow and `next` is a copy, the index still describes
+ * `previous` and the arrays before it, which keep it.
  *
  * Ownership: the cache holds indexes weakly, per array. Main thread only.
  */
@@ -100,6 +109,8 @@ export class HistoryIndexCache<T extends object> {
             }
             if (!rebase(index, next, change)) {
                 if (previous === next) {
+                    // Retire the index: older arrays of the history map to it too.
+                    this.epochs.set(index, (this.epochs.get(index) ?? 0) + 1);
                     this.byArray.delete(next);
                 }
                 return;

@@ -386,9 +386,17 @@ replaces its array on every append":
   the sparse indexes (prefill/decode, execution routes, GPU, node GPU;
   `src/query/sparseEventIndex.ts`) truncate to `stable` and shift after a
   drop; the timeline event index reuses its predecessor up to `stable`. The
-  request lifecycle accumulator, the topology timeline and the inspector's
-  correlation index follow in-order appends only and are rebuilt on demand
-  after a merge or a drop. The metrics index is rebuilt after a drop.
+  request lifecycle accumulator follows in-order appends and a batch merged
+  after the point it has read up to; the topology timeline and the
+  inspector's correlation index follow in-order appends only. They are
+  rebuilt on demand after any other merge or a drop. The metrics index is
+  rebuilt after a drop.
+- **Held snapshots.** The arrays of a history share an index only across
+  in-order appends, where each is a prefix of the next. After a merge or a
+  drop the older arrays stop sharing it (`HistoryIndexCache` epochs in
+  `src/replay/lookup.ts`): a view that still holds an older snapshot gets
+  that snapshot's answers from a new index, and what it derives never
+  reaches the current history's index.
 - **Retention** is per producer stream: a late event is dropped only when it
   is at or before the last event evicted from its own producer
   (`mono_ns` is each host's own clock). `validateEvent` rejects a `mono_ns`
@@ -408,8 +416,9 @@ replaces its array on every append":
 Tests: `tests/perf/live-append.test.ts` (cost ratio at 50k vs 250k events,
 notifications, watermark, validation), `tests/perf/live-history.test.ts`
 (every index against a from-scratch derivation across merges and drops with
-three producers; events indexed per render at 100k and 250k; history copies;
-rewind window; drop amortisation) and `tests/renderer/renderPolicy.test.ts`.
+three producers, for the current history and for snapshots held across them;
+events indexed per render at 100k and 250k; history copies; rewind window;
+drop amortisation) and `tests/renderer/renderPolicy.test.ts`.
 The bounded-cost assertions use counters (`MetricsIndex.indexedEvents`,
 `rewinds`, `rebuilds`, `SessionStore.historyCopies`), not wall-clock.
 

@@ -97,18 +97,22 @@ function expectedCapturePolicy(events: Events): string {
 
 const gapKey = (g: { stream: string; from: number }) => `${g.stream}|${String(g.from).padStart(12, "0")}`;
 
-/** Every history-following view of the store equals its derivation over a plain (unmarked) copy. */
-function expectViewsMatch(store: SessionStore, probe: number): void {
-    const events = store.events;
-    // An unmarked copy: every derivation below takes its from-scratch path.
-    const plain = [...events];
+/**
+ * Every per-array view of `events` (a store snapshot, current or still held by
+ * a view) equals its derivation over `plain`, an unmarked copy of what the
+ * snapshot held when it was taken.
+ */
+function expectArrayViewsMatch(events: Events, plain: ObservatoryEvent[], probe: number): void {
     expect(isOrdered(events)).toBe(true);
-    for (let i = 1; i < plain.length; i += 1) {
-        if (compareEvents(plain[i - 1]!, plain[i]!) > 0) {
+    expect(events).toHaveLength(plain.length);
+    for (let i = 0; i < plain.length; i += 1) {
+        if (events[i] !== plain[i]) {
+            throw new Error(`snapshot changed at ${i}`);
+        }
+        if (i > 0 && compareEvents(plain[i - 1]!, plain[i]!) > 0) {
             throw new Error(`history out of replay order at ${i}`);
         }
     }
-    expect(store.eventCount).toBe(plain.length);
     expect(metricsAt(events)).toEqual(deriveMetrics(plain));
     const k = Math.floor(plain.length * probe);
     expect(metricsAt(events, k)).toEqual(deriveMetrics(plain.slice(0, k)));
@@ -132,6 +136,15 @@ function expectViewsMatch(store: SessionStore, probe: number): void {
     }
     expect(deriveRequestLifecycles(events)).toEqual(deriveRequestLifecycles(plain));
     expect(getTopologyTimeline(events).graphAt(null)).toEqual(deriveTopology(plain));
+}
+
+/** Every history-following view of the store equals its derivation over a plain (unmarked) copy. */
+function expectViewsMatch(store: SessionStore, probe: number): void {
+    const events = store.events;
+    // An unmarked copy: every derivation below takes its from-scratch path.
+    const plain = [...events];
+    expect(store.eventCount).toBe(plain.length);
+    expectArrayViewsMatch(events, plain, probe);
     expect([...store.gaps].sort((a, b) => gapKey(a).localeCompare(gapKey(b)))).toEqual(
         [...findSequenceGaps(plain)].sort((a, b) => gapKey(a).localeCompare(gapKey(b))),
     );
@@ -322,6 +335,177 @@ describe("ING-2: a snapshot is immutable and copied once per read, not once per 
         store.append([ev("p0", seq + 1, (seq + 1) * 1000)]);
         expect(store.historyCopies).toBe(20);
     });
+});
+
+describe("a snapshot a view still holds keeps its own answers", () => {
+    // The indexes are shared along the store's history. A view that kept an
+    // older snapshot and derives from it after later changes must get that
+    // snapshot's answers, and must not disturb what the current history gets.
+
+    it.each([
+        { how: "done in place", holdBeforeDrop: false },
+        { how: "that copies", holdBeforeDrop: true },
+    ])("metrics of a held snapshot after a retention drop $how", ({ holdBeforeDrop }) => {
+        const all = [...generateEvents(3000, 5)] as ObservatoryEvent[];
+        const store = new SessionStore({ maxLiveEvents: 1000 });
+        store.reset("live", "test");
+        store.append(all.slice(0, 900));
+        const held = store.events;
+        const plain = [...held];
+        // The index is built for the held snapshot.
+        expect(metricsAt(held)).toEqual(deriveMetrics(plain));
+        // In-order: the store copies, and the index follows onto the copy.
+        store.append(all.slice(900, 950));
+        // The metrics index cannot follow a drop. While nobody holds the copy the drop is done in
+        // place, under the index; when a view holds it too, the store drops from another copy.
+        const heldCopy = holdBeforeDrop ? store.events : null;
+        const plainCopy = heldCopy === null ? null : [...heldCopy];
+        let dropped = 0;
+        let dropInPlace = false;
+        onChange = (previous, next, change) => {
+            dropped = change.dropped;
+            dropInPlace = previous === next;
+        };
+        store.append(all.slice(950, 1200));
+        onChange = null;
+        expect(dropped).toBeGreaterThan(0);
+        expect(dropInPlace).toBe(!holdBeforeDrop);
+        expect(held.every((e, i) => e === plain[i])).toBe(true);
+        expect(metricsAt(held, 500)).toEqual(deriveMetrics(plain.slice(0, 500)));
+        expect(metricsAt(held)).toEqual(deriveMetrics(plain));
+        expectArrayViewsMatch(held, plain, 0.3);
+        if (heldCopy !== null && plainCopy !== null) {
+            expectArrayViewsMatch(heldCopy, plainCopy, 0.7);
+        }
+        expectViewsMatch(store, 0.5);
+        expectArrayViewsMatch(held, plain, 0.6);
+    });
+
+    it.each([
+        { how: "in place", holdBeforeMerge: false },
+        { how: "into a copy", holdBeforeMerge: true },
+    ])("lifecycles of the current history after a held snapshot is derived past a batch merged $how", ({ holdBeforeMerge }) => {
+        const all = [...generateEvents(2000, 6)] as ObservatoryEvent[];
+        const late = ([...generateEvents(40, 7)] as ObservatoryEvent[]).map((e, i) => ({
+            ...e,
+            event_id: `late-${i}`,
+            producer: { ...e.producer, name: "late", node_id: "late" },
+            mono_ns: all[1900]!.mono_ns + i + 1,
+        }));
+        const store = new SessionStore();
+        store.reset("live", "test");
+        store.append(all.slice(0, 1000));
+        // The accumulator has read the first 1000 events.
+        deriveRequestLifecycles(store.events);
+        store.append(all.slice(1000, 1950));
+        const held = store.events;
+        const plain = [...held];
+        store.append(all.slice(1950, 2000));
+        const heldCopy = holdBeforeMerge ? store.events : null;
+        const plainCopy = heldCopy === null ? null : [...heldCopy];
+        // Merged at about 1900: after what the accumulator has read, before the end of `held`.
+        const merges: HistoryChange[] = [];
+        let mergedInPlace = false;
+        onChange = (previous, next, change) => {
+            merges.push(change);
+            mergedInPlace = previous === next;
+        };
+        store.append(late);
+        onChange = null;
+        expect(merges).toHaveLength(1);
+        expect(mergedInPlace).toBe(!holdBeforeMerge);
+        expect(isPureExtension(merges[0]!)).toBe(false);
+        expect(merges[0]!.dropped).toBe(0);
+        expect(merges[0]!.stable).toBeGreaterThan(1000);
+        expect(merges[0]!.stable).toBeLessThan(held.length);
+        // The stale holder first, then the current history.
+        expect(deriveRequestLifecycles(held)).toEqual(deriveRequestLifecycles(plain));
+        const current = store.events;
+        expect(current).toHaveLength(2040);
+        expect(deriveRequestLifecycles(current)).toEqual(deriveRequestLifecycles([...current]));
+        expect(deriveRequestLifecycles(held)).toEqual(deriveRequestLifecycles(plain));
+        if (heldCopy !== null && plainCopy !== null) {
+            expect(deriveRequestLifecycles(heldCopy)).toEqual(deriveRequestLifecycles(plainCopy));
+        }
+        // More of the same session: the current history keeps following.
+        store.append(all.slice(0, 2000).map((e, i) => ({ ...e, event_id: `more-${i}`, mono_ns: e.mono_ns + 60_000_000_000 })).slice(0, 300));
+        expect(store.requestLifecycles).toEqual(deriveRequestLifecycles([...store.events]));
+        expect(deriveRequestLifecycles(held)).toEqual(deriveRequestLifecycles(plain));
+        expectArrayViewsMatch(held, plain, 0.4);
+        expectViewsMatch(store, 0.5);
+    });
+
+    /**
+     * Views take snapshots at random points; some derive from them at once,
+     * some only later, after in-order batches, merged batches and drops.
+     * Returns how many times a held snapshot was derived from after a change.
+     */
+    function deriveFromHeldSnapshots(store: SessionStore, wire: readonly ObservatoryEvent[][], seed: number): number {
+        const rand = lcg(seed);
+        const held: { events: Events; plain: ObservatoryEvent[]; version: number }[] = [];
+        let staleChecks = 0;
+        for (const batch of wire) {
+            store.append(batch);
+            const r = rand();
+            if (r < 0.25) {
+                const events = store.events;
+                const plain = [...events];
+                if (rand() < 0.6) {
+                    expectArrayViewsMatch(events, plain, rand());
+                }
+                held.push({ events, plain, version: store.version });
+                if (held.length > 4) {
+                    held.shift();
+                }
+            } else if (r < 0.45 && held.length > 0) {
+                const h = held[Math.floor(rand() * held.length)]!;
+                staleChecks += h.version !== store.version ? 1 : 0;
+                expectArrayViewsMatch(h.events, h.plain, rand());
+                // What the stale holder did must not reach the current history's answers.
+                if (rand() < 0.6) {
+                    expectViewsMatch(store, rand());
+                }
+            }
+        }
+        for (const h of held) {
+            expectArrayViewsMatch(h.events, h.plain, 0.5);
+        }
+        expectViewsMatch(store, 0.5);
+        return staleChecks;
+    }
+
+    it("across in-order batches and batches merged into the tail (three producers)", () => {
+        const wire = wireBatches(threeProducers(), 21);
+        const store = new SessionStore();
+        store.reset("live", "test");
+        let merges = 0;
+        onChange = (_previous, _next, change) => {
+            merges += isPureExtension(change) ? 0 : 1;
+        };
+        const staleChecks = deriveFromHeldSnapshots(store, wire, 17);
+        onChange = null;
+        expect(merges).toBeGreaterThan(20);
+        expect(staleChecks).toBeGreaterThan(10);
+    }, PARITY_TIMEOUT_MS);
+
+    it("across retention drops (three producers, small window)", () => {
+        // Small batches: several in-order ones between two reads, so drops are often done in place
+        // while an older snapshot still shares the indexes.
+        const wire = wireBatches(threeProducers(), 25, 40);
+        const store = new SessionStore({ maxLiveEvents: 1000 });
+        store.reset("live", "test");
+        let drops = 0;
+        let dropsInPlace = 0;
+        onChange = (previous, next, change) => {
+            drops += change.dropped > 0 ? 1 : 0;
+            dropsInPlace += change.dropped > 0 && previous === next ? 1 : 0;
+        };
+        const staleChecks = deriveFromHeldSnapshots(store, wire, 105);
+        onChange = null;
+        expect(drops).toBeGreaterThan(10);
+        expect(dropsInPlace).toBeGreaterThan(0);
+        expect(staleChecks).toBeGreaterThan(10);
+    }, PARITY_TIMEOUT_MS);
 });
 
 describe("ING-1: per-batch index work is bounded by the batch, not by the history", () => {

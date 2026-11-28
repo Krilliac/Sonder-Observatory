@@ -20,7 +20,7 @@
  */
 import type { ObservatoryEvent } from "../protocol/events";
 import { createIdentityKeys, tupleKey } from "../query/identity";
-import { isOrdered, isPureExtension, onPrefixExtended } from "./lookup";
+import { HistoryIndexCache, isOrdered, isPureExtension, onPrefixExtended } from "./lookup";
 import { orderEvents, streamKey } from "./order";
 
 export type RequestActivePhase = "queued" | "prefill" | "decode";
@@ -324,26 +324,24 @@ class RequestLifecycleAccumulator {
     }
 }
 
-const lifecycleCache = new WeakMap<readonly ObservatoryEvent[], { acc: RequestLifecycleAccumulator; snapshot: RequestLifecycle[] | null }>();
+// One accumulator per store history, so each batch only scans its tail. It follows an
+// in-order append, and a batch merged at or after the point it has read up to. It cannot
+// take events back out: after a retention drop, or a batch merged before that point, the
+// next array gets a new one (evicted requests are then collected with the old one).
+// After a merged batch the arrays from before it stop sharing the accumulator
+// (HistoryIndexCache): reading one of them further would apply events that the current
+// history holds at other positions, and the current history would then miss the merged ones.
+const accumulators = new HistoryIndexCache<RequestLifecycleAccumulator>(
+    (acc, _next, change) => isPureExtension(change) || (change.dropped === 0 && acc.processed <= change.stable),
+);
 
-// Share the accumulator across in-order live appends so each batch only scans its tail.
-// The accumulator cannot take events back out: after a retention drop, or a batch merged
-// before the point it has read up to, the next array gets a new one (evicted requests are
-// then collected with the old one).
-onPrefixExtended((previous, next, change) => {
-    const entry = lifecycleCache.get(previous);
-    if (!entry) {
-        return;
-    }
-    const follows = isPureExtension(change) || (change.dropped === 0 && entry.acc.processed <= change.stable);
-    if (!follows) {
-        if (previous === next) {
-            lifecycleCache.delete(next);
-        }
-        return;
-    }
-    if (previous === next || !lifecycleCache.has(next)) {
-        lifecycleCache.set(next, { acc: entry.acc, snapshot: null });
+/** The derived lifecycles of an ordered array, for as long as the array is unchanged. */
+const snapshots = new WeakMap<readonly ObservatoryEvent[], RequestLifecycle[]>();
+
+// Only an array the store changed in place (one no consumer was handed) changes at all.
+onPrefixExtended((previous, next) => {
+    if (previous === next) {
+        snapshots.delete(next);
     }
 });
 
@@ -361,22 +359,19 @@ export function deriveRequestLifecycles(events: readonly ObservatoryEvent[]): Re
         acc.extend(ordered);
         return acc.snapshot();
     }
-    let entry = lifecycleCache.get(events);
-    if (!entry) {
-        entry = { acc: new RequestLifecycleAccumulator(), snapshot: null };
-        lifecycleCache.set(events, entry);
-    }
-    if (entry.snapshot === null) {
-        if (entry.acc.processed > events.length) {
-            const fresh = new RequestLifecycleAccumulator();
-            fresh.extend(events);
-            entry.acc = fresh;
-        } else {
-            entry.acc.extend(events);
+    let snapshot = snapshots.get(events);
+    if (snapshot === undefined) {
+        let acc = accumulators.get(events);
+        if (acc === undefined || acc.processed > events.length) {
+            // None yet, or a later array of the history took it past this one's end.
+            acc = new RequestLifecycleAccumulator();
+            accumulators.set(events, acc);
         }
-        entry.snapshot = entry.acc.snapshot();
+        acc.extend(events);
+        snapshot = acc.snapshot();
+        snapshots.set(events, snapshot);
     }
-    return entry.snapshot;
+    return snapshot;
 }
 
 /** Looks up the latest lifecycle generation for `(stream, requestId)`, or undefined. */
