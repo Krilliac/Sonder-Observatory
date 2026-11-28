@@ -42,28 +42,44 @@
 }
 
 /* Status group: connection chip, source, synthetic, capture (and the desktop
-   shell's #mode-badge). It takes the space the actions leave; only the source
-   badge gives way. */
+   shell's #mode-badge). It takes the space the actions leave and never paints
+   outside it: the source badge gives way first, and items that still do not
+   fit on the group's line wrap to a second line inside the group, so the bar
+   grows taller instead of covering the actions. */
 #shell .badges {
     flex: 1 1 0;
     display: flex;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     align-items: center;
-    gap: var(--space-3);
+    gap: var(--space-1) var(--space-3);
     min-width: 0;
 }
 
-#shell .badges > * {
-    flex: none;
+/* An item that is wider than the group on its own (a long capture policy) is
+   cut with an ellipsis instead of widening the bar or the page.
+   statusChrome.ts keeps the whole text in the title. */
+#shell .badges > *,
+#shell #source-badge {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* The source badge sits in a slot that counts as 6ch when the row decides
+   what fits (so the badge shrinks before anything wraps) and then grows back
+   to the badge's own width, never past it. */
+#shell .source-slot {
+    display: flex;
+    flex: 1 1 6ch;
+    max-width: max-content;
+    overflow: visible;
 }
 
 #shell #source-badge {
-    flex: 0 1 auto;
-    min-width: 6ch;
     max-width: 220px;
-    overflow: hidden;
-    text-overflow: ellipsis;
     overflow-wrap: normal;
 }
 
@@ -94,14 +110,12 @@
     #shell .badges {
         order: 3;
         flex: 1 0 100%;
-        flex-wrap: wrap;
     }
 }
 
 #shell .topbar:has(#recent-select) .badges {
     order: 3;
     flex: 1 0 100%;
-    flex-wrap: wrap;
 }
 
 /* Below 900 px the status items flow after Sources and the actions take a
@@ -115,16 +129,6 @@
     #shell .badges,
     #shell .topbar:has(#recent-select) .badges {
         display: contents;
-    }
-
-    /* Items wrap before they shrink; one that is wider than the bar on its
-       own (a long capture policy) is clipped instead of widening the page. */
-    #shell .badges > * {
-        flex: 0 1 auto;
-        min-width: 0;
-        max-width: 100%;
-        overflow: hidden;
-        text-overflow: ellipsis;
     }
 
     #shell .actions {

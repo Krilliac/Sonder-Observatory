@@ -120,7 +120,11 @@ export function renderHeaderStatus(input: HeaderStatusInput): void {
     // One line with an ellipsis (shell.css); the tooltip has the whole sentence.
     setTitle(banner, bannerText);
     const policy = s.capturePolicy;
-    setStatusText(byId("capture-badge"), `text capture: ${policy}`, captureTone(policy));
+    const capture = byId("capture-badge");
+    const captureText = `text capture: ${policy}`;
+    setStatusText(capture, captureText, captureTone(policy));
+    // A long declared policy is cut with an ellipsis where the bar is narrow (shell.css); the tooltip has all of it.
+    setTitle(capture, captureText);
     const save = byId<HTMLButtonElement>("save-btn");
     save.disabled = s.events.length === 0;
     byId<HTMLButtonElement>("export-btn").disabled = s.events.length === 0;

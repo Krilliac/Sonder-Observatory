@@ -104,7 +104,8 @@ export function buildAppLayout(deps: AppLayoutDeps): HTMLElement {
                 "div",
                 { class: "badges" },
                 h("span", { id: "conn-chip", class: "chip", "data-tone": "idle" }),
-                h("span", { id: "source-badge", class: "badge" }),
+                // The slot is what the status row lays out: it gives way before anything wraps (shell.css).
+                h("span", { class: "source-slot" }, h("span", { id: "source-badge", class: "badge" })),
                 h("span", { id: "synthetic-badge", class: "badge badge-synthetic", hidden: true, text: "SYNTHETIC DATA" }),
                 h("span", { id: "capture-badge", class: "badge", "data-tone": "idle" }),
             ),

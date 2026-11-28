@@ -64,6 +64,61 @@ async function box(page: Page, selector: string): Promise<{ x: number; y: number
     return b!;
 }
 
+/** The app bar's status items and its actions; a status item may never be painted over an action. */
+const STATUS_ITEMS = ".topbar .badges > *";
+const ACTION_ITEMS = ".topbar .actions > :not(#file-input)";
+
+/** Longest capture policy the bar is checked with: a producer declares any string (src/export/sensitivity.ts). */
+const LONG_POLICY = "none,prompt_prefix,completion_prefix,tool_arguments";
+
+interface BarGeometry {
+    /** "status item x action" pairs whose boxes intersect. */
+    overlaps: string[];
+    /** Status items whose box leaves the app bar's own box sideways. */
+    outside: string[];
+    barScroll: number;
+    barClient: number;
+    statusCount: number;
+    actionCount: number;
+}
+
+async function barGeometry(page: Page): Promise<BarGeometry> {
+    return page.evaluate(
+        ([statusSelector, actionSelector]) => {
+            const visible = (selector: string) =>
+                [...document.querySelectorAll<HTMLElement>(selector)]
+                    .map((el) => ({ name: el.id || el.className, r: el.getBoundingClientRect() }))
+                    .filter((x) => x.r.width > 0 && x.r.height > 0);
+            const status = visible(statusSelector);
+            const actions = visible(actionSelector);
+            const bar = document.querySelector<HTMLElement>(".topbar")!;
+            const barRect = bar.getBoundingClientRect();
+            const overlaps: string[] = [];
+            for (const s of status) {
+                for (const a of actions) {
+                    const w = Math.min(s.r.right, a.r.right) - Math.max(s.r.left, a.r.left);
+                    const h = Math.min(s.r.bottom, a.r.bottom) - Math.max(s.r.top, a.r.top);
+                    if (w > 0.5 && h > 0.5) {
+                        overlaps.push(`${s.name} x ${a.name} (${w.toFixed(1)} px)`);
+                    }
+                }
+            }
+            const outside = status.filter((s) => s.r.left < barRect.left - 0.5 || s.r.right > barRect.right + 0.5).map((s) => s.name);
+            return { overlaps, outside, barScroll: bar.scrollWidth, barClient: bar.clientWidth, statusCount: status.length, actionCount: actions.length };
+        },
+        [STATUS_ITEMS, ACTION_ITEMS] as const,
+    );
+}
+
+function expectStatusClearOfActions(g: BarGeometry): void {
+    // The check measured something: four status items at least (chip, source, capture, mode) and the six actions.
+    expect(g.statusCount, "status items measured").toBeGreaterThanOrEqual(4);
+    expect(g.actionCount, "actions measured").toBeGreaterThanOrEqual(5);
+    expect(g.overlaps, "status items painted over actions").toEqual([]);
+    expect(g.outside, "status items outside the app bar").toEqual([]);
+    expect(g.barScroll, "the app bar scrolls sideways").toBeLessThanOrEqual(g.barClient);
+}
+
 // One worker for this file, tests still independent: 25 page loads and eight full-page screenshots
 // starting at once starve the other workers' render frames (node-panels.spec.ts:468-470 reads the page
 // width right after a resize, before the timeline's queued re-render).
@@ -179,6 +234,69 @@ test.describe("app bar", () => {
         await expect(page.locator("#source-badge")).toContainText("recording · layout-capture.ndjson");
         await expect(page.locator("#capture-badge")).toHaveText("text capture: full");
         await expect(page.locator("#capture-badge")).toHaveAttribute("data-tone", "warn");
+    });
+});
+
+test.describe("app bar with long status text", () => {
+    /** Widths around each tier of the bar: one row (1440, 1360), two rows (1359, 1280, 1024), narrow (420). */
+    const WIDTHS = [1440, 1360, 1359, 1280, 1024, 420] as const;
+
+    for (const width of WIDTHS) {
+        test(`${width} wide: a long capture policy never covers the actions`, async ({ page }, testInfo) => {
+            await openEvents(page, { width, height: 900 });
+            const first = readFileSync(fileURLToPath(new URL("../fixtures/synthetic-session.ndjson", import.meta.url)), "utf8").split("\n")[0]!;
+            expect(first).toContain('"text_capture":"none"');
+            const event = first.replace('"text_capture":"none"', `"text_capture":"${LONG_POLICY}"`);
+            await page.locator("#file-input").setInputFiles({
+                name: "layout-long-capture-policy.ndjson",
+                mimeType: "application/x-ndjson",
+                buffer: Buffer.from(`${event}\n`),
+            });
+            const capture = page.locator("#capture-badge");
+            await expect(capture).toHaveText(`text capture: ${LONG_POLICY}`);
+            // The badge may be cut short where the bar is narrow; the tooltip always has the whole policy.
+            await expect(capture).toHaveAttribute("title", `text capture: ${LONG_POLICY}`);
+            await shot(page, testInfo, `layout-appbar-long-status-${width}`);
+            expectStatusClearOfActions(await barGeometry(page));
+            for (const selector of ["#conn-chip", "#source-badge", "#capture-badge", "#mode-badge", "#file-open", "#save-btn", "#shortcuts-btn"]) {
+                await expect(page.locator(selector), `${selector} is hidden`).toBeVisible();
+                const b = await box(page, selector);
+                expect(b.x, `${selector} left edge`).toBeGreaterThanOrEqual(0);
+                expect(b.x + b.width, `${selector} right edge`).toBeLessThanOrEqual(width);
+            }
+        });
+    }
+
+    test.describe("partly connected", () => {
+        const TOKEN = "e2e-layout-token-4Kd9";
+        let live: FakeLiveProducer;
+        let guarded: FakeLiveProducer;
+
+        // Playwright hooks take fixtures first; none are needed here.
+        // eslint-disable-next-line no-empty-pattern
+        test.beforeAll(async ({}, testInfo) => {
+            const corsOrigins = [new URL(String(testInfo.project.use.baseURL ?? "http://127.0.0.1:4173")).origin];
+            live = await startFakeLiveProducer({ role: "inference", corsOrigins });
+            guarded = await startFakeLiveProducer({ role: "runtime", corsOrigins, token: TOKEN });
+        });
+
+        test.afterAll(async () => {
+            await Promise.all([live?.close(), guarded?.close()]);
+        });
+
+        for (const width of [1440, 1360] as const) {
+            test(`${width} wide: 'Connected · 1 of 2 producers' never covers the actions`, async ({ page }, testInfo) => {
+                await page.setViewportSize({ width, height: 900 });
+                await page.goto(`./?fixture=0&connect=${encodeURIComponent(live.urls.base)}&connect=${encodeURIComponent(guarded.urls.base)}`);
+                const confirm = page.locator("#confirm-connect-btn");
+                await expect(confirm).toBeVisible();
+                await confirm.click();
+                await expect(page.locator("#conn-chip")).toHaveText("Connected · 1 of 2 producers");
+                await expect(page.locator("#source-badge")).toContainText("live · 2 producers");
+                await shot(page, testInfo, `layout-appbar-partly-connected-${width}`);
+                expectStatusClearOfActions(await barGeometry(page));
+            });
+        }
     });
 });
 
