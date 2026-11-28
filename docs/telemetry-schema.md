@@ -37,7 +37,7 @@ Inference envelopes are valid against the v1 schema as they are.
 | `event_id` | `<producer.instance_id>-<sequence>`, e.g. `tel-cd5730d4b371a49d-12` (a documented contract since 912503a) | dedup key; resume id |
 | `sequence` | one counter per telemetry bus, shared by engine, session and request events; contiguous from 0. Dropped events take no number | gap detection per producer instance |
 | `wall_time` | RFC 3339 UTC, millisecond precision | display only |
-| `mono_ns` | `steady_clock` ns (since boot on Linux and Windows) | replay order (`mono_ns`, then `sequence`). Values above 2^53 (about 104 days of uptime) lose precision in JS |
+| `mono_ns` | `steady_clock` ns (since boot on Linux and Windows) | replay order (`mono_ns`, then `sequence`). At most 2^53 - 1 (9007199254740991, about 104 days of uptime on a since-boot clock); an event above that is rejected (see Clock below) |
 | `session_id` | `engine-…` for engine-scoped events, `sess-…` for session and request events, `tel-…` for `telemetry.dropped` | shown in one view; not used for stream identity when the instance is known |
 | `run_id` | the host's `SessionOptions::run_id`, **defaulting to the engine id**; null only on `telemetry.dropped` | topology/diagnostics scope |
 | `request_id` | `req-…` on request, decode, token, scheduler and KV events | request spans, TTFT |
@@ -104,6 +104,37 @@ producers on one host merge in time order. That is a change to Inference's
 `mono_ns`, then `sequence`; cross-producer order is only meaningful for
 producers on one host that declare the host-monotonic clock.
 
+**Clock range.** `mono_ns` must be an integer from 0 to 2^53 - 1
+(9007199254740991), the `maximum` in the envelope schema. Observatory reads
+the value as a JS number, which holds every integer up to that exactly;
+above it neighbouring nanosecond values parse to the same number, and replay
+order and durations are computed from it. `validateEvent` therefore rejects
+an event above the maximum instead of rounding it (reason
+`mono_ns: must be at most 2^53 - 1 …`). Before 2026-11-28 such an event was
+accepted and this document only noted the precision loss.
+
+What that means for a producer whose clock counts from boot (`steady_clock`
+on Linux and Windows): 2^53 ns is 104 days and 6 hours. Once the host has
+been up for longer than that, **every** event the producer sends is
+rejected, not only some of them:
+
+- Live: the connection stays open and no event from that producer is shown.
+  Each event counts under `rejected` in the connection status, and the
+  status bar reports "N line(s) rejected by the schema validator" with the
+  first reason. It is not a size or complexity limit violation, so the
+  client does not disconnect the producer and its state stays open.
+- Recordings: each such line is listed as rejected with its line number and
+  the reason; the other lines load.
+- The conformance suite (`tests/conformance/`) fails such a producer on
+  envelope validity.
+
+Protocol v1 defines no rebased or wrapped form of `mono_ns` (producers on
+one host merge on the shared clock), so within v1 the remedy is restarting
+the host. `tests/mono-ns-range.test.ts` pins this behaviour. Open in
+docs/DECISIONS.md (2026-11-28): whether a host past the limit should be
+reported as its own connection state, and whether v2 should carry the clock
+in a form without this range.
+
 ## Events emitted by Sonder-Inference 912503a
 
 Level is the level passed to `emit`. `metrics` events are always on when
@@ -168,7 +199,10 @@ The requests this document made at b2170c0 (name the stream, group a run,
 declare the capture policy, live drop reports, periodic memory, tokens vs
 chunks, helper duplicates, metadata-only loads, per-event level, KV and
 scheduler names) are all answered in Inference's `docs/TELEMETRY.md` at
-912503a; the `mono_ns` range is documented rather than changed.
+912503a, except the `mono_ns` range: Inference still emits since-boot
+nanoseconds with no upper bound, and Observatory rejects an event above
+2^53 - 1 (Clock range, above). Inference's `docs/TELEMETRY.md` should state
+that maximum and what it means after about 104 days of host uptime.
 
 ## Sonder-Inference `serve` additions (contract section 7.1)
 

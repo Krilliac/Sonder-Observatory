@@ -26,6 +26,8 @@ const schema = JSON.parse(
         {
             const?: string;
             type?: string | string[];
+            minimum?: number;
+            maximum?: number;
             required?: string[];
             properties?: Record<string, { enum?: string[]; type?: string | string[]; minLength?: number }>;
         }
@@ -46,6 +48,30 @@ describe("protocol schema mirror", () => {
             .filter(([, p]) => Array.isArray(p.type) && p.type.includes("null"))
             .map(([k]) => k);
         expect([...NULLABLE_ID_FIELDS].sort()).toEqual(nullable.sort());
+    });
+
+    it("has the same mono_ns range", () => {
+        // 2^53 - 1: the largest nanosecond count a JS number holds exactly.
+        const monoNs = schema.properties.mono_ns!;
+        expect(monoNs.type).toBe("integer");
+        expect(monoNs.minimum).toBe(0);
+        expect(monoNs.maximum).toBe(Number.MAX_SAFE_INTEGER);
+        const accepts = (mono_ns: number) =>
+            validateEvent({
+                schema: SCHEMA_ID,
+                event_id: "e",
+                sequence: 0,
+                event_type: "t",
+                wall_time: "2026-09-26T00:00:00Z",
+                mono_ns,
+                session_id: "s",
+                producer: { name: "p", version: "1", node_id: "n" },
+                attributes: {},
+            }).ok;
+        expect(accepts(0)).toBe(true);
+        expect(accepts(Number.MAX_SAFE_INTEGER)).toBe(true);
+        expect(accepts(Number.MAX_SAFE_INTEGER + 1)).toBe(false);
+        expect(accepts(-1)).toBe(false);
     });
 
     it("has the same sampling levels", () => {

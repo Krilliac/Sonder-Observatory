@@ -26,6 +26,13 @@ SSE/NDJSON framing, resume, backpressure, auth, CORS and correlation), is
   stated". An event carrying one of them with another type is rejected. This
   is a deliberate v1 tightening that producers must honour, recorded in
   docs/DECISIONS.md.
+- `mono_ns` has a maximum of 2^53 - 1 (9007199254740991) since 2026-11-28;
+  before that it was unbounded and a larger value was accepted with reduced
+  precision. An event above the maximum is rejected. A producer on a
+  since-boot clock passes it after about 104 days of host uptime, and from
+  then on all of its events are rejected
+  ([docs/telemetry-schema.md](../docs/telemetry-schema.md), "Clock range";
+  docs/DECISIONS.md, 2026-11-28).
 - Closed enums in discovery: `producer.role` (`inference`, `runtime`,
   `fixture`) and `auth.schemes` (`bearer`) are enums pinned by the ecosystem
   contract, so a v1 consumer refuses a document with any other value. A new

@@ -23,6 +23,12 @@ export interface TransportCallbacks {
     onRetryHint(ms: number): void;
     /** Producer-announced SSE stream notice (`: resume-gap` or `: dropped`). */
     onServerNotice?(notice: SseServerNotice): void;
+    /**
+     * Anything arrived from the producer: a WebSocket frame or an HTTP body
+     * chunk, including heartbeats that carry no event. Feeds the client's
+     * idle watchdog.
+     */
+    onActivity?(): void;
     onClose(reason: string, failed: boolean): void;
     /**
      * Resolves when the consumer has room again. Pull-based transports
@@ -198,6 +204,7 @@ export function openWebSocket(
         if (closed) {
             return;
         }
+        callbacks.onActivity?.();
         if (typeof ev.data === "string" && ev.data.length > maxFrameChars) {
             callbacks.onInvalidFrame(`a WebSocket frame of ${ev.data.length} characters exceeds the ${maxFrameChars}-character limit`);
         } else if (typeof ev.data === "string") {
@@ -355,6 +362,7 @@ export function openHttpStream(
                     break;
                 }
                 if (value) {
+                    callbacks.onActivity?.();
                     feed(decoder.decode(value, { stream: true }));
                 }
                 await deliver();

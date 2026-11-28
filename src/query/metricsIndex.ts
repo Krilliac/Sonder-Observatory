@@ -13,11 +13,20 @@
  *   fewer than CHECKPOINT events.
  *
  * The summary statistics are computed by the same code as deriveMetrics
- * (assembleMetrics). When the session store appends strictly after its last
- * event, the index moves to the new array instead of being rebuilt.
+ * (assembleMetrics).
+ *
+ * The index follows the session store's history (replay/lookup.ts). After an
+ * in-order append it moves to the new array and indexes only the new events.
+ * After a batch merged into the tail (two producers interleaving) it rewinds
+ * to the first changed position: every change the per-event step makes for
+ * the newest events is recorded in a bounded undo journal (between one and two
+ * METRICS_REWIND_WINDOW of events), the counters are restored from their
+ * checkpoint, and only the tail is indexed again. A change older than the
+ * journal, or a retention drop, gets a rebuilt index (retention drops are
+ * amortised by the store).
  */
 import type { ObservatoryEvent } from "../protocol/events";
-import { isOrdered, onPrefixExtended } from "../replay/lookup";
+import { HistoryIndexCache, isOrdered, type HistoryChange } from "../replay/lookup";
 import { backendEvalMs, backendTokenCount, outputTokenCount } from "./attributes";
 import { isErrorEvent } from "./classify";
 import { isExecutionRouteEvent, parseExecutionRoute } from "./executionRoute";
@@ -48,6 +57,16 @@ import {
 
 /** Events between counter checkpoints (bounds the replay per query). */
 export const METRICS_CHECKPOINT = 2048;
+
+/**
+ * Newest events an index can always rewind over without rebuilding. The undo
+ * journal holds between one and two windows of events (one closure per change
+ * the indexing made for them); older events are settled.
+ */
+export const METRICS_REWIND_WINDOW = 8192;
+
+/** Undo steps of the per-event indexing, oldest first; null for an event that is not journaled. */
+type UndoLog = (() => void)[] | null;
 
 /** Number of values in the ascending `list` that are < limit. */
 function countBelow(list: readonly number[], limit: number): number {
@@ -85,6 +104,15 @@ class TokenList {
         this.ns.push(ns);
         this.n.push(n);
         this.cum.push((this.cum.length > 0 ? this.cum[this.cum.length - 1]! : 0) + n);
+    }
+
+    /** Undoes the last push; `monotone` is the flag's value before it. */
+    pop(monotone: boolean): void {
+        this.idx.pop();
+        this.ns.pop();
+        this.n.pop();
+        this.cum.pop();
+        this.monotone = monotone;
     }
 
     /** The first `k` events as a TokenSeries. */
@@ -183,14 +211,14 @@ export class MetricsIndex {
     events: readonly ObservatoryEvent[];
     /** Events indexed so far (prefix length). */
     processed = 0;
-    private readonly counters = newCounters();
+    private counters = newCounters();
     private readonly checkpoints: SessionCounters[] = [];
     private readonly keysByStream = new Map<string, Map<string, SpanKeyEntry>>();
     private readonly preStartRoutes = new Map<string, Map<string, RequestExecutionRoute>>();
     /** Span keys in order of their first start (the Map insertion order of deriveMetrics), with that position. */
     private readonly keyOrder: SpanKeyEntry[] = [];
     private readonly keyFirstIdx: number[] = [];
-    private readonly loose = new TokenList();
+    private loose = new TokenList();
     private readonly chunkIdx: number[] = [];
     private readonly errorIdx: number[] = [];
     private readonly errorIds: string[] = [];
@@ -210,32 +238,151 @@ export class MetricsIndex {
     private memo: { count: number; value: Metrics }[] = [];
     /** Events the last computed query replayed after its checkpoint (bounded-cost tests). */
     lastReplayed = 0;
+    /** Full rebuilds after the first build, rewinds, and events indexed in total (bounded-cost tests). */
+    rebuilds = 0;
+    rewinds = 0;
+    indexedEvents = 0;
+    /**
+     * Undo journal: `undoOps` are the undo steps of events
+     * [journalFloor, processed) in order, and `undoStarts[p - journalFloor]`
+     * is where event p's steps begin. Positions below `journalFloor` cannot be
+     * rewound to.
+     */
+    private journalFloor = 0;
+    private undoOps: (() => void)[] = [];
+    private undoStarts: number[] = [];
+    /** Indexed prefix a history change left valid; the rewind happens on the next query. */
+    private validPrefix = Number.POSITIVE_INFINITY;
 
     constructor(events: readonly ObservatoryEvent[]) {
         this.events = events;
     }
 
+    /**
+     * Moves the index onto `next` after a store history change. Returns false,
+     * leaving the index as it was, when it cannot follow (a retention drop:
+     * the counters and spans of dropped events cannot be taken back out).
+     */
+    follow(next: readonly ObservatoryEvent[], change: HistoryChange): boolean {
+        if (change.dropped > 0) {
+            return false;
+        }
+        this.events = next;
+        if (change.stable < this.validPrefix) {
+            this.validPrefix = change.stable;
+        }
+        return true;
+    }
+
+    /** Applies a pending rewind: afterwards the indexed prefix matches `events`. */
+    private settle(): void {
+        const valid = this.validPrefix;
+        if (valid === Number.POSITIVE_INFINITY) {
+            return;
+        }
+        this.validPrefix = Number.POSITIVE_INFINITY;
+        if (valid >= this.processed) {
+            return;
+        }
+        if (valid < this.journalFloor) {
+            this.clear();
+            this.rebuilds += 1;
+            return;
+        }
+        this.rewinds += 1;
+        const rel = valid - this.journalFloor;
+        const target = this.undoStarts[rel]!;
+        while (this.undoOps.length > target) {
+            this.undoOps.pop()!();
+        }
+        this.undoStarts.length = rel;
+        // Counters: the checkpoint at or before `valid`, then the events up to it.
+        const cp = Math.floor(valid / METRICS_CHECKPOINT);
+        this.checkpoints.length = cp + 1;
+        const counters = cloneCounters(this.checkpoints[cp]!);
+        for (let i = cp * METRICS_CHECKPOINT; i < valid; i += 1) {
+            stepCounters(counters, this.events[i]!);
+        }
+        this.counters = counters;
+        this.processed = valid;
+        this.memo = this.memo.filter((m) => m.count <= valid);
+    }
+
+    /** Back to an empty index over `events`. */
+    private clear(): void {
+        this.processed = 0;
+        this.counters = newCounters();
+        this.checkpoints.length = 0;
+        this.keysByStream.clear();
+        this.preStartRoutes.clear();
+        this.keyOrder.length = 0;
+        this.keyFirstIdx.length = 0;
+        this.loose = new TokenList();
+        this.chunkIdx.length = 0;
+        this.errorIdx.length = 0;
+        this.errorIds.length = 0;
+        this.errorTypes.length = 0;
+        this.routeEventIdx.length = 0;
+        this.routeEvents.length = 0;
+        this.orchEventIdx.length = 0;
+        this.orchEvents.length = 0;
+        this.sessionModels.clear();
+        this.memo = [];
+        this.journalFloor = 0;
+        this.undoOps = [];
+        this.undoStarts = [];
+    }
+
     /** Indexes events up to `target`. */
     extendTo(target: number): void {
+        this.settle();
         const end = Math.min(target, this.events.length);
         const events = this.events;
         const idKeys = createIdentityKeys();
+        // Journal only what could still be rewound over: of a bulk extension
+        // (a loaded recording, a rebuild) that is its newest window.
+        const journalFrom = Math.max(this.processed, end - METRICS_REWIND_WINDOW);
+        if (journalFrom > this.processed) {
+            this.undoOps = [];
+            this.undoStarts = [];
+            this.journalFloor = journalFrom;
+        }
+        const journal = this.undoOps;
         for (let i = this.processed; i < end; i += 1) {
             if (i % METRICS_CHECKPOINT === 0) {
                 this.checkpoints[i / METRICS_CHECKPOINT] = cloneCounters(this.counters);
             }
             const e = events[i]!;
-            this.index(e, i, idKeys);
+            const undo: UndoLog = i >= journalFrom ? journal : null;
+            if (undo !== null) {
+                this.undoStarts.push(undo.length);
+            }
+            this.index(e, i, idKeys, undo);
             stepCounters(this.counters, e);
         }
-        this.processed = Math.max(this.processed, end);
+        if (end > this.processed) {
+            this.indexedEvents += end - this.processed;
+            this.processed = end;
+        }
+        if (this.undoStarts.length > 2 * METRICS_REWIND_WINDOW) {
+            // Forget the oldest steps: positions before the new floor are settled.
+            const cut = this.undoStarts.length - METRICS_REWIND_WINDOW;
+            const opsCut = this.undoStarts[cut]!;
+            this.undoOps.splice(0, opsCut);
+            const kept = this.undoStarts.slice(cut);
+            for (let k = 0; k < kept.length; k += 1) {
+                kept[k] = kept[k]! - opsCut;
+            }
+            this.undoStarts = kept;
+            this.journalFloor += cut;
+        }
     }
 
     private lookupEntry(stream: string, rid: string): SpanKeyEntry | undefined {
         return this.keysByStream.get(stream)?.get(rid);
     }
 
-    private takePreStartRoute(stream: string, rid: string): RequestExecutionRoute | null {
+    private takePreStartRoute(stream: string, rid: string, undo: UndoLog): RequestExecutionRoute | null {
         const byRid = this.preStartRoutes.get(stream);
         if (!byRid) {
             return null;
@@ -243,13 +390,19 @@ export class MetricsIndex {
         const route = byRid.get(rid) ?? null;
         if (route !== null) {
             byRid.delete(rid);
+            undo?.push(() => {
+                byRid.set(rid, route);
+            });
         }
         return route;
     }
 
-    private pushInstance(stream: string, rid: string, entry: SpanKeyEntry | undefined, inst: SpanInstance, i: number): SpanInstance {
+    private pushInstance(stream: string, rid: string, entry: SpanKeyEntry | undefined, inst: SpanInstance, i: number, undo: UndoLog): SpanInstance {
         if (entry) {
             entry.instances.push(inst);
+            undo?.push(() => {
+                entry.instances.pop();
+            });
         } else {
             const created: SpanKeyEntry = { instances: [inst] };
             let byRid = this.keysByStream.get(stream);
@@ -260,12 +413,25 @@ export class MetricsIndex {
             byRid.set(rid, created);
             this.keyOrder.push(created);
             this.keyFirstIdx.push(i);
+            const owner = byRid;
+            undo?.push(() => {
+                owner.delete(rid);
+                if (owner.size === 0) {
+                    this.keysByStream.delete(stream);
+                }
+                this.keyOrder.pop();
+                this.keyFirstIdx.pop();
+            });
         }
         return inst;
     }
 
-    /** Mirrors the span, token and error part of deriveMetrics' per-event loop. */
-    private index(e: ObservatoryEvent, i: number, idKeys: ReturnType<typeof createIdentityKeys>): void {
+    /**
+     * Mirrors the span, token and error part of deriveMetrics' per-event loop.
+     * Every change it makes to the index pushes its inverse on `undo` (when
+     * the event is journaled), so the event can be taken back out by a rewind.
+     */
+    private index(e: ObservatoryEvent, i: number, idKeys: ReturnType<typeof createIdentityKeys>, undo: UndoLog): void {
         const t = e.event_type;
         const rid = e.request_id ?? null;
         const stream = rid ? idKeys.stream(e) : "";
@@ -274,7 +440,7 @@ export class MetricsIndex {
 
         if (t === "request.queued" && rid && isEmbeddingRequestEvent(e)) {
             if (!current || current.endIdx >= 0) {
-                const initialRoute = !entry ? this.takePreStartRoute(stream, rid) : null;
+                const initialRoute = !entry ? this.takePreStartRoute(stream, rid, undo) : null;
                 const inst: SpanInstance = {
                     startIdx: i,
                     requestId: rid,
@@ -310,14 +476,14 @@ export class MetricsIndex {
                     routeIdx: [],
                     route: [],
                 };
-                current = this.pushInstance(stream, rid, entry, inst, i);
+                current = this.pushInstance(stream, rid, entry, inst, i, undo);
             }
         } else if (t === "request.started" && rid) {
             const upgradedPrev = current !== undefined && current.startSource === "queued" && current.endIdx < 0 ? current : null;
             const prevRoute = upgradedPrev !== null
                 ? (upgradedPrev.route.at(-1) ?? upgradedPrev.initialRoute)
                 : !entry
-                  ? this.takePreStartRoute(stream, rid)
+                  ? this.takePreStartRoute(stream, rid, undo)
                   : null;
             const envModel =
                 typeof e.model_instance_id === "string" && e.model_instance_id !== ""
@@ -360,23 +526,34 @@ export class MetricsIndex {
                 routeIdx: [],
                 route: [],
             };
-            current = this.pushInstance(stream, rid, entry, inst, i);
+            current = this.pushInstance(stream, rid, entry, inst, i, undo);
         } else if ((t === "request.completed" || t === "request.failed" || t === "request.cancelled") && rid) {
             const outcome: RequestSpan["outcome"] =
                 t === "request.completed" ? "completed" : t === "request.failed" ? "failed" : "cancelled";
             if (current && current.endIdx < 0) {
-                current.endIdx = i;
-                current.endNs = e.mono_ns;
-                current.outcome = outcome;
-                current.backendTokens = backendTokenCount(e);
-                current.endRequestKind = requestKindOf(e);
-                current.totalMs = numberAttr(e, "total_ms");
-                current.ttftMs = numberAttr(e, "ttft_ms");
+                const ended = current;
+                ended.endIdx = i;
+                ended.endNs = e.mono_ns;
+                ended.outcome = outcome;
+                ended.backendTokens = backendTokenCount(e);
+                ended.endRequestKind = requestKindOf(e);
+                ended.totalMs = numberAttr(e, "total_ms");
+                ended.ttftMs = numberAttr(e, "ttft_ms");
+                undo?.push(() => {
+                    // An open instance's values (see where instances are created).
+                    ended.endIdx = -1;
+                    ended.endNs = 0;
+                    ended.outcome = "open";
+                    ended.backendTokens = null;
+                    ended.endRequestKind = null;
+                    ended.totalMs = null;
+                    ended.ttftMs = null;
+                });
             } else if (!current && isEmbeddingRequestEvent(e)) {
                 const reportedMs = reportedRequestDurationMs(e);
                 const startNs = reportedMs !== null ? Math.max(0, e.mono_ns - Math.round(reportedMs * 1e6)) : e.mono_ns;
                 const startSource: RequestStartSource = reportedMs !== null ? "reported-duration" : "outcome-only";
-                const initialRoute = this.takePreStartRoute(stream, rid);
+                const initialRoute = this.takePreStartRoute(stream, rid, undo);
                 const inst: SpanInstance = {
                     startIdx: i,
                     requestId: rid,
@@ -412,53 +589,97 @@ export class MetricsIndex {
                     routeIdx: [],
                     route: [],
                 };
-                current = this.pushInstance(stream, rid, entry, inst, i);
+                current = this.pushInstance(stream, rid, entry, inst, i, undo);
             }
         } else if (t === "inference.decode.completed" && rid) {
             const evalMs = backendEvalMs(e);
             if (current && evalMs !== null) {
-                current.evalIdx.push(i);
-                current.evalMs.push(evalMs);
-                current.evalNs.push(e.mono_ns);
+                const inst = current;
+                inst.evalIdx.push(i);
+                inst.evalMs.push(evalMs);
+                inst.evalNs.push(e.mono_ns);
+                undo?.push(() => {
+                    inst.evalIdx.pop();
+                    inst.evalMs.pop();
+                    inst.evalNs.pop();
+                });
             }
         } else if (t === "inference.token.generated") {
             const n = outputTokenCount(e);
             if (n === null) {
                 this.chunkIdx.push(i);
+                undo?.push(() => {
+                    this.chunkIdx.pop();
+                });
             }
             if (current) {
+                const inst = current;
                 if (n === null) {
-                    current.chunkIdx.push(i);
+                    inst.chunkIdx.push(i);
+                    undo?.push(() => {
+                        inst.chunkIdx.pop();
+                    });
                 } else {
-                    current.tokens.push(i, e.mono_ns, n);
+                    const monotone = inst.tokens.monotone;
+                    inst.tokens.push(i, e.mono_ns, n);
+                    undo?.push(() => {
+                        inst.tokens.pop(monotone);
+                    });
                 }
-                if (current.firstOutIdx < 0) {
-                    current.firstOutIdx = i;
-                    current.firstOutNs = e.mono_ns;
+                if (inst.firstOutIdx < 0) {
+                    inst.firstOutIdx = i;
+                    inst.firstOutNs = e.mono_ns;
+                    undo?.push(() => {
+                        inst.firstOutIdx = -1;
+                        inst.firstOutNs = 0;
+                    });
                 }
             } else if (n !== null) {
-                this.loose.push(i, e.mono_ns, n);
+                const loose = this.loose;
+                const monotone = loose.monotone;
+                loose.push(i, e.mono_ns, n);
+                undo?.push(() => {
+                    loose.pop(monotone);
+                });
             }
         }
 
         if (isExecutionRouteEvent(e)) {
             this.routeEventIdx.push(i);
             this.routeEvents.push(e);
+            undo?.push(() => {
+                this.routeEventIdx.pop();
+                this.routeEvents.pop();
+            });
             if (rid) {
                 const parsedRoute = parseExecutionRoute(e);
                 if (parsedRoute) {
                     const reqRoute = requestRouteFromRecord(parsedRoute);
                     if (current) {
-                        const prev = current.route.at(-1) ?? current.initialRoute;
-                        current.routeIdx.push(i);
-                        current.route.push(mergeRequestExecutionRoute(prev, reqRoute));
+                        const inst = current;
+                        const prev = inst.route.at(-1) ?? inst.initialRoute;
+                        inst.routeIdx.push(i);
+                        inst.route.push(mergeRequestExecutionRoute(prev, reqRoute));
+                        undo?.push(() => {
+                            inst.routeIdx.pop();
+                            inst.route.pop();
+                        });
                     } else {
                         let byRid = this.preStartRoutes.get(stream);
                         if (!byRid) {
                             byRid = new Map<string, RequestExecutionRoute>();
                             this.preStartRoutes.set(stream, byRid);
                         }
-                        byRid.set(rid, mergeRequestExecutionRoute(byRid.get(rid) ?? null, reqRoute));
+                        const owner = byRid;
+                        const before = owner.get(rid);
+                        owner.set(rid, mergeRequestExecutionRoute(before ?? null, reqRoute));
+                        undo?.push(() => {
+                            if (before === undefined) {
+                                owner.delete(rid);
+                            } else {
+                                owner.set(rid, before);
+                            }
+                        });
                     }
                 }
             }
@@ -466,23 +687,41 @@ export class MetricsIndex {
         if (isOrchestrationEvent(e)) {
             this.orchEventIdx.push(i);
             this.orchEvents.push(e);
+            undo?.push(() => {
+                this.orchEventIdx.pop();
+                this.orchEvents.pop();
+            });
         }
 
         if (rid && t !== "inference.token.generated") {
             // After the chain: a request.started / embed fallback reports for the span it opened.
             const reports = current ? noteSpanReports(e) : null;
             if (current && reports) {
-                if (current.attrModelIdx < 0 && reports.model !== null) {
-                    current.attrModelIdx = i;
-                    current.attrModel = reports.model;
+                const inst = current;
+                if (inst.attrModelIdx < 0 && reports.model !== null) {
+                    const before = inst.attrModel;
+                    inst.attrModelIdx = i;
+                    inst.attrModel = reports.model;
+                    undo?.push(() => {
+                        inst.attrModelIdx = -1;
+                        inst.attrModel = before;
+                    });
                 }
                 if (reports.cache) {
-                    current.cacheIdx.push(i);
-                    current.cache.push(reports.cache);
+                    inst.cacheIdx.push(i);
+                    inst.cache.push(reports.cache);
+                    undo?.push(() => {
+                        inst.cacheIdx.pop();
+                        inst.cache.pop();
+                    });
                 }
                 if (reports.spec) {
-                    current.specIdx.push(i);
-                    current.spec.push(reports.spec);
+                    inst.specIdx.push(i);
+                    inst.spec.push(reports.spec);
+                    undo?.push(() => {
+                        inst.specIdx.pop();
+                        inst.spec.pop();
+                    });
                 }
             }
         }
@@ -492,6 +731,9 @@ export class MetricsIndex {
                 const key = idKeys.session(idKeys.stream(e), e.session_id);
                 if (!this.sessionModels.has(key)) {
                     this.sessionModels.set(key, { idx: i, model });
+                    undo?.push(() => {
+                        this.sessionModels.delete(key);
+                    });
                 }
             }
         }
@@ -500,12 +742,18 @@ export class MetricsIndex {
             this.errorIdx.push(i);
             this.errorIds.push(e.event_id);
             this.errorTypes.push(t);
+            undo?.push(() => {
+                this.errorIdx.pop();
+                this.errorIds.pop();
+                this.errorTypes.pop();
+            });
         }
     }
 
     /** Equal to deriveMetrics(events.slice(0, count)). */
     at(count: number): Metrics {
         const c = Math.max(0, Math.min(Math.floor(count), this.events.length));
+        this.settle();
         if (this.processed < c) {
             this.extendTo(c);
         }
@@ -618,7 +866,9 @@ export class MetricsIndex {
     }
 }
 
-const indexes = new WeakMap<readonly ObservatoryEvent[], MetricsIndex>();
+// A store change keeps the index: it follows an in-order append and rewinds
+// past a batch merged into the tail (MetricsIndex.follow).
+const indexes = new HistoryIndexCache<MetricsIndex>((index, next, change) => index.follow(next, change));
 
 /**
  * The metrics index for an events array. Arrays from the session store or
@@ -641,12 +891,3 @@ export function getMetricsIndex(events: readonly ObservatoryEvent[]): MetricsInd
 export function metricsAt(events: readonly ObservatoryEvent[], count = events.length): Metrics {
     return getMetricsIndex(events).at(Math.min(count, events.length));
 }
-
-// A store append after its last event keeps the prefix, and so the index.
-onPrefixExtended((previous, next) => {
-    const index = indexes.get(previous);
-    if (index && !indexes.has(next)) {
-        index.events = next;
-        indexes.set(next, index);
-    }
-});
