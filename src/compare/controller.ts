@@ -90,6 +90,10 @@ export class CompareController {
     /** Called by the host on every render with the viewer's current session. */
     setCurrent(events: readonly ObservatoryEvent[], label = "current session"): void {
         this.current = events;
+        if (events.length === 0) {
+            // Nothing to analyse, so no throttled refresh can be pending.
+            this.pendingSince = null;
+        }
         if (label !== this.currentLabel) {
             this.currentLabel = label;
             this.version += 1;
@@ -115,6 +119,7 @@ export class CompareController {
         this.sources[side] = { kind: "recording", label, events, rejected };
         this.errors[side] = null;
         this.version += 1;
+        this.dropPendingIfCurrentUnused();
     }
 
     useCurrent(side: SideId): void {
@@ -127,6 +132,14 @@ export class CompareController {
         this.sources[side] = { kind: "empty" };
         this.errors[side] = null;
         this.version += 1;
+        this.dropPendingIfCurrentUnused();
+    }
+
+    /** A pending refresh only means something while a side still shows the current session. */
+    private dropPendingIfCurrentUnused(): void {
+        if (this.sources.a.kind !== "current" && this.sources.b.kind !== "current") {
+            this.pendingSince = null;
+        }
     }
 
     swap(): void {
@@ -170,6 +183,7 @@ export class CompareController {
             return a;
         }
         if (this.current.length === 0) {
+            this.pendingSince = null;
             return null;
         }
         const events = this.current;

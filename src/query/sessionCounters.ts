@@ -195,7 +195,7 @@ export function stepCounters(c: SessionCounters, e: ObservatoryEvent): void {
             c.activeAgents.add(agent);
         } else if (t === "agent.started") {
             c.activeAgents.add(agent);
-        } else if (t === "agent.completed" || t === "agent.cancelled") {
+        } else if (t === "agent.completed" || t === "agent.cancelled" || t === "agent.failed") {
             if (t === "agent.completed") {
                 c.agentsCompleted += 1;
             }
