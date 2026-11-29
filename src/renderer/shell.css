@@ -50,6 +50,8 @@
    faster), each cut with an ellipsis; the connection chip, the synthetic
    marker and the mode badge keep their size. */
 #shell .badges {
+    /* Floor of the source and capture pills: 60 px of text inside their padding and border. */
+    --pill-min: 86px;
     flex: 1 1 0;
     display: flex;
     flex-wrap: nowrap;
@@ -64,7 +66,7 @@
 #shell .badges > *,
 #shell #source-badge {
     flex: 0 1 auto;
-    min-width: 0; /* the pill's padding is the real floor, see the note on .source-slot */
+    min-width: 0; /* the pills' floor (--pill-min) is set on #source-badge and #capture-badge below */
     max-width: 100%;
     white-space: nowrap;
     overflow: hidden;
@@ -93,7 +95,6 @@
    SYNTHETIC DATA drops "DATA" and the actions pack closer (rule below).
    Below 1440 px the group has a row of its own (media query below). */
 #shell .source-slot {
-    --pill-min: 86px;
     display: flex;
     flex: 0 100 auto;
     min-width: var(--pill-min);
@@ -103,12 +104,12 @@
 
 #shell #source-badge {
     max-width: 220px;
-    min-width: 86px; /* --pill-min of the slot */
+    min-width: var(--pill-min);
     overflow-wrap: normal;
 }
 
 #shell #capture-badge {
-    min-width: 86px; /* --pill-min of the slot */
+    min-width: var(--pill-min);
 }
 
 /* One-row bar, tight (the worst case is partly connected with a synthetic producer: the

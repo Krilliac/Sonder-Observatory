@@ -306,10 +306,10 @@ test.describe("app bar", () => {
 });
 
 test.describe("app bar with long status text", () => {
-    /** Widths around each tier of the bar: one row (1440), two rows (1439, 1360, 1359, 1280, 1024), narrow (420). */
-    const WIDTHS = [1440, 1439, 1360, 1359, 1280, 1024, 420] as const;
+    /** Widths around each tier of the bar: one row (1440 to 1520; the condensed band ends at 1519), two rows (1439, 1360, 1359, 1280, 1024), narrow (420). */
+    const WIDTHS = [1520, 1519, 1440, 1439, 1360, 1359, 1280, 1024, 420] as const;
     /** Widths where the pills must be readable, not clipped to their padding (the one-row bar at 1440 included). */
-    const READABLE_PILL_WIDTHS: readonly number[] = [1440, 1439, 1360, 1359, 1280, 1024];
+    const READABLE_PILL_WIDTHS: readonly number[] = [1520, 1519, 1440, 1439, 1360, 1359, 1280, 1024];
 
     for (const width of WIDTHS) {
         test(`${width} wide: a long capture policy never covers the actions`, async ({ page }, testInfo) => {
