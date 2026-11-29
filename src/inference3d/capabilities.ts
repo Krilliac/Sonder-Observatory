@@ -42,6 +42,8 @@ export interface StreamFacts {
     chunkEvents: number;
     kvEvents: number;
     schedulerConfigured: boolean;
+    /** Health `scheduler.active` is true (KV snapshot source). */
+    kvSnapshot: boolean;
     textEvents: number;
 }
 
@@ -70,6 +72,7 @@ export function emptyFacts(stream: string, producer: string, nodeId: string): St
         chunkEvents: 0,
         kvEvents: 0,
         schedulerConfigured: false,
+        kvSnapshot: false,
         textEvents: 0,
     };
 }
@@ -337,6 +340,8 @@ export function producerCapabilities(f: StreamFacts, health?: readonly { name: s
             case "kv":
                 if (f.kvEvents > 0) {
                     panels.push(panel(id, "available", `${f.kvEvents} kv.* event(s) (logical blocks, not device memory)`));
+                } else if (f.kvSnapshot) {
+                    panels.push(panel(id, "available", `snapshot from ${code("/v1/sonder/health")} scheduler.kv (logical blocks, not device memory)`));
                 } else if (f.schedulerConfigured) {
                     panels.push(panel(id, "waiting", "scheduler configured; waiting for kv.* events"));
                 } else {
