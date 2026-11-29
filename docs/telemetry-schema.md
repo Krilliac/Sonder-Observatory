@@ -266,7 +266,8 @@ detectors and the topology already read (captured in
 `tests/fixtures/sonder-runtime-orchestration.ndjson`):
 
 - `retry.scheduled`: `scope` (`provider`, `model_call` or `tool`), `attempt`
-  (the upcoming attempt), `reason_code`, optional `provider` / `tool`; envelope
+  (the upcoming attempt within the retrying loop), `reason_code`, optional
+  `provider` / `tool` / `delay_ms` (the back-off before the re-send); envelope
   `request_id` is the turn. Feeds retry-storm.
 - `guard.no_progress`: `tool`, `repeats`, `args_hash` (a per-process keyed
   digest; never the arguments). Feeds no-progress-loop (producer-reported).
