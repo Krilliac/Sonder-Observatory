@@ -11,7 +11,11 @@ import { mountDropZone } from "./dropZone";
 export type LoadedRecording = ReturnType<typeof loadRecording>;
 
 export interface RecordingLoaderHooks {
-    afterLiveStopped(load: () => void): void;
+    /**
+     * Runs `load` once any live session is stopped. `declined`, when given, runs instead if the
+     * replace confirmation does not proceed (Cancel, a failed save, or a dialog already open).
+     */
+    afterLiveStopped(load: () => void, declined?: () => void): void;
     onLoaded(loaded: LoadedRecording, source: "fixture" | "file", label: string): void;
     onNotice(message: string): void;
     onRender(): void;
@@ -66,7 +70,11 @@ export class RecordingLoader {
     }
 
     openStreamAfterLive(stream: ReadableStream<Uint8Array>, label: string): void {
-        this.hooks.afterLiveStopped(() => this.loadChunked((opts) => loadRecordingStream(stream, opts), "file", label));
+        this.hooks.afterLiveStopped(
+            () => this.loadChunked((opts) => loadRecordingStream(stream, opts), "file", label),
+            // Nothing will read the stream now: release the native file/IPC source behind it.
+            () => void stream.cancel().catch(() => undefined),
+        );
     }
 
     loadText(text: string, source: "fixture" | "file", label: string): void {

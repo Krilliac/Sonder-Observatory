@@ -39,10 +39,12 @@ import { ProducersPanel } from "./producersPanel";
 import { RecordingLoader, type LoadedRecording } from "./recordingLoader";
 import { browserRenderEnvironment, FrameLoop, LiveRenderThrottle, LIVE_PANEL_REFRESH_MS, refreshDue } from "./renderPolicy";
 import { confirmDiscardLive } from "./replaceConfirm";
-import { discardDialogText, unsavedLiveEvents, type SaveMark } from "./sessionGuard";
+import { DiscardGuard, unsavedLiveEvents, type SaveMark } from "./sessionGuard";
 import { sessionPhase } from "./sessionPhase";
 import { readShortcutsEnabled, ShortcutsDialog, writeShortcutsEnabled } from "./shortcuts";
 import { mountSplitter } from "./splitter";
+import { mountOverflowFade } from "./tabFade";
+import type { SessionStatus } from "./sessionStatus";
 import { currentSessionStatus, renderHeaderStatus, renderWarningsRegion } from "./statusChrome";
 import { safeStorage, type ThemeController } from "./theme";
 import { readDockPref, resolveDockSize, scrubberValueText, withDockChoice, writeDockPref, type DockPref, type DockSize } from "./timeDock";
@@ -133,8 +135,8 @@ export class ObservatoryApp {
     private exportNotice: string | null = null;
     /** Ingested count at the last whole-session .sobs save of this session (sessionGuard.ts); null when never saved. */
     private saveMark: SaveMark | null = null;
-    /** True from the moment the discard question opens until its answer has been carried out. */
-    private discardPending = false;
+    /** Serialises the discard question: one dialog at a time, and exactly one of proceed/declined per request. */
+    private readonly discardGuard = new DiscardGuard();
     /** The viewer's stored dock choice per view group (timeDock.ts); read once in start(). */
     private dockPref: DockPref = { overview: null, other: null };
     /** Size the dock was last drawn at; render() resolves it again on every pass. */
@@ -170,7 +172,7 @@ export class ObservatoryApp {
             onQueueRender: () => this.liveRenders.request(),
         });
         this.loader = new RecordingLoader({
-            afterLiveStopped: (load) => this.guardLiveDiscard(false, () => this.live.afterLiveStopped(load)),
+            afterLiveStopped: (load, declined) => this.guardLiveDiscard(false, () => this.live.afterLiveStopped(load), declined),
             onLoaded: (loaded, source, label) => this.applyLoaded(loaded, source, label),
             onNotice: (message) => {
                 this.notices = [message];
@@ -247,7 +249,7 @@ export class ObservatoryApp {
             this.selectedId = event ? event.event_id : this.selectedId;
             this.render();
         });
-        this.timeStrip = new TimeStripView(byId<HTMLCanvasElement>("time-strip"));
+        this.timeStrip = new TimeStripView(byId<HTMLCanvasElement>("time-strip"), () => this.queueRender());
         this.eventTable = new EventTable(byId("table-wrap"), (e) => this.select(e));
         const view = VIEWS.find((v) => v.id === params.view);
         if (view) {
@@ -257,6 +259,7 @@ export class ObservatoryApp {
         this.dockPref = readDockPref(this.storage);
         this.metricsPref = readMetricsPref(this.storage);
         this.bindControls();
+        mountOverflowFade(byId("view-tabs"));
         // Crossing into the narrow layout collapses Sources (stacked above the view it would take the first
         // screen); crossing back restores the wide choice. Neither is the viewer's choice, so neither is stored.
         window.matchMedia?.(NARROW_QUERY).addEventListener("change", (ev) => this.applySidebar(ev.matches ? false : readWideSidebarOpen(this.storage)));
@@ -537,34 +540,21 @@ export class ObservatoryApp {
     /**
      * Runs `proceed` (which replaces or closes the session) at once unless live
      * events would be lost; then it asks first (replaceConfirm.ts). Producers keep
-     * streaming while the question is open. Cancel does nothing; "save" continues
+     * streaming while the question is open. Cancel runs `declined` (if given); "save" continues
      * only if the whole-session save wrote a file (the export notice says why
-     * not). A request that arrives while one is pending is dropped.
+     * not; otherwise `declined` runs). A request that arrives while one is pending is dropped
+     * (and `declined` runs for it).
      */
-    private guardLiveDiscard(closing: boolean, proceed: () => void): void {
-        const events = unsavedLiveEvents({ source: this.store.source, ingested: this.store.events.length + this.store.droppedByRetention }, this.saveMark);
-        if (events === 0) {
-            proceed();
-            return;
-        }
-        if (this.discardPending) {
-            return;
-        }
-        this.discardPending = true;
-        const producers = this.live.connections.length + this.live.closedCount;
-        void confirmDiscardLive(discardDialogText({ events, producers, closing }))
-            .then(async (answer) => {
-                if (answer === "cancel") {
-                    return;
-                }
-                if (answer === "save" && !(await this.exportAs({ format: "sobs", scope: "session" }))) {
-                    return;
-                }
-                proceed();
-            })
-            .finally(() => {
-                this.discardPending = false;
-            });
+    private guardLiveDiscard(closing: boolean, proceed: () => void, declined?: () => void): void {
+        void this.discardGuard.run({
+            events: unsavedLiveEvents({ source: this.store.source, ingested: this.store.events.length + this.store.droppedByRetention }, this.saveMark),
+            producers: this.live.connections.length + this.live.closedCount,
+            closing,
+            ask: confirmDiscardLive,
+            save: () => this.exportAs({ format: "sobs", scope: "session" }),
+            proceed,
+            declined,
+        });
     }
 
     /** Ends the session and returns to Start: no source, no producers, no filters, no selection. */
@@ -746,15 +736,16 @@ export class ObservatoryApp {
         const visible = this.cursor.visibleEvents();
         // Equal to deriveMetrics(visible), from the incremental index.
         const metrics = this.cursor.metrics();
+        // One status per render: the header chips and the onboarding line both read it.
+        const status = currentSessionStatus(this.store, this.live.connections, this.live.closedCount);
         renderHeaderStatus({
             store: this.store,
-            connections: this.live.connections,
-            closedCount: this.live.closedCount,
+            status,
             follow: this.follow,
             playing: this.playing,
             speed: this.speed,
         });
-        this.renderSources();
+        this.renderSources(status);
         this.live.renderConnectConfirm();
         this.warningsText = renderWarningsRegion(
             {
@@ -792,7 +783,7 @@ export class ObservatoryApp {
     }
 
     /** Exactly one of #onboarding (start, waiting), #main-loading (loading) and #analysis (session) is shown. */
-    private renderSources(): void {
+    private renderSources(status: SessionStatus): void {
         this.producersPanel?.update(this.live.producerCardModels());
         const loadingLabel = this.loader.loading;
         const phase = sessionPhase({
@@ -804,7 +795,7 @@ export class ObservatoryApp {
         if (shell.dataset.phase !== phase) {
             shell.dataset.phase = phase;
         }
-        this.onboarding?.setStatus(currentSessionStatus(this.store, this.live.connections, this.live.closedCount).waiting);
+        this.onboarding?.setStatus(status.waiting);
         this.onboarding?.setVisible(phase === "start" || phase === "waiting");
         const loading = byId("main-loading");
         const loadingText = phase === "loading" ? `Loading ${loadingLabel ?? ""}…` : "";

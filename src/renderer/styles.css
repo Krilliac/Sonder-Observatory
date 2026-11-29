@@ -406,25 +406,6 @@ kbd {
     }
 }
 
-.conn::before {
-    content: "●";
-    margin-right: var(--space-2);
-    color: var(--color-muted);
-}
-
-/* #live-status tone: an aggregate of the producer card states. */
-.conn[data-tone="ok"]::before {
-    color: var(--semantic-healthy);
-}
-
-.conn[data-tone="warn"]::before {
-    color: var(--semantic-warning);
-}
-
-.conn[data-tone="error"]::before {
-    color: var(--semantic-error);
-}
-
 /* Header status chips (design board "Status indicators"): dot + word, never colour alone. */
 .chip {
     display: inline-flex;

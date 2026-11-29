@@ -12,8 +12,8 @@ import { sessionStatus, type SessionStatus } from "./sessionStatus";
 
 export interface HeaderStatusInput {
     store: SessionStore;
-    connections: readonly ProducerConnection[];
-    closedCount: number;
+    /** Computed once per render by the caller (currentSessionStatus) and shared with the onboarding status. */
+    status: SessionStatus;
     follow: boolean;
     playing: boolean;
     speed: number;
@@ -99,7 +99,7 @@ function captureTone(policy: string): "idle" | "warn" {
 
 export function renderHeaderStatus(input: HeaderStatusInput): void {
     const s = input.store;
-    const status = currentSessionStatus(s, input.connections, input.closedCount);
+    const status = input.status;
     const source = byId("source-badge");
     setStatusText(source, status.source);
     // The badge is one line with an ellipsis (shell.css); the tooltip has the whole label.

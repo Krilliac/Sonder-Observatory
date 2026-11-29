@@ -192,7 +192,7 @@ export function buildAppLayout(deps: AppLayoutDeps): HTMLElement {
                         { class: "view-bar" },
                         h(
                             "div",
-                            { class: "tabs", role: "tablist", "aria-label": "Views" },
+                            { id: "view-tabs", class: "tabs", role: "tablist", "aria-label": "Views" },
                             ...VIEWS.map((v) =>
                                 h("button", { id: `tab-${v.id}`, type: "button", role: "tab", class: "tab", "aria-controls": `view-${v.id}`, text: v.title }),
                             ),
