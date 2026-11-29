@@ -5,7 +5,7 @@
 import type { ComparePanel } from "../compare/panel";
 import { findingsSignature, FindingsController, renderFindingsPanel, runDiagnostics } from "../diagnostics";
 import type { Inference3DPanel } from "../inference3d/inference3dPanel";
-import type { HealthBackend } from "../ingest/live/health";
+import type { HealthBackend, HealthScheduler } from "../ingest/live/health";
 import type { ObservatoryEvent } from "../protocol/events";
 import type { ReplayCursor } from "../replay/controller";
 import type { SessionStore } from "../replay/session";
@@ -22,7 +22,7 @@ export interface ViewTabsHooks {
     getSelectedId(): string | null;
     isFollow(): boolean;
     describeSource(): string;
-    healthByInstance(): { map: Map<string, readonly HealthBackend[]>; levels: Map<string, string>; stamp: string };
+    healthByInstance(): { map: Map<string, readonly HealthBackend[]>; levels: Map<string, string>; schedulers?: Map<string, HealthScheduler>; stamp: string };
     setHighlighted(ids: readonly string[]): void;
     selectEventById(id: string): void;
     selectEvent(event: ObservatoryEvent): void;
@@ -206,6 +206,7 @@ export class ViewTabsController {
                 nowNs: cursor.events.length > 0 ? cursor.originNs + cursor.position : null,
                 health: health.map,
                 declaredLevels: health.levels,
+                schedulers: health.schedulers,
                 healthStamp: health.stamp,
                 relativeTime: (ns) => fmtRelNs(ns - cursor.originNs),
             });

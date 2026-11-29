@@ -59,8 +59,34 @@ export interface HealthGpuPool {
     llamaArgDevice: string | null;
 }
 
+/** Logical KV block pool snapshot (`scheduler.kv`); every field is null when the server omits or corrupts it. */
+export interface HealthKvSnapshot {
+    scope: string | null;
+    blockSizeTokens: number | null;
+    totalBlocks: number | null;
+    freeBlocks: number | null;
+    cachedBlocks: number | null;
+    pinnedBlocks: number | null;
+    sharedBlocks: number | null;
+    sequences: number | null;
+    prefixHitBlocks: number | null;
+    avoidedPrefillTokens: number | null;
+    evictions: number | null;
+}
+
+/** Scheduler snapshot from `/v1/sonder/health` `scheduler`; `kv`/`counters` are null when the mode is `off` or absent. */
+export interface HealthScheduler {
+    mode: string | null;
+    active: boolean | null;
+    kv: HealthKvSnapshot | null;
+    /** Non-negative numeric counters; `preemptions` entries are flattened as `preemptions.<reason>`. */
+    counters: Record<string, number> | null;
+}
+
 export interface ProducerHealth {
     backends: HealthBackend[];
+    /** Optional scheduler snapshot (newer servers only). */
+    scheduler?: HealthScheduler;
     models: { id: string; backend: string | null }[];
     telemetryLevel: string | null;
     /** Optional GPU inventory reported on `/v1/sonder/health` (`gpus[]`). */
@@ -223,6 +249,67 @@ export function parseGpuPool(value: unknown): HealthGpuPool | null {
     return hasAnyField ? parsed : null;
 }
 
+function nonNegNum(v: unknown): number | null {
+    return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+function parseKvSnapshot(value: unknown): HealthKvSnapshot | null {
+    if (!isObject(value)) {
+        return null;
+    }
+    return {
+        scope: boundedText(value.scope),
+        blockSizeTokens: nonNegInt(value.block_size_tokens),
+        totalBlocks: nonNegInt(value.total_blocks),
+        freeBlocks: nonNegInt(value.free_blocks),
+        cachedBlocks: nonNegInt(value.cached_blocks),
+        pinnedBlocks: nonNegInt(value.pinned_blocks),
+        sharedBlocks: nonNegInt(value.shared_blocks),
+        sequences: nonNegInt(value.sequences),
+        prefixHitBlocks: nonNegInt(value.prefix_hit_blocks),
+        avoidedPrefillTokens: nonNegInt(value.avoided_prefill_tokens),
+        evictions: nonNegInt(value.evictions),
+    };
+}
+
+function parseSchedulerCounters(value: unknown): Record<string, number> | null {
+    if (!isObject(value)) {
+        return null;
+    }
+    const out: Record<string, number> = {};
+    let count = 0;
+    const take = (key: string, v: unknown): void => {
+        const n = nonNegNum(v);
+        if (n !== null && key.length <= MAX_TEXT_LEN && count < MAX_CAPABILITIES) {
+            out[key] = n;
+            count += 1;
+        }
+    };
+    for (const [k, v] of Object.entries(value)) {
+        if (k === "preemptions") {
+            for (const [pk, pv] of isObject(v) ? Object.entries(v) : []) {
+                take(`preemptions.${pk}`, pv);
+            }
+        } else {
+            take(k, v);
+        }
+    }
+    return out;
+}
+
+/** Parses `scheduler` from `/v1/sonder/health`; null (treated as absent) unless it is an object. Never throws. */
+export function parseScheduler(value: unknown): HealthScheduler | null {
+    if (!isObject(value)) {
+        return null;
+    }
+    return {
+        mode: boundedText(value.mode),
+        active: typeof value.active === "boolean" ? value.active : null,
+        kv: parseKvSnapshot(value.kv),
+        counters: parseSchedulerCounters(value.counters),
+    };
+}
+
 /** Reads the fields Observatory uses from `/v1/sonder/health`; null when the document has no backend list. */
 export function parseHealth(value: unknown): ProducerHealth | null {
     if (!isObject(value) || !Array.isArray(value.backends)) {
@@ -246,6 +333,10 @@ export function parseHealth(value: unknown): ProducerHealth | null {
     const combined = nonNegInt(value.combined_gpu_vram_mib) ?? gpuPool?.combinedGpuVramMib ?? null;
     if (combined !== null) {
         out.combinedGpuVramMib = combined;
+    }
+    const scheduler = parseScheduler(value.scheduler);
+    if (scheduler !== null) {
+        out.scheduler = scheduler;
     }
     return out;
 }

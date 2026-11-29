@@ -333,6 +333,9 @@ function cloneHealth(h: ProducerHealth): ProducerHealth {
         backends: h.backends.map((b) => ({ ...b, capabilities: [...b.capabilities] })),
         models: h.models.map((m) => ({ ...m })),
         telemetryLevel: h.telemetryLevel,
+        ...(h.scheduler !== undefined
+            ? { scheduler: { ...h.scheduler, kv: h.scheduler.kv ? { ...h.scheduler.kv } : null, counters: h.scheduler.counters ? { ...h.scheduler.counters } : null } }
+            : {}),
         ...(h.gpus !== undefined ? { gpus: h.gpus.map(cloneGpu) } : {}),
         ...(h.gpuPool !== undefined ? { gpuPool: h.gpuPool ? cloneGpuPool(h.gpuPool) : null } : {}),
         ...(h.combinedGpuVramMib !== undefined ? { combinedGpuVramMib: h.combinedGpuVramMib } : {}),

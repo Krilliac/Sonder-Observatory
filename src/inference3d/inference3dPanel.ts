@@ -10,7 +10,7 @@
 import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
 import { derivePipeline } from "./derive";
-import type { HealthBackend, PipelineModel } from "./model";
+import type { HealthBackend, HealthScheduler, PipelineModel } from "./model";
 import {
     buildEntityRows,
     renderEntityTable,
@@ -50,6 +50,8 @@ export interface Inference3DInput {
     health: ReadonlyMap<string, readonly HealthBackend[]>;
     /** Declared telemetry level per producer instance id (live connections). */
     declaredLevels?: ReadonlyMap<string, string>;
+    /** Scheduler health snapshot per producer instance id (live connections). */
+    schedulers?: ReadonlyMap<string, HealthScheduler>;
     /** Changes whenever `health` changes (cheap memo key). */
     healthStamp: string;
     /** Formats a mono_ns relative to the session start. */
@@ -335,7 +337,7 @@ export class Inference3DPanel {
 
     private render(input: Inference3DInput): void {
         this.indexEvents(input.all);
-        const model = derivePipeline(input.visible, { nowNs: input.nowNs, health: input.health, declaredLevels: input.declaredLevels });
+        const model = derivePipeline(input.visible, { nowNs: input.nowNs, health: input.health, declaredLevels: input.declaredLevels, schedulers: input.schedulers });
         this.model = model;
         this.rows = buildEntityRows(model, input.visible, input.relativeTime);
         if (this.selected && !this.rows.has(this.selected)) {

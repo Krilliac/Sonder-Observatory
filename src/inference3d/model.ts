@@ -235,7 +235,7 @@ export interface ProducerCapabilities {
 }
 
 /** Backend facts from a producer's health document (`/v1/sonder/health`), keyed by producer instance. */
-export type { HealthBackend } from "../ingest/live/health";
+export type { HealthBackend, HealthScheduler } from "../ingest/live/health";
 
 export interface PipelineModel {
     /** mono_ns the model describes (the replay cursor); null when there are no events. */

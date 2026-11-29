@@ -235,6 +235,49 @@ describe("parseHealth / parseGpuInventory / parseGpuPool / parseNode", () => {
     });
 });
 
+describe("parseHealth scheduler snapshot", () => {
+    const base = { backends: [{ name: "ollama", available: true, capabilities: [] }] };
+    const kv = {
+        scope: "logical", block_size_tokens: 16, total_blocks: 4096, free_blocks: 4000, cached_blocks: 5, pinned_blocks: 7,
+        shared_blocks: 2, sequences: 3, prefix_hit_blocks: 9, avoided_prefill_tokens: 144, evictions: 1,
+    };
+
+    it("parses a full scheduler block", () => {
+        const counters = { steps: 10, queued_sequences: 2, batch_token_occupancy: 0.5, preemptions: { kv_pressure: 1, swap: 0 } };
+        const s = parseHealth({ ...base, scheduler: { mode: "automatic", active: true, kv, counters } })!.scheduler!;
+        expect(s.mode).toBe("automatic");
+        expect(s.active).toBe(true);
+        expect(s.kv).toEqual({
+            scope: "logical", blockSizeTokens: 16, totalBlocks: 4096, freeBlocks: 4000, cachedBlocks: 5, pinnedBlocks: 7,
+            sharedBlocks: 2, sequences: 3, prefixHitBlocks: 9, avoidedPrefillTokens: 144, evictions: 1,
+        });
+        expect(s.counters).toEqual({ steps: 10, queued_sequences: 2, batch_token_occupancy: 0.5, "preemptions.kv_pressure": 1, "preemptions.swap": 0 });
+    });
+
+    it("never throws on malformed input and nulls bad fields", () => {
+        for (const bad of [null, 5, "x", [], true]) {
+            expect(parseHealth({ ...base, scheduler: bad })!.scheduler).toBeUndefined();
+        }
+        const s = parseHealth({
+            ...base,
+            scheduler: { mode: 7, active: "yes", kv: { total_blocks: -1, free_blocks: "3", pinned_blocks: 1.5, evictions: 2 }, counters: { steps: -4, x: "a", preemptions: 3 } },
+        })!.scheduler!;
+        expect(s).toMatchObject({ mode: null, active: null });
+        expect(s.kv).toMatchObject({ totalBlocks: null, freeBlocks: null, pinnedBlocks: null, evictions: 2 });
+        expect(s.counters).toEqual({});
+        expect(parseHealth({ ...base, scheduler: { kv: [], counters: "no" } })!.scheduler).toEqual({ mode: null, active: null, kv: null, counters: null });
+    });
+
+    it("leaves scheduler absent on older servers", () => {
+        expect("scheduler" in parseHealth(base)!).toBe(false);
+    });
+
+    it("mode off with null kv and counters", () => {
+        const s = parseHealth({ ...base, scheduler: { mode: "off", active: false, kv: null, counters: null } })!.scheduler!;
+        expect(s).toEqual({ mode: "off", active: false, kv: null, counters: null });
+    });
+});
+
 describe("SSRF host and URL guards (isAllowedNodeHost, nodeUrl, healthUrl, fetchProducerNode)", () => {
     it("allows loopback, RFC 1918 private IPv4, RFC 4193 IPv6 ULA, and .local / .home.arpa hosts", () => {
         const allowedHosts = [

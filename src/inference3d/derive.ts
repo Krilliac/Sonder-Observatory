@@ -21,6 +21,7 @@ import {
     type Alternative,
     type ChunkEntity,
     type HealthBackend,
+    type HealthScheduler,
     type KvPool,
     type Lane,
     type LayerEntity,
@@ -55,6 +56,8 @@ export interface DeriveOptions {
     health?: ReadonlyMap<string, readonly HealthBackend[]>;
     /** Declared telemetry level per producer instance id (discovery `sampling_level`, else health `telemetry.level`). */
     declaredLevels?: ReadonlyMap<string, string>;
+    /** Scheduler health snapshot per producer instance id; seeds the KV pool and wins over the event running sum. */
+    schedulers?: ReadonlyMap<string, HealthScheduler>;
     /** Most recent finished requests to keep (default MAX_FINISHED). */
     maxFinished?: number;
 }
@@ -740,6 +743,43 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                     f.completedProbsWithoutAlts += 1;
                 }
             }
+        }
+    }
+
+    for (const f of facts.values()) {
+        const sched = f.instanceId ? options.schedulers?.get(f.instanceId) : undefined;
+        if (!sched) {
+            continue;
+        }
+        f.kvSnapshot = sched.active === true;
+        const snap = sched.kv;
+        if (!snap || snap.totalBlocks === null) {
+            continue;
+        }
+        let pool = kv.get(f.stream);
+        if (!pool) {
+            pool = {
+                id: tupleKey("kv", f.stream),
+                stream: f.stream,
+                producer: f.producer,
+                nodeId: f.nodeId,
+                usedBlocks: 0,
+                totalBlocks: null,
+                occupancy: null,
+                level: null,
+                reusedTokens: 0,
+                evidence: [],
+            };
+            kv.set(f.stream, pool);
+        }
+        pool.totalBlocks = snap.totalBlocks;
+        if (snap.freeBlocks !== null) {
+            pool.usedBlocks = Math.max(0, snap.totalBlocks - snap.freeBlocks);
+        } else if (snap.pinnedBlocks !== null) {
+            pool.usedBlocks = snap.pinnedBlocks;
+        }
+        if (pool.occupancy === null && snap.totalBlocks > 0 && (snap.freeBlocks !== null || snap.pinnedBlocks !== null)) {
+            pool.occupancy = Math.min(1, pool.usedBlocks / snap.totalBlocks);
         }
     }
 

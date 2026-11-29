@@ -126,6 +126,51 @@ describe("derivePipeline: live-like Ollama pool (qwen3:14b + deepseek-r1:14b on 
     });
 });
 
+describe("derivePipeline: scheduler health snapshot (KV)", () => {
+    const events = ollamaPoolFixture();
+    const kvFree = events.filter((e) => !e.event_type.startsWith("kv.") && e.event_type !== "scheduler.configured");
+    const snap = (total: number | null, free: number | null, active = true) =>
+        new Map([
+            [
+                "tel-ws0000000001",
+                {
+                    mode: "automatic",
+                    active,
+                    counters: null,
+                    kv: { scope: "logical", blockSizeTokens: 16, totalBlocks: total, freeBlocks: free, cachedBlocks: null, pinnedBlocks: null, sharedBlocks: null, sequences: null, prefixHitBlocks: null, avoidedPrefillTokens: null, evictions: null },
+                },
+            ],
+        ]);
+
+    it("seeds the pool and reports a snapshot source when no kv.* events arrived", () => {
+        const none = derivePipeline(kvFree);
+        expect(none.kvPools.find((p) => p.nodeId === "workstation")).toBeUndefined();
+        expect(panel(none, "workstation", "sonder-inference", "kv").status).toBe("unavailable");
+        const m = derivePipeline(kvFree, { schedulers: snap(4096, 4000) });
+        const pool = m.kvPools.find((p) => p.nodeId === "workstation")!;
+        expect(pool).toMatchObject({ totalBlocks: 4096, usedBlocks: 96 });
+        expect(pool.occupancy).toBeCloseTo(96 / 4096);
+        const kvPanel = panel(m, "workstation", "sonder-inference", "kv");
+        expect(kvPanel.status).toBe("available");
+        expect(kvPanel.reason).toContain("snapshot");
+    });
+
+    it("does not report availability when the scheduler is inactive", () => {
+        const m = derivePipeline(kvFree, { schedulers: snap(4096, 4096, false) });
+        expect(panel(m, "workstation", "sonder-inference", "kv").status).toBe("unavailable");
+    });
+
+    it("lets the snapshot correct a drifted allocated-minus-freed sum", () => {
+        const drifted = derivePipeline(events);
+        expect(drifted.kvPools.find((p) => p.nodeId === "workstation")!.usedBlocks).toBe(24);
+        const m = derivePipeline(events, { schedulers: snap(4096, 4000) });
+        const pool = m.kvPools.find((p) => p.nodeId === "workstation")!;
+        expect(pool.usedBlocks).toBe(96);
+        expect(pool.totalBlocks).toBe(4096);
+        expect(m.kvPools.find((p) => p.nodeId === "node1")!.usedBlocks).toBe(0);
+    });
+});
+
 describe("derivePipeline: synthetic deep producer (reserved layer/operator events, proposed shapes)", () => {
     const events = deepSyntheticFixture(8, 6);
     const m = derivePipeline(events);
