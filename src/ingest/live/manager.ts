@@ -322,11 +322,24 @@ export async function probeProducer(url: string, opts: ProbeOptions = {}): Promi
     };
 }
 
+interface ChildMemo<T> {
+    src: T;
+    frozen: T;
+}
+
 interface Entry {
     connection: ProducerConnection;
     client: LiveIngestClient | null;
     unsubscribe: (() => void) | null;
     removed: boolean;
+    /** Last frozen snapshot and the shallow field copy it was cloned from; reused while no field was replaced. */
+    snapshotCache?: { source: ProducerConnection; frozen: ProducerConnection };
+    /** Frozen copies of the large documents, keyed by the identity of the source object they were cloned from. */
+    childCache?: {
+        health?: ChildMemo<ProducerHealth>;
+        node?: ChildMemo<ProducerNode>;
+        discovery?: ChildMemo<NonNullable<ProducerConnection["discovery"]>>;
+    };
     /** Health re-poll state (live connections with a `links.health`); null until the first fetch is scheduled. */
     healthPoll?: {
         url: string;
@@ -407,14 +420,78 @@ function cloneNode(n: ProducerNode): ProducerNode {
     };
 }
 
-function snapshot(connection: ProducerConnection): ProducerConnection {
+/** Frozen clone of `src`, rebuilt only when the connection now holds a different source object. */
+function frozenChild<K extends keyof NonNullable<Entry["childCache"]>, T extends object>(
+    entry: Entry,
+    key: K,
+    src: T,
+    clone: (value: T) => T,
+): T {
+    const cache = (entry.childCache ??= {});
+    const memo = cache[key] as ChildMemo<T> | undefined;
+    if (memo && memo.src === src) {
+        return memo.frozen;
+    }
+    const frozen = deepFreeze(clone(src));
+    (cache as Record<string, ChildMemo<T>>)[key] = { src, frozen };
+    return frozen;
+}
+
+function snapshot(entry: Entry): ProducerConnection {
+    const connection = entry.connection;
     return {
         ...connection,
+        discovery: connection.discovery ? frozenChild(entry, "discovery", connection.discovery, (d) => structuredClone(d)) : null,
         identity: connection.identity ? { ...connection.identity } : null,
-        health: connection.health ? cloneHealth(connection.health) : null,
-        ...(connection.node !== undefined ? { node: connection.node ? cloneNode(connection.node) : null } : {}),
+        health: connection.health ? frozenChild(entry, "health", connection.health, cloneHealth) : null,
+        ...(connection.node !== undefined ? { node: connection.node ? frozenChild(entry, "node", connection.node, cloneNode) : null } : {}),
         status: { ...connection.status },
     };
+}
+
+function refuseMutation(): never {
+    throw new TypeError("connection snapshots are read-only");
+}
+
+/** Freezes plain objects and arrays; a Map (freeze alone does not stop set/delete) gets throwing mutators. */
+function deepFreeze<T>(value: T): T {
+    if (value === null || typeof value !== "object" || Object.isFrozen(value)) {
+        return value;
+    }
+    if (value instanceof Map) {
+        const map = value as Map<unknown, unknown>;
+        map.set = refuseMutation;
+        map.delete = refuseMutation;
+        map.clear = refuseMutation;
+        Object.freeze(map);
+        return value;
+    }
+    Object.freeze(value);
+    for (const child of Object.values(value as Record<string, unknown>)) {
+        deepFreeze(child);
+    }
+    return value;
+}
+
+/**
+ * Immutable view of an entry. Every mutation of `entry.connection` replaces a field by reference, so a shallow
+ * field comparison against the copy the cache was built from detects any change; an unchanged connection
+ * returns the identical frozen object instead of being deep-cloned again.
+ */
+function cachedSnapshot(entry: Entry): ProducerConnection {
+    const connection = entry.connection;
+    const cache = entry.snapshotCache;
+    if (cache) {
+        const a = cache.source as unknown as Record<string, unknown>;
+        const b = connection as unknown as Record<string, unknown>;
+        const keys = Object.keys(b);
+        if (keys.length === Object.keys(a).length && keys.every((k) => a[k] === b[k])) {
+            return cache.frozen;
+        }
+    }
+    const frozen = deepFreeze(snapshot(entry));
+    entry.snapshotCache = { source: { ...connection }, frozen };
+    return frozen;
 }
 
 export class LiveConnectionManager {
@@ -462,7 +539,7 @@ export class LiveConnectionManager {
         } catch (error) {
             this.fail(entry, `unexpected error: ${(error as Error)?.message ?? String(error)}`);
         }
-        return snapshot(entry.connection);
+        return cachedSnapshot(entry);
     }
 
     /** Stops a producer's stream. Events already received stay in the store. */
@@ -490,13 +567,13 @@ export class LiveConnectionManager {
     }
 
     list(): ProducerConnection[] {
-        return [...this.entries.values()].map((e) => snapshot(e.connection));
+        return [...this.entries.values()].map((e) => cachedSnapshot(e));
     }
 
     /** Subscribes to connection changes; the listener is called immediately. */
     subscribe(listener: (connections: readonly ProducerConnection[]) => void): () => void {
         this.listeners.add(listener);
-        listener(this.list());
+        this.callListener(listener, this.list());
         return () => {
             this.listeners.delete(listener);
         };
@@ -754,13 +831,23 @@ export class LiveConnectionManager {
         entry.connection.identity = seen;
     }
 
+    /** One throwing listener must not stop the others (or the producer path that triggered the notify). */
+    private callListener(listener: (connections: readonly ProducerConnection[]) => void, connections: readonly ProducerConnection[]): void {
+        try {
+            listener(connections);
+        } catch (error) {
+            // Isolated: a listener's failure is its own, but it must leave a trace.
+            console.error("[LiveConnectionManager] connection listener threw:", error);
+        }
+    }
+
     private notify(): void {
         if (this.listeners.size === 0) {
             return;
         }
         const connections = this.list();
-        for (const listener of this.listeners) {
-            listener(connections);
+        for (const listener of [...this.listeners]) {
+            this.callListener(listener, connections);
         }
     }
 }

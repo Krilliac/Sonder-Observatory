@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RejectedLine } from "../src/recording/ndjson";
-import { SessionStore } from "../src/replay/session";
+import { MAX_LIVE_REJECTED_KEPT, SessionStore } from "../src/replay/session";
 import { makeEvent } from "./helpers";
 
 // SessionStore used to spread its argument into push(), which throws
@@ -15,7 +15,8 @@ describe("SessionStore with very large inputs", () => {
         expect(() => store.append(events)).not.toThrow();
         expect(() => store.addRejected(rejected)).not.toThrow();
         expect(store.events).toHaveLength(n);
-        expect(store.rejected).toHaveLength(n);
+        expect(store.rejected).toHaveLength(MAX_LIVE_REJECTED_KEPT);
+        expect(store.rejectedCount).toBe(n);
         expect(store.events[n - 1]!.event_id).toBe(`e${n - 1}`);
     });
 });

@@ -696,7 +696,7 @@ describe("LiveConnectionManager health re-poll", () => {
         expect(m.list()[0]!.health?.scheduler).toBeUndefined();
     });
 
-    it("copies the scheduler snapshot in connection snapshots (mutating a copy does not leak)", async () => {
+    it("shares read-only scheduler snapshots in connection snapshots (mutation throws and does not leak)", async () => {
         vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
         const h = harness(() => Response.json({ ...healthBody(5), scheduler: { mode: "automatic", active: true, kv: { total_blocks: 100, free_blocks: 5 }, counters: { steps: 1, preemptions: { swap: 2 } } } }));
         const m = new LiveConnectionManager(new SessionStore(), { fetch: h.fetch });
@@ -704,9 +704,11 @@ describe("LiveConnectionManager health re-poll", () => {
         await m.add({ url: base });
         await settle();
         const a = m.list()[0]!.health!.scheduler!;
-        a.kv!.freeBlocks = 99;
-        a.counters!.values.set("steps", 99);
-        a.counters!.preemptions.delete("swap");
+        expect(() => {
+            a.kv!.freeBlocks = 99;
+        }).toThrow(TypeError);
+        expect(() => a.counters!.values.set("steps", 99)).toThrow(TypeError);
+        expect(() => a.counters!.preemptions.delete("swap")).toThrow(TypeError);
         const b = m.list()[0]!.health!.scheduler!;
         expect(b.kv!.freeBlocks).toBe(5);
         expect(b.counters!.values.get("steps")).toBe(1);
