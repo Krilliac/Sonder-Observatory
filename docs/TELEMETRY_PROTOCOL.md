@@ -112,10 +112,10 @@ first output to the end of the request), never by session wall time.
 - `model.unload`
 - `model.adapter.attached`
 - `model.adapter.detached`
-- `backend.operator.started` (deep mode)
-- `backend.operator.completed` (deep mode)
-- `backend.layer.entered` (only if meaningful/exposed)
-- `backend.layer.exited`
+- `backend.layer.timing` (deep mode; Sonder Inference, the contract)
+- `backend.operator.activity` (deep mode; Sonder Inference, the contract)
+- `backend.operator.started`, `backend.operator.completed` (legacy, still accepted)
+- `backend.layer.entered`, `backend.layer.exited` (legacy, still accepted)
 
 ### Context / KV
 
@@ -198,9 +198,14 @@ visualization").
 
 | Event | Level | Proposed attributes (envelope carries `request_id`, `model_instance_id`, `device_id`) |
 | --- | --- | --- |
-| `backend.layer.exited` | deep | `layer` int (0-based), `layer_count` int, `phase` str (`prefill` / `decode`), `step` int (generated-token index; 0 for prefill), `duration_ms` num; optional `tokens` int (tokens processed in this pass), `activation_rms` num, `attention_entropy` num (nats). Only values the backend measures. |
+| `backend.layer.timing` | deep | **Contract (Sonder Inference).** One per observed layer per sampled eval: `layer_index` int (0-based), optional `duration_ms` num and `timed_nodes` int (only when per-node timings were collected), plus `backend`, `eval_index`, `sample_every_n`, `node_count`, `op_count`, `backend_device`, `devices`, `eval_kind`, optional `batch_tokens`. Observatory reads `layer_index` and `duration_ms`. |
+| `backend.operator.activity` | deep | **Contract (Sonder Inference).** One per ggml op type per sampled eval: `op_type` str, optional `duration_ms` num, plus `op_id`, `node_count`, `total_eval_nodes`, `backend_device`, `devices`, `eval_kind`. No layer attribution. Observatory reads `op_type` and `duration_ms`. |
+| `kv.pool.configured` | standard | **Contract (Sonder Inference), physical KV.** `scope` "physical", `model_id` int, optional `model` str, `n_ctx`, `type_k`, `type_v`, `bytes_per_token`, `total_bytes`, `device`. A model reload arrives as a new `model_id` for the same `model`; Observatory keeps only the highest numeric `model_id` per `model` and replaces the earlier entry. `model.unload` (which carries `model`, not `model_id`) drops that model's entry. A repeat for the same `model_id` clears that entry's usage gauge. |
+| `kv.usage` | standard | **Contract (Sonder Inference), physical KV gauge.** `model_id`, `cells_used`, `cells_total`, `bytes_used`, `bytes_total`, `occupancy` (0..1). Models are kept separate by `model_id`; the 3D KV volume fill uses `occupancy` when no logical blocks or `kv.pressure` exist. |
+| `kv.evicted` | standard (physical) / metrics (logical) | Physical (`scope` "physical", `model_id`): `seq_id`, `tokens`, `bytes`, `reason`. Logical (no `scope`): `blocks`, `total_evictions`. Both are counted in the KV row. |
+| `backend.layer.exited` (legacy, accepted) | deep | `layer` int (0-based), `layer_count` int, `phase` str (`prefill` / `decode`), `step` int (generated-token index; 0 for prefill), `duration_ms` num; optional `tokens` int (tokens processed in this pass), `activation_rms` num, `attention_entropy` num (nats). Only values the backend measures. |
 | `backend.layer.entered` | deep | optional; same `layer`, `phase`, `step`. Observatory counts it as layer activity only. |
-| `backend.operator.completed` | deep | `operator` str (backend's own name, e.g. `attention`, `mlp`, `rms_norm`), `layer` int or null, `phase` str, `step` int, `duration_ms` num |
+| `backend.operator.completed` (legacy, accepted: `operator`, `layer`) | deep | `operator` str (backend's own name, e.g. `attention`, `mlp`, `rms_norm`), `layer` int or null, `phase` str, `step` int, `duration_ms` num |
 
 What Observatory reads to explain an absent panel, per producer: the backend
 named by `session.created.backend` / `model.load.*.backend`; its

@@ -41,6 +41,8 @@ export interface StreamFacts {
     tokenUnitEvents: number;
     chunkEvents: number;
     kvEvents: number;
+    /** Logical kv.* events only (not SI's physical kv.pool.configured / kv.usage); gates the health snapshot. */
+    kvLogicalEvents: number;
     schedulerConfigured: boolean;
     /** Health `scheduler.active` is true (KV snapshot source). */
     kvSnapshot: boolean;
@@ -71,6 +73,7 @@ export function emptyFacts(stream: string, producer: string, nodeId: string): St
         tokenUnitEvents: 0,
         chunkEvents: 0,
         kvEvents: 0,
+        kvLogicalEvents: 0,
         schedulerConfigured: false,
         kvSnapshot: false,
         textEvents: 0,
