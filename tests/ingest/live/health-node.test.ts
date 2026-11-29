@@ -3,7 +3,7 @@
  * `/v1/sonder/node` (`links.node`) parsing, strict SSRF host/origin/redirect
  * guards, and LiveConnectionManager integration.
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
     MAX_NODE_BYTES,
     fetchProducerNode,
@@ -15,7 +15,7 @@ import {
     parseHealth,
     parseNode,
 } from "../../../src/ingest/live/health";
-import { LiveConnectionManager } from "../../../src/ingest/live/manager";
+import { HEALTH_POLL_MS, LiveConnectionManager } from "../../../src/ingest/live/manager";
 import type { ProducerDiscovery } from "../../../src/protocol/discovery";
 import { SessionStore } from "../../../src/replay/session";
 
@@ -251,7 +251,8 @@ describe("parseHealth scheduler snapshot", () => {
             scope: "logical", blockSizeTokens: 16, totalBlocks: 4096, freeBlocks: 4000, cachedBlocks: 5, pinnedBlocks: 7,
             sharedBlocks: 2, sequences: 3, prefixHitBlocks: 9, avoidedPrefillTokens: 144, evictions: 1,
         });
-        expect(s.counters).toEqual({ steps: 10, queued_sequences: 2, batch_token_occupancy: 0.5, "preemptions.kv_pressure": 1, "preemptions.swap": 0 });
+        expect(s.counters!.values).toEqual(new Map([["steps", 10], ["queued_sequences", 2], ["batch_token_occupancy", 0.5]]));
+        expect(s.counters!.preemptions).toEqual(new Map([["kv_pressure", 1], ["swap", 0]]));
     });
 
     it("never throws on malformed input and nulls bad fields", () => {
@@ -264,8 +265,16 @@ describe("parseHealth scheduler snapshot", () => {
         })!.scheduler!;
         expect(s).toMatchObject({ mode: null, active: null });
         expect(s.kv).toMatchObject({ totalBlocks: null, freeBlocks: null, pinnedBlocks: null, evictions: 2 });
-        expect(s.counters).toEqual({});
+        expect(s.counters).toEqual({ values: new Map(), preemptions: new Map() });
         expect(parseHealth({ ...base, scheduler: { kv: [], counters: "no" } })!.scheduler).toEqual({ mode: null, active: null, kv: null, counters: null });
+    });
+
+    it("keeps a top-level key that looks like a flattened preemption separate and treats a __proto__ key as plain data", () => {
+        const counters = JSON.parse('{"preemptions.swap": 4, "__proto__": 9, "preemptions": {"swap": 1}}');
+        const s = parseHealth({ ...base, scheduler: { counters } })!.scheduler!;
+        expect(s.counters!.values.get("preemptions.swap")).toBe(4);
+        expect(s.counters!.preemptions.get("swap")).toBe(1);
+        expect(Object.getPrototypeOf(s.counters!.values)).toBe(Map.prototype);
     });
 
     it("leaves scheduler absent on older servers", () => {
@@ -275,6 +284,115 @@ describe("parseHealth scheduler snapshot", () => {
     it("mode off with null kv and counters", () => {
         const s = parseHealth({ ...base, scheduler: { mode: "off", active: false, kv: null, counters: null } })!.scheduler!;
         expect(s).toEqual({ mode: "off", active: false, kv: null, counters: null });
+    });
+});
+
+describe("LiveConnectionManager health re-poll", () => {
+    const base = "http://127.0.0.1:11437";
+    const settle = async (): Promise<void> => {
+        for (let i = 0; i < 8; i++) {
+            await new Promise((r) => setImmediate(r));
+            await vi.advanceTimersByTimeAsync(0);
+        }
+    };
+    const advance = async (ms: number): Promise<void> => {
+        await vi.advanceTimersByTimeAsync(ms);
+        await settle();
+    };
+    const healthBody = (free: number) => ({
+        backends: [{ name: "llamaserver", available: true, capabilities: [] }],
+        scheduler: { mode: "automatic", active: true, kv: { total_blocks: 100, free_blocks: free }, counters: null },
+    });
+    function harness(healthReply: (n: number) => Response | Error) {
+        const calls = { health: 0, auth: [] as (string | undefined)[], concurrent: 0, maxConcurrent: 0 };
+        const fetch = async (input: string, init?: RequestInit): Promise<Response> => {
+            if (input === `${base}/.well-known/sonder-telemetry`) {
+                return Response.json(discoveryDoc({ health: "/v1/sonder/health" }));
+            }
+            if (input === `${base}/v1/sonder/health`) {
+                calls.health += 1;
+                calls.auth.push(((init?.headers as Record<string, string> | undefined) ?? {}).Authorization);
+                calls.concurrent += 1;
+                calls.maxConcurrent = Math.max(calls.maxConcurrent, calls.concurrent);
+                try {
+                    const r = healthReply(calls.health);
+                    if (r instanceof Error) {
+                        throw r;
+                    }
+                    return r;
+                } finally {
+                    calls.concurrent -= 1;
+                }
+            }
+            if (input === `${base}/events/sse`) {
+                return openEmptySse(init?.signal ?? undefined);
+            }
+            throw new TypeError(`unexpected url ${input}`);
+        };
+        return { fetch, calls };
+    }
+
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    it("re-polls every HEALTH_POLL_MS with the bearer token, records arrival time, and stops on disconnect", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        vi.setSystemTime(1_000_000);
+        const h = harness((n) => Response.json(healthBody(100 - n)));
+        const m = new LiveConnectionManager(new SessionStore(), { fetch: h.fetch });
+        managers.push(m);
+        await m.add({ url: base, token: "tok" });
+        await settle();
+        expect(h.calls.health).toBe(1);
+        expect(m.list()[0]!.health!.scheduler!.kv!.freeBlocks).toBe(99);
+        expect(m.list()[0]!.health!.receivedAtMs).toBe(1_000_000);
+
+        await advance(HEALTH_POLL_MS - 1);
+        expect(h.calls.health).toBe(1);
+        await advance(1);
+        expect(h.calls.health).toBe(2);
+        expect(m.list()[0]!.health!.scheduler!.kv!.freeBlocks).toBe(98);
+        expect(m.list()[0]!.health!.receivedAtMs).toBe(1_000_000 + HEALTH_POLL_MS);
+        expect(h.calls.auth.every((a) => a === "Bearer tok")).toBe(true);
+        expect(h.calls.maxConcurrent).toBe(1);
+
+        await m.remove(m.list()[0]!.id);
+        await advance(HEALTH_POLL_MS * 10);
+        expect(h.calls.health).toBe(2);
+    });
+
+    it("backs off on errors and keeps the last good snapshot", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        const h = harness((n) => (n === 1 ? Response.json(healthBody(10)) : new TypeError("down")));
+        const m = new LiveConnectionManager(new SessionStore(), { fetch: h.fetch });
+        managers.push(m);
+        await m.add({ url: base });
+        await settle();
+        await advance(HEALTH_POLL_MS); // call 2 fails
+        expect(h.calls.health).toBe(2);
+        await advance(HEALTH_POLL_MS); // next waits 2x
+        expect(h.calls.health).toBe(2);
+        await advance(HEALTH_POLL_MS); // 2x elapsed
+        expect(h.calls.health).toBe(3);
+        expect(m.list()[0]!.health!.scheduler!.kv!.freeBlocks).toBe(10);
+    });
+
+    it("copies the scheduler snapshot in connection snapshots (mutating a copy does not leak)", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        const h = harness(() => Response.json({ ...healthBody(5), scheduler: { mode: "automatic", active: true, kv: { total_blocks: 100, free_blocks: 5 }, counters: { steps: 1, preemptions: { swap: 2 } } } }));
+        const m = new LiveConnectionManager(new SessionStore(), { fetch: h.fetch });
+        managers.push(m);
+        await m.add({ url: base });
+        await settle();
+        const a = m.list()[0]!.health!.scheduler!;
+        a.kv!.freeBlocks = 99;
+        a.counters!.values.set("steps", 99);
+        a.counters!.preemptions.delete("swap");
+        const b = m.list()[0]!.health!.scheduler!;
+        expect(b.kv!.freeBlocks).toBe(5);
+        expect(b.counters!.values.get("steps")).toBe(1);
+        expect(b.counters!.preemptions.get("swap")).toBe(2);
     });
 });
 

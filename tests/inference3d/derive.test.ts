@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { derivePipeline, stageOfEvent } from "../../src/inference3d/derive";
 import { deepSyntheticFixture, ollamaPoolFixture } from "../../src/inference3d/fixtures";
-import type { PanelId, PipelineModel } from "../../src/inference3d/model";
+import type { HealthScheduler, PanelId, PipelineModel } from "../../src/inference3d/model";
 import { validateEvent } from "../../src/protocol/validate";
 import { SCHEMA_ID, type ObservatoryEvent } from "../../src/protocol/events";
 
@@ -129,7 +129,10 @@ describe("derivePipeline: live-like Ollama pool (qwen3:14b + deepseek-r1:14b on 
 describe("derivePipeline: scheduler health snapshot (KV)", () => {
     const events = ollamaPoolFixture();
     const kvFree = events.filter((e) => !e.event_type.startsWith("kv.") && e.event_type !== "scheduler.configured");
-    const snap = (total: number | null, free: number | null, active = true) =>
+    const snap = (
+        kv: { total: number | null; free?: number | null; pinned?: number | null } | null,
+        active = true,
+    ): Map<string, HealthScheduler> =>
         new Map([
             [
                 "tel-ws0000000001",
@@ -137,37 +140,78 @@ describe("derivePipeline: scheduler health snapshot (KV)", () => {
                     mode: "automatic",
                     active,
                     counters: null,
-                    kv: { scope: "logical", blockSizeTokens: 16, totalBlocks: total, freeBlocks: free, cachedBlocks: null, pinnedBlocks: null, sharedBlocks: null, sequences: null, prefixHitBlocks: null, avoidedPrefillTokens: null, evictions: null },
+                    kv:
+                        kv === null
+                            ? null
+                            : {
+                                  scope: "logical", blockSizeTokens: 16, totalBlocks: kv.total, freeBlocks: kv.free ?? null, cachedBlocks: null,
+                                  pinnedBlocks: kv.pinned ?? null, sharedBlocks: null, sequences: null, prefixHitBlocks: null, avoidedPrefillTokens: null, evictions: null,
+                              },
                 },
             ],
         ]);
+    const ws = (m: PipelineModel) => m.kvPools.find((p) => p.nodeId === "workstation");
+    const live = (kv: Parameters<typeof snap>[0], active = true) => ({ schedulers: snap(kv, active), followLive: true });
 
-    it("seeds the pool and reports a snapshot source when no kv.* events arrived", () => {
+    it("seeds the pool and reports a snapshot source when no kv.* events arrived and the view is live", () => {
         const none = derivePipeline(kvFree);
-        expect(none.kvPools.find((p) => p.nodeId === "workstation")).toBeUndefined();
+        expect(ws(none)).toBeUndefined();
         expect(panel(none, "workstation", "sonder-inference", "kv").status).toBe("unavailable");
-        const m = derivePipeline(kvFree, { schedulers: snap(4096, 4000) });
-        const pool = m.kvPools.find((p) => p.nodeId === "workstation")!;
-        expect(pool).toMatchObject({ totalBlocks: 4096, usedBlocks: 96 });
-        expect(pool.occupancy).toBeCloseTo(96 / 4096);
+        const m = derivePipeline(kvFree, live({ total: 4096, free: 4000 }));
+        expect(ws(m)).toMatchObject({ totalBlocks: 4096, usedBlocks: 96, occupancy: null });
         const kvPanel = panel(m, "workstation", "sonder-inference", "kv");
         expect(kvPanel.status).toBe("available");
         expect(kvPanel.reason).toContain("snapshot");
     });
 
-    it("does not report availability when the scheduler is inactive", () => {
-        const m = derivePipeline(kvFree, { schedulers: snap(4096, 4096, false) });
+    it("a re-poll (newer snapshot) updates the seeded pool", () => {
+        expect(ws(derivePipeline(kvFree, live({ total: 4096, free: 4000 })))!.usedBlocks).toBe(96);
+        expect(ws(derivePipeline(kvFree, live({ total: 4096, free: 3000 })))!.usedBlocks).toBe(1096);
+    });
+
+    it("does not override event-derived numbers when kv.* events exist, even in a live view", () => {
+        const base = derivePipeline(events);
+        const m = derivePipeline(events, live({ total: 8192, free: 1 }));
+        expect(ws(m)).toEqual(ws(base));
+        expect(ws(m)).toMatchObject({ totalBlocks: 4096, usedBlocks: 24 });
+        expect(m.kvPools.find((p) => p.nodeId === "node1")).toEqual(base.kvPools.find((p) => p.nodeId === "node1"));
+    });
+
+    it("events arriving after the snapshot are not overridden by it", () => {
+        const first = events.find((e) => e.event_type === "kv.allocated" && e.producer.node_id === "workstation")!;
+        const upToAlloc = kvFree.filter((e) => e.mono_ns < first.mono_ns);
+        const seeded = derivePipeline(upToAlloc, live({ total: 4096, free: 4000 }));
+        expect(ws(seeded)!.usedBlocks).toBe(96);
+        const later = derivePipeline([...upToAlloc, first], live({ total: 4096, free: 4000 }));
+        expect(ws(later)).toEqual(ws(derivePipeline([...upToAlloc, first])));
+        expect(ws(later)!.usedBlocks).toBe(first.attributes.blocks);
+    });
+
+    it("a view scrubbed back ignores the snapshot", () => {
+        const m = derivePipeline(kvFree, { schedulers: snap({ total: 4096, free: 4000 }), followLive: false });
+        expect(ws(m)).toBeUndefined();
+        expect(panel(m, "workstation", "sonder-inference", "kv").status).toBe("unavailable");
+        expect(ws(derivePipeline(kvFree, { schedulers: snap({ total: 4096, free: 4000 }) }))).toBeUndefined();
+    });
+
+    it("never seeds or draws a pool when the scheduler is inactive, even with kv present", () => {
+        const m = derivePipeline(kvFree, live({ total: 4096, free: 4096 }, false));
+        expect(ws(m)).toBeUndefined();
         expect(panel(m, "workstation", "sonder-inference", "kv").status).toBe("unavailable");
     });
 
-    it("lets the snapshot correct a drifted allocated-minus-freed sum", () => {
-        const drifted = derivePipeline(events);
-        expect(drifted.kvPools.find((p) => p.nodeId === "workstation")!.usedBlocks).toBe(24);
-        const m = derivePipeline(events, { schedulers: snap(4096, 4000) });
-        const pool = m.kvPools.find((p) => p.nodeId === "workstation")!;
-        expect(pool.usedBlocks).toBe(96);
-        expect(pool.totalBlocks).toBe(4096);
-        expect(m.kvPools.find((p) => p.nodeId === "node1")!.usedBlocks).toBe(0);
+    it("does not seed without kv, with total 0, or without free/pinned", () => {
+        for (const kv of [null, { total: 0, free: 0 }, { total: null, free: 3 }, { total: 100 }]) {
+            const m = derivePipeline(kvFree, live(kv));
+            expect(ws(m), JSON.stringify(kv)).toBeUndefined();
+            expect(panel(m, "workstation", "sonder-inference", "kv").status).toBe("unavailable");
+        }
+    });
+
+    it("clamps free > total to an empty pool and falls back to pinned when free is absent", () => {
+        expect(ws(derivePipeline(kvFree, live({ total: 100, free: 150 })))).toMatchObject({ totalBlocks: 100, usedBlocks: 0 });
+        expect(ws(derivePipeline(kvFree, live({ total: 100, pinned: 7 })))).toMatchObject({ totalBlocks: 100, usedBlocks: 7 });
+        expect(ws(derivePipeline(kvFree, live({ total: 100, pinned: 700 })))!.usedBlocks).toBe(100);
     });
 });
 

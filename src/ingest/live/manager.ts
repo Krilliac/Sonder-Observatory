@@ -318,7 +318,13 @@ interface Entry {
     client: LiveIngestClient | null;
     unsubscribe: (() => void) | null;
     removed: boolean;
+    /** Health re-poll state (live connections with a `links.health`); null until the first fetch is scheduled. */
+    healthPoll?: { url: string; token: string | undefined; failures: number; inFlight: boolean; timer: ReturnType<typeof setTimeout> | null };
 }
+
+/** Health re-poll period; errors back off exponentially up to HEALTH_POLL_MAX_MS. */
+export const HEALTH_POLL_MS = 5000;
+const HEALTH_POLL_MAX_MS = 60_000;
 
 function cloneGpu(g: HealthGpuDevice): HealthGpuDevice {
     return { ...g };
@@ -334,8 +340,9 @@ function cloneHealth(h: ProducerHealth): ProducerHealth {
         models: h.models.map((m) => ({ ...m })),
         telemetryLevel: h.telemetryLevel,
         ...(h.scheduler !== undefined
-            ? { scheduler: { ...h.scheduler, kv: h.scheduler.kv ? { ...h.scheduler.kv } : null, counters: h.scheduler.counters ? { ...h.scheduler.counters } : null } }
+            ? { scheduler: { ...h.scheduler, kv: h.scheduler.kv ? { ...h.scheduler.kv } : null, counters: h.scheduler.counters ? { values: new Map(h.scheduler.counters.values), preemptions: new Map(h.scheduler.counters.preemptions) } : null } }
             : {}),
+        ...(h.receivedAtMs !== undefined ? { receivedAtMs: h.receivedAtMs } : {}),
         ...(h.gpus !== undefined ? { gpus: h.gpus.map(cloneGpu) } : {}),
         ...(h.gpuPool !== undefined ? { gpuPool: h.gpuPool ? cloneGpuPool(h.gpuPool) : null } : {}),
         ...(h.combinedGpuVramMib !== undefined ? { combinedGpuVramMib: h.combinedGpuVramMib } : {}),
@@ -418,6 +425,10 @@ export class LiveConnectionManager {
             return;
         }
         entry.removed = true;
+        if (entry.healthPoll?.timer) {
+            clearTimeout(entry.healthPoll.timer);
+        }
+        entry.healthPoll = undefined;
         entry.unsubscribe?.();
         entry.unsubscribe = null;
         const client = entry.client;
@@ -541,11 +552,41 @@ export class LiveConnectionManager {
         if (url === null) {
             return;
         }
-        const health = await fetchProducerHealth(url, { token, fetch: this.options.fetch, timeoutMs: this.options.discoveryTimeoutMs });
-        if (health !== null && !entry.removed) {
-            entry.connection.health = health;
-            this.notify();
+        entry.healthPoll = { url, token, failures: 0, inFlight: false, timer: null };
+        await this.pollHealth(entry);
+    }
+
+    /**
+     * One health fetch, then the next one HEALTH_POLL_MS later (exponential back-off while it fails).
+     * The next poll is scheduled only after this one settles, so requests never overlap; remove() cancels it.
+     */
+    private async pollHealth(entry: Entry): Promise<void> {
+        const poll = entry.healthPoll;
+        if (!poll || entry.removed || poll.inFlight) {
+            return;
         }
+        poll.inFlight = true;
+        poll.timer = null;
+        let health: ProducerHealth | null;
+        try {
+            health = await fetchProducerHealth(poll.url, { token: poll.token, fetch: this.options.fetch, timeoutMs: this.options.discoveryTimeoutMs });
+        } finally {
+            poll.inFlight = false;
+        }
+        if (entry.removed || entry.healthPoll !== poll) {
+            return;
+        }
+        if (health !== null) {
+            health.receivedAtMs = Date.now();
+            entry.connection.health = health;
+            poll.failures = 0;
+            this.notify();
+        } else {
+            poll.failures += 1;
+        }
+        const delay = Math.min(HEALTH_POLL_MAX_MS, HEALTH_POLL_MS * 2 ** Math.min(poll.failures, 6));
+        poll.timer = setTimeout(() => void this.pollHealth(entry), delay);
+        (poll.timer as { unref?: () => void }).unref?.();
     }
 
     /** Fetches the optional `/v1/sonder/node` document; same-origin + private/loopback only, failures silent. */
@@ -565,6 +606,10 @@ export class LiveConnectionManager {
         if (entry.removed) {
             return;
         }
+        if (entry.healthPoll?.timer) {
+            clearTimeout(entry.healthPoll.timer);
+        }
+        entry.healthPoll = undefined;
         entry.connection.status = { ...entry.connection.status, state: "failed", lastError: message, retryInMs: null };
         this.notify();
     }

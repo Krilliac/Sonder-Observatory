@@ -79,14 +79,21 @@ export interface HealthScheduler {
     mode: string | null;
     active: boolean | null;
     kv: HealthKvSnapshot | null;
-    /** Non-negative numeric counters; `preemptions` entries are flattened as `preemptions.<reason>`. */
-    counters: Record<string, number> | null;
+    counters: HealthSchedulerCounters | null;
+}
+
+/** Non-negative scheduler counters; `preemptions` stays nested so reasons cannot collide with top-level names. */
+export interface HealthSchedulerCounters {
+    values: Map<string, number>;
+    preemptions: Map<string, number>;
 }
 
 export interface ProducerHealth {
     backends: HealthBackend[];
     /** Optional scheduler snapshot (newer servers only). */
     scheduler?: HealthScheduler;
+    /** Wall-clock arrival time (ms since epoch) of this document; set by the live manager, never by the parser. */
+    receivedAtMs?: number;
     models: { id: string; backend: string | null }[];
     telemetryLevel: string | null;
     /** Optional GPU inventory reported on `/v1/sonder/health` (`gpus[]`). */
@@ -272,29 +279,25 @@ function parseKvSnapshot(value: unknown): HealthKvSnapshot | null {
     };
 }
 
-function parseSchedulerCounters(value: unknown): Record<string, number> | null {
+function numberMap(value: unknown): Map<string, number> {
+    const out = new Map<string, number>();
     if (!isObject(value)) {
-        return null;
+        return out;
     }
-    const out: Record<string, number> = {};
-    let count = 0;
-    const take = (key: string, v: unknown): void => {
-        const n = nonNegNum(v);
-        if (n !== null && key.length <= MAX_TEXT_LEN && count < MAX_CAPABILITIES) {
-            out[key] = n;
-            count += 1;
-        }
-    };
     for (const [k, v] of Object.entries(value)) {
-        if (k === "preemptions") {
-            for (const [pk, pv] of isObject(v) ? Object.entries(v) : []) {
-                take(`preemptions.${pk}`, pv);
-            }
-        } else {
-            take(k, v);
+        const n = nonNegNum(v);
+        if (n !== null && k.length <= MAX_TEXT_LEN && out.size < MAX_CAPABILITIES) {
+            out.set(k, n);
         }
     }
     return out;
+}
+
+function parseSchedulerCounters(value: unknown): HealthSchedulerCounters | null {
+    if (!isObject(value)) {
+        return null;
+    }
+    return { values: numberMap({ ...value, preemptions: undefined }), preemptions: numberMap(value.preemptions) };
 }
 
 /** Parses `scheduler` from `/v1/sonder/health`; null (treated as absent) unless it is an object. Never throws. */

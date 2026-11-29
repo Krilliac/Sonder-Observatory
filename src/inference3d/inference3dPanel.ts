@@ -337,7 +337,7 @@ export class Inference3DPanel {
 
     private render(input: Inference3DInput): void {
         this.indexEvents(input.all);
-        const model = derivePipeline(input.visible, { nowNs: input.nowNs, health: input.health, declaredLevels: input.declaredLevels, schedulers: input.schedulers });
+        const model = derivePipeline(input.visible, { nowNs: input.nowNs, health: input.health, declaredLevels: input.declaredLevels, schedulers: input.schedulers, followLive: input.visible.length === input.all.length });
         this.model = model;
         this.rows = buildEntityRows(model, input.visible, input.relativeTime);
         if (this.selected && !this.rows.has(this.selected)) {

@@ -122,11 +122,14 @@ export interface KvPool {
     stream: string;
     producer: string;
     nodeId: string;
-    /** Logical blocks in use: kv.allocated blocks minus kv.freed blocks. */
+    /**
+     * Logical blocks in use: kv.allocated blocks minus kv.freed blocks. With no kv.* events, a live view
+     * and an active scheduler, the health `scheduler.kv` snapshot (total minus free, else pinned) instead.
+     */
     usedBlocks: number;
     /** From scheduler.configured kv_num_blocks or kv.pressure total_blocks. */
     totalBlocks: number | null;
-    /** Latest kv.pressure occupancy (0..1), producer-reported. */
+    /** Latest kv.pressure occupancy (0..1), producer-reported only; null for snapshot-seeded pools (use usedBlocks / totalBlocks). */
     occupancy: number | null;
     level: string | null;
     reusedTokens: number;
