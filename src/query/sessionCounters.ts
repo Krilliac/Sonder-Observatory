@@ -31,23 +31,6 @@ export interface DeviceMemoryRecord {
     samples: number;
 }
 
-export interface DeviceMemorySummary {
-    /** Backward-compatible overall latest sample across all devices/kinds. */
-    latest: ResourceSample | null;
-    /** Backward-compatible overall peak-fraction sample across all devices/kinds. */
-    peak: ResourceSample | null;
-    /** Isolated per-(device_id, kind) latest and peak records, in first-seen order. */
-    byDevice: DeviceMemoryRecord[];
-    /** Latest host/CPU memory sample (`kind` in `cpu`/`ram`), or null when none. */
-    hostLatest: ResourceSample | null;
-    /** Peak host/CPU memory sample (`kind` in `cpu`/`ram`), or null when none. */
-    hostPeak: ResourceSample | null;
-    /** Latest GPU memory sample (`kind` in `gpu`/`vram`), or null when none. */
-    gpuLatest: ResourceSample | null;
-    /** Peak GPU memory sample (`kind` in `gpu`/`vram`), or null when none. */
-    gpuPeak: ResourceSample | null;
-}
-
 /**
  * Everything deriveMetrics accumulates per event outside request spans,
  * tokens and errors. Small (sets of active ids, counters, latest samples), so
@@ -121,64 +104,6 @@ export function cloneCounters(c: SessionCounters): SessionCounters {
         activeTools: new Set(c.activeTools),
         devices,
         dropped: new Map(c.dropped),
-    };
-}
-
-/** Returns the tracked record for one `(device_id, kind)` pair, or null when absent. */
-export function deviceMemoryRecord(
-    c: Pick<SessionCounters, "devices">,
-    deviceId: string | null,
-    kind: string | null,
-): DeviceMemoryRecord | null {
-    return c.devices.get(deviceMemoryKey(deviceId, kind)) ?? null;
-}
-
-/** Returns all tracked `(device_id, kind)` memory records in first-seen order. */
-export function deviceMemoryRecords(c: Pick<SessionCounters, "devices">): DeviceMemoryRecord[] {
-    return [...c.devices.values()];
-}
-
-/** Returns all tracked device memory records matching a given `kind` (case-insensitive). */
-export function deviceMemoryByKind(c: Pick<SessionCounters, "devices">, kind: string): DeviceMemoryRecord[] {
-    const target = kind.trim().toLowerCase();
-    return [...c.devices.values()].filter((r) => r.kind !== null && r.kind.toLowerCase() === target);
-}
-
-/** Backward-compatible summary getter plus isolated host-RAM vs GPU-VRAM latest/peak views. */
-export function summarizeDeviceMemory(c: Pick<SessionCounters, "latest" | "peak" | "devices">): DeviceMemorySummary {
-    const byDevice = deviceMemoryRecords(c);
-    let hostLatest: ResourceSample | null = null;
-    let hostPeak: ResourceSample | null = null;
-    let gpuLatest: ResourceSample | null = null;
-    let gpuPeak: ResourceSample | null = null;
-
-    for (const rec of byDevice) {
-        const k = rec.kind?.toLowerCase() ?? null;
-        if (k === "cpu" || k === "ram") {
-            if (!hostLatest || rec.latest.monoNs >= hostLatest.monoNs) {
-                hostLatest = rec.latest;
-            }
-            if (!hostPeak || rec.peak.fraction > hostPeak.fraction) {
-                hostPeak = rec.peak;
-            }
-        } else if (k === "gpu" || k === "vram") {
-            if (!gpuLatest || rec.latest.monoNs >= gpuLatest.monoNs) {
-                gpuLatest = rec.latest;
-            }
-            if (!gpuPeak || rec.peak.fraction > gpuPeak.fraction) {
-                gpuPeak = rec.peak;
-            }
-        }
-    }
-
-    return {
-        latest: c.latest,
-        peak: c.peak,
-        byDevice,
-        hostLatest,
-        hostPeak,
-        gpuLatest,
-        gpuPeak,
     };
 }
 

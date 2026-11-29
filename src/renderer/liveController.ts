@@ -4,8 +4,8 @@
  * confirmation banner.
  */
 import { isLoopbackHost, type TransportPreference } from "../ingest/live/endpoint";
-import type { HealthBackend, HealthGpuDevice, HealthGpuPool, ProducerNode } from "../ingest/live/health";
-import { LiveConnectionManager, type ProducerConnection, type ProducerEndpointInput } from "../ingest/live/manager";
+import type { HealthBackend, HealthGpuDevice, HealthGpuPool, HealthScheduler, ProducerNode } from "../ingest/live/health";
+import { LiveConnectionManager, freshScheduler, type ProducerConnection, type ProducerEndpointInput } from "../ingest/live/manager";
 import { producerState, type ProducerState } from "../ingest/live/status";
 import type { SessionStore } from "../replay/session";
 import { byId, h } from "./dom";
@@ -260,13 +260,24 @@ export class LiveController {
     }
 
     /** Health backends per producer instance (live connections that fetched their health link). */
-    healthByInstance(): { map: Map<string, readonly HealthBackend[]>; levels: Map<string, string>; stamp: string } {
+    healthByInstance(): {
+        map: Map<string, readonly HealthBackend[]>;
+        levels: Map<string, string>;
+        schedulers: Map<string, HealthScheduler>;
+        stamp: string;
+    } {
         const map = new Map<string, readonly HealthBackend[]>();
         const levels = new Map<string, string>();
+        const schedulers = new Map<string, HealthScheduler>();
         for (const c of this.activeConnections) {
             const instance = c.identity?.instance_id;
             if (instance && c.health) {
                 map.set(instance, c.health.backends);
+                // Only a fresh snapshot reaches derive; freshness is in the stamp, so a flip re-renders an idle view.
+                const fresh = freshScheduler(c);
+                if (fresh) {
+                    schedulers.set(instance, fresh);
+                }
             }
             const declared = c.discovery?.sampling_level ?? c.health?.telemetryLevel ?? null;
             if (instance && declared) {
@@ -274,7 +285,10 @@ export class LiveController {
             }
         }
         const stamp = [...map.entries()].map(([k, v]) => `${k}:${v.map((b) => `${b.name}=${b.capabilities.join("+")}`).join(",")}`).join(";");
-        return { map, levels, stamp: `${stamp}|${[...levels.entries()].map(([k, v]) => `${k}=${v}`).join(";")}` };
+        const kvStamp = [...schedulers.entries()]
+            .map(([k, s]) => `${k}:fresh/${s.active}/${s.kv?.totalBlocks}/${s.kv?.freeBlocks}/${s.kv?.pinnedBlocks}`)
+            .join(";");
+        return { map, levels, schedulers, stamp: `${stamp}|${[...levels.entries()].map(([k, v]) => `${k}=${v}`).join(";")}|${kvStamp}` };
     }
 
     /** Active live node hardware & residency snapshots for Overview and live panels. */

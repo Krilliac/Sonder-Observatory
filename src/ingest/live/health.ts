@@ -59,8 +59,41 @@ export interface HealthGpuPool {
     llamaArgDevice: string | null;
 }
 
+/** Logical KV block pool snapshot (`scheduler.kv`); every field is null when the server omits or corrupts it. */
+export interface HealthKvSnapshot {
+    scope: string | null;
+    blockSizeTokens: number | null;
+    totalBlocks: number | null;
+    freeBlocks: number | null;
+    cachedBlocks: number | null;
+    pinnedBlocks: number | null;
+    sharedBlocks: number | null;
+    sequences: number | null;
+    prefixHitBlocks: number | null;
+    avoidedPrefillTokens: number | null;
+    evictions: number | null;
+}
+
+/** Scheduler snapshot from `/v1/sonder/health` `scheduler`; `kv`/`counters` are null when the mode is `off` or absent. */
+export interface HealthScheduler {
+    mode: string | null;
+    active: boolean | null;
+    kv: HealthKvSnapshot | null;
+    counters: HealthSchedulerCounters | null;
+}
+
+/** Non-negative scheduler counters; `preemptions` stays nested so reasons cannot collide with top-level names. */
+export interface HealthSchedulerCounters {
+    values: Map<string, number>;
+    preemptions: Map<string, number>;
+}
+
 export interface ProducerHealth {
     backends: HealthBackend[];
+    /** Optional scheduler snapshot (newer servers only). */
+    scheduler?: HealthScheduler;
+    /** Wall-clock arrival time (ms since epoch) of this document; set by the live manager, never by the parser. */
+    receivedAtMs?: number;
     models: { id: string; backend: string | null }[];
     telemetryLevel: string | null;
     /** Optional GPU inventory reported on `/v1/sonder/health` (`gpus[]`). */
@@ -88,7 +121,7 @@ export interface ProducerNode {
 
 export const MAX_HEALTH_BYTES = 64 * 1024;
 export const MAX_NODE_BYTES = 128 * 1024;
-const HEALTH_TIMEOUT_MS = 4000;
+export const HEALTH_TIMEOUT_MS = 4000;
 const MAX_GPUS = 64;
 const MAX_RECOMMENDED_DEVICES = 32;
 const MAX_CAPABILITIES = 64;
@@ -223,6 +256,63 @@ export function parseGpuPool(value: unknown): HealthGpuPool | null {
     return hasAnyField ? parsed : null;
 }
 
+function nonNegNum(v: unknown): number | null {
+    return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+function parseKvSnapshot(value: unknown): HealthKvSnapshot | null {
+    if (!isObject(value)) {
+        return null;
+    }
+    return {
+        scope: boundedText(value.scope),
+        blockSizeTokens: nonNegInt(value.block_size_tokens),
+        totalBlocks: nonNegInt(value.total_blocks),
+        freeBlocks: nonNegInt(value.free_blocks),
+        cachedBlocks: nonNegInt(value.cached_blocks),
+        pinnedBlocks: nonNegInt(value.pinned_blocks),
+        sharedBlocks: nonNegInt(value.shared_blocks),
+        sequences: nonNegInt(value.sequences),
+        prefixHitBlocks: nonNegInt(value.prefix_hit_blocks),
+        avoidedPrefillTokens: nonNegInt(value.avoided_prefill_tokens),
+        evictions: nonNegInt(value.evictions),
+    };
+}
+
+function numberMap(value: unknown): Map<string, number> {
+    const out = new Map<string, number>();
+    if (!isObject(value)) {
+        return out;
+    }
+    for (const [k, v] of Object.entries(value)) {
+        const n = nonNegNum(v);
+        if (n !== null && k.length <= MAX_TEXT_LEN && out.size < MAX_CAPABILITIES) {
+            out.set(k, n);
+        }
+    }
+    return out;
+}
+
+function parseSchedulerCounters(value: unknown): HealthSchedulerCounters | null {
+    if (!isObject(value)) {
+        return null;
+    }
+    return { values: numberMap({ ...value, preemptions: undefined }), preemptions: numberMap(value.preemptions) };
+}
+
+/** Parses `scheduler` from `/v1/sonder/health`; null (treated as absent) unless it is an object. Never throws. */
+export function parseScheduler(value: unknown): HealthScheduler | null {
+    if (!isObject(value)) {
+        return null;
+    }
+    return {
+        mode: boundedText(value.mode),
+        active: typeof value.active === "boolean" ? value.active : null,
+        kv: parseKvSnapshot(value.kv),
+        counters: parseSchedulerCounters(value.counters),
+    };
+}
+
 /** Reads the fields Observatory uses from `/v1/sonder/health`; null when the document has no backend list. */
 export function parseHealth(value: unknown): ProducerHealth | null {
     if (!isObject(value) || !Array.isArray(value.backends)) {
@@ -246,6 +336,10 @@ export function parseHealth(value: unknown): ProducerHealth | null {
     const combined = nonNegInt(value.combined_gpu_vram_mib) ?? gpuPool?.combinedGpuVramMib ?? null;
     if (combined !== null) {
         out.combinedGpuVramMib = combined;
+    }
+    const scheduler = parseScheduler(value.scheduler);
+    if (scheduler !== null) {
+        out.scheduler = scheduler;
     }
     return out;
 }

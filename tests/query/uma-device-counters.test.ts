@@ -15,14 +15,15 @@ import type { ObservatoryEvent } from "../../src/protocol/events";
 import { deviceMemoryKind, memoryUsage } from "../../src/query/attributes";
 import {
     cloneCounters,
-    deviceMemoryByKind,
     deviceMemoryKey,
-    deviceMemoryRecord,
-    deviceMemoryRecords,
     newCounters,
     stepCounters,
-    summarizeDeviceMemory,
+    type SessionCounters,
 } from "../../src/query/sessionCounters";
+
+function deviceMemoryRecord(c: Pick<SessionCounters, "devices">, deviceId: string | null, kind: string | null) {
+    return c.devices.get(deviceMemoryKey(deviceId, kind)) ?? null;
+}
 
 const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
@@ -315,7 +316,7 @@ describe("sessionCounters — per-(device_id, kind) memory isolation", () => {
         expect(c.peak?.fraction).toBeCloseTo(14 / 16, 6);
 
         // Isolated per-(device_id, kind) records retain independent latest & peak.
-        expect(deviceMemoryRecords(c)).toHaveLength(3);
+        expect(c.devices.size).toBe(3);
 
         const cpu = deviceMemoryRecord(c, "cpu:0", "cpu")!;
         expect(cpu).not.toBeNull();
@@ -340,21 +341,6 @@ describe("sessionCounters — per-(device_id, kind) memory isolation", () => {
         expect(uma.isIntegratedUma).toBe(true);
         expect(uma.latest.fraction).toBeCloseTo(0.375, 6);
         expect(uma.peak.fraction).toBeCloseTo(0.75, 6);
-
-        // Kind filtering & summary view separate host RAM from GPU VRAM cleanly.
-        expect(deviceMemoryByKind(c, "GPU").map((r) => r.deviceId)).toEqual(["gpu:0", "gpu:1"]);
-        expect(deviceMemoryByKind(c, "cpu").map((r) => r.deviceId)).toEqual(["cpu:0"]);
-
-        const summary = summarizeDeviceMemory(c);
-        expect(summary.latest).toEqual(c.latest);
-        expect(summary.peak).toEqual(c.peak);
-        expect(summary.byDevice).toHaveLength(3);
-        expect(summary.hostLatest?.deviceId).toBe("cpu:0");
-        expect(summary.hostPeak?.fraction).toBeCloseTo(20 / 32, 6);
-        expect(summary.gpuLatest?.deviceId).toBe("gpu:1");
-        expect(summary.gpuLatest?.fraction).toBeCloseTo(0.375, 6);
-        expect(summary.gpuPeak?.deviceId).toBe("gpu:0");
-        expect(summary.gpuPeak?.fraction).toBeCloseTo(0.875, 6);
     });
 
     it("separates distinct kinds emitted under the same device_id without collision", () => {
@@ -362,13 +348,9 @@ describe("sessionCounters — per-(device_id, kind) memory isolation", () => {
         stepCounters(c, memEvent(1, "node1", { kind: "ram", total_bytes: 32 * GIB, used_bytes: 8 * GIB }));
         stepCounters(c, memEvent(2, "node1", { kind: "vram", total_bytes: 16 * GIB, used_bytes: 12 * GIB }));
 
-        expect(deviceMemoryRecords(c)).toHaveLength(2);
+        expect(c.devices.size).toBe(2);
         expect(deviceMemoryRecord(c, "node1", "ram")?.latest.fraction).toBeCloseTo(0.25, 6);
         expect(deviceMemoryRecord(c, "node1", "vram")?.latest.fraction).toBeCloseTo(0.75, 6);
-
-        const summary = summarizeDeviceMemory(c);
-        expect(summary.hostLatest?.fraction).toBeCloseTo(0.25, 6);
-        expect(summary.gpuLatest?.fraction).toBeCloseTo(0.75, 6);
 
         // Collision resistance of canonical keys.
         expect(deviceMemoryKey("a/b", "c")).not.toBe(deviceMemoryKey("a", "b/c"));
