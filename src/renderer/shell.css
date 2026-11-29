@@ -79,28 +79,59 @@
 
 /* The source badge sits in a slot with a large shrink factor (100), so it
    gives up width much faster than the capture badge when the row is full.
-   Both shrink together. Measured with Linux fonts (the CI fallback is wider
-   than Inter/Segoe) in the partly connected state: at 1360 px in one row both
-   pills ended at 26 px, which is their 2 x --space-5 padding plus the 2 px
-   border (border-box), with a content box of 0: a clipped fragment of the text
-   and no ellipsis. An explicit min-width cannot fix that: 2ch sits below the
-   26 px and does not bind, and 3ch or 4ch overflowed the bar. So the cure is
-   room, not a floor: below 1440 px the status group has a row of its own (see
-   the media query below), where the pills measure 220 and 137 px. From 1440 px
-   up the bar is one row, which is the height budget at 1440 (e2e/layout.spec.ts,
-   budget E); there the source pill still gives way first and, in the partly
-   connected state, can still end at its padding box under a wide fallback font. */
+   Both shrink together, but neither below a floor (--pill-min, 86 px: 60 px
+   of text inside the 2 x --space-5 padding and the 2 px border). Without a
+   floor, measured with Linux fonts (the CI fallback is wider than Inter or
+   Segoe) in the one-row bar at 1440 px, the source pill ended at its padding
+   box (content width 0, a clipped fragment of text and no ellipsis) when
+   partly connected. The floor binds because the room exists: the chip, the
+   synthetic marker and the mode badge are 148 + 140 + 74 px, the two floors
+   86 + 86, gaps 24, so 558 px of the 574 the group gets at 1440. Where that
+   is still tight (1440 to 1519 px), the capture badge drops its "text
+   capture: " prefix visually (statusChrome.ts keeps it for assistive
+   technology and in the title), so the policy value shows, not the label;
+   SYNTHETIC DATA drops "DATA" and the actions pack closer (rule below).
+   Below 1440 px the group has a row of its own (media query below). */
 #shell .source-slot {
+    --pill-min: 86px;
     display: flex;
     flex: 0 100 auto;
-    min-width: 0; /* see above */
+    min-width: var(--pill-min);
     max-width: max-content;
     overflow: visible;
 }
 
 #shell #source-badge {
     max-width: 220px;
+    min-width: 86px; /* --pill-min of the slot */
     overflow-wrap: normal;
+}
+
+#shell #capture-badge {
+    min-width: 86px; /* --pill-min of the slot */
+}
+
+/* One-row bar, tight (the worst case is partly connected with a synthetic producer: the
+   chip is 214 px and SYNTHETIC DATA 140): the capture prefix and the word DATA are clipped
+   away, not removed (the declarations of .sr-only), and the actions pack a little closer. */
+@media (min-width: 1440px) and (max-width: 1519px) {
+    #shell .actions {
+        gap: var(--space-2);
+    }
+
+    #shell .actions button,
+    #shell .actions .button-like {
+        padding-inline: var(--space-4);
+    }
+
+    #shell #capture-badge .badge-prefix,
+    #shell #synthetic-badge .badge-prefix {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip: rect(0 0 0 0);
+    }
 }
 
 /* Text is being captured: the badge says so in words; the tone repeats it. */

@@ -121,10 +121,15 @@ bottom. The chrome above the view has a height budget that
    squeezed to their padding (content width 0, a clipped fragment of text)
    under the wider fallback fonts of Linux (CI); in their own row they
    measure about 220 and 137 px. `e2e/layout.spec.ts` asserts a content
-   width above 0 for both pills at 1360 in the partly connected and the
-   long-capture-policy states. From 1440 px the one-row bar is the height
-   budget; there the source pill still gives way first and, partly
-   connected under a wide fallback font, can end at its padding box.
+   width of at least 60 px for both pills at 1360 in the partly connected and the
+   long-capture-policy states, and at 1440 (plain and partly connected) the
+   same, measured with Linux fonts. From
+   1440 px the one-row bar is the height budget, so both pills have a floor
+   of 86 px (60 px of text) and the room is made elsewhere: between 1440 and
+   1519 px the capture badge drops its "text capture: " prefix visually (the
+   policy value shows; the prefix stays for assistive technology and in the
+   title), SYNTHETIC DATA drops "DATA" the same way, and the action buttons
+   pack closer.
 2. **Notices**: the synthetic notice is one line (two at most below 900 px)
    with the full sentence in its tooltip.
 3. **View bar**: the six view tabs in one row at every width. Where they do
