@@ -16,6 +16,7 @@ import {
     parseNode,
 } from "../../../src/ingest/live/health";
 import { HEALTH_POLL_MS, HEALTH_SNAPSHOT_MAX_AGE_MS, LiveConnectionManager, freshScheduler } from "../../../src/ingest/live/manager";
+import { LiveController } from "../../../src/renderer/liveController";
 import type { ProducerDiscovery } from "../../../src/protocol/discovery";
 import { SessionStore } from "../../../src/replay/session";
 
@@ -378,36 +379,174 @@ describe("LiveConnectionManager health re-poll", () => {
         expect(m.list()[0]!.health!.scheduler!.kv!.freeBlocks).toBe(10);
     });
 
-    it("a snapshot goes stale after 3 polls of failures: freshScheduler drops it and an idle view is notified once", async () => {
+    const fresh = (m: LiveConnectionManager) => freshScheduler(m.list()[0]!);
+    type Internals = { entries: Map<string, { client: { update(p: object): void; stop(): Promise<void> } }> };
+    const clientOf = (m: LiveConnectionManager) => (m as unknown as Internals).entries.values().next().value!.client;
+    const countNotifies = (m: LiveConnectionManager) => {
+        const c = { n: 0 };
+        m.subscribe(() => {
+            c.n += 1;
+        });
+        c.n = 0;
+        return c;
+    };
+
+    it("a snapshot goes stale after 3 polls of failures: it is hidden and an idle view is notified once", async () => {
         vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
-        vi.setSystemTime(5_000_000);
         const h = harness((n) => (n === 1 ? Response.json(healthBody(10)) : new TypeError("down")));
         const m = new LiveConnectionManager(new SessionStore(), { fetch: h.fetch });
         managers.push(m);
         await m.add({ url: base });
         await settle();
-        let notified = 0;
-        m.subscribe(() => {
-            notified += 1;
-        });
-        notified = 0;
+        const notified = countNotifies(m);
         expect(HEALTH_SNAPSHOT_MAX_AGE_MS).toBe(3 * HEALTH_POLL_MS);
-        expect(freshScheduler(m.list()[0]!.health, Date.now())?.kv?.freeBlocks).toBe(10);
-        await advance(HEALTH_SNAPSHOT_MAX_AGE_MS); // age == limit: still fresh
-        expect(freshScheduler(m.list()[0]!.health, Date.now())).toBeDefined();
-        await advance(100);
+        expect(fresh(m)?.kv?.freeBlocks).toBe(10);
+        await advance(HEALTH_SNAPSHOT_MAX_AGE_MS - 1);
+        expect(fresh(m)).toBeDefined();
+        await advance(1);
         expect(m.list()[0]!.health!.scheduler).toBeDefined(); // last good document is retained ...
-        expect(freshScheduler(m.list()[0]!.health, Date.now())).toBeUndefined(); // ... but no longer shown
-        expect(notified).toBe(1); // the expiry notification, nothing else changed
+        expect(fresh(m)).toBeUndefined(); // ... but flagged stale
+        expect(notified.n).toBe(1);
     });
 
-    it("treats a missing receivedAtMs as stale", () => {
+    it("expire then recover with an identical document: exactly one notify and the snapshot is back", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        const h = harness((n) => (n === 2 || n === 3 ? new TypeError("down") : Response.json(healthBody(10))));
+        const m = new LiveConnectionManager(new SessionStore(), { fetch: h.fetch });
+        managers.push(m);
+        await m.add({ url: base });
+        await settle();
+        const notified = countNotifies(m);
+        await advance(HEALTH_SNAPSHOT_MAX_AGE_MS); // call 2 at 5 s fails, call 3 at 15 s fails; expiry at 15 s
+        expect(h.calls.health).toBe(3);
+        expect(fresh(m)).toBeUndefined();
+        expect(notified.n).toBe(1);
+        await advance(HEALTH_POLL_MS * 4); // the backed-off call 4 succeeds with the identical body
+        expect(h.calls.health).toBe(4);
+        expect(fresh(m)?.kv?.freeBlocks).toBe(10);
+        expect(notified.n).toBe(2);
+    });
+
+    it("steady identical polls do not notify and keep the snapshot fresh past the expiry window", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        const h = harness(() => Response.json(healthBody(10)));
+        const m = new LiveConnectionManager(new SessionStore(), { fetch: h.fetch });
+        managers.push(m);
+        await m.add({ url: base });
+        await settle();
+        const notified = countNotifies(m);
+        for (let i = 0; i < 8; i++) {
+            await advance(HEALTH_POLL_MS);
+        }
+        expect(h.calls.health).toBe(9);
+        expect(notified.n).toBe(0);
+        expect(fresh(m)).toBeDefined();
+    });
+
+    it("a slow success landing after the expiry flips the snapshot back with one notify", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        let release: (r: Response) => void = () => undefined;
+        const slow = new Promise<Response>((r) => {
+            release = r;
+        });
+        const h = harness(() => Response.json(healthBody(10)));
+        let healthCalls = 0;
+        const fetch = async (input: string, init?: RequestInit): Promise<Response> => {
+            if (input === `${base}/v1/sonder/health` && ++healthCalls === 2) {
+                return slow;
+            }
+            return h.fetch(input, init);
+        };
+        const m = new LiveConnectionManager(new SessionStore(), { fetch });
+        managers.push(m);
+        await m.add({ url: base });
+        await settle();
+        const notified = countNotifies(m);
+        await advance(HEALTH_SNAPSHOT_MAX_AGE_MS + 1_000); // second poll still in flight
+        expect(fresh(m)).toBeUndefined();
+        expect(notified.n).toBe(1);
+        release(Response.json(healthBody(10)));
+        await settle();
+        expect(fresh(m)).toBeDefined();
+        expect(notified.n).toBe(2);
+    });
+
+    it("healthByInstance carries only fresh schedulers and its stamp changes when freshness flips", () => {
+        const ctrl = new LiveController(new SessionStore(), {
+            onAppend: vi.fn(),
+            onBeforeAddProducer: vi.fn(),
+            onEditFill: vi.fn(),
+            onRender: vi.fn(),
+            onQueueRender: vi.fn(),
+        });
         const sched = { mode: "automatic", active: true, kv: null, counters: null };
-        const doc = { backends: [], models: [], telemetryLevel: null, scheduler: sched };
-        expect(freshScheduler(doc, 1)).toBeUndefined();
-        expect(freshScheduler({ ...doc, receivedAtMs: 1 }, 1)).toBe(sched);
-        expect(freshScheduler({ ...doc, receivedAtMs: 1 }, 1 + HEALTH_SNAPSHOT_MAX_AGE_MS + 1)).toBeUndefined();
-        expect(freshScheduler(null, 1)).toBeUndefined();
+        const conn = {
+            identity: { instance_id: "inst-1" },
+            discovery: null,
+            health: { backends: [], models: [], telemetryLevel: null, scheduler: sched },
+            healthFresh: true,
+        };
+        (ctrl as unknown as { activeConnections: unknown[] }).activeConnections = [conn];
+        const live = ctrl.healthByInstance();
+        expect(live.schedulers.get("inst-1")).toBe(sched);
+        conn.healthFresh = false;
+        const stale = ctrl.healthByInstance();
+        expect(stale.schedulers.size).toBe(0);
+        expect(stale.stamp).not.toBe(live.stamp);
+        conn.healthFresh = true;
+        expect(ctrl.healthByInstance().stamp).toBe(live.stamp);
+    });
+
+    it("a closed client stops the poller and drops the snapshot (stopHealthPoll path)", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        const h = harness(() => Response.json(healthBody(10)));
+        const m = new LiveConnectionManager(new SessionStore(), { fetch: h.fetch });
+        managers.push(m);
+        await m.add({ url: base });
+        await settle();
+        expect(fresh(m)).toBeDefined();
+        await clientOf(m).stop(); // client status -> closed
+        await settle();
+        expect(m.list()[0]!.status.state).toBe("closed");
+        expect(m.list()[0]!.health?.scheduler).toBeUndefined();
+        expect(fresh(m)).toBeUndefined();
+        const calls = h.calls.health;
+        await advance(HEALTH_POLL_MS * 20);
+        expect(h.calls.health).toBe(calls);
+    });
+
+    it("a failed client status likewise stops the poller and drops the snapshot", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        const h = harness(() => Response.json(healthBody(10)));
+        const m = new LiveConnectionManager(new SessionStore(), { fetch: h.fetch });
+        managers.push(m);
+        await m.add({ url: base });
+        await settle();
+        clientOf(m).update({ state: "failed", lastError: "boom" });
+        expect(m.list()[0]!.health?.scheduler).toBeUndefined();
+        const calls = h.calls.health;
+        await advance(HEALTH_POLL_MS * 20);
+        expect(h.calls.health).toBe(calls);
+    });
+
+    it("a server that gains a scheduler after a reconnect starts being polled", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        let withScheduler = false;
+        const h = harness(() => Response.json(withScheduler ? healthBody(10) : { backends: [{ name: "ollama", available: true, capabilities: [] }] }));
+        const m = new LiveConnectionManager(new SessionStore(), { fetch: h.fetch });
+        managers.push(m);
+        await m.add({ url: base });
+        await settle();
+        await advance(HEALTH_POLL_MS * 5);
+        expect(h.calls.health).toBe(1); // no scheduler: no re-polling
+        withScheduler = true;
+        clientOf(m).update({ state: "reconnecting" });
+        clientOf(m).update({ state: "open" });
+        await settle();
+        expect(h.calls.health).toBe(2);
+        expect(fresh(m)?.kv?.freeBlocks).toBe(10);
+        await advance(HEALTH_POLL_MS);
+        expect(h.calls.health).toBe(3);
     });
 
     it("does not re-poll a server whose first document has no scheduler, and retries until the first one arrives", async () => {
@@ -421,7 +560,7 @@ describe("LiveConnectionManager health re-poll", () => {
         await advance(HEALTH_POLL_MS * 2); // first failure backs off 2x
         expect(h.calls.health).toBe(2);
         expect(m.list()[0]!.health).not.toBeNull();
-        await advance(HEALTH_POLL_MS * 20);
+        await advance(HEALTH_POLL_MS * 5);
         expect(h.calls.health).toBe(2);
     });
 

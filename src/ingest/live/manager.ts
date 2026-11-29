@@ -77,6 +77,11 @@ export interface ProducerConnection {
      */
     health: ProducerHealth | null;
     /**
+     * Whether `health` is a current snapshot: set when a poll succeeds, cleared by a timer 3 polls later
+     * (or when the connection dies). Owned by timers, not wall-clock arithmetic.
+     */
+    healthFresh?: boolean;
+    /**
      * Node GPU inventory and hybrid VRAM pool summary from discovery `links.node`
      * (`/v1/sonder/node`, same-origin + loopback/private-host only); absent when
      * not advertised or not yet fetched.
@@ -338,15 +343,12 @@ interface Entry {
 /** Health re-poll period; errors back off exponentially up to HEALTH_POLL_MAX_MS. */
 export const HEALTH_POLL_MS = 5000;
 const HEALTH_POLL_MAX_MS = 60_000;
-/** A health snapshot older than this (3 polls) is not shown; a missing arrival time counts as stale. */
+/** A health snapshot is flagged stale this long (3 polls) after the last successful poll. */
 export const HEALTH_SNAPSHOT_MAX_AGE_MS = 3 * HEALTH_POLL_MS;
 
-/** The scheduler snapshot of `health` only while it is fresh at `nowMs`; undefined otherwise. */
-export function freshScheduler(health: ProducerHealth | null, nowMs: number): HealthScheduler | undefined {
-    if (!health?.scheduler || health.receivedAtMs === undefined || nowMs - health.receivedAtMs > HEALTH_SNAPSHOT_MAX_AGE_MS) {
-        return undefined;
-    }
-    return health.scheduler;
+/** The connection's scheduler snapshot only while its freshness flag is set; undefined otherwise. */
+export function freshScheduler(c: Pick<ProducerConnection, "health" | "healthFresh">): HealthScheduler | undefined {
+    return c.healthFresh === true ? c.health?.scheduler : undefined;
 }
 
 function healthKey(h: ProducerHealth): string {
@@ -556,11 +558,19 @@ export class LiveConnectionManager {
             },
         });
         entry.client = client;
+        let prevState: string = "idle";
         entry.unsubscribe = client.subscribe((status) => {
             if (!entry.removed) {
                 if (status.state === "failed" || status.state === "closed") {
                     this.stopHealthPoll(entry, true);
                 }
+                const poll = entry.healthPoll;
+                if (status.state === "open" && prevState === "reconnecting" && poll && !poll.timer && !poll.inFlight) {
+                    // A restarted server may now report a scheduler: decide again.
+                    poll.decided = false;
+                    void this.pollHealth(entry);
+                }
+                prevState = status.state;
                 entry.connection.status = status;
                 this.notify();
             }
@@ -583,6 +593,7 @@ export class LiveConnectionManager {
             clearTimeout(poll.expiryTimer);
         }
         entry.healthPoll = undefined;
+        entry.connection.healthFresh = false;
         if (dropSnapshot && entry.connection.health?.scheduler) {
             const copy = { ...entry.connection.health };
             delete copy.scheduler;
@@ -623,8 +634,10 @@ export class LiveConnectionManager {
         if (health !== null) {
             health.receivedAtMs = Date.now();
             const key = healthKey(health);
-            const changed = key !== poll.lastKey;
+            const wasFresh = entry.connection.healthFresh === true;
+            const changed = key !== poll.lastKey || !wasFresh;
             poll.lastKey = key;
+            entry.connection.healthFresh = true;
             entry.connection.health = health;
             poll.failures = 0;
             if (changed) {
@@ -639,7 +652,10 @@ export class LiveConnectionManager {
             if (poll.expiryTimer) {
                 clearTimeout(poll.expiryTimer);
             }
-            poll.expiryTimer = setTimeout(() => this.notify(), HEALTH_SNAPSHOT_MAX_AGE_MS + 50);
+            poll.expiryTimer = setTimeout(() => {
+                entry.connection.healthFresh = false;
+                this.notify();
+            }, HEALTH_SNAPSHOT_MAX_AGE_MS);
             (poll.expiryTimer as { unref?: () => void }).unref?.();
         } else {
             poll.failures += 1;

@@ -266,7 +266,6 @@ export class LiveController {
         schedulers: Map<string, HealthScheduler>;
         stamp: string;
     } {
-        const nowMs = Date.now();
         const map = new Map<string, readonly HealthBackend[]>();
         const levels = new Map<string, string>();
         const schedulers = new Map<string, HealthScheduler>();
@@ -274,8 +273,8 @@ export class LiveController {
             const instance = c.identity?.instance_id;
             if (instance && c.health) {
                 map.set(instance, c.health.backends);
-                // Only a fresh snapshot reaches derive; a stale one drops out of the stamp too, so an idle view re-renders.
-                const fresh = freshScheduler(c.health, nowMs);
+                // Only a fresh snapshot reaches derive; freshness is in the stamp, so a flip re-renders an idle view.
+                const fresh = freshScheduler(c);
                 if (fresh) {
                     schedulers.set(instance, fresh);
                 }
@@ -287,7 +286,7 @@ export class LiveController {
         }
         const stamp = [...map.entries()].map(([k, v]) => `${k}:${v.map((b) => `${b.name}=${b.capabilities.join("+")}`).join(",")}`).join(";");
         const kvStamp = [...schedulers.entries()]
-            .map(([k, s]) => `${k}:${s.active}/${s.kv?.totalBlocks}/${s.kv?.freeBlocks}/${s.kv?.pinnedBlocks}`)
+            .map(([k, s]) => `${k}:fresh/${s.active}/${s.kv?.totalBlocks}/${s.kv?.freeBlocks}/${s.kv?.pinnedBlocks}`)
             .join(";");
         return { map, levels, schedulers, stamp: `${stamp}|${[...levels.entries()].map(([k, v]) => `${k}=${v}`).join(";")}|${kvStamp}` };
     }
