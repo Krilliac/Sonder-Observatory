@@ -355,7 +355,10 @@ const HEALTH_POLL_MAX_MS = 60_000;
  * timeout again) and a 1 s margin. Repeated failures still expire it.
  */
 export function healthSnapshotMaxAgeMs(timeoutMs: number = HEALTH_TIMEOUT_MS): number {
-    return HEALTH_POLL_MS + 2 * HEALTH_POLL_MS + 2 * timeoutMs + 1000;
+    // Clamp the timeout so a huge, negative or NaN option can neither keep a stale snapshot
+    // on screen for minutes nor overflow setTimeout into an immediate expiry (32 s at most).
+    const t = Number.isFinite(timeoutMs) ? Math.min(Math.max(timeoutMs, 0), 2 * HEALTH_TIMEOUT_MS) : HEALTH_TIMEOUT_MS;
+    return HEALTH_POLL_MS + 2 * HEALTH_POLL_MS + 2 * t + 1000;
 }
 export const HEALTH_SNAPSHOT_MAX_AGE_MS = healthSnapshotMaxAgeMs();
 /** A reconnect re-decides whether to poll an older server at most this often. */

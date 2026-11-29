@@ -15,7 +15,7 @@ import {
     parseHealth,
     parseNode,
 } from "../../../src/ingest/live/health";
-import { HEALTH_POLL_MS, HEALTH_SNAPSHOT_MAX_AGE_MS, LiveConnectionManager, freshScheduler } from "../../../src/ingest/live/manager";
+import { HEALTH_POLL_MS, HEALTH_SNAPSHOT_MAX_AGE_MS, LiveConnectionManager, freshScheduler, healthSnapshotMaxAgeMs } from "../../../src/ingest/live/manager";
 import { LiveController } from "../../../src/renderer/liveController";
 import type { ProducerDiscovery } from "../../../src/protocol/discovery";
 import { SessionStore } from "../../../src/replay/session";
@@ -953,5 +953,15 @@ describe("LiveConnectionManager — discovery links.health gpus[] and links.node
 
         expect(calledUrls.some((u) => u.includes("169.254.169.254"))).toBe(false);
         expect(m.list()[0]!.node).toBeUndefined();
+    });
+});
+
+describe("healthSnapshotMaxAgeMs", () => {
+    it("clamps a huge, negative or NaN timeout to a bounded expiry", () => {
+        expect(healthSnapshotMaxAgeMs()).toBe(24_000);
+        expect(healthSnapshotMaxAgeMs(1e12)).toBe(32_000);
+        expect(healthSnapshotMaxAgeMs(-5)).toBe(16_000);
+        expect(healthSnapshotMaxAgeMs(Number.NaN)).toBe(24_000);
+        expect(healthSnapshotMaxAgeMs(Number.POSITIVE_INFINITY)).toBe(24_000);
     });
 });
