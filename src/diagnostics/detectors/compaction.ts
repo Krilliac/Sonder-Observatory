@@ -22,7 +22,7 @@ function popMatchingStart(open: ObservatoryEvent[], event: ObservatoryEvent): Ob
  * - Each `context.compaction.completed` is paired with the matching (by
  *   `compaction_id`, else latest unmatched) `context.compaction.started` in
  *   the same producer stream and scope, reported as an info finding with
- *   non-negative duration and token reduction when reported.
+ *   non-negative duration and token reduction (or `chars_saved`) when reported.
  * - A started compaction with no completion/cancellation in the stream, or a
  *   `context.compaction.failed`, is a warning.
  * - `compaction.churnCount` completions within `compaction.windowMs` in one
@@ -62,6 +62,12 @@ export const detectCompaction: Detector = (events, config) => {
                     facts.tokens_before = before;
                     facts.tokens_after = after;
                     detail += `; ${before} -> ${after} tokens`;
+                }
+                // Sonder-Runtime compacts by characters, not tokens: it reports `chars_saved`.
+                const charsSaved = num(e, "chars_saved");
+                if (charsSaved !== null && charsSaved >= 0) {
+                    facts.chars_saved = charsSaved;
+                    detail += `; ${charsSaved} chars saved`;
                 }
                 findings.push(
                     makeFinding("compaction", "info", start ? [start, e] : [e], `Context compaction completed in ${scope}${detail}.`, facts),
