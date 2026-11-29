@@ -487,8 +487,10 @@ describe("Wave 3 live /v1/sonder/node and Wave 2 metrics UI integration", () => 
         }
         const snap = m.list()[0]!;
         expect(snap.node?.gpus[0]?.name).toBe("RX 9060 XT");
-        snap.node!.gpus[0]!.name = "MUTATED";
-        snap.node!.gpuPool!.recommendedDevices.push("EVIL");
+        expect(() => {
+            snap.node!.gpus[0]!.name = "MUTATED";
+        }).toThrow(TypeError);
+        expect(() => snap.node!.gpuPool!.recommendedDevices.push("EVIL")).toThrow(TypeError);
         expect(m.list()[0]!.node!.gpus[0]!.name).toBe("RX 9060 XT");
         expect(m.list()[0]!.node!.gpuPool!.recommendedDevices).toEqual(["Vulkan0"]);
     });
