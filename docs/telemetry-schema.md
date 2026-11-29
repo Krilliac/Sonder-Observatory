@@ -261,7 +261,7 @@ shapes are in TELEMETRY_PROTOCOL.md.
 
 ## What Sonder-Runtime sends for orchestration
 
-Sonder-Runtime (commit `a9c08a1f8` and later) exports these, in the shapes the
+Sonder-Runtime exports these, in the shapes the
 detectors and the topology already read (captured in
 `tests/fixtures/sonder-runtime-orchestration.ndjson`):
 
