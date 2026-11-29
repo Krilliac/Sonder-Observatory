@@ -5,6 +5,8 @@
  * loses whatever arrived since the last whole-session .sobs save.
  */
 
+import type { DiscardAnswer } from "./replaceConfirm";
+
 /** The ingested count (retained + dropped by retention) at the last whole-session .sobs save. */
 export interface SaveMark {
     ingested: number;
@@ -54,4 +56,54 @@ export function discardDialogText(info: { events: number; producers: number; clo
         save: closing ? "Save, then close" : "Save, then replace",
         discard: closing ? "Close without saving" : "Replace without saving",
     };
+}
+
+export type GuardAnswer = DiscardAnswer;
+
+export interface DiscardGuardRun {
+    /** Unsaved live events (unsavedLiveEvents); 0 proceeds without asking. */
+    events: number;
+    producers: number;
+    closing: boolean;
+    ask(text: DiscardDialogText): Promise<GuardAnswer>;
+    /** Saves the whole session; resolves true only if a file was written. */
+    save(): Promise<boolean>;
+    proceed(): void;
+    /** Runs instead of `proceed` when the replacement does not happen (Cancel, failed save, a dialog already open, a rejection). */
+    declined?(): void;
+}
+
+/**
+ * Serialises the replace/close confirmation: at most one dialog at a time.
+ * Exactly one of `proceed` and `declined` runs per request.
+ */
+export class DiscardGuard {
+    private pending = false;
+
+    /** The returned promise settles once proceed or declined has run, and rejects if either throws. */
+    run(req: DiscardGuardRun): Promise<void> {
+        if (req.events === 0) {
+            req.proceed();
+            return Promise.resolve();
+        }
+        if (this.pending) {
+            req.declined?.();
+            return Promise.resolve();
+        }
+        this.pending = true;
+        // Only the decision (the dialog and the save) can fail into "declined". proceed/declined run
+        // once, outside that chain, so an error thrown by either still surfaces as a rejection.
+        return req
+            .ask(discardDialogText({ events: req.events, producers: req.producers, closing: req.closing }))
+            .then(async (answer) => (answer === "cancel" ? false : answer === "save" ? await req.save() : true))
+            .catch(() => false)
+            .then((go) => {
+                try {
+                    if (go) req.proceed();
+                    else req.declined?.();
+                } finally {
+                    this.pending = false;
+                }
+            });
+    }
 }
