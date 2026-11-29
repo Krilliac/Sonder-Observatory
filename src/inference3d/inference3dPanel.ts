@@ -10,8 +10,7 @@
 import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
 import { derivePipeline } from "./derive";
-import type { HealthBackend, PipelineModel, StageId } from "./model";
-import { STAGES } from "./model";
+import type { HealthBackend, PipelineModel } from "./model";
 import {
     buildEntityRows,
     renderEntityTable,
@@ -400,6 +399,3 @@ export class Inference3DPanel {
         }
     }
 }
-
-/** Stage ids in pipeline order (re-exported for the app). */
-export const PIPELINE_STAGE_IDS: readonly StageId[] = STAGES.map((s) => s.id);
