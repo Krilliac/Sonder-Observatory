@@ -33,6 +33,12 @@ export interface CloseActions {
     /**
      * A producer was connected while the streams stopped. Close meant "discard these events": empty the
      * session but keep it live, so the old events never mix into the new producer's.
+     *
+     * This resets the whole store, so it is only safe while the old streams settle before the new producer
+     * can append: today `LiveIngestClient.stop()` awaits only a microtask flush into the synchronous
+     * `store.append` sink, and a new producer's first append needs network plus a timer flush. If the sink
+     * becomes async (worker, IPC) or `stop()` gains a timer, make a Connect wait for the pending Close instead,
+     * or this reset will drop the new producer's first events.
      */
     resetKeepLive(): void;
 }
