@@ -33,3 +33,14 @@ describe("resource-pressure detector", () => {
         expect(detect("resource-pressure", getCase("resource-pressure", "negative").events)).toEqual([]);
     });
 });
+
+describe("resource series keys", () => {
+    it("keeps a null device and a device literally named null as separate series", () => {
+        const e = syntheticStream("res_keys");
+        const events = [
+            e(0, "device.memory.sample", { used_fraction: 0.9, kind: "ram" }, { device_id: null }),
+            e(10, "device.memory.sample", { used_fraction: 0.9, kind: "ram" }, { device_id: "null" }),
+        ];
+        expect(detect("resource-pressure", events)).toHaveLength(2);
+    });
+});
