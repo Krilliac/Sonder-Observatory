@@ -733,3 +733,61 @@ export function renderOverviewCards(
         ),
     );
 }
+
+const NO_NODES: readonly LiveNodeSnapshot[] = [];
+
+type OverviewStore = Parameters<typeof renderOverviewCards>[3];
+
+/**
+ * Rebuilds the overview cards only when an input changed. The inputs are identities and counts that
+ * move when the data does: the metrics object (new per events array and cursor count), the events
+ * array, the visible count, the live node snapshot array (new per connection notification) and the
+ * store counters the cards print. A render with the same stamp (a connection status tick, a pointer
+ * move, a hidden-tab flip) leaves the DOM alone.
+ *
+ * Ownership: one per #cards element; main thread only.
+ */
+export class OverviewCardsGate {
+    private metrics: Metrics | null = null;
+    private events: readonly ObservatoryEvent[] | null = null;
+    private visibleCount = -1;
+    private nodes: readonly LiveNodeSnapshot[] | null = null;
+    private storeStamp = "";
+    /** Cards actually rebuilt. */
+    renders = 0;
+
+    private readonly draw: typeof renderOverviewCards;
+
+    constructor(draw: typeof renderOverviewCards = renderOverviewCards) {
+        this.draw = draw;
+    }
+
+    /** Forces the next `render` to draw (the #cards element was replaced). */
+    invalidate(): void {
+        this.metrics = null;
+    }
+
+    render(m: Metrics, events: readonly ObservatoryEvent[], visibleCount: number, store: OverviewStore, liveNodes?: readonly LiveNodeSnapshot[]): boolean {
+        const found = liveNodes ?? liveNodesForStore(store);
+        // liveNodesForStore returns a fresh [] when none are tracked: compare "none" by value.
+        const nodes = found.length === 0 ? NO_NODES : found;
+        const storeStamp = `${store.rejectedCount}|${store.droppedByRetention}|${store.source ?? ""}`;
+        if (
+            this.metrics === m &&
+            this.events === events &&
+            this.visibleCount === visibleCount &&
+            this.nodes === nodes &&
+            this.storeStamp === storeStamp
+        ) {
+            return false;
+        }
+        this.metrics = m;
+        this.events = events;
+        this.visibleCount = visibleCount;
+        this.nodes = nodes;
+        this.storeStamp = storeStamp;
+        this.renders += 1;
+        this.draw(m, events, visibleCount, store, liveNodes);
+        return true;
+    }
+}

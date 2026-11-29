@@ -30,9 +30,9 @@ import { fmtRelNs } from "./format";
 import { LiveController } from "./liveController";
 import { metricsShown, readMetricsPref, withMetricsChoice, writeMetricsPref, type MetricsPref } from "./metricsPref";
 import { renderMetricStrip, stripItems } from "./metricStrip";
-import { errorSearchStart, findMatching, timelineSummaryText } from "./navigation";
+import { classCounts, errorSearchStart, eventById, findMatching, rebuildReplayCursor, timelineSummaryText } from "./navigation";
 import { Onboarding } from "./onboarding";
-import { renderOverviewCards } from "./overviewCards";
+import { OverviewCardsGate } from "./overviewCards";
 import type { ObservatoryPanel } from "./panels";
 import { parseLaunchParams, secretParamWarning, urlWithoutSecrets } from "./params";
 import { ProducersPanel } from "./producersPanel";
@@ -48,7 +48,7 @@ import type { SessionStatus } from "./sessionStatus";
 import { currentSessionStatus, renderHeaderStatus, renderWarningsRegion } from "./statusChrome";
 import { safeStorage, type ThemeController } from "./theme";
 import { readDockPref, resolveDockSize, scrubberValueText, withDockChoice, writeDockPref, type DockPref, type DockSize } from "./timeDock";
-import { getEventIndex, TRACKS } from "./timelineModel";
+import { eventPosition, getEventIndex, TRACKS } from "./timelineModel";
 import { TimelineView } from "./timelineView";
 import { TimeStripView } from "./timeStrip";
 import { ViewTabsController } from "./viewTabs";
@@ -57,21 +57,6 @@ export interface AppOptions {
     theme?: ThemeController;
     /** Per-viewer conveniences (recent endpoints, sidebar, splitter); null disables them. */
     storage?: Storage | null;
-}
-
-const classCountCache = new WeakMap<readonly ObservatoryEvent[], number[]>();
-
-function classCounts(events: readonly ObservatoryEvent[]): number[] {
-    const cached = classCountCache.get(events);
-    if (cached) {
-        return cached;
-    }
-    const counts = new Array<number>(TRACKS.length).fill(0);
-    for (const c of getEventIndex(events).cls) {
-        counts[c] = (counts[c] ?? 0) + 1;
-    }
-    classCountCache.set(events, counts);
-    return counts;
 }
 
 export class ObservatoryApp {
@@ -131,6 +116,8 @@ export class ObservatoryApp {
     private shortcuts: ShortcutsDialog | null = null;
     private exportDialog: ExportDialog | null = null;
     private stripStamp = "";
+    /** Overview cards: rebuilt only when metrics, events, visible count, live nodes or store counters changed. */
+    private readonly overviewCards = new OverviewCardsGate();
     /** Last export result or failure, shown in #warnings until the next load. */
     private exportNotice: string | null = null;
     /** Ingested count at the last whole-session .sobs save of this session (sessionGuard.ts); null when never saved. */
@@ -172,7 +159,18 @@ export class ObservatoryApp {
             onQueueRender: () => this.liveRenders.request(),
         });
         this.loader = new RecordingLoader({
-            afterLiveStopped: (load, declined) => this.guardLiveDiscard(false, () => this.live.afterLiveStopped(load), declined),
+            afterLiveStopped: (load, declined) =>
+                this.guardLiveDiscard(
+                    false,
+                    () =>
+                        this.live.afterLiveStopped(load, () => {
+                            // A producer was connected while the old streams stopped: that Connect wins.
+                            declined?.();
+                            this.notices = ["Opening the recording was cancelled: a producer was connected meanwhile."];
+                            this.render();
+                        }),
+                    declined,
+                ),
             onLoaded: (loaded, source, label) => this.applyLoaded(loaded, source, label),
             onNotice: (message) => {
                 this.notices = [message];
@@ -191,7 +189,7 @@ export class ObservatoryApp {
                 this.highlighted = new Set(ids);
             },
             selectEventById: (id) => {
-                const event = this.store.events.find((e) => e.event_id === id);
+                const event = eventById(this.store.events, id);
                 if (event) {
                     this.setFollow(false);
                     this.cursor.seek(this.cursor.relativeTime(event));
@@ -228,6 +226,7 @@ export class ObservatoryApp {
             onLoadDemo: () => this.loadFixture(),
             onShowSources: () => this.showSources(),
         });
+        this.overviewCards.invalidate();
         this.root.replaceChildren(
             buildAppLayout({
                 sidebarOpen: readInitialSidebarOpen(this.storage),
@@ -593,10 +592,8 @@ export class ObservatoryApp {
     }
 
     private rebuildCursor(): void {
-        const previous = this.cursor.position;
         this.cursorVersion = this.store.version;
-        this.cursor = new ReplayCursor(this.store.events);
-        this.cursor.seek(this.follow ? this.cursor.durationNs : previous);
+        this.cursor = rebuildReplayCursor(this.cursor, this.store.events, this.follow);
         this.viewTabs.markDataChanged();
     }
 
@@ -668,7 +665,7 @@ export class ObservatoryApp {
     private jumpToError(dir: 1 | -1): void {
         this.syncCursor();
         const events = this.cursor.events;
-        const selectedIndex = this.selectedId ? events.findIndex((e) => e.event_id === this.selectedId) : -1;
+        const selectedIndex = this.selectedId ? eventPosition(getEventIndex(events), this.selectedId) : -1;
         const index = findMatching(events, errorSearchStart(selectedIndex, this.cursor.visibleCount(), dir), dir, isErrorEvent);
         if (index >= 0) {
             this.seekTo(events[index]!);
@@ -766,7 +763,7 @@ export class ObservatoryApp {
         }
         this.applyMetricsShown();
         if (this.view === "overview") {
-            renderOverviewCards(metrics, this.cursor.events, this.cursor.visibleCount(), this.store);
+            this.overviewCards.render(metrics, this.cursor.events, this.cursor.visibleCount(), this.store);
         }
         // The tracks are drawn exactly when the dock shows them, on any view; never into the hidden panel.
         if (this.applyDockSize() === "tracks") {
@@ -836,7 +833,7 @@ export class ObservatoryApp {
         });
         const events = this.cursor.events;
         const counts = classCounts(events);
-        const selected = this.selectedId ? events.find((e) => e.event_id === this.selectedId) : undefined;
+        const selected = this.selectedId ? eventById(events, this.selectedId) : undefined;
         const text = timelineSummaryText({
             total: events.length,
             visible: this.cursor.visibleCount(),
@@ -923,7 +920,7 @@ export class ObservatoryApp {
         this.inspectorStamp = stamp;
         this.inspectorVersion = version;
         this.inspectorBuiltAt = this.renderEnv.now();
-        const selected = this.selectedId ? this.store.events.find((e) => e.event_id === this.selectedId) : undefined;
+        const selected = this.selectedId ? eventById(this.store.events, this.selectedId) : undefined;
         panel.replaceChildren(
             ...renderInspector(selected, this.store.events, {
                 relativeTime: (e) => fmtRelNs(this.cursor.relativeTime(e)),
