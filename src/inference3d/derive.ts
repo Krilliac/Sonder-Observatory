@@ -21,6 +21,7 @@ import {
     type Alternative,
     type ChunkEntity,
     type HealthBackend,
+    type KvPhysical,
     type KvPool,
     type Lane,
     type LayerEntity,
@@ -329,6 +330,23 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 pool.usedBlocks = Math.max(0, pool.usedBlocks - blocks);
             } else if (t === "kv.reused") {
                 pool.reusedTokens += int(e.attributes.tokens) ?? 0;
+            } else if (t === "kv.pool.configured") {
+                // Sonder Inference physical KV: one event per context created (model load).
+                const phys = physFor(pool);
+                phys.nCtx = int(e.attributes.n_ctx) ?? phys.nCtx;
+                phys.typeK = str(e.attributes.type_k) ?? phys.typeK;
+                phys.typeV = str(e.attributes.type_v) ?? phys.typeV;
+                phys.bytesPerToken = int(e.attributes.bytes_per_token) ?? phys.bytesPerToken;
+                phys.bytesTotal = int(e.attributes.total_bytes) ?? phys.bytesTotal;
+                phys.device = str(e.attributes.device) ?? phys.device;
+            } else if (t === "kv.usage") {
+                // Sonder Inference physical KV gauge (cells and bytes; occupancy 0..1).
+                const phys = physFor(pool);
+                phys.cellsUsed = int(e.attributes.cells_used) ?? phys.cellsUsed;
+                phys.cellsTotal = int(e.attributes.cells_total) ?? phys.cellsTotal;
+                phys.bytesUsed = int(e.attributes.bytes_used) ?? phys.bytesUsed;
+                phys.bytesTotal = int(e.attributes.bytes_total) ?? phys.bytesTotal;
+                phys.occupancy = num(e.attributes.occupancy) ?? phys.occupancy;
             } else if (t === "kv.pressure") {
                 pool.occupancy = num(e.attributes.occupancy) ?? num(e.attributes.utilization) ?? pool.occupancy;
                 pool.level = str(e.attributes.level) ?? pool.level;
@@ -340,7 +358,8 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         // ----- layers and operators (reserved event families, proposed shapes)
         if (t.startsWith("backend.layer.")) {
             f.layerEvents += 1;
-            const index = int(e.attributes.layer);
+            // SI emits `layer_index` (backend.layer.timing); `layer` is the legacy/proposed name.
+            const index = int(e.attributes.layer_index) ?? int(e.attributes.layer);
             if (index !== null && index >= 0) {
                 const id = tupleKey("layer", stream, String(index));
                 let l = layers.get(id);
@@ -376,7 +395,8 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             }
         } else if (t.startsWith("backend.operator.")) {
             f.operatorEvents += 1;
-            const name = str(e.attributes.operator);
+            // SI emits `op_type` (backend.operator.activity); `operator` is the legacy/proposed name.
+            const name = str(e.attributes.op_type) ?? str(e.attributes.operator);
             if (name) {
                 const layer = int(e.attributes.layer);
                 const id = tupleKey("operator", stream, name, String(layer ?? "-"));
@@ -772,6 +792,11 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     };
 }
 
+function physFor(pool: KvPool): KvPhysical {
+    pool.physical ??= { nCtx: null, typeK: null, typeV: null, bytesPerToken: null, device: null, cellsUsed: null, cellsTotal: null, bytesUsed: null, bytesTotal: null, occupancy: null };
+    return pool.physical;
+}
+
 function kvFor(kv: Map<string, KvPool>, stream: string, e: ObservatoryEvent): KvPool {
     let pool = kv.get(stream);
     if (!pool) {
@@ -785,6 +810,7 @@ function kvFor(kv: Map<string, KvPool>, stream: string, e: ObservatoryEvent): Kv
             occupancy: null,
             level: null,
             reusedTokens: 0,
+            physical: null,
             evidence: [],
         };
         kv.set(stream, pool);

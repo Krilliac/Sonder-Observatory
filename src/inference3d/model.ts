@@ -130,7 +130,23 @@ export interface KvPool {
     occupancy: number | null;
     level: string | null;
     reusedTokens: number;
+    /** Physical backend KV from kv.pool.configured / kv.usage (Sonder Inference), null until reported. */
+    physical: KvPhysical | null;
     evidence: string[];
+}
+
+export interface KvPhysical {
+    nCtx: number | null;
+    typeK: string | null;
+    typeV: string | null;
+    bytesPerToken: number | null;
+    device: string | null;
+    cellsUsed: number | null;
+    cellsTotal: number | null;
+    bytesUsed: number | null;
+    bytesTotal: number | null;
+    /** kv.usage occupancy (0..1). */
+    occupancy: number | null;
 }
 
 export interface LayerEntity {
