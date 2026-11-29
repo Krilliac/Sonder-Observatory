@@ -114,9 +114,17 @@ bottom. The chrome above the view has a height budget that
 `e2e/layout.spec.ts` measures on Events with the synthetic fixture.
 
 1. **App bar**: mark, Sources toggle, connection chip, source, synthetic and
-   capture badges, then the actions. One row at 1360 px and wider; the status
+   capture badges, then the actions. One row at 1440 px and wider; the status
    group wraps to a second row below that and the actions to a third below
-   900 px. Nothing is behind a menu.
+   900 px. Nothing is behind a menu. The two-row switch is at 1440, not
+   lower, because at 1360 px in one row the source and capture pills were
+   squeezed to their padding (content width 0, a clipped fragment of text)
+   under the wider fallback fonts of Linux (CI); in their own row they
+   measure about 220 and 137 px. `e2e/layout.spec.ts` asserts a content
+   width above 0 for both pills at 1360 in the partly connected and the
+   long-capture-policy states. From 1440 px the one-row bar is the height
+   budget; there the source pill still gives way first and, partly
+   connected under a wide fallback font, can end at its padding box.
 2. **Notices**: the synthetic notice is one line (two at most below 900 px)
    with the full sentence in its tooltip.
 3. **View bar**: the six view tabs in one row at every width. Where they do

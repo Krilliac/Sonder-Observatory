@@ -5,7 +5,7 @@
 
 /* ---------------------------------------------------------------- app bar */
 
-/* One row at 1440: brand, Sources, status group, spacer, actions.
+/* One row at 1440 and wider: brand, Sources, status group, spacer, actions.
    Flat surface: no gradient, no shadow, one hairline. */
 #shell .topbar {
     position: relative;
@@ -79,13 +79,17 @@
 
 /* The source badge sits in a slot with a large shrink factor (100), so it
    gives up width much faster than the capture badge when the row is full.
-   Both shrink together. Measured with Linux fonts at 1360 px (partly
-   connected): both pills end at 26 px, which is their 2 x --space-5 padding
-   plus the 2 px border (border-box), with a content box of 0. So the pill
-   never disappears and stays a hover target (the full text is in the title),
-   but no ellipsis shows at that width, only a clipped fragment of the text.
-   An explicit min-width (2ch) would sit below that 26 px and not bind; one
-   above the padding (3ch, 4ch) overflowed the bar under Linux fonts. */
+   Both shrink together. Measured with Linux fonts (the CI fallback is wider
+   than Inter/Segoe) in the partly connected state: at 1360 px in one row both
+   pills ended at 26 px, which is their 2 x --space-5 padding plus the 2 px
+   border (border-box), with a content box of 0: a clipped fragment of the text
+   and no ellipsis. An explicit min-width cannot fix that: 2ch sits below the
+   26 px and does not bind, and 3ch or 4ch overflowed the bar. So the cure is
+   room, not a floor: below 1440 px the status group has a row of its own (see
+   the media query below), where the pills measure 220 and 137 px. From 1440 px
+   up the bar is one row, which is the height budget at 1440 (e2e/layout.spec.ts,
+   budget E); there the source pill still gives way first and, in the partly
+   connected state, can still end at its padding box under a wide fallback font. */
 #shell .source-slot {
     display: flex;
     flex: 0 100 auto;
@@ -114,10 +118,10 @@
     margin-left: auto;
 }
 
-/* Below 1360 px, and in the desktop shell (which adds a Recent menu), the
+/* Below 1440 px, and in the desktop shell (which adds a Recent menu), the
    status group is a second row under the brand and the actions. The two rows
    are packed tighter than the single one, so the bar stays under 68 px. */
-@media (max-width: 1359px) {
+@media (max-width: 1439px) {
     #shell .topbar {
         padding-block: var(--space-2);
         row-gap: var(--space-1);
