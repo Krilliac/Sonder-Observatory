@@ -12,6 +12,9 @@ function popMatchingStart(open: ObservatoryEvent[], event: ObservatoryEvent): Ob
                 return open.splice(i, 1)[0];
             }
         }
+        // An end event naming a compaction_id that matches no start is unmatched,
+        // never paired with an unrelated open start.
+        return undefined;
     }
     return open.pop();
 }
@@ -20,7 +23,7 @@ function popMatchingStart(open: ObservatoryEvent[], event: ObservatoryEvent): Ob
  * Compaction events.
  *
  * - Each `context.compaction.completed` is paired with the matching (by
- *   `compaction_id`, else latest unmatched) `context.compaction.started` in
+ *   `compaction_id`; latest unmatched only when the end event has no id) `context.compaction.started` in
  *   the same producer stream and scope, reported as an info finding with
  *   non-negative duration and token reduction (or `chars_saved`) when reported.
  * - A started compaction with no completion/cancellation in the stream, or a
