@@ -60,3 +60,44 @@ describe("latency-outlier detector", () => {
         expect(f[0]!.facts.duration_ms).toBe(3000);
     });
 });
+
+describe("latency baseline per producer and request kind", () => {
+    it("flags only the real outlier in a mixed embed and chat stream", () => {
+        const e = syntheticStream("lat_mixed");
+        const events: ReturnType<typeof e>[] = [];
+        let t = 0;
+        const span = (id: string, dur: number, kind: string) => {
+            events.push(e(t, "request.started", { kind }, { request_id: id }), e(t + dur, "request.completed", { kind }, { request_id: id }));
+            t += dur + 10;
+        };
+        for (let i = 0; i < 6; i += 1) {
+            span(`emb${i}`, 20, "embed");
+        }
+        for (let i = 0; i < 6; i += 1) {
+            span(`chat${i}`, 600, "chat");
+        }
+        span("chat_slow", 5000, "chat");
+        const f = detect("latency-outlier", events);
+        expect(f.map((x) => x.facts.request_id)).toEqual(["chat_slow"]);
+        expect(f[0]!.facts.baseline_p95_ms).toBe(600);
+    });
+
+    it("keeps separate baselines per producer stream", () => {
+        const e = syntheticStream("lat_prod");
+        const pa = { name: "inf", version: "1", node_id: "n1", instance_id: "a" };
+        const pb = { name: "inf", version: "1", node_id: "n2", instance_id: "b" };
+        const events: ReturnType<typeof e>[] = [];
+        let t = 0;
+        const span = (id: string, dur: number, producer: typeof pa) => {
+            events.push(e(t, "request.started", {}, { request_id: id, producer }), e(t + dur, "request.completed", {}, { request_id: id, producer }));
+            t += dur + 10;
+        };
+        for (let i = 0; i < 6; i += 1) {
+            span(`a${i}`, 50, pa);
+        }
+        for (let i = 0; i < 6; i += 1) {
+            span(`b${i}`, 700, pb);
+        }
+        expect(detect("latency-outlier", events)).toEqual([]);
+    });
+});
