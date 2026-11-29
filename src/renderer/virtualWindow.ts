@@ -156,18 +156,23 @@ export class FilteredRows {
         if (this.followed !== previous) {
             return;
         }
-        // In place (previous === next) the array held here changed under us; only a copy that extends it can be followed.
-        this.followed = pure && previous !== next ? next : null;
+        // The store never changes an array it has handed out, so `previous` here was only ever read once
+        // (or is the unread tail it appends to in place, previous === next): a plain append keeps the chain.
+        this.followed = pure ? next : null;
     }
 
     /** Updates the cached row set for `events` and `filter`; returns row count. */
     update(events: readonly ObservatoryEvent[], filter: RowFilter): number {
         const sameFilter = this.filter.cls === filter.cls && this.filter.text === filter.text;
-        if (this.events === events && sameFilter) {
+        if (sameFilter && this.events !== null && this.followed === events && events.length >= this.processed) {
+            if (events.length > this.processed) {
+                this.extend(events, filter);
+            } else {
+                this.events = events;
+            }
             return this.length;
         }
-        if (sameFilter && this.events !== null && this.followed === events && events.length >= this.processed) {
-            this.extend(events, filter);
+        if (this.events === events && sameFilter) {
             return this.length;
         }
         const narrowing =

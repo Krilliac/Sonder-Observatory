@@ -14,7 +14,7 @@ import { VIEWS, type ViewId } from "./appLayout";
 import { byId, h } from "./dom";
 import { fmtRelNs } from "./format";
 import type { ObservatoryPanel, PanelContext } from "./panels";
-import { LazyPanel } from "./lazyPanel";
+import { LazyPanel, paintLazyState } from "./lazyPanel";
 import { LIVE_PANEL_REFRESH_MS, refreshDue } from "./renderPolicy";
 
 export interface ViewTabsHooks {
@@ -164,43 +164,19 @@ export class ViewTabsController {
         }
         const compare = this.compareLazy.value;
         if (!compare) {
-            this.paintLazyState(container, this.compareLazy, "Loading Compare…", "Compare failed to load", this.comparePainted, (v) => (this.comparePainted = v));
+            this.comparePainted = paintLazyState(
+                container,
+                this.compareLazy,
+                { loading: "Loading Compare…", failed: "Compare failed to load" },
+                this.comparePainted,
+                () => this.hooks.onRender(),
+            );
             return;
         }
         try {
             compare.render(container, this.panelContext(visible));
         } catch (error) {
             container.replaceChildren(h("p", { class: "warning", text: `Compare failed: ${(error as Error).message}` }));
-        }
-    }
-
-    /**
-     * Paints the loading or failed state of a lazy tab once per state change. Loading starts here (first
-     * visible render); a failure stays until the user presses Retry, never retried per frame.
-     */
-    private paintLazyState<T>(
-        container: HTMLElement,
-        lazy: LazyPanel<T>,
-        loadingText: string,
-        failedText: string,
-        painted: string,
-        setPainted: (state: string) => void,
-    ): void {
-        lazy.request();
-        const state = lazy.status === "failed" ? `failed:${lazy.error}` : "loading";
-        if (state === painted) {
-            return;
-        }
-        setPainted(state);
-        if (lazy.status === "failed") {
-            const retry = h("button", { type: "button", class: "small", "data-testid": "lazy-retry", text: "Retry" });
-            retry.addEventListener("click", () => {
-                lazy.retry();
-                this.hooks.onRender();
-            });
-            container.replaceChildren(h("p", { class: "warning", text: `${failedText}: ${lazy.error}` }), retry);
-        } else {
-            container.replaceChildren(h("p", { class: "muted", text: loadingText }));
         }
     }
 
@@ -213,13 +189,12 @@ export class ViewTabsController {
         }
         const inference3d = this.inference3dLazy.value;
         if (!inference3d) {
-            this.paintLazyState(
+            this.inference3dPainted = paintLazyState(
                 container,
                 this.inference3dLazy,
-                "Loading the 3D view…",
-                "The 3D view failed to load",
+                { loading: "Loading the 3D view…", failed: "The 3D view failed to load" },
                 this.inference3dPainted,
-                (v) => (this.inference3dPainted = v),
+                () => this.hooks.onRender(),
             );
             return;
         }

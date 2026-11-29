@@ -41,6 +41,7 @@ import { browserRenderEnvironment, FrameLoop, LiveRenderThrottle, LIVE_PANEL_REF
 import { confirmDiscardLive } from "./replaceConfirm";
 import { DiscardGuard, unsavedLiveEvents, type SaveMark } from "./sessionGuard";
 import { sessionPhase } from "./sessionPhase";
+import { closeWhenStopped, openWhenStopped, ReplaceSequence } from "./sessionReplace";
 import { readShortcutsEnabled, ShortcutsDialog, writeShortcutsEnabled } from "./shortcuts";
 import { mountSplitter } from "./splitter";
 import { mountOverflowFade } from "./tabFade";
@@ -96,6 +97,11 @@ export class ObservatoryApp {
     private filterText = "";
     private filterClass: EventClass | "all" = "all";
     private renderQueued = false;
+    /**
+     * Bumped when a session replacement proceeds (Close, or an open after its discard prompt). A replacement
+     * whose streams are still stopping applies only if no later one proceeded meanwhile.
+     */
+    private readonly replaceSeq = new ReplaceSequence();
     private readonly panels: ObservatoryPanel[];
     private view: ViewId = "overview";
     /** Event ids highlighted in timeline/table (diagnostics or topology evidence). */
@@ -159,16 +165,19 @@ export class ObservatoryApp {
             onQueueRender: () => this.liveRenders.request(),
         });
         this.loader = new RecordingLoader({
-            afterLiveStopped: (load, declined) =>
+            afterLiveStopped: (load, declined, started) =>
                 this.guardLiveDiscard(
                     false,
-                    () =>
-                        this.live.afterLiveStopped(load, () => {
-                            // A producer was connected while the old streams stopped: that Connect wins.
-                            declined?.();
-                            this.notices = ["Opening the recording was cancelled: a producer was connected meanwhile."];
-                            this.render();
-                        }),
+                    () => {
+                        started?.();
+                        openWhenStopped(this.live, this.replaceSeq, load, {
+                            declined,
+                            abandonedNotice: () => {
+                                this.notices = ["Opening the recording was cancelled: a producer was connected meanwhile."];
+                                this.render();
+                            },
+                        });
+                    },
                     declined,
                 ),
             onLoaded: (loaded, source, label) => this.applyLoaded(loaded, source, label),
@@ -560,26 +569,38 @@ export class ObservatoryApp {
     private closeSession(): void {
         this.guardLiveDiscard(true, () => {
             this.loader.supersede();
-            this.live.afterLiveStopped(() => {
-                this.store.reset("none", "");
-                this.saveMark = null;
-                this.notices = [];
-                this.exportNotice = null;
-                this.navNotice = null;
-                this.selectedId = null;
-                this.highlighted = new Set();
-                this.filterText = "";
-                this.filterClass = "all";
-                byId<HTMLInputElement>("filter-text").value = "";
-                byId<HTMLSelectElement>("filter-class").value = "all";
-                this.rebuildCursor();
-                this.setFollow(true);
-                this.render();
-                const title = byId("onboarding-title");
-                title.tabIndex = -1;
-                title.focus();
+            closeWhenStopped(this.live, this.replaceSeq, {
+                resetToStart: () => {
+                    this.resetToStart("none", "");
+                    const title = byId("onboarding-title");
+                    title.tabIndex = -1;
+                    title.focus();
+                },
+                resetKeepLive: () => {
+                    this.resetToStart("live", this.store.sourceLabel);
+                    this.notices = ["Close session: the earlier live events were discarded because a producer was connected meanwhile."];
+                    this.render();
+                },
             });
         });
+    }
+
+    /** Empties the session (events, selection, filters, cursor) into the given source. */
+    private resetToStart(source: "none" | "live", label: string): void {
+        this.store.reset(source, label);
+        this.saveMark = null;
+        this.notices = [];
+        this.exportNotice = null;
+        this.navNotice = null;
+        this.selectedId = null;
+        this.highlighted = new Set();
+        this.filterText = "";
+        this.filterClass = "all";
+        byId<HTMLInputElement>("filter-text").value = "";
+        byId<HTMLSelectElement>("filter-class").value = "all";
+        this.rebuildCursor();
+        this.setFollow(true);
+        this.render();
     }
 
     /** Label of the current source for the Compare tab ("live: …", a file name or the fixture). */

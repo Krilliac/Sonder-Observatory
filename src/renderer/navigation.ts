@@ -92,7 +92,7 @@ function tallyFrom(events: readonly ObservatoryEvent[], tally: ProducerTally): v
     tally.built = events.length;
 }
 
-const tallies = new HistoryIndexCache<ProducerTally>((tally, _next, change) => isPureExtension(change) && tally.built === change.previousLength);
+const tallies = new HistoryIndexCache<ProducerTally>((tally, _next, change) => isPureExtension(change) && tally.built <= change.previousLength);
 
 /** Producers present in a session (by producer.name); extends incrementally along in-order store appends. */
 export function producersInSession(events: readonly ObservatoryEvent[]): ProducerSummary[] {
@@ -122,7 +122,7 @@ interface ClassTally {
     outBuilt: number;
 }
 
-const classTallies = new HistoryIndexCache<ClassTally>((tally, _next, change) => isPureExtension(change) && tally.built === change.previousLength);
+const classTallies = new HistoryIndexCache<ClassTally>((tally, _next, change) => isPureExtension(change) && tally.built <= change.previousLength);
 
 /** Event count per class (track order); extends incrementally along in-order store appends. */
 export function classCounts(events: readonly ObservatoryEvent[]): readonly number[] {

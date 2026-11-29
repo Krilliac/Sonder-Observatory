@@ -1,3 +1,5 @@
+import { h } from "./dom";
+
 /**
  * Load-once state for a lazily imported panel (Compare, 3D Inference).
  *
@@ -70,4 +72,34 @@ export class LazyPanel<T> {
         this.currentError = "";
         this.request();
     }
+}
+
+/** Texts of a lazy tab's two non-ready states. */
+export interface LazyTexts {
+    loading: string;
+    failed: string;
+}
+
+/**
+ * Paints the loading or failed state of a lazy tab, once per state change (`painted` is what the container
+ * shows now; the new value is returned). Starting the import happens here, on the first visible render. A
+ * failure stays, with a Retry button, until the user presses it: it is never retried per frame.
+ */
+export function paintLazyState<T>(container: HTMLElement, lazy: LazyPanel<T>, texts: LazyTexts, painted: string, onRetry: () => void): string {
+    lazy.request();
+    const state = lazy.status === "failed" ? `failed:${lazy.error}` : "loading";
+    if (state === painted) {
+        return painted;
+    }
+    if (lazy.status === "failed") {
+        const retry = h("button", { type: "button", class: "small", "data-testid": "lazy-retry", text: "Retry" });
+        retry.addEventListener("click", () => {
+            lazy.retry();
+            onRetry();
+        });
+        container.replaceChildren(h("p", { class: "warning", text: `${texts.failed}: ${lazy.error}` }), retry);
+    } else {
+        container.replaceChildren(h("p", { class: "muted", text: texts.loading }));
+    }
+    return state;
 }

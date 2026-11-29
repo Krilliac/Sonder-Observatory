@@ -14,8 +14,10 @@ export interface RecordingLoaderHooks {
     /**
      * Runs `load` once any live session is stopped. `declined`, when given, runs instead if the
      * replace confirmation does not proceed (Cancel, a failed save, or a dialog already open).
+     * `started`, when given, runs once the confirmation let the open proceed, before the streams stop:
+     * that is the moment this open becomes the newest (a cancelled prompt must not supersede an earlier open).
      */
-    afterLiveStopped(load: () => void, declined?: () => void): void;
+    afterLiveStopped(load: () => void, declined?: () => void, started?: () => void): void;
     onLoaded(loaded: LoadedRecording, source: "fixture" | "file", label: string): void;
     onNotice(message: string): void;
     onRender(): void;
@@ -28,8 +30,8 @@ export class RecordingLoader {
     /** Aborts the running chunked/streamed parse when a newer load or connect wins. */
     private loadAbort: AbortController | null = null;
     /**
-     * Bumped when an open is requested and by `supersede`. An open's `load` runs only if no later open or
-     * connect happened since the request: live streams stop asynchronously, so two requests can finish
+     * Bumped when an open proceeds (after any discard prompt) and by `supersede`. An open's `load` runs only
+     * if no later open or connect happened since it proceeded: live streams stop asynchronously, so two requests can finish
      * stopping out of order and the older one must not replace the newer.
      */
     private openSeq = 0;
@@ -50,10 +52,22 @@ export class RecordingLoader {
         });
     }
 
+    /** Pairs the `started` hook (takes the open's sequence number) with the staleness check at `load` time. */
+    private track(): { started: () => void; stale: () => boolean } {
+        let request = -1;
+        return {
+            started: () => {
+                request = ++this.openSeq;
+            },
+            // Never started (a caller without the prompt): nothing to compare, the open is current.
+            stale: () => request !== -1 && request !== this.openSeq,
+        };
+    }
+
     openFile(file: File): void {
-        const request = ++this.openSeq;
+        const open = this.track();
         this.hooks.afterLiveStopped(() => {
-            if (request !== this.openSeq) {
+            if (open.stale()) {
                 return;
             }
             if (file.size >= CHUNKED_LOAD_THRESHOLD_CHARS) {
@@ -72,29 +86,37 @@ export class RecordingLoader {
                     this.hooks.onNotice(`could not read ${file.name}: ${(error as Error)?.message ?? String(error)}`);
                 },
             );
-        });
+        }, undefined, open.started);
     }
 
     openTextAfterLive(text: string, source: "fixture" | "file", label: string): void {
-        const request = ++this.openSeq;
-        this.hooks.afterLiveStopped(() => {
-            if (request === this.openSeq) {
-                this.loadText(text, source, label);
-            }
-        });
+        const open = this.track();
+        this.hooks.afterLiveStopped(
+            () => {
+                if (!open.stale()) {
+                    this.loadText(text, source, label);
+                }
+            },
+            undefined,
+            open.started,
+        );
     }
 
     openStreamAfterLive(stream: ReadableStream<Uint8Array>, label: string): void {
-        const request = ++this.openSeq;
+        const open = this.track();
         // Nothing will read the stream now: release the native file/IPC source behind it.
         const release = (): void => void stream.cancel().catch(() => undefined);
-        this.hooks.afterLiveStopped(() => {
-            if (request !== this.openSeq) {
-                release();
-                return;
-            }
-            this.loadChunked((opts) => loadRecordingStream(stream, opts), "file", label);
-        }, release);
+        this.hooks.afterLiveStopped(
+            () => {
+                if (open.stale()) {
+                    release();
+                    return;
+                }
+                this.loadChunked((opts) => loadRecordingStream(stream, opts), "file", label);
+            },
+            release,
+            open.started,
+        );
     }
 
     loadText(text: string, source: "fixture" | "file", label: string): void {

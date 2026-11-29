@@ -4,12 +4,13 @@ import type { ObservatoryEvent } from "../../src/protocol/events";
 import { classifyEvent } from "../../src/query/classify";
 import { ReplayCursor } from "../../src/replay/controller";
 import { SessionStore } from "../../src/replay/session";
-import { LazyPanel } from "../../src/renderer/lazyPanel";
+import { LazyPanel, paintLazyState } from "../../src/renderer/lazyPanel";
 import { LiveController, type LiveControllerHooks } from "../../src/renderer/liveController";
 import { classCounts, eventById, producersInSession, rebuildReplayCursor } from "../../src/renderer/navigation";
 import { OverviewCardsGate } from "../../src/renderer/overviewCards";
 import { sameCardModel } from "../../src/renderer/producersPanel";
 import { RecordingLoader, type RecordingLoaderHooks } from "../../src/renderer/recordingLoader";
+import { closeWhenStopped, openWhenStopped, ReplaceSequence } from "../../src/renderer/sessionReplace";
 import { TRACKS } from "../../src/renderer/timelineModel";
 import { FilteredRows } from "../../src/renderer/virtualWindow";
 import { at } from "../helpers";
@@ -250,7 +251,11 @@ describe("RecordingLoader open ordering (R-11)", () => {
     function makeLoader() {
         const pending: (() => void)[] = [];
         const hooks: RecordingLoaderHooks = {
-            afterLiveStopped: (load) => void pending.push(load),
+            // The app calls `started` once the discard prompt let the open proceed.
+            afterLiveStopped: (load, _declined, started) => {
+                started?.();
+                pending.push(load);
+            },
             onLoaded: vi.fn(),
             onNotice: vi.fn(),
             onRender: vi.fn(),
@@ -282,6 +287,175 @@ describe("RecordingLoader open ordering (R-11)", () => {
         await flush();
         expect(cancelled).toBe(true);
         expect(loader.loading).toBeNull();
+    });
+});
+
+describe("RecordingLoader: a cancelled prompt does not supersede an earlier open", () => {
+    beforeEach(() => {
+        vi.stubGlobal("document", { getElementById: () => null });
+    });
+    afterEach(() => {
+        vi.unstubAllGlobals();
+    });
+
+    it("the second open never proceeded (Cancel), so the first still loads", () => {
+        const pending: { load: () => void; declined: (() => void) | undefined; started: (() => void) | undefined }[] = [];
+        const hooks: RecordingLoaderHooks = {
+            afterLiveStopped: (load, declined, started) => void pending.push({ load, declined, started }),
+            onLoaded: vi.fn(),
+            onNotice: vi.fn(),
+            onRender: vi.fn(),
+        };
+        const loader = new RecordingLoader(hooks);
+        loader.openTextAfterLive("", "file", "first.sobs");
+        loader.openTextAfterLive("", "file", "second.sobs");
+        pending[0]!.started?.(); // the first proceeds and waits for its streams
+        pending[1]!.declined?.(); // the second's prompt is cancelled: neither started nor loaded
+        pending[0]!.load();
+        expect(hooks.onLoaded).toHaveBeenCalledTimes(1);
+        expect((hooks.onLoaded as ReturnType<typeof vi.fn>).mock.calls[0]![2]).toBe("first.sobs");
+    });
+});
+
+describe("R-11: close, open and connect settle in order (sessionReplace)", () => {
+    function setup() {
+        const ctrl = new LiveController(new SessionStore(), {
+            onAppend: vi.fn(),
+            onBeforeAddProducer: vi.fn(),
+            onEditFill: vi.fn(),
+            onRender: vi.fn(),
+            onQueueRender: vi.fn(),
+        });
+        let release!: () => void;
+        const stopping = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        const listed = [{ id: "producer-1" }];
+        (ctrl as unknown as { manager: unknown }).manager = {
+            list: () => listed,
+            disconnectAll: () => stopping,
+            add: () => new Promise(() => undefined),
+        };
+        const seq = new ReplaceSequence();
+        const events: string[] = [];
+        return { ctrl, seq, events, release };
+    }
+
+    it("Close, then Open (both still stopping): the close reset never wipes the new recording", async () => {
+        const { ctrl, seq, events, release } = setup();
+        closeWhenStopped(ctrl, seq, { resetToStart: () => events.push("reset"), resetKeepLive: () => events.push("keep-live") });
+        openWhenStopped(ctrl, seq, () => events.push("load"), { abandonedNotice: () => events.push("notice") });
+        release();
+        await flush();
+        expect(events).toEqual(["load"]);
+    });
+
+    it("Open, then Close (both still stopping): only the close applies", async () => {
+        const { ctrl, seq, events, release } = setup();
+        // The loader own sequence drops the superseded open (loader.supersede in closeSession); here only the close side is observed.
+        openWhenStopped(ctrl, seq, () => events.push("load"), { abandonedNotice: () => events.push("notice") });
+        closeWhenStopped(ctrl, seq, { resetToStart: () => events.push("reset"), resetKeepLive: () => events.push("keep-live") });
+        release();
+        await flush();
+        expect(events.filter((e) => e !== "load")).toEqual(["reset"]);
+    });
+
+    it("Close, then Connect while stopping: the old events are discarded and the session stays live", async () => {
+        const { ctrl, seq, events, release } = setup();
+        closeWhenStopped(ctrl, seq, { resetToStart: () => events.push("reset"), resetKeepLive: () => events.push("keep-live") });
+        ctrl.addProducer({ url: "http://127.0.0.1:11437" });
+        release();
+        await flush();
+        expect(events).toEqual(["keep-live"]);
+    });
+
+    it("the notice for an abandoned open shows only when it is the newest replacement", async () => {
+        const { ctrl, seq, events, release } = setup();
+        openWhenStopped(ctrl, seq, () => events.push("load-1"), { abandonedNotice: () => events.push("notice-1"), declined: () => events.push("declined-1") });
+        openWhenStopped(ctrl, seq, () => events.push("load-2"), { abandonedNotice: () => events.push("notice-2"), declined: () => events.push("declined-2") });
+        ctrl.addProducer({ url: "http://127.0.0.1:11437" });
+        release();
+        await flush();
+        expect(events).toEqual(["declined-1", "declined-2", "notice-2"]);
+    });
+});
+
+describe("paintLazyState (R-13 DOM)", () => {
+    class FakeEl {
+        children: (FakeEl | string)[] = [];
+        attrs = new Map<string, string>();
+        listeners = new Map<string, () => void>();
+        className = "";
+        textContent = "";
+        constructor(readonly tag: string) {}
+        setAttribute(k: string, v: string): void {
+            this.attrs.set(k, v);
+        }
+        append(...nodes: (FakeEl | string)[]): void {
+            this.children.push(...nodes);
+        }
+        replaceChildren(...nodes: (FakeEl | string)[]): void {
+            this.children = nodes;
+        }
+        addEventListener(type: string, fn: () => void): void {
+            this.listeners.set(type, fn);
+        }
+    }
+    const texts = { loading: "Loading X…", failed: "X failed to load" };
+    const retryButton = (c: FakeEl): FakeEl | undefined => c.children.find((n): n is FakeEl => typeof n !== "string" && n.attrs.get("data-testid") === "lazy-retry");
+    const paragraph = (c: FakeEl): string => (c.children[0] as FakeEl).textContent;
+
+    beforeEach(() => {
+        vi.stubGlobal("document", { createElement: (tag: string) => new FakeEl(tag) });
+    });
+    afterEach(() => {
+        vi.unstubAllGlobals();
+    });
+
+    it("shows loading, then failure with Retry, then loading again, then the ready value", async () => {
+        let attempts = 0;
+        let finish!: (v: string) => void;
+        const lazy = new LazyPanel<string>(
+            () => {
+                attempts += 1;
+                if (attempts === 1) {
+                    return Promise.reject(new Error("chunk 404"));
+                }
+                return new Promise<string>((resolve) => {
+                    finish = resolve;
+                });
+            },
+            () => undefined,
+        );
+        const container = new FakeEl("div");
+        const el = container as unknown as HTMLElement;
+        const rerender = vi.fn();
+        let painted = paintLazyState(el, lazy, texts, "", rerender);
+        expect(paragraph(container)).toBe("Loading X…");
+        expect(retryButton(container)).toBeUndefined();
+        await flush();
+        painted = paintLazyState(el, lazy, texts, painted, rerender);
+        expect(paragraph(container)).toBe("X failed to load: chunk 404");
+        const retry = retryButton(container)!;
+        expect(retry).toBeDefined();
+        // Steady failure: repainting every frame neither re-imports nor rebuilds the DOM.
+        const frozen = container.children;
+        for (let i = 0; i < 5; i += 1) {
+            painted = paintLazyState(el, lazy, texts, painted, rerender);
+        }
+        expect(attempts).toBe(1);
+        expect(container.children).toBe(frozen);
+        retry.listeners.get("click")!();
+        expect(attempts).toBe(2);
+        expect(rerender).toHaveBeenCalledTimes(1);
+        painted = paintLazyState(el, lazy, texts, painted, rerender);
+        expect(paragraph(container)).toBe("Loading X…");
+        expect(retryButton(container)).toBeUndefined();
+        finish("panel");
+        await flush();
+        expect(lazy.status).toBe("ready");
+        expect(lazy.value).toBe("panel");
+        expect(painted).toBe("loading");
     });
 });
 
@@ -383,6 +557,63 @@ describe("R-1 residual: incremental session indexes", () => {
         expect(eventById(store.events, "nope")).toBeUndefined();
         store.append(stream(51, 5));
         expect(eventById(store.events, "evt_e.beta_52")?.mono_ns).toBe(52_000_000);
+    });
+});
+
+describe("live flushes: several appends between reads (in-place appends in the store)", () => {
+    beforeEach(() => {
+        synthetic.calls = 0;
+    });
+
+    it("FilteredRows keeps extending when the second and third batches land before the next render", () => {
+        const store = liveStore();
+        store.append(stream(1, 200));
+        const rows = new FilteredRows();
+        rows.update(store.events, { cls: "all", text: "alpha" });
+        let ms = 201;
+        for (let render = 0; render < 10; render += 1) {
+            store.append(stream(ms, 3));
+            store.append(stream(ms + 3, 3));
+            store.append(stream(ms + 6, 3));
+            ms += 9;
+            const count = rows.update(store.events, { cls: "all", text: "alpha" });
+            expect(count).toBe(store.events.filter((e) => e.event_type.includes("alpha")).length);
+        }
+        expect(rows.recomputes).toBe(1);
+        expect(rows.extensions).toBe(10);
+    });
+
+    it("producersInSession scans only the new events across unread appends", () => {
+        const store = liveStore();
+        store.append(stream(1, 500));
+        producersInSession(store.events);
+        for (let render = 0; render < 5; render += 1) {
+            store.append(stream(600 + render * 10, 3));
+            store.append(stream(603 + render * 10, 3));
+            store.append(stream(606 + render * 10, 3));
+            synthetic.calls = 0;
+            const out = producersInSession(store.events);
+            expect(synthetic.calls).toBe(9);
+            expect(out[0]!.events).toBe(store.events.length);
+        }
+    });
+
+    it("classCounts stays right across unread appends", () => {
+        const store = liveStore();
+        store.append(stream(1, 50));
+        classCounts(store.events);
+        for (let render = 0; render < 5; render += 1) {
+            store.append([at(100 + render * 10, "error.raised")]);
+            store.append([at(101 + render * 10, "request.started")]);
+            store.append(stream(102 + render * 10, 3));
+            const counts = classCounts(store.events);
+            const want = new Array<number>(TRACKS.length).fill(0);
+            for (const e of store.events) {
+                const i = TRACKS.indexOf(classifyEvent(e));
+                want[i] = (want[i] ?? 0) + 1;
+            }
+            expect(counts).toEqual(want);
+        }
     });
 });
 
