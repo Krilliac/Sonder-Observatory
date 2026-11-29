@@ -26,8 +26,6 @@ function nonEmpty(value: unknown): string | null {
     return typeof value === "number" && Number.isInteger(value) ? String(value) : null;
 }
 
-export const REQUEST_OUTCOMES = ["request.completed", "request.failed", "request.cancelled"] as const;
-
 export function isRequestOutcome(event: ObservatoryEvent): boolean {
     const t = event.event_type;
     return t === "request.completed" || t === "request.failed" || t === "request.cancelled";
