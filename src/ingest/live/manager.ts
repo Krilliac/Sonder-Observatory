@@ -322,6 +322,11 @@ export async function probeProducer(url: string, opts: ProbeOptions = {}): Promi
     };
 }
 
+interface ChildMemo<T> {
+    src: T;
+    frozen: T;
+}
+
 interface Entry {
     connection: ProducerConnection;
     client: LiveIngestClient | null;
@@ -329,6 +334,12 @@ interface Entry {
     removed: boolean;
     /** Last frozen snapshot and the shallow field copy it was cloned from; reused while no field was replaced. */
     snapshotCache?: { source: ProducerConnection; frozen: ProducerConnection };
+    /** Frozen copies of the large documents, keyed by the identity of the source object they were cloned from. */
+    childCache?: {
+        health?: ChildMemo<ProducerHealth>;
+        node?: ChildMemo<ProducerNode>;
+        discovery?: ChildMemo<NonNullable<ProducerConnection["discovery"]>>;
+    };
     /** Health re-poll state (live connections with a `links.health`); null until the first fetch is scheduled. */
     healthPoll?: {
         url: string;
@@ -409,12 +420,31 @@ function cloneNode(n: ProducerNode): ProducerNode {
     };
 }
 
-function snapshot(connection: ProducerConnection): ProducerConnection {
+/** Frozen clone of `src`, rebuilt only when the connection now holds a different source object. */
+function frozenChild<K extends keyof NonNullable<Entry["childCache"]>, T extends object>(
+    entry: Entry,
+    key: K,
+    src: T,
+    clone: (value: T) => T,
+): T {
+    const cache = (entry.childCache ??= {});
+    const memo = cache[key] as ChildMemo<T> | undefined;
+    if (memo && memo.src === src) {
+        return memo.frozen;
+    }
+    const frozen = deepFreeze(clone(src));
+    (cache as Record<string, ChildMemo<T>>)[key] = { src, frozen };
+    return frozen;
+}
+
+function snapshot(entry: Entry): ProducerConnection {
+    const connection = entry.connection;
     return {
         ...connection,
+        discovery: connection.discovery ? frozenChild(entry, "discovery", connection.discovery, (d) => structuredClone(d)) : null,
         identity: connection.identity ? { ...connection.identity } : null,
-        health: connection.health ? cloneHealth(connection.health) : null,
-        ...(connection.node !== undefined ? { node: connection.node ? cloneNode(connection.node) : null } : {}),
+        health: connection.health ? frozenChild(entry, "health", connection.health, cloneHealth) : null,
+        ...(connection.node !== undefined ? { node: connection.node ? frozenChild(entry, "node", connection.node, cloneNode) : null } : {}),
         status: { ...connection.status },
     };
 }
@@ -459,7 +489,7 @@ function cachedSnapshot(entry: Entry): ProducerConnection {
             return cache.frozen;
         }
     }
-    const frozen = deepFreeze(snapshot(connection));
+    const frozen = deepFreeze(snapshot(entry));
     entry.snapshotCache = { source: { ...connection }, frozen };
     return frozen;
 }
@@ -805,8 +835,9 @@ export class LiveConnectionManager {
     private callListener(listener: (connections: readonly ProducerConnection[]) => void, connections: readonly ProducerConnection[]): void {
         try {
             listener(connections);
-        } catch {
-            // isolated: a listener's failure is its own
+        } catch (error) {
+            // Isolated: a listener's failure is its own, but it must leave a trace.
+            console.error("[LiveConnectionManager] connection listener threw:", error);
         }
     }
 

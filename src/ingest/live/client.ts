@@ -300,7 +300,10 @@ export class LiveIngestClient {
     /** Cursor stream names in header order ("" first, then sorted); null after the stream set changed. */
     private cursorOrder: string[] | null = null;
     /** Size of the event most recently measured, so the buffer's sizeOf does not walk it again. */
-    private sizeMemo: { event: ObservatoryEvent; bytes: number } | null = null;
+    private memoEvent: ObservatoryEvent | null = null;
+    private memoBytes = 0;
+    /** False when the buffer has no byte budget (sizeOf is never called then, so nothing is measured). */
+    private readonly measuresBytes: boolean;
     private gotDataSinceOpen = false;
     private generation = 0;
 
@@ -308,9 +311,10 @@ export class LiveIngestClient {
         this.options = options;
         const capacity = options.bufferCapacity ?? 20_000;
         const maxBytes = options.bufferMaxBytes ?? DEFAULT_BUFFER_MAX_BYTES;
+        this.measuresBytes = Number.isFinite(maxBytes);
         this.buffer = new BoundedBuffer<ObservatoryEvent>(capacity, options.overflow ?? "drop-oldest", {
             maxBytes,
-            sizeOf: (event) => this.sizeMemo?.event === event ? this.sizeMemo.bytes : estimateEventBytes(event),
+            sizeOf: (event) => this.memoEvent === event ? this.memoBytes : estimateEventBytes(event),
         });
         this.backoff = new Backoff(options.backoff);
         const rawBatch = options.batchSize ?? 1000;
@@ -765,10 +769,16 @@ export class LiveIngestClient {
         }
     }
 
-    private accept(event: ObservatoryEvent, trackEventId = true, bytes: number = estimateEventBytes(event)): void {
-        this.sizeMemo = { event, bytes };
-        this.buffer.push(event);
-        this.sizeMemo = null;
+    private accept(event: ObservatoryEvent, trackEventId = true, bytes?: number): void {
+        if (this.measuresBytes) {
+            this.memoEvent = event;
+            this.memoBytes = bytes ?? estimateEventBytes(event);
+        }
+        try {
+            this.buffer.push(event);
+        } finally {
+            this.memoEvent = null;
+        }
         if (!this.gotDataSinceOpen) {
             this.gotDataSinceOpen = true;
             this.failures = 0;

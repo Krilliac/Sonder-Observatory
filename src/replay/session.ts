@@ -26,7 +26,7 @@ export const DEFAULT_MAX_LIVE_EVENTS = 250_000;
 /** Estimated JS heap byte ceiling retained for a live session (256 MiB). */
 export const DEFAULT_MAX_LIVE_BYTES = 256 * 1024 * 1024;
 
-/** Rejected lines kept for display in a live session (all are counted). */
+/** Most rejected lines a session keeps for display, whatever the source; rejections beyond it are only counted. */
 export const MAX_LIVE_REJECTED_KEPT = 1000;
 
 /**
