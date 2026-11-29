@@ -16,6 +16,10 @@ and the readers in `src/query/attributes.ts`.
 - **Align by** run, request or turn. Units pair by id when both sides share ids; otherwise
   by position (for example different run ids between recordings). When no turn ids are
   reported, turns are inferred from request start order, and the view says so.
+  Request units are keyed by producer name, node and request id, so a producer restart does
+  not break id alignment. When one id repeats on the same producer and node within a session,
+  the n-th occurrence (in start order) pairs with the n-th occurrence on the other side; a
+  session that is missing an early repeat therefore pairs its later ones one position off.
 - **Deltas** (session totals and per aligned unit): TTFT p50/p95, decode tok/s, prompt and
   completion tokens, cost (`cost_usd`), cost budget used (`cost_budget_usd`), context budget
   peak (`guard.budget_pressure` `used_fraction`), retries (`retry.scheduled`), failed

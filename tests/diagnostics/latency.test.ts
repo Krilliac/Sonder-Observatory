@@ -123,4 +123,27 @@ describe("latency baseline per producer and request kind", () => {
         expect(f.map((x) => x.facts.request_id)).toEqual(["chat_slow"]);
         expect(f[0]!.facts.baseline_p95_ms).toBe(600);
     });
+
+    it("takes the kind from the completed event when a start event exists without one", () => {
+        // Every span carries its kind only on request.completed, so a detector that
+        // reads the start event alone puts both kinds in one "" group and judges the
+        // first chat against the fast batch baseline.
+        const e = syntheticStream("lat_kindcompleted");
+        const events: ReturnType<typeof e>[] = [];
+        let t = 0;
+        const span = (id: string, dur: number, kind: string) => {
+            events.push(e(t, "request.started", {}, { request_id: id }), e(t + dur, "request.completed", { kind }, { request_id: id }));
+            t += dur + 10;
+        };
+        for (let i = 0; i < 6; i += 1) {
+            span(`batch${i}`, 20, "batch");
+        }
+        for (let i = 0; i < 6; i += 1) {
+            span(`chat${i}`, 600, "chat");
+        }
+        span("chat_slow", 5000, "chat");
+        const f = detect("latency-outlier", events);
+        expect(f.map((x) => x.facts.request_id)).toEqual(["chat_slow"]);
+        expect(f[0]!.facts.baseline_p95_ms).toBe(600);
+    });
 });
