@@ -788,7 +788,7 @@ export class InferenceScene {
             const k = poolsPerNode.get(pool.nodeId) ?? 0;
             poolsPerNode.set(pool.nodeId, k + 1);
             const h = Math.max(0.8, band.yMax - band.yMin - 0.3);
-            const frac = pool.totalBlocks && pool.totalBlocks > 0 ? Math.min(1, pool.usedBlocks / pool.totalBlocks) : (pool.occupancy ?? 0);
+            const frac = pool.totalBlocks && pool.totalBlocks > 0 ? Math.min(1, pool.usedBlocks / pool.totalBlocks) : (pool.occupancy ?? Math.max(0, ...pool.physical.map((x) => x.occupancy ?? 0)));
             const tone = pool.level === "critical" ? p.error : pool.level === "high" ? p.warning : p.primary;
             const cx = kvX + k * 1.4;
             const cz = -PLANE_DEPTH / 2 + 0.8;

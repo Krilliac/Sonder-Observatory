@@ -6,7 +6,7 @@ import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
 import { streamLabel } from "./derive";
 import { requestLabel, requestLabelsAt } from "./labels";
-import type { PipelineModel } from "./model";
+import type { KvPhysical, KvPool, PipelineModel } from "./model";
 import { STAGES } from "./model";
 import { fmtBytes, fmtMs, fmtProbabilityBasis, fmtRate } from "./panelViews";
 
@@ -105,7 +105,7 @@ export function buildEntityRows(
             label: streamLabel(k.stream),
             where: k.nodeId,
             state: k.level ?? "no pressure report",
-            measures: `${k.usedBlocks}${frac} blocks in use${k.occupancy !== null ? ` · occupancy ${(k.occupancy * 100).toFixed(0)}%` : ""} · ${k.reusedTokens} reused tokens`,
+            measures: `${k.usedBlocks}${frac} blocks in use${k.occupancy !== null ? ` · occupancy ${(k.occupancy * 100).toFixed(0)}%` : ""} · ${k.reusedTokens} reused tokens${physicalReadout(k.physical)}${k.logicalEvictions !== null ? ` · ${k.logicalEvictions} logical evictions` : ""}`,
             evidence: k.evidence,
         });
     }
@@ -246,4 +246,37 @@ export function renderFallbackTable(container: HTMLElement, model: PipelineModel
         ),
     );
     container.replaceChildren(table);
+}
+
+function physicalReadout(list: KvPool["physical"]): string {
+    return list.map((p) => physicalOne(p, list.length > 1)).join("");
+}
+
+function physicalOne(p: KvPhysical, label: boolean): string {
+    const parts: string[] = [];
+    if (p.cellsTotal !== null) {
+        parts.push(`physical ${p.cellsUsed ?? 0}/${p.cellsTotal} cells`);
+    } else if (p.nCtx !== null) {
+        parts.push(`physical ${p.nCtx} cells`);
+    }
+    if (p.occupancy !== null) {
+        parts.push(`${(p.occupancy * 100).toFixed(0)}% full`);
+    }
+    if (p.bytesTotal !== null && p.bytesTotal > 0) {
+        parts.push(`${fmtBytes(p.bytesUsed ?? 0)} of ${fmtBytes(p.bytesTotal)}`);
+    }
+    if (p.typeK !== null || p.typeV !== null) {
+        parts.push(`K ${p.typeK ?? "?"} / V ${p.typeV ?? "?"}`);
+    }
+    if (p.device !== null) {
+        parts.push(p.device);
+    }
+    if (p.evictions > 0) {
+        parts.push(`${p.evictions} evictions (${p.evictedTokens} tokens, ${fmtBytes(p.evictedBytes)}${p.lastEvictReason ? `, last ${p.lastEvictReason}` : ""})`);
+    }
+    if (parts.length === 0) {
+        return "";
+    }
+    const who = label ? `model ${p.model ?? p.modelId}: ` : "";
+    return ` · ${who}${parts.join(", ")}`;
 }

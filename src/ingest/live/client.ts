@@ -297,6 +297,13 @@ export class LiveIngestClient {
     private readonly cursors = new Map<string, string>();
     /** Stream of the last source line seen in the current SSE message. */
     private messageStream = "";
+    /** Cursor stream names in header order ("" first, then sorted); null after the stream set changed. */
+    private cursorOrder: string[] | null = null;
+    /** Size of the event most recently measured, so the buffer's sizeOf does not walk it again. */
+    private memoEvent: ObservatoryEvent | null = null;
+    private memoBytes = 0;
+    /** False when the buffer has no byte budget (sizeOf is never called then, so nothing is measured). */
+    private readonly measuresBytes: boolean;
     private gotDataSinceOpen = false;
     private generation = 0;
 
@@ -304,9 +311,10 @@ export class LiveIngestClient {
         this.options = options;
         const capacity = options.bufferCapacity ?? 20_000;
         const maxBytes = options.bufferMaxBytes ?? DEFAULT_BUFFER_MAX_BYTES;
+        this.measuresBytes = Number.isFinite(maxBytes);
         this.buffer = new BoundedBuffer<ObservatoryEvent>(capacity, options.overflow ?? "drop-oldest", {
             maxBytes,
-            sizeOf: estimateEventBytes,
+            sizeOf: (event) => this.memoEvent === event ? this.memoBytes : estimateEventBytes(event),
         });
         this.backoff = new Backoff(options.backoff);
         const rawBatch = options.batchSize ?? 1000;
@@ -761,8 +769,16 @@ export class LiveIngestClient {
         }
     }
 
-    private accept(event: ObservatoryEvent, trackEventId = true): void {
-        this.buffer.push(event);
+    private accept(event: ObservatoryEvent, trackEventId = true, bytes?: number): void {
+        if (this.measuresBytes) {
+            this.memoEvent = event;
+            this.memoBytes = bytes ?? estimateEventBytes(event);
+        }
+        try {
+            this.buffer.push(event);
+        } finally {
+            this.memoEvent = null;
+        }
         if (!this.gotDataSinceOpen) {
             this.gotDataSinceOpen = true;
             this.failures = 0;
@@ -804,6 +820,7 @@ export class LiveIngestClient {
         for (const [name, held] of this.cursors) {
             if (cursorInstance(held) !== instance) {
                 this.cursors.delete(name);
+                this.cursorOrder = null;
             }
         }
         // The default stream is never refused; named streams leave it a slot.
@@ -811,13 +828,19 @@ export class LiveIngestClient {
         if (stream !== "" && !this.cursors.has(stream) && this.cursors.size >= namedLimit) {
             return;
         }
+        if (!this.cursors.has(stream)) {
+            this.cursorOrder = null;
+        }
         this.cursors.set(stream, id);
         if (this.cursors.size === 1) {
             this.statusValue.lastEventId = id;
             return;
         }
-        const named = [...this.cursors.keys()].filter((name) => name !== "").sort();
-        const ordered = this.cursors.has("") ? ["", ...named] : named;
+        if (this.cursorOrder === null) {
+            const named = [...this.cursors.keys()].filter((name) => name !== "").sort();
+            this.cursorOrder = this.cursors.has("") ? ["", ...named] : named;
+        }
+        const ordered = this.cursorOrder;
         const joined = ordered.map((name) => this.cursors.get(name)!).join(",");
         this.statusValue.lastEventId = joined.length <= MAX_CURSOR_HEADER_CHARS ? joined : this.cursors.get(ordered[0]!)!;
     }
@@ -867,7 +890,7 @@ export class LiveIngestClient {
                     return;
                 }
             }
-            this.accept(part.event, false);
+            this.accept(part.event, false, eventBytes);
         }
         if (!current()) {
             return;
