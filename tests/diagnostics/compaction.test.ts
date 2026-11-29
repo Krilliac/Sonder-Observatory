@@ -33,3 +33,25 @@ describe("compaction detector", () => {
         expect(detect("compaction", getCase("compaction", "negative").events)).toEqual([]);
     });
 });
+
+describe("compaction_id matching", () => {
+    it("reports an end event whose compaction_id matches no start as unmatched", () => {
+        const e = syntheticStream("compact_unmatched");
+        const start = e(0, "context.compaction.started", { compaction_id: "A", tokens_before: 900 });
+        const end = e(100, "context.compaction.completed", { compaction_id: "B", tokens_after: 100 });
+        const f = detect("compaction", [start, end]);
+        const done = f.find((x) => x.summary.includes("completed in"))!;
+        expect(done.evidenceEventIds).toEqual([end.event_id]);
+        expect(done.facts.duration_ms).toBeUndefined();
+        expect(f.some((x) => x.summary.includes("no completion observed") && x.evidenceEventIds[0] === start.event_id)).toBe(true);
+    });
+
+    it("still falls back to the latest open start when the end event has no compaction_id", () => {
+        const e = syntheticStream("compact_noid");
+        const start = e(0, "context.compaction.started", { compaction_id: "A" });
+        const end = e(100, "context.compaction.completed", {});
+        const f = detect("compaction", [start, end]);
+        expect(f).toHaveLength(1);
+        expect(f[0]!.evidenceEventIds).toEqual([start.event_id, end.event_id]);
+    });
+});

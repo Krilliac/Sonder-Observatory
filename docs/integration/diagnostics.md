@@ -47,7 +47,7 @@ partial overrides per detector).
 | retry-storm | `retry.scheduled` | >= 3 within 10 s; critical at 6 |
 | cache-thrash | `kv.reused` (hit), `kv.allocated` (miss), `kv.evicted` | per 5 s window (>= 10 lookups) hit rate <= 0.5x the mean of previous <= 3 windows when that baseline >= 50%; eviction churn >= 20 per 5 s |
 | model-churn | `model.load.completed`, `model.unload` | >= 4 transitions within 60 s; critical at 8 |
-| latency-outlier | `request.started` -> `request.completed`/`request.failed` | duration > 2x p95 of previous 20 requests (min 5) and >= 250 ms over it; critical at 4x |
+| latency-outlier | `request.started` -> `request.completed`/`request.failed` | duration > 2x p95 of the previous 20 requests of the same stream and kind (min 5; kind from the start event, else the queued or completed event) and >= 250 ms over it; critical at 4x |
 | error-burst | `*.failed`, `*.error` | >= 3 within 5 s; critical at 6 |
 | resource-pressure | `device.memory.sample` (`used_bytes`/`total_bytes` or `used_fraction`, `kind`), `kv.pressure` (`occupancy`) | runs >= 85% per device/kind, critical >= 95%; kv.pressure restated |
 

@@ -1,6 +1,6 @@
 import type { ObservatoryEvent } from "../../protocol/events";
-import { createIdentityKeys } from "../../query/identity";
-import { isEmbeddingRequestEvent } from "../../query/metrics";
+import { createIdentityKeys, tupleKey } from "../../query/identity";
+import { isEmbeddingRequestEvent, requestKindOf } from "../../query/metrics";
 import type { Detector, Finding } from "../types";
 import { makeFinding, ms } from "../util";
 
@@ -9,10 +9,14 @@ interface Span {
     start: ObservatoryEvent;
     end: ObservatoryEvent;
     durationMs: number;
+    /** Baseline group: producer stream + request kind. */
+    group: string;
 }
 
 /**
- * Request latency outliers against a rolling baseline.
+ * Request latency outliers against a rolling baseline, kept separately per
+ * (producer stream, request kind) so an embed and chat mix never judges one
+ * kind by the other.
  *
  * Request spans run from `request.started` (or `request.queued` for embedding
  * servers that omit `request.started`) to `request.completed` or
@@ -40,6 +44,8 @@ export const detectLatencyOutliers: Detector = (events, config) => {
     const minBaseline = Math.ceil(cfg.minBaseline);
     const idKeys = createIdentityKeys();
     const starts = new Map<string, ObservatoryEvent>();
+    // Kind reported by a queued event, used when the start event lacks one.
+    const queuedKinds = new Map<string, string>();
     const spans: Span[] = [];
     for (const e of events) {
         const rid = e.request_id;
@@ -57,6 +63,12 @@ export const detectLatencyOutliers: Detector = (events, config) => {
             continue;
         }
         const key = idKeys.request(idKeys.stream(e), rid);
+        if (t === "request.queued") {
+            const queuedKind = requestKindOf(e);
+            if (queuedKind !== null) {
+                queuedKinds.set(key, queuedKind);
+            }
+        }
         if (t === "request.started") {
             starts.set(key, e);
         } else if (t === "request.queued") {
@@ -65,89 +77,116 @@ export const detectLatencyOutliers: Detector = (events, config) => {
             }
         } else if (t === "request.completed" || t === "request.failed") {
             const start = starts.get(key);
+            // Start event first, then this completed/failed event, then a queued event.
+            const kind = requestKindOf(start ?? e) ?? (start ? requestKindOf(e) : null) ?? queuedKinds.get(key) ?? "";
+            queuedKinds.delete(key);
             if (start) {
                 starts.delete(key);
                 if (Number.isFinite(start.mono_ns) && Number.isFinite(e.mono_ns) && e.mono_ns >= start.mono_ns) {
-                    spans.push({ requestId: rid, start, end: e, durationMs: (e.mono_ns - start.mono_ns) / 1e6 });
+                    spans.push({
+                        requestId: rid,
+                        start,
+                        end: e,
+                        durationMs: (e.mono_ns - start.mono_ns) / 1e6,
+                        group: tupleKey("latency-group", idKeys.stream(start), kind),
+                    });
                 }
             }
         } else if (t === "request.cancelled") {
             starts.delete(key);
+            queuedKinds.delete(key);
         }
     }
 
-    const findings: Finding[] = [];
     if (spans.length === 0) {
-        return findings;
+        return [];
     }
-
-    // Coordinate-compress span durations once and maintain the rolling baseline
-    // in a Fenwick tree so insert, eviction, and exact p95 rank queries run in
-    // O(log U) without O(baselineSize) Array.prototype.splice shifts.
-    const uniqueDurations = Array.from(new Set(spans.map((s) => s.durationMs))).sort((a, b) => a - b);
-    const uniqueCount = uniqueDurations.length;
-    const rankByDuration = new Map<number, number>();
-    for (let u = 0; u < uniqueCount; u += 1) {
-        rankByDuration.set(uniqueDurations[u]!, u + 1);
-    }
-    const spanRanks = new Int32Array(spans.length);
+    const groups = new Map<string, number[]>();
     for (let i = 0; i < spans.length; i += 1) {
-        spanRanks[i] = rankByDuration.get(spans[i]!.durationMs)!;
-    }
-    const bit = new Int32Array(uniqueCount + 1);
-    let maxPow2 = 1;
-    while (maxPow2 <= (uniqueCount >>> 1)) {
-        maxPow2 <<= 1;
-    }
-    const addRank = (idx: number, delta: number): void => {
-        for (let i = idx; i <= uniqueCount; i += i & -i) {
-            bit[i] = bit[i]! + delta;
+        const g = spans[i]!.group;
+        const list = groups.get(g);
+        if (list) {
+            list.push(i);
+        } else {
+            groups.set(g, [i]);
         }
-    };
-    const kthDuration = (k: number): number => {
-        let pos = 0;
-        let acc = 0;
-        for (let step = maxPow2; step > 0; step >>>= 1) {
-            const next = pos + step;
-            if (next <= uniqueCount && acc + bit[next]! < k) {
-                pos = next;
-                acc += bit[next]!;
+    }
+    const found: { order: number; finding: Finding }[] = [];
+    for (const indices of groups.values()) {
+        scanGroup(indices);
+    }
+    found.sort((x, y) => x.order - y.order);
+    return found.map((f) => f.finding);
+
+    // Coordinate-compress one group's durations and keep its rolling baseline in
+    // a Fenwick tree: insert, eviction and exact p95 rank queries in O(log U).
+    function scanGroup(indices: readonly number[]): void {
+        const gs = indices.map((i) => spans[i]!);
+        const uniqueDurations = Array.from(new Set(gs.map((x) => x.durationMs))).sort((x, y) => x - y);
+        const uniqueCount = uniqueDurations.length;
+        const rankByDuration = new Map<number, number>();
+        for (let u = 0; u < uniqueCount; u += 1) {
+            rankByDuration.set(uniqueDurations[u]!, u + 1);
+        }
+        const spanRanks = new Int32Array(gs.length);
+        for (let i = 0; i < gs.length; i += 1) {
+            spanRanks[i] = rankByDuration.get(gs[i]!.durationMs)!;
+        }
+        const bit = new Int32Array(uniqueCount + 1);
+        let maxPow2 = 1;
+        while (maxPow2 <= (uniqueCount >>> 1)) {
+            maxPow2 <<= 1;
+        }
+        const addRank = (idx: number, delta: number): void => {
+            for (let i = idx; i <= uniqueCount; i += i & -i) {
+                bit[i] = bit[i]! + delta;
+            }
+        };
+        const kthDuration = (k: number): number => {
+            let pos = 0;
+            let acc = 0;
+            for (let step = maxPow2; step > 0; step >>>= 1) {
+                const next = pos + step;
+                if (next <= uniqueCount && acc + bit[next]! < k) {
+                    pos = next;
+                    acc += bit[next]!;
+                }
+            }
+            return uniqueDurations[pos]!;
+        };
+
+        let windowSize = 0;
+        for (let i = 0; i < gs.length; i += 1) {
+            const span = gs[i]!;
+            if (windowSize >= minBaseline) {
+                const rank = Math.min(Math.max(Math.ceil(0.95 * windowSize), 1), windowSize);
+                const p95 = kthDuration(rank);
+                if (span.durationMs > p95 * cfg.factor && span.durationMs - p95 >= cfg.minExcessMs) {
+                    const ratio = p95 > 0 ? span.durationMs / p95 : Infinity;
+                    found.push({
+                        order: indices[i]!,
+                        finding: makeFinding(
+                            "latency-outlier",
+                            span.durationMs > p95 * cfg.factor * 2 ? "critical" : "warning",
+                            [span.start, span.end],
+                            `Request ${span.requestId} took ${Math.round(span.durationMs)} ms, ${Number.isFinite(ratio) ? `${ratio.toFixed(1)}x` : "far above"} the rolling p95 of ${Math.round(p95)} ms over the previous ${windowSize} request(s).`,
+                            {
+                                request_id: span.requestId,
+                                duration_ms: ms(span.end.mono_ns - span.start.mono_ns),
+                                baseline_p95_ms: Math.round(p95),
+                                baseline_requests: windowSize,
+                                outcome: span.end.event_type === "request.failed" ? "failed" : "completed",
+                            },
+                        ),
+                    });
+                }
+            }
+            addRank(spanRanks[i]!, 1);
+            windowSize += 1;
+            if (windowSize > baselineSize) {
+                addRank(spanRanks[i - baselineSize]!, -1);
+                windowSize -= 1;
             }
         }
-        return uniqueDurations[pos]!;
-    };
-
-    let windowSize = 0;
-    for (let i = 0; i < spans.length; i += 1) {
-        const span = spans[i]!;
-        if (windowSize >= minBaseline) {
-            const rank = Math.min(Math.max(Math.ceil(0.95 * windowSize), 1), windowSize);
-            const p95 = kthDuration(rank);
-            if (span.durationMs > p95 * cfg.factor && span.durationMs - p95 >= cfg.minExcessMs) {
-                const ratio = p95 > 0 ? span.durationMs / p95 : Infinity;
-                findings.push(
-                    makeFinding(
-                        "latency-outlier",
-                        span.durationMs > p95 * cfg.factor * 2 ? "critical" : "warning",
-                        [span.start, span.end],
-                        `Request ${span.requestId} took ${Math.round(span.durationMs)} ms, ${Number.isFinite(ratio) ? `${ratio.toFixed(1)}x` : "far above"} the rolling p95 of ${Math.round(p95)} ms over the previous ${windowSize} request(s).`,
-                        {
-                            request_id: span.requestId,
-                            duration_ms: ms(span.end.mono_ns - span.start.mono_ns),
-                            baseline_p95_ms: Math.round(p95),
-                            baseline_requests: windowSize,
-                            outcome: span.end.event_type === "request.failed" ? "failed" : "completed",
-                        },
-                    ),
-                );
-            }
-        }
-        addRank(spanRanks[i]!, 1);
-        windowSize += 1;
-        if (windowSize > baselineSize) {
-            addRank(spanRanks[i - baselineSize]!, -1);
-            windowSize -= 1;
-        }
     }
-    return findings;
 };

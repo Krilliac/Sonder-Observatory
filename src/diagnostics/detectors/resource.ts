@@ -1,6 +1,7 @@
 import type { ObservatoryEvent } from "../../protocol/events";
 import { memoryUsage, producerInstance } from "../../query/attributes";
 import { deriveGpuMemory, nodeGpuDeviceSample } from "../../query/gpuMemory";
+import { tupleKey } from "../../query/identity";
 import type { Detector, Finding } from "../types";
 import { groupBy, makeFinding, num, pct, str } from "../util";
 import { episodes, severityFor } from "./shared";
@@ -120,14 +121,17 @@ export const detectResourcePressure: Detector = (events, config) => {
         }
     }
 
+    // Null and the string "null" must stay distinct, so each optional field carries a presence prefix.
+    const opt = (v: string | null | undefined): string => (v === null || v === undefined ? "-" : `+${v}`);
     const seriesKey = (s: MemSample) =>
-        JSON.stringify([
+        tupleKey(
+            "resource-series",
             s.event.producer.name,
             s.event.producer.node_id,
-            producerInstance(s.event),
-            s.event.device_id ?? null,
-            str(s.event, "kind") ?? null,
-        ]);
+            opt(producerInstance(s.event)),
+            opt(s.event.device_id),
+            opt(str(s.event, "kind")),
+        );
     for (const series of groupBy(samples, seriesKey).values()) {
         const scope = series[0]!.scope;
         for (const ep of episodes(series, (s) => s.fraction >= warnFraction)) {

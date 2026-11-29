@@ -201,7 +201,9 @@ export class CompareController {
             return cache.analysis;
         }
         this.pendingSince = null;
-        this.currentCache = { first, last, length: events.length, at: now, analysis: this.register(analyzeSession(events)) };
+        const analysis = this.register(analyzeSession(events));
+        // Stamped after the analysis so a slow one cannot make the next call re-run immediately.
+        this.currentCache = { first, last, length: events.length, at: this.now(), analysis };
         return this.currentCache.analysis;
     }
 
@@ -236,7 +238,7 @@ export class CompareController {
             const a = this.analysis(s);
             return a ? this.analysisIds.get(a) : 0;
         };
-        return `${this.version}|${this.alignMode}|${id("a")}|${id("b")}|${this.current.length}`;
+        return `${this.version}|${this.alignMode}|${id("a")}|${id("b")}`;
     }
 
     private register(analysis: SessionAnalysis): SessionAnalysis {
