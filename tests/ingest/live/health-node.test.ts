@@ -382,6 +382,8 @@ describe("LiveConnectionManager health re-poll", () => {
     const fresh = (m: LiveConnectionManager) => freshScheduler(m.list()[0]!);
     type Internals = { entries: Map<string, { client: { update(p: object): void; stop(): Promise<void> } }> };
     const clientOf = (m: LiveConnectionManager) => (m as unknown as Internals).entries.values().next().value!.client;
+    const pollOf = (m: LiveConnectionManager) =>
+        (m as unknown as { entries: Map<string, { healthPoll?: { timer: unknown } }> }).entries.values().next().value!.healthPoll;
     const countNotifies = (m: LiveConnectionManager) => {
         const c = { n: 0 };
         m.subscribe(() => {
@@ -399,7 +401,7 @@ describe("LiveConnectionManager health re-poll", () => {
         await m.add({ url: base });
         await settle();
         const notified = countNotifies(m);
-        expect(HEALTH_SNAPSHOT_MAX_AGE_MS).toBe(3 * HEALTH_POLL_MS);
+        expect(HEALTH_SNAPSHOT_MAX_AGE_MS).toBe(HEALTH_POLL_MS + 2 * HEALTH_POLL_MS + 2 * 4000 + 1000);
         expect(fresh(m)?.kv?.freeBlocks).toBe(10);
         await advance(HEALTH_SNAPSHOT_MAX_AGE_MS - 1);
         expect(fresh(m)).toBeDefined();
@@ -417,11 +419,11 @@ describe("LiveConnectionManager health re-poll", () => {
         await m.add({ url: base });
         await settle();
         const notified = countNotifies(m);
-        await advance(HEALTH_SNAPSHOT_MAX_AGE_MS); // call 2 at 5 s fails, call 3 at 15 s fails; expiry at 15 s
+        await advance(HEALTH_SNAPSHOT_MAX_AGE_MS); // call 2 at 5 s and call 3 at 15 s fail; expiry at 24 s
         expect(h.calls.health).toBe(3);
         expect(fresh(m)).toBeUndefined();
         expect(notified.n).toBe(1);
-        await advance(HEALTH_POLL_MS * 4); // the backed-off call 4 succeeds with the identical body
+        await advance(11_000); // the backed-off call 4 (at 35 s) succeeds with the identical body
         expect(h.calls.health).toBe(4);
         expect(fresh(m)?.kv?.freeBlocks).toBe(10);
         expect(notified.n).toBe(2);
@@ -552,7 +554,7 @@ describe("LiveConnectionManager health re-poll", () => {
     it("does not re-poll a server whose first document has no scheduler, and retries until the first one arrives", async () => {
         vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
         const h = harness((n) => (n === 1 ? new TypeError("down") : Response.json({ backends: [{ name: "ollama", available: true, capabilities: [] }] })));
-        const m = new LiveConnectionManager(new SessionStore(), { fetch: h.fetch });
+        const m = new LiveConnectionManager(new SessionStore(), { fetch: h.fetch, idleTimeoutMs: 0 });
         managers.push(m);
         await m.add({ url: base });
         await settle();
@@ -560,8 +562,51 @@ describe("LiveConnectionManager health re-poll", () => {
         await advance(HEALTH_POLL_MS * 2); // first failure backs off 2x
         expect(h.calls.health).toBe(2);
         expect(m.list()[0]!.health).not.toBeNull();
-        await advance(HEALTH_POLL_MS * 5);
+        await advance(120_000); // well past the 60 s back-off cap; no reconnect can happen (watchdog off)
         expect(h.calls.health).toBe(2);
+        expect(pollOf(m)!.timer).toBeNull();
+    });
+
+    it("a flaky older server re-decides at most once per cooldown across reconnects", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        vi.setSystemTime(1_000);
+        const h = harness(() => Response.json({ backends: [{ name: "ollama", available: true, capabilities: [] }] }));
+        const m = new LiveConnectionManager(new SessionStore(), { fetch: h.fetch, idleTimeoutMs: 0 });
+        managers.push(m);
+        await m.add({ url: base });
+        await settle();
+        const reconnect = async (): Promise<void> => {
+            clientOf(m).update({ state: "reconnecting" });
+            clientOf(m).update({ state: "open" });
+            await settle();
+        };
+        expect(h.calls.health).toBe(1);
+        await reconnect();
+        expect(h.calls.health).toBe(2);
+        for (let i = 0; i < 5; i++) {
+            await advance(10_000);
+            await reconnect();
+        }
+        expect(h.calls.health).toBe(2); // 50 s of reconnects inside the cooldown
+        await advance(10_000);
+        await reconnect(); // 60 s after the first re-decide
+        expect(h.calls.health).toBe(3);
+    });
+
+    it("one failed poll followed by a success never flickers the snapshot", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        const h = harness((n) => (n === 2 ? new TypeError("blip") : Response.json(healthBody(10))));
+        const m = new LiveConnectionManager(new SessionStore(), { fetch: h.fetch, idleTimeoutMs: 0 });
+        managers.push(m);
+        await m.add({ url: base });
+        await settle();
+        const notified = countNotifies(m);
+        for (let i = 0; i < 40; i++) {
+            await advance(1000);
+            expect(fresh(m), `stale at ${i + 1} s`).toBeDefined();
+        }
+        expect(h.calls.health).toBeGreaterThanOrEqual(4);
+        expect(notified.n).toBe(0);
     });
 
     it("notifies only when the document changed, while still refreshing receivedAtMs", async () => {

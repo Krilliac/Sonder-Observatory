@@ -121,7 +121,7 @@ export interface ProducerNode {
 
 export const MAX_HEALTH_BYTES = 64 * 1024;
 export const MAX_NODE_BYTES = 128 * 1024;
-const HEALTH_TIMEOUT_MS = 4000;
+export const HEALTH_TIMEOUT_MS = 4000;
 const MAX_GPUS = 64;
 const MAX_RECOMMENDED_DEVICES = 32;
 const MAX_CAPABILITIES = 64;

@@ -35,6 +35,7 @@ import {
     nodeUrl,
     type HealthGpuDevice,
     type HealthGpuPool,
+    HEALTH_TIMEOUT_MS,
     type HealthScheduler,
     type ProducerHealth,
     type ProducerNode,
@@ -112,6 +113,8 @@ export interface LiveConnectionManagerOptions {
     fetch?: FetchLike;
     webSocketFactory?: WebSocketFactory;
     discoveryTimeoutMs?: number;
+    /** Passed to each LiveIngestClient (idle watchdog; 0 disables). Mainly for tests. */
+    idleTimeoutMs?: number;
 }
 
 /** Well-known local producers (contract section 6 default ports). */
@@ -335,6 +338,8 @@ interface Entry {
         expiryTimer: ReturnType<typeof setTimeout> | null;
         /** True once a first document arrived (then only schedulers that reported one keep being polled). */
         decided: boolean;
+        /** Date.now() of the last reconnect-triggered re-decide. */
+        lastRedecideAt: number | null;
         /** Fingerprint of the last document, ignoring `receivedAtMs`. */
         lastKey: string;
     };
@@ -343,8 +348,18 @@ interface Entry {
 /** Health re-poll period; errors back off exponentially up to HEALTH_POLL_MAX_MS. */
 export const HEALTH_POLL_MS = 5000;
 const HEALTH_POLL_MAX_MS = 60_000;
-/** A health snapshot is flagged stale this long (3 polls) after the last successful poll. */
-export const HEALTH_SNAPSHOT_MAX_AGE_MS = 3 * HEALTH_POLL_MS;
+/**
+ * A health snapshot is flagged stale this long after the last successful poll. It must outlast one failed
+ * poll plus its retry, so a single blip never flickers the panel: the next poll (HEALTH_POLL_MS), the
+ * failed fetch (up to the timeout), the first back-off (2 x HEALTH_POLL_MS), the retry fetch (up to the
+ * timeout again) and a 1 s margin. Repeated failures still expire it.
+ */
+export function healthSnapshotMaxAgeMs(timeoutMs: number = HEALTH_TIMEOUT_MS): number {
+    return HEALTH_POLL_MS + 2 * HEALTH_POLL_MS + 2 * timeoutMs + 1000;
+}
+export const HEALTH_SNAPSHOT_MAX_AGE_MS = healthSnapshotMaxAgeMs();
+/** A reconnect re-decides whether to poll an older server at most this often. */
+const REDECIDE_COOLDOWN_MS = HEALTH_POLL_MAX_MS;
 
 /** The connection's scheduler snapshot only while its freshness flag is set; undefined otherwise. */
 export function freshScheduler(c: Pick<ProducerConnection, "health" | "healthFresh">): HealthScheduler | undefined {
@@ -546,6 +561,7 @@ export class LiveConnectionManager {
             headers: token !== undefined ? { Authorization: `Bearer ${token}` } : undefined,
             // Discovery (if any) already ran above; streamUrl is the stream itself.
             discover: false,
+            idleTimeoutMs: this.options.idleTimeoutMs,
             fetch: this.options.fetch,
             webSocketFactory: this.options.webSocketFactory,
             sink: {
@@ -566,9 +582,13 @@ export class LiveConnectionManager {
                 }
                 const poll = entry.healthPoll;
                 if (status.state === "open" && prevState === "reconnecting" && poll && !poll.timer && !poll.inFlight) {
-                    // A restarted server may now report a scheduler: decide again.
-                    poll.decided = false;
-                    void this.pollHealth(entry);
+                    // A restarted server may now report a scheduler: decide again, at most once per cooldown.
+                    const now = Date.now();
+                    if (poll.lastRedecideAt === null || now < poll.lastRedecideAt || now - poll.lastRedecideAt >= REDECIDE_COOLDOWN_MS) {
+                        poll.lastRedecideAt = now;
+                        poll.decided = false;
+                        void this.pollHealth(entry);
+                    }
                 }
                 prevState = status.state;
                 entry.connection.status = status;
@@ -607,7 +627,7 @@ export class LiveConnectionManager {
         if (url === null) {
             return;
         }
-        entry.healthPoll = { url, token, failures: 0, inFlight: false, timer: null, expiryTimer: null, decided: false, lastKey: "" };
+        entry.healthPoll = { url, token, failures: 0, inFlight: false, timer: null, expiryTimer: null, decided: false, lastRedecideAt: null, lastKey: "" };
         await this.pollHealth(entry);
     }
 
@@ -655,7 +675,7 @@ export class LiveConnectionManager {
             poll.expiryTimer = setTimeout(() => {
                 entry.connection.healthFresh = false;
                 this.notify();
-            }, HEALTH_SNAPSHOT_MAX_AGE_MS);
+            }, healthSnapshotMaxAgeMs(this.options.discoveryTimeoutMs));
             (poll.expiryTimer as { unref?: () => void }).unref?.();
         } else {
             poll.failures += 1;
