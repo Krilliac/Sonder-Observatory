@@ -207,6 +207,7 @@ export class ViewTabsController {
                 health: health.map,
                 declaredLevels: health.levels,
                 schedulers: health.schedulers,
+                follow: this.hooks.isFollow(),
                 healthStamp: health.stamp,
                 relativeTime: (ns) => fmtRelNs(ns - cursor.originNs),
             });

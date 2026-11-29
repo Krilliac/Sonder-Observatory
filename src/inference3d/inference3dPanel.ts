@@ -52,6 +52,8 @@ export interface Inference3DInput {
     declaredLevels?: ReadonlyMap<string, string>;
     /** Scheduler health snapshot per producer instance id (live connections). */
     schedulers?: ReadonlyMap<string, HealthScheduler>;
+    /** The viewer's follow-latest state; when set, the health KV snapshot is used only while it is true. */
+    follow?: boolean;
     /** Changes whenever `health` changes (cheap memo key). */
     healthStamp: string;
     /** Formats a mono_ns relative to the session start. */
@@ -87,8 +89,8 @@ export class UpdateMemo {
     private source: readonly ObservatoryEvent[] | null = null;
 
     /** True when `input` differs from the last input seen (and records it). */
-    changed(input: Pick<Inference3DInput, "all" | "visible" | "nowNs" | "healthStamp">): boolean {
-        const key = `${input.all.length}|${input.visible.length}|${input.nowNs}|${input.healthStamp}|${input.all[0]?.event_id ?? ""}`;
+    changed(input: Pick<Inference3DInput, "all" | "visible" | "nowNs" | "healthStamp" | "follow">): boolean {
+        const key = `${input.all.length}|${input.visible.length}|${input.nowNs}|${input.healthStamp}|${input.follow ?? ""}|${input.all[0]?.event_id ?? ""}`;
         if (key === this.key && input.all === this.source) {
             return false;
         }
@@ -337,7 +339,7 @@ export class Inference3DPanel {
 
     private render(input: Inference3DInput): void {
         this.indexEvents(input.all);
-        const model = derivePipeline(input.visible, { nowNs: input.nowNs, health: input.health, declaredLevels: input.declaredLevels, schedulers: input.schedulers, followLive: input.visible.length === input.all.length });
+        const model = derivePipeline(input.visible, { nowNs: input.nowNs, health: input.health, declaredLevels: input.declaredLevels, schedulers: input.schedulers, followLive: input.visible.length === input.all.length && input.follow !== false });
         this.model = model;
         this.rows = buildEntityRows(model, input.visible, input.relativeTime);
         if (this.selected && !this.rows.has(this.selected)) {

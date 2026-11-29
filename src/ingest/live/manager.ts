@@ -35,6 +35,7 @@ import {
     nodeUrl,
     type HealthGpuDevice,
     type HealthGpuPool,
+    type HealthScheduler,
     type ProducerHealth,
     type ProducerNode,
 } from "./health";
@@ -319,12 +320,38 @@ interface Entry {
     unsubscribe: (() => void) | null;
     removed: boolean;
     /** Health re-poll state (live connections with a `links.health`); null until the first fetch is scheduled. */
-    healthPoll?: { url: string; token: string | undefined; failures: number; inFlight: boolean; timer: ReturnType<typeof setTimeout> | null };
+    healthPoll?: {
+        url: string;
+        token: string | undefined;
+        failures: number;
+        inFlight: boolean;
+        timer: ReturnType<typeof setTimeout> | null;
+        /** One-shot notify when the last snapshot goes stale, so an idle view re-renders without it. */
+        expiryTimer: ReturnType<typeof setTimeout> | null;
+        /** True once a first document arrived (then only schedulers that reported one keep being polled). */
+        decided: boolean;
+        /** Fingerprint of the last document, ignoring `receivedAtMs`. */
+        lastKey: string;
+    };
 }
 
 /** Health re-poll period; errors back off exponentially up to HEALTH_POLL_MAX_MS. */
 export const HEALTH_POLL_MS = 5000;
 const HEALTH_POLL_MAX_MS = 60_000;
+/** A health snapshot older than this (3 polls) is not shown; a missing arrival time counts as stale. */
+export const HEALTH_SNAPSHOT_MAX_AGE_MS = 3 * HEALTH_POLL_MS;
+
+/** The scheduler snapshot of `health` only while it is fresh at `nowMs`; undefined otherwise. */
+export function freshScheduler(health: ProducerHealth | null, nowMs: number): HealthScheduler | undefined {
+    if (!health?.scheduler || health.receivedAtMs === undefined || nowMs - health.receivedAtMs > HEALTH_SNAPSHOT_MAX_AGE_MS) {
+        return undefined;
+    }
+    return health.scheduler;
+}
+
+function healthKey(h: ProducerHealth): string {
+    return JSON.stringify({ ...h, receivedAtMs: undefined }, (_k, v: unknown) => (v instanceof Map ? [...v] : v));
+}
 
 function cloneGpu(g: HealthGpuDevice): HealthGpuDevice {
     return { ...g };
@@ -425,10 +452,7 @@ export class LiveConnectionManager {
             return;
         }
         entry.removed = true;
-        if (entry.healthPoll?.timer) {
-            clearTimeout(entry.healthPoll.timer);
-        }
-        entry.healthPoll = undefined;
+        this.stopHealthPoll(entry, false);
         entry.unsubscribe?.();
         entry.unsubscribe = null;
         const client = entry.client;
@@ -534,6 +558,9 @@ export class LiveConnectionManager {
         entry.client = client;
         entry.unsubscribe = client.subscribe((status) => {
             if (!entry.removed) {
+                if (status.state === "failed" || status.state === "closed") {
+                    this.stopHealthPoll(entry, true);
+                }
                 entry.connection.status = status;
                 this.notify();
             }
@@ -546,13 +573,30 @@ export class LiveConnectionManager {
         client.start();
     }
 
+    /** Cancels the health poller and its expiry timer; optionally drops the scheduler snapshot (dead connection). */
+    private stopHealthPoll(entry: Entry, dropSnapshot: boolean): void {
+        const poll = entry.healthPoll;
+        if (poll?.timer) {
+            clearTimeout(poll.timer);
+        }
+        if (poll?.expiryTimer) {
+            clearTimeout(poll.expiryTimer);
+        }
+        entry.healthPoll = undefined;
+        if (dropSnapshot && entry.connection.health?.scheduler) {
+            const copy = { ...entry.connection.health };
+            delete copy.scheduler;
+            entry.connection.health = copy;
+        }
+    }
+
     /** Fetches the optional health document; failures are silent (in-stream backend.registered still works). */
     private async loadHealth(entry: Entry, discoveryUrl: string, link: unknown, token: string | undefined): Promise<void> {
         const url = healthUrl(discoveryUrl, link);
         if (url === null) {
             return;
         }
-        entry.healthPoll = { url, token, failures: 0, inFlight: false, timer: null };
+        entry.healthPoll = { url, token, failures: 0, inFlight: false, timer: null, expiryTimer: null, decided: false, lastKey: "" };
         await this.pollHealth(entry);
     }
 
@@ -578,9 +622,25 @@ export class LiveConnectionManager {
         }
         if (health !== null) {
             health.receivedAtMs = Date.now();
+            const key = healthKey(health);
+            const changed = key !== poll.lastKey;
+            poll.lastKey = key;
             entry.connection.health = health;
             poll.failures = 0;
-            this.notify();
+            if (changed) {
+                this.notify();
+            }
+            if (!poll.decided) {
+                poll.decided = true;
+                if (health.scheduler === undefined) {
+                    return; // older server: no scheduler block, so no re-polling
+                }
+            }
+            if (poll.expiryTimer) {
+                clearTimeout(poll.expiryTimer);
+            }
+            poll.expiryTimer = setTimeout(() => this.notify(), HEALTH_SNAPSHOT_MAX_AGE_MS + 50);
+            (poll.expiryTimer as { unref?: () => void }).unref?.();
         } else {
             poll.failures += 1;
         }
@@ -606,10 +666,7 @@ export class LiveConnectionManager {
         if (entry.removed) {
             return;
         }
-        if (entry.healthPoll?.timer) {
-            clearTimeout(entry.healthPoll.timer);
-        }
-        entry.healthPoll = undefined;
+        this.stopHealthPoll(entry, true);
         entry.connection.status = { ...entry.connection.status, state: "failed", lastError: message, retryInMs: null };
         this.notify();
     }

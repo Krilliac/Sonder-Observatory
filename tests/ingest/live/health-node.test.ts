@@ -15,7 +15,7 @@ import {
     parseHealth,
     parseNode,
 } from "../../../src/ingest/live/health";
-import { HEALTH_POLL_MS, LiveConnectionManager } from "../../../src/ingest/live/manager";
+import { HEALTH_POLL_MS, HEALTH_SNAPSHOT_MAX_AGE_MS, LiveConnectionManager, freshScheduler } from "../../../src/ingest/live/manager";
 import type { ProducerDiscovery } from "../../../src/protocol/discovery";
 import { SessionStore } from "../../../src/replay/session";
 
@@ -376,6 +376,140 @@ describe("LiveConnectionManager health re-poll", () => {
         await advance(HEALTH_POLL_MS); // 2x elapsed
         expect(h.calls.health).toBe(3);
         expect(m.list()[0]!.health!.scheduler!.kv!.freeBlocks).toBe(10);
+    });
+
+    it("a snapshot goes stale after 3 polls of failures: freshScheduler drops it and an idle view is notified once", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        vi.setSystemTime(5_000_000);
+        const h = harness((n) => (n === 1 ? Response.json(healthBody(10)) : new TypeError("down")));
+        const m = new LiveConnectionManager(new SessionStore(), { fetch: h.fetch });
+        managers.push(m);
+        await m.add({ url: base });
+        await settle();
+        let notified = 0;
+        m.subscribe(() => {
+            notified += 1;
+        });
+        notified = 0;
+        expect(HEALTH_SNAPSHOT_MAX_AGE_MS).toBe(3 * HEALTH_POLL_MS);
+        expect(freshScheduler(m.list()[0]!.health, Date.now())?.kv?.freeBlocks).toBe(10);
+        await advance(HEALTH_SNAPSHOT_MAX_AGE_MS); // age == limit: still fresh
+        expect(freshScheduler(m.list()[0]!.health, Date.now())).toBeDefined();
+        await advance(100);
+        expect(m.list()[0]!.health!.scheduler).toBeDefined(); // last good document is retained ...
+        expect(freshScheduler(m.list()[0]!.health, Date.now())).toBeUndefined(); // ... but no longer shown
+        expect(notified).toBe(1); // the expiry notification, nothing else changed
+    });
+
+    it("treats a missing receivedAtMs as stale", () => {
+        const sched = { mode: "automatic", active: true, kv: null, counters: null };
+        const doc = { backends: [], models: [], telemetryLevel: null, scheduler: sched };
+        expect(freshScheduler(doc, 1)).toBeUndefined();
+        expect(freshScheduler({ ...doc, receivedAtMs: 1 }, 1)).toBe(sched);
+        expect(freshScheduler({ ...doc, receivedAtMs: 1 }, 1 + HEALTH_SNAPSHOT_MAX_AGE_MS + 1)).toBeUndefined();
+        expect(freshScheduler(null, 1)).toBeUndefined();
+    });
+
+    it("does not re-poll a server whose first document has no scheduler, and retries until the first one arrives", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        const h = harness((n) => (n === 1 ? new TypeError("down") : Response.json({ backends: [{ name: "ollama", available: true, capabilities: [] }] })));
+        const m = new LiveConnectionManager(new SessionStore(), { fetch: h.fetch });
+        managers.push(m);
+        await m.add({ url: base });
+        await settle();
+        expect(h.calls.health).toBe(1);
+        await advance(HEALTH_POLL_MS * 2); // first failure backs off 2x
+        expect(h.calls.health).toBe(2);
+        expect(m.list()[0]!.health).not.toBeNull();
+        await advance(HEALTH_POLL_MS * 20);
+        expect(h.calls.health).toBe(2);
+    });
+
+    it("notifies only when the document changed, while still refreshing receivedAtMs", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        vi.setSystemTime(10_000);
+        const h = harness((n) => Response.json(healthBody(n < 3 ? 50 : 40)));
+        const m = new LiveConnectionManager(new SessionStore(), { fetch: h.fetch });
+        managers.push(m);
+        await m.add({ url: base });
+        await settle();
+        let notified = 0;
+        m.subscribe(() => {
+            notified += 1;
+        });
+        notified = 0;
+        await advance(HEALTH_POLL_MS); // call 2: identical document
+        expect(h.calls.health).toBe(2);
+        expect(notified).toBe(0);
+        expect(m.list()[0]!.health!.receivedAtMs).toBe(10_000 + HEALTH_POLL_MS);
+        await advance(HEALTH_POLL_MS); // call 3: free_blocks changed
+        expect(notified).toBe(1);
+    });
+
+    it("remove() during an in-flight fetch ignores the late response and schedules nothing", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        let release: (r: Response) => void = () => undefined;
+        const gate = new Promise<Response>((r) => {
+            release = r;
+        });
+        let health = 0;
+        const fetch = async (input: string, init?: RequestInit): Promise<Response> => {
+            if (input === `${base}/.well-known/sonder-telemetry`) {
+                return Response.json(discoveryDoc({ health: "/v1/sonder/health" }));
+            }
+            if (input === `${base}/v1/sonder/health`) {
+                health += 1;
+                return gate;
+            }
+            return openEmptySse(init?.signal ?? undefined);
+        };
+        const m = new LiveConnectionManager(new SessionStore(), { fetch });
+        managers.push(m);
+        await m.add({ url: base });
+        await settle();
+        expect(health).toBe(1);
+        let notified = 0;
+        m.subscribe(() => {
+            notified += 1;
+        });
+        notified = 0;
+        await m.remove(m.list()[0]!.id);
+        notified = 0;
+        release(Response.json(healthBody(1)));
+        await settle();
+        await advance(HEALTH_POLL_MS * 20);
+        expect(health).toBe(1);
+        expect(notified).toBe(0);
+        expect(m.list()).toHaveLength(0);
+    });
+
+    it("fail() cancels the poller and a late health response does not survive on the failed connection", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        let release: (r: Response) => void = () => undefined;
+        const gate = new Promise<Response>((r) => {
+            release = r;
+        });
+        let health = 0;
+        const fetch = async (input: string): Promise<Response> => {
+            if (input === `${base}/.well-known/sonder-telemetry`) {
+                return Response.json({ ...discoveryDoc({ health: "/v1/sonder/health" }), streams: [{ transport: "websocket", url: "/ws" }] });
+            }
+            if (input === `${base}/v1/sonder/health`) {
+                health += 1;
+                return gate;
+            }
+            throw new TypeError(`unexpected url ${input}`);
+        };
+        const m = new LiveConnectionManager(new SessionStore(), { fetch });
+        managers.push(m);
+        await m.add({ url: base, token: "tok" });
+        await settle();
+        expect(m.list()[0]!.status.state).toBe("failed");
+        release(Response.json(healthBody(1)));
+        await settle();
+        await advance(HEALTH_POLL_MS * 20);
+        expect(health).toBe(1);
+        expect(m.list()[0]!.health?.scheduler).toBeUndefined();
     });
 
     it("copies the scheduler snapshot in connection snapshots (mutating a copy does not leak)", async () => {

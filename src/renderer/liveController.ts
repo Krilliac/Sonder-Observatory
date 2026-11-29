@@ -5,7 +5,7 @@
  */
 import { isLoopbackHost, type TransportPreference } from "../ingest/live/endpoint";
 import type { HealthBackend, HealthGpuDevice, HealthGpuPool, HealthScheduler, ProducerNode } from "../ingest/live/health";
-import { LiveConnectionManager, type ProducerConnection, type ProducerEndpointInput } from "../ingest/live/manager";
+import { LiveConnectionManager, freshScheduler, type ProducerConnection, type ProducerEndpointInput } from "../ingest/live/manager";
 import { producerState, type ProducerState } from "../ingest/live/status";
 import type { SessionStore } from "../replay/session";
 import { byId, h } from "./dom";
@@ -266,6 +266,7 @@ export class LiveController {
         schedulers: Map<string, HealthScheduler>;
         stamp: string;
     } {
+        const nowMs = Date.now();
         const map = new Map<string, readonly HealthBackend[]>();
         const levels = new Map<string, string>();
         const schedulers = new Map<string, HealthScheduler>();
@@ -273,8 +274,10 @@ export class LiveController {
             const instance = c.identity?.instance_id;
             if (instance && c.health) {
                 map.set(instance, c.health.backends);
-                if (c.health.scheduler) {
-                    schedulers.set(instance, c.health.scheduler);
+                // Only a fresh snapshot reaches derive; a stale one drops out of the stamp too, so an idle view re-renders.
+                const fresh = freshScheduler(c.health, nowMs);
+                if (fresh) {
+                    schedulers.set(instance, fresh);
                 }
             }
             const declared = c.discovery?.sampling_level ?? c.health?.telemetryLevel ?? null;
