@@ -454,7 +454,8 @@ export class SessionStore {
 
     addRejected(lines: readonly RejectedLine[]): void {
         const live = this.source === "live";
-        const cap = live ? MAX_LIVE_REJECTED_KEPT : Number.POSITIVE_INFINITY;
+        // Every source keeps the first N lines; rejectedCount still counts all of them.
+        const cap = MAX_LIVE_REJECTED_KEPT;
         for (const line of lines) {
             this.rejectedCount += 1;
             if (this.rejected.length < cap) {

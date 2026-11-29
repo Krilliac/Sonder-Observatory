@@ -94,6 +94,17 @@ describe("live SessionStore retention", () => {
         expect(store.rejected[0]!.raw.length).toBeLessThanOrEqual(256);
     });
 
+    it("caps kept rejected lines for a loaded file too, keeps the first N and counts them all", () => {
+        const store = new SessionStore();
+        store.reset("file", "rec.sobs");
+        const lines: RejectedLine[] = Array.from({ length: 2500 }, (_, i) => ({ line: i + 1, reason: "bad", raw: "r" }));
+        store.addRejected(lines);
+        expect(store.rejected).toHaveLength(1000);
+        expect(store.rejected[0]!.line).toBe(1);
+        expect(store.rejected[999]!.line).toBe(1000);
+        expect(store.rejectedCount).toBe(2500);
+    });
+
     it("evicts oldest live events when maxLiveBytes is exceeded even under maxLiveEvents", () => {
         const store = new SessionStore({ maxLiveEvents: 1000, maxLiveBytes: 20_000 });
         store.reset("live", "http://127.0.0.1:11437/events");
