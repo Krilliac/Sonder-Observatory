@@ -91,6 +91,34 @@ export interface ProducerCardModel {
     nodeHardware: ProducerNodeSummary | null;
     /** Card actions, by state. */
     actions: ("disconnect" | "reconnect" | "edit" | "remove")[];
+    /**
+     * Content version of this connection's card, assigned by LiveController: it moves only when the
+     * model's content changes, so the panel can skip an unchanged card by comparing two numbers.
+     * Absent on models built directly (tests): the panel then compares content.
+     */
+    cardVersion?: number;
+}
+
+function sameValue(a: unknown, b: unknown, skip?: string): boolean {
+    if (a === b) {
+        return true;
+    }
+    if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) {
+        return false;
+    }
+    if (Array.isArray(a) || Array.isArray(b)) {
+        return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => sameValue(v, b[i]));
+    }
+    const oa = a as Record<string, unknown>;
+    const ob = b as Record<string, unknown>;
+    const ka = Object.keys(oa).filter((k) => k !== skip);
+    const kb = Object.keys(ob).filter((k) => k !== skip);
+    return ka.length === kb.length && ka.every((k) => Object.hasOwn(ob, k) && sameValue(oa[k], ob[k]));
+}
+
+/** Content equality of two card models (their `cardVersion` aside). */
+export function sameCardModel(a: ProducerCardModel, b: ProducerCardModel): boolean {
+    return sameValue(a, b, "cardVersion");
 }
 
 /** "rt-0123456789abcdef" -> "rt-012345678…" */
@@ -644,7 +672,7 @@ export class ProducersPanel {
 
     private patch(p: CardParts, m: ProducerCardModel): void {
         const last = p.last;
-        if (last && JSON.stringify(last) === JSON.stringify(m)) {
+        if (last && (m.cardVersion !== undefined ? last.cardVersion === m.cardVersion : sameCardModel(last, m))) {
             return;
         }
         p.last = m;

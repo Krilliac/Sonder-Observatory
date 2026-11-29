@@ -27,6 +27,12 @@ export class RecordingLoader {
     private loadToken = 0;
     /** Aborts the running chunked/streamed parse when a newer load or connect wins. */
     private loadAbort: AbortController | null = null;
+    /**
+     * Bumped when an open is requested and by `supersede`. An open's `load` runs only if no later open or
+     * connect happened since the request: live streams stop asynchronously, so two requests can finish
+     * stopping out of order and the older one must not replace the newer.
+     */
+    private openSeq = 0;
     private loadingLabel: string | null = null;
 
     constructor(hooks: RecordingLoaderHooks) {
@@ -45,7 +51,11 @@ export class RecordingLoader {
     }
 
     openFile(file: File): void {
+        const request = ++this.openSeq;
         this.hooks.afterLiveStopped(() => {
+            if (request !== this.openSeq) {
+                return;
+            }
             if (file.size >= CHUNKED_LOAD_THRESHOLD_CHARS) {
                 // Stream large files: no giant string, UI stays responsive.
                 this.loadChunked((opts) => loadRecordingStream(file.stream(), { ...opts, totalBytes: file.size }), "file", file.name);
@@ -66,15 +76,25 @@ export class RecordingLoader {
     }
 
     openTextAfterLive(text: string, source: "fixture" | "file", label: string): void {
-        this.hooks.afterLiveStopped(() => this.loadText(text, source, label));
+        const request = ++this.openSeq;
+        this.hooks.afterLiveStopped(() => {
+            if (request === this.openSeq) {
+                this.loadText(text, source, label);
+            }
+        });
     }
 
     openStreamAfterLive(stream: ReadableStream<Uint8Array>, label: string): void {
-        this.hooks.afterLiveStopped(
-            () => this.loadChunked((opts) => loadRecordingStream(stream, opts), "file", label),
-            // Nothing will read the stream now: release the native file/IPC source behind it.
-            () => void stream.cancel().catch(() => undefined),
-        );
+        const request = ++this.openSeq;
+        // Nothing will read the stream now: release the native file/IPC source behind it.
+        const release = (): void => void stream.cancel().catch(() => undefined);
+        this.hooks.afterLiveStopped(() => {
+            if (request !== this.openSeq) {
+                release();
+                return;
+            }
+            this.loadChunked((opts) => loadRecordingStream(stream, opts), "file", label);
+        }, release);
     }
 
     loadText(text: string, source: "fixture" | "file", label: string): void {
@@ -91,6 +111,7 @@ export class RecordingLoader {
         this.loadAbort?.abort();
         this.loadAbort = null;
         this.setLoading(null);
+        this.openSeq += 1;
         return ++this.loadToken;
     }
 
