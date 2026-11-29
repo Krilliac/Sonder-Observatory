@@ -210,7 +210,7 @@ export class ComparePanel implements ObservatoryPanel {
         }
         this.refreshTimer = setTimeout(() => {
             this.refreshTimer = null;
-            if (this.container && this.ctx && this.container.isConnected) {
+            if (this.container && this.ctx && this.container.isConnected && !this.container.hidden) {
                 this.render(this.container, this.ctx);
             }
         }, ms + 10);
