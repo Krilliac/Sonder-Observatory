@@ -431,6 +431,15 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             }
         }
 
+        // ----- physical KV of an unloaded model (model.unload carries `model`, not `model_id`)
+        if (t === "model.unload") {
+            const unloaded = str(e.attributes.model);
+            const pool = kv.get(stream);
+            if (pool && unloaded !== null) {
+                pool.physical = pool.physical.filter((p) => p.model !== unloaded);
+            }
+        }
+
         // ----- stage activity
         const staged = stageOfEvent(e, runtime);
         if (staged) {
@@ -809,20 +818,51 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     };
 }
 
+/** Numeric SI model_id, or null for a non-numeric / absent id (sorts last, never supersedes). */
+function numericId(id: string): number | null {
+    const n = id === "" || id === "-" ? Number.NaN : Number(id);
+    return Number.isFinite(n) ? n : null;
+}
+
+function physicalOrder(x: KvPhysical, y: KvPhysical): number {
+    const a = numericId(x.modelId);
+    const b = numericId(y.modelId);
+    if (a !== null && b !== null) {
+        return a - b || x.modelId.localeCompare(y.modelId);
+    }
+    return a !== null ? -1 : b !== null ? 1 : x.modelId.localeCompare(y.modelId);
+}
+
+/**
+ * Physical KV entry for the event's model_id. SI gives each load a new model_id, so per `model`
+ * name only the highest numeric id is kept: a lower id arriving later is a stale straggler and
+ * gets a detached entry that is not stored.
+ */
 function physFor(pool: KvPool, e: ObservatoryEvent): KvPhysical {
     const raw = e.attributes.model_id;
     const modelId = typeof raw === "number" || typeof raw === "string" ? String(raw) : "-";
+    const name = str(e.attributes.model);
     let phys = pool.physical.find((p) => p.modelId === modelId);
+    const created = !phys;
     if (!phys) {
         phys = {
             modelId, model: null, nCtx: null, typeK: null, typeV: null, bytesPerToken: null, device: null,
             cellsUsed: null, cellsTotal: null, bytesUsed: null, bytesTotal: null, occupancy: null,
             evictions: 0, evictedTokens: 0, evictedBytes: 0, lastEvictReason: null,
         };
-        pool.physical.push(phys);
-        pool.physical.sort((x, y) => x.modelId.localeCompare(y.modelId));
     }
-    phys.model = str(e.attributes.model) ?? phys.model;
+    phys.model = name ?? phys.model;
+    const id = numericId(modelId);
+    if (phys.model !== null && id !== null) {
+        if (pool.physical.some((p) => p !== phys && p.model === phys!.model && (numericId(p.modelId) ?? -Infinity) > id)) {
+            return created ? phys : (pool.physical.splice(pool.physical.indexOf(phys), 1), phys);
+        }
+        pool.physical = pool.physical.filter((p) => p === phys || p.model !== phys!.model || (numericId(p.modelId) ?? Infinity) >= id);
+    }
+    if (created) {
+        pool.physical.push(phys);
+        pool.physical.sort(physicalOrder);
+    }
     return phys;
 }
 

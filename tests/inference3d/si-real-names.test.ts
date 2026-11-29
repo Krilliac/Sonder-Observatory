@@ -137,4 +137,35 @@ describe("KV readout", () => {
         expect(text).toContain("2 evictions (150 tokens, " + fmtBytes(6000) + ", last prefix_trim)");
         expect(text).toContain("5 logical evictions");
     });
+
+    it("drops physical KV of an unloaded model by model name", () => {
+        const events = [
+            ev(1, "kv.pool.configured", { model_id: 1, model: "chat.gguf", n_ctx: 8192 }),
+            ev(2, "kv.pool.configured", { model_id: 2, model: "embed.gguf", n_ctx: 512 }),
+            ev(3, "model.unload", { backend: "llamacpp", model: "chat.gguf", outstanding_references: 0 }),
+        ];
+        const phys = derivePipeline(events).kvPools[0]!.physical;
+        expect(phys.map((p) => p.model)).toEqual(["embed.gguf"]);
+    });
+
+    it("replaces an earlier entry when a reload gets a new model_id, and ignores stale stragglers", () => {
+        const events = [
+            ev(1, "kv.pool.configured", { model_id: 3, model: "chat.gguf", n_ctx: 4096, type_k: "f16" }),
+            ev(2, "kv.usage", { model_id: 3, model: "chat.gguf", cells_used: 900, cells_total: 4096, occupancy: 0.9 }),
+            ev(3, "kv.pool.configured", { model_id: 10, model: "chat.gguf", n_ctx: 2048, type_k: "q8_0" }),
+            ev(4, "kv.usage", { model_id: 3, model: "chat.gguf", cells_used: 901, cells_total: 4096, occupancy: 0.91 }),
+        ];
+        const phys = derivePipeline(events).kvPools[0]!.physical;
+        expect(phys.map((p) => [p.modelId, p.nCtx, p.typeK, p.occupancy])).toEqual([["10", 2048, "q8_0", null]]);
+    });
+
+    it("sorts physical entries by numeric model_id with non-numeric ids last", () => {
+        const events = [
+            ev(1, "kv.usage", { model_id: 10, model: "c", cells_used: 1, cells_total: 2, occupancy: 0.5 }),
+            ev(2, "kv.usage", { model_id: "abc", model: "d", cells_used: 1, cells_total: 2, occupancy: 0.5 }),
+            ev(3, "kv.usage", { model_id: 9, model: "b", cells_used: 1, cells_total: 2, occupancy: 0.5 }),
+            ev(4, "kv.usage", { cells_used: 1, cells_total: 2, occupancy: 0.5 }),
+        ];
+        expect(derivePipeline(events).kvPools[0]!.physical.map((p) => p.modelId)).toEqual(["9", "10", "-", "abc"]);
+    });
 });
