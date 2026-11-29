@@ -116,7 +116,7 @@ export function renderFindingsPanel(controller: FindingsController, opts: Findin
             h("span", { class: "mono", text: ` ${opts.relativeTime(f.startNs)} ` }),
             h("span", { class: "diag-kind", text: f.kind }),
             h("span", { class: "diag-summary", text: ` ${f.summary}` }),
-            h("span", { class: "muted", text: ` (${f.evidenceEventIds.length} evidence event${f.evidenceEventIds.length === 1 ? "" : "s"}, ${f.provenance})` }),
+            h("span", { class: "muted", text: ` (${evidenceCount(f)} evidence event${evidenceCount(f) === 1 ? "" : "s"}, ${f.provenance})` }),
         );
         btn.addEventListener("click", () => {
             controller.select(f.id);
@@ -135,4 +135,10 @@ export function renderFindingsPanel(controller: FindingsController, opts: Findin
         list.append(h("li", {}, btn, isSel ? evidenceList(f, controller, opts) : null));
     }
     return [head, note, ...[pager(state, "findings", (index) => controller.setFindingsPage(index), opts)].filter((node): node is HTMLElement => node !== null), list];
+}
+
+/** Total evidence events behind a finding; the id list itself is capped (`facts.evidence_total`). */
+function evidenceCount(f: Finding): number {
+    const total = f.facts.evidence_total;
+    return typeof total === "number" ? total : f.evidenceEventIds.length;
 }

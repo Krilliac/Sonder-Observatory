@@ -36,6 +36,9 @@ export function ms(ns: number): number {
     return Math.round(ns / NS_PER_MS);
 }
 
+/** Most evidence event ids a single finding carries. */
+export const MAX_EVIDENCE_IDS = 50;
+
 export function makeFinding(
     kind: FindingKind,
     severity: Severity,
@@ -51,6 +54,10 @@ export function makeFinding(
     const sorted = sortEvents(evidence);
     const first = sorted[0]!;
     const last = sorted[sorted.length - 1]!;
+    // Evidence is bounded so findings (and the JSON export) stay small on long runs:
+    // the first MAX_EVIDENCE_IDS ids in replay order plus the total in `facts.evidence_total`.
+    const allIds = [...new Set(sorted.map((e) => e.event_id))];
+    const capped = allIds.length > MAX_EVIDENCE_IDS;
     return {
         id: `${kind}:${discriminator ?? first.event_id}`,
         kind,
@@ -58,8 +65,8 @@ export function makeFinding(
         startNs: first.mono_ns,
         endNs: last.mono_ns,
         summary,
-        evidenceEventIds: [...new Set(sorted.map((e) => e.event_id))],
-        facts,
+        evidenceEventIds: capped ? allIds.slice(0, MAX_EVIDENCE_IDS) : allIds,
+        facts: capped ? { ...facts, evidence_total: allIds.length } : facts,
         provenance,
     };
 }
