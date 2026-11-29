@@ -332,21 +332,38 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 pool.reusedTokens += int(e.attributes.tokens) ?? 0;
             } else if (t === "kv.pool.configured") {
                 // Sonder Inference physical KV: one event per context created (model load).
-                const phys = physFor(pool);
+                const phys = physFor(pool, e);
                 phys.nCtx = int(e.attributes.n_ctx) ?? phys.nCtx;
                 phys.typeK = str(e.attributes.type_k) ?? phys.typeK;
                 phys.typeV = str(e.attributes.type_v) ?? phys.typeV;
                 phys.bytesPerToken = int(e.attributes.bytes_per_token) ?? phys.bytesPerToken;
                 phys.bytesTotal = int(e.attributes.total_bytes) ?? phys.bytesTotal;
                 phys.device = str(e.attributes.device) ?? phys.device;
+                // A reconfigure (model reload) empties the cache: drop the previous context's gauge.
+                phys.cellsUsed = null;
+                phys.cellsTotal = null;
+                phys.bytesUsed = null;
+                phys.occupancy = null;
             } else if (t === "kv.usage") {
                 // Sonder Inference physical KV gauge (cells and bytes; occupancy 0..1).
-                const phys = physFor(pool);
+                const phys = physFor(pool, e);
                 phys.cellsUsed = int(e.attributes.cells_used) ?? phys.cellsUsed;
                 phys.cellsTotal = int(e.attributes.cells_total) ?? phys.cellsTotal;
                 phys.bytesUsed = int(e.attributes.bytes_used) ?? phys.bytesUsed;
                 phys.bytesTotal = int(e.attributes.bytes_total) ?? phys.bytesTotal;
                 phys.occupancy = num(e.attributes.occupancy) ?? phys.occupancy;
+            } else if (t === "kv.evicted") {
+                if (e.attributes.scope === "physical") {
+                    // Physical: seq_id, tokens, bytes, reason (idle_lru, slot_reset, prefix_trim).
+                    const phys = physFor(pool, e);
+                    phys.evictions += 1;
+                    phys.evictedTokens += int(e.attributes.tokens) ?? 0;
+                    phys.evictedBytes += int(e.attributes.bytes) ?? 0;
+                    phys.lastEvictReason = str(e.attributes.reason) ?? phys.lastEvictReason;
+                } else {
+                    // Logical (scheduler): blocks, trigger_scheduler_request_id, total_evictions.
+                    pool.logicalEvictions = int(e.attributes.total_evictions) ?? (pool.logicalEvictions ?? 0) + 1;
+                }
             } else if (t === "kv.pressure") {
                 pool.occupancy = num(e.attributes.occupancy) ?? num(e.attributes.utilization) ?? pool.occupancy;
                 pool.level = str(e.attributes.level) ?? pool.level;
@@ -792,9 +809,21 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     };
 }
 
-function physFor(pool: KvPool): KvPhysical {
-    pool.physical ??= { nCtx: null, typeK: null, typeV: null, bytesPerToken: null, device: null, cellsUsed: null, cellsTotal: null, bytesUsed: null, bytesTotal: null, occupancy: null };
-    return pool.physical;
+function physFor(pool: KvPool, e: ObservatoryEvent): KvPhysical {
+    const raw = e.attributes.model_id;
+    const modelId = typeof raw === "number" || typeof raw === "string" ? String(raw) : "-";
+    let phys = pool.physical.find((p) => p.modelId === modelId);
+    if (!phys) {
+        phys = {
+            modelId, model: null, nCtx: null, typeK: null, typeV: null, bytesPerToken: null, device: null,
+            cellsUsed: null, cellsTotal: null, bytesUsed: null, bytesTotal: null, occupancy: null,
+            evictions: 0, evictedTokens: 0, evictedBytes: 0, lastEvictReason: null,
+        };
+        pool.physical.push(phys);
+        pool.physical.sort((x, y) => x.modelId.localeCompare(y.modelId));
+    }
+    phys.model = str(e.attributes.model) ?? phys.model;
+    return phys;
 }
 
 function kvFor(kv: Map<string, KvPool>, stream: string, e: ObservatoryEvent): KvPool {
@@ -810,7 +839,8 @@ function kvFor(kv: Map<string, KvPool>, stream: string, e: ObservatoryEvent): Kv
             occupancy: null,
             level: null,
             reusedTokens: 0,
-            physical: null,
+            physical: [],
+            logicalEvictions: null,
             evidence: [],
         };
         kv.set(stream, pool);

@@ -6,7 +6,7 @@ import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
 import { streamLabel } from "./derive";
 import { requestLabel, requestLabelsAt } from "./labels";
-import type { KvPool, PipelineModel } from "./model";
+import type { KvPhysical, KvPool, PipelineModel } from "./model";
 import { STAGES } from "./model";
 import { fmtBytes, fmtMs, fmtProbabilityBasis, fmtRate } from "./panelViews";
 
@@ -105,7 +105,7 @@ export function buildEntityRows(
             label: streamLabel(k.stream),
             where: k.nodeId,
             state: k.level ?? "no pressure report",
-            measures: `${k.usedBlocks}${frac} blocks in use${k.occupancy !== null ? ` · occupancy ${(k.occupancy * 100).toFixed(0)}%` : ""} · ${k.reusedTokens} reused tokens${physicalReadout(k.physical)}`,
+            measures: `${k.usedBlocks}${frac} blocks in use${k.occupancy !== null ? ` · occupancy ${(k.occupancy * 100).toFixed(0)}%` : ""} · ${k.reusedTokens} reused tokens${physicalReadout(k.physical)}${k.logicalEvictions !== null ? ` · ${k.logicalEvictions} logical evictions` : ""}`,
             evidence: k.evidence,
         });
     }
@@ -248,10 +248,11 @@ export function renderFallbackTable(container: HTMLElement, model: PipelineModel
     container.replaceChildren(table);
 }
 
-function physicalReadout(p: KvPool["physical"]): string {
-    if (!p) {
-        return "";
-    }
+function physicalReadout(list: KvPool["physical"]): string {
+    return list.map((p) => physicalOne(p, list.length > 1)).join("");
+}
+
+function physicalOne(p: KvPhysical, label: boolean): string {
     const parts: string[] = [];
     if (p.cellsTotal !== null) {
         parts.push(`physical ${p.cellsUsed ?? 0}/${p.cellsTotal} cells`);
@@ -270,5 +271,12 @@ function physicalReadout(p: KvPool["physical"]): string {
     if (p.device !== null) {
         parts.push(p.device);
     }
-    return parts.length > 0 ? ` � ${parts.join(", ")}` : "";
+    if (p.evictions > 0) {
+        parts.push(`${p.evictions} evictions (${p.evictedTokens} tokens, ${fmtBytes(p.evictedBytes)}${p.lastEvictReason ? `, last ${p.lastEvictReason}` : ""})`);
+    }
+    if (parts.length === 0) {
+        return "";
+    }
+    const who = label ? `model ${p.model ?? p.modelId}: ` : "";
+    return ` · ${who}${parts.join(", ")}`;
 }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { validateEvent } from "../../src/protocol/validate";
 import { buildEntityRows } from "../../src/inference3d/panelEntities";
+import { fmtBytes } from "../../src/inference3d/panelViews";
 import { derivePipeline } from "../../src/inference3d/derive";
 import { at } from "../helpers";
 
@@ -30,10 +31,11 @@ describe("Sonder Inference real telemetry names", () => {
         expect(m.layers.map((l) => [l.layer, l.events, l.lastDurationMs])).toEqual([[0, 1, 1.5], [1, 2, null]]);
         expect(m.operators.map((o) => [o.operator, o.layer, o.events, o.totalDurationMs]).sort()).toEqual([["MUL_MAT", null, 1, 4.25], ["ROPE", null, 1, 0]]);
         expect(m.kvPools).toHaveLength(1);
-        expect(m.kvPools[0]!.physical).toEqual({
+        expect(m.kvPools[0]!.physical).toEqual([{
+            modelId: "-", model: null, evictions: 0, evictedTokens: 0, evictedBytes: 0, lastEvictReason: null,
             nCtx: 4096, typeK: "f16", typeV: "q8_0", bytesPerToken: 1000, device: "gpu",
             cellsUsed: 1024, cellsTotal: 4096, bytesUsed: 1024000, bytesTotal: 4096000, occupancy: 0.25,
-        });
+        }]);
     });
 
     it("still accepts the legacy layer/operator names", () => {
@@ -48,16 +50,91 @@ describe("Sonder Inference real telemetry names", () => {
     });
 });
 
+const kvRow = (events: ReturnType<typeof ev>[]) => [...buildEntityRows(derivePipeline(events), events, () => "0s").values()].find((r) => r.kind === "KV pool");
+
 describe("KV readout", () => {
-    it("shows physical KV in the KV pool entity measures", () => {
+    it("shows physical KV in the KV pool entity measures, with the UTF-8 middle-dot separator", () => {
         const events = [
             ev(1, "kv.pool.configured", { n_ctx: 4096, type_k: "f16", type_v: "q8_0", bytes_per_token: 1000, total_bytes: 4096000, device: "gpu" }),
             ev(2, "kv.usage", { cells_used: 1024, cells_total: 4096, bytes_used: 1024000, bytes_total: 4096000, occupancy: 0.25 }),
         ];
-        const model = derivePipeline(events);
-        const row = [...buildEntityRows(model, events, () => "0s").values()].find((r) => r.kind === "KV pool");
-        expect(row?.measures).toContain("physical 1024/4096 cells");
-        expect(row?.measures).toContain("25% full");
-        expect(row?.measures).toContain("K f16 / V q8_0");
+        const row = kvRow(events);
+        expect(row?.measures).toContain(" · physical 1024/4096 cells, 25% full, ");
+        expect(row?.measures).toContain("K f16 / V q8_0, gpu");
+        expect(row?.measures).toContain(fmtBytes(1024000) + " of " + fmtBytes(4096000));
+        expect(row?.measures).not.toContain("\ufffd");
+        expect([...(row?.measures ?? "")].filter((c) => c.charCodeAt(0) > 0x7f && c !== "\u00b7")).toEqual([]);
+    });
+
+    it("keeps physical KV separate per model_id and labels each", () => {
+        const events = [
+            ev(1, "kv.pool.configured", { model_id: 1, model: "chat.gguf", n_ctx: 8192, type_k: "f16", type_v: "f16", total_bytes: 800, bytes_per_token: 1, device: "gpu" }),
+            ev(2, "kv.pool.configured", { model_id: 2, model: "embed.gguf", n_ctx: 512, type_k: "q8_0", type_v: "q8_0", total_bytes: 50, bytes_per_token: 1, device: "cpu" }),
+            ev(3, "kv.usage", { model_id: 1, cells_used: 100, cells_total: 8192, bytes_used: 100, bytes_total: 800, occupancy: 0.5 }),
+            ev(4, "kv.usage", { model_id: 2, cells_used: 5, cells_total: 512, bytes_used: 5, bytes_total: 50, occupancy: 0.1 }),
+        ];
+        const pool = derivePipeline(events).kvPools[0]!;
+        expect(pool.physical.map((p) => [p.modelId, p.model, p.cellsUsed, p.cellsTotal, p.occupancy, p.typeK, p.device])).toEqual([
+            ["1", "chat.gguf", 100, 8192, 0.5, "f16", "gpu"],
+            ["2", "embed.gguf", 5, 512, 0.1, "q8_0", "cpu"],
+        ]);
+        const text = kvRow(events)!.measures;
+        expect(text).toContain("model chat.gguf: physical 100/8192 cells, 50% full");
+        expect(text).toContain("model embed.gguf: physical 5/512 cells, 10% full");
+    });
+
+    it("accepts kv.usage before kv.pool.configured", () => {
+        const events = [ev(1, "kv.usage", { cells_used: 3, cells_total: 10, bytes_used: 0, bytes_total: 0, occupancy: 0.3 })];
+        const phys = derivePipeline(events).kvPools[0]!.physical[0]!;
+        expect([phys.cellsUsed, phys.nCtx, phys.typeK, phys.occupancy]).toEqual([3, null, null, 0.3]);
+        expect(kvRow(events)!.measures).toContain("physical 3/10 cells, 30% full");
+    });
+
+    it("omits the bytes part when bytes_total is 0", () => {
+        const events = [ev(1, "kv.usage", { cells_used: 3, cells_total: 10, bytes_used: 0, bytes_total: 0, occupancy: 0.3 })];
+        const measures = kvRow(events)!.measures;
+        expect(measures).not.toContain(" of ");
+        expect(measures).not.toContain(fmtBytes(0));
+    });
+
+    it("ignores non-number and non-string values", () => {
+        const events = [
+            ev(1, "kv.usage", { cells_used: "many", cells_total: null, bytes_used: {}, bytes_total: [], occupancy: "0.5" }),
+            ev(2, "kv.pool.configured", { n_ctx: "big", type_k: 7, device: false }),
+        ];
+        const phys = derivePipeline(events).kvPools[0]!.physical[0]!;
+        expect([phys.cellsUsed, phys.cellsTotal, phys.bytesUsed, phys.bytesTotal, phys.occupancy, phys.nCtx, phys.typeK, phys.device]).toEqual([null, null, null, null, null, null, null, null]);
+        expect(kvRow(events)!.measures).not.toContain("physical");
+    });
+
+    it("clears the stale gauge when kv.pool.configured repeats for the same model", () => {
+        const events = [
+            ev(1, "kv.pool.configured", { model_id: 1, n_ctx: 4096, total_bytes: 4000, type_k: "f16" }),
+            ev(2, "kv.usage", { model_id: 1, cells_used: 900, cells_total: 4096, bytes_used: 900, bytes_total: 4000, occupancy: 0.9 }),
+            ev(3, "kv.pool.configured", { model_id: 1, n_ctx: 2048, total_bytes: 2000, type_k: "q8_0" }),
+        ];
+        const phys = derivePipeline(events).kvPools[0]!.physical[0]!;
+        expect([phys.cellsUsed, phys.cellsTotal, phys.bytesUsed, phys.occupancy]).toEqual([null, null, null, null]);
+        expect([phys.nCtx, phys.typeK, phys.bytesTotal]).toEqual([2048, "q8_0", 2000]);
+        expect(kvRow(events)!.measures).not.toContain("90%");
+    });
+
+    it("counts physical kv.evicted per model and logical kv.evicted separately", () => {
+        const events = [
+            ev(1, "kv.evicted", { scope: "physical", model_id: 1, seq_id: 0, tokens: 100, bytes: 4000, reason: "idle_lru" }),
+            ev(2, "kv.evicted", { scope: "physical", model_id: 1, seq_id: 1, tokens: 50, bytes: 2000, reason: "prefix_trim" }),
+            ev(3, "kv.evicted", { scope: "physical", model_id: 2, seq_id: 0, tokens: 7, bytes: 7, reason: "slot_reset" }),
+            ev(4, "kv.evicted", { blocks: 2, trigger_scheduler_request_id: 1, total_evictions: 5 }),
+        ];
+        for (const e of events) expect(validateEvent(e).ok).toBe(true);
+        const pool = derivePipeline(events).kvPools[0]!;
+        expect(pool.physical.map((p) => [p.modelId, p.evictions, p.evictedTokens, p.evictedBytes, p.lastEvictReason])).toEqual([
+            ["1", 2, 150, 6000, "prefix_trim"],
+            ["2", 1, 7, 7, "slot_reset"],
+        ]);
+        expect(pool.logicalEvictions).toBe(5);
+        const text = kvRow(events)!.measures;
+        expect(text).toContain("2 evictions (150 tokens, " + fmtBytes(6000) + ", last prefix_trim)");
+        expect(text).toContain("5 logical evictions");
     });
 });
