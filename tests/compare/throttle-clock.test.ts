@@ -49,4 +49,16 @@ describe("CompareController live throttle under a slow analysis", () => {
         c.setCurrent([e1, at(2, "request.completed")]);
         expect(c.stamp()).toBe(before);
     });
+
+    it("stamp changes on a growing session once the throttle window has expired", () => {
+        const c = new CompareController({ liveThrottleMs: 1000, now: () => state.clock });
+        const e1 = at(1, "request.started");
+        c.setCurrent([e1]);
+        c.analysis("b");
+        const before = c.stamp();
+        c.setCurrent([e1, at(2, "request.completed")]);
+        expect(c.stamp()).toBe(before);
+        state.clock += 1000;
+        expect(c.stamp()).not.toBe(before);
+    });
 });

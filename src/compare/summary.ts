@@ -13,7 +13,7 @@ import { runDiagnostics, type Finding } from "../diagnostics";
 import type { ObservatoryEvent } from "../protocol/events";
 import { outputTokenCount } from "../query/attributes";
 import { isErrorEvent } from "../query/classify";
-import { createIdentityKeys } from "../query/identity";
+import { createIdentityKeys, tupleKey } from "../query/identity";
 import { deriveMetrics, type DecodeWindow } from "../query/metrics";
 import { isSyntheticProducer } from "../recording/sobs";
 import { isOrdered, markOrdered } from "../replay/lookup";
@@ -39,6 +39,13 @@ export const ALIGN_MODES: readonly AlignMode[] = ["run", "request", "turn"];
 /** Facts about one request, in the order requests started. */
 export interface RequestFacts {
     requestId: string;
+    /**
+     * Unit key: stable across sessions, scoped by producer (name, node) and the
+     * ordinal of the producer instance within the session, then the request id.
+     */
+    unitKey: string;
+    /** Display label: the request id, with a producer suffix only when the id collides in the session. */
+    label: string;
     runId: string | null;
     /** Turn as reported by the producer, or null. */
     turn: string | null;
@@ -63,6 +70,8 @@ export interface RequestFacts {
 export interface UnitStats {
     key: string;
     label: string;
+    /** Bare request id of a request unit (finding subjects use bare ids). */
+    requestId?: string;
     firstNs: number;
     events: number;
     requests: number;
@@ -282,8 +291,39 @@ function buildRequestFacts(events: readonly ObservatoryEvent[]): {
     // Requests are scoped by (stream, request_id): two streams, or a restarted
     // producer instance, may reuse a request_id and must stay separate.
     const keyOf = new Map<RequestFacts, string>();
+    // Stream -> cross-session scope: producer (name, node) + instance ordinal, so
+    // a restarted instance reusing a request_id stays distinct yet keys still match across sessions.
+    const streamScope = new Map<string, { scope: string; suffix: string }>();
+    {
+        const instances = new Map<string, number>();
+        for (let i = 0; i < events.length; i += 1) {
+            const e = events[i]!;
+            const stream = idKeys.stream(e);
+            if (!streamScope.has(stream)) {
+                const base = tupleKey("req-producer", e.producer.name, e.producer.node_id);
+                const ordinal = instances.get(base) ?? 0;
+                instances.set(base, ordinal + 1);
+                streamScope.set(stream, {
+                    scope: tupleKey("req-stream", e.producer.name, e.producer.node_id, String(ordinal)),
+                    suffix: ordinal === 0 ? `${e.producer.name}@${e.producer.node_id}` : `${e.producer.name}@${e.producer.node_id}#${ordinal + 1}`,
+                });
+            }
+        }
+    }
     const requests: RequestFacts[] = [];
     const indexById = new Map<string, number>();
+    // Start time, then request id, then stream; 0 only for truly equal facts.
+    const compareFacts = (a: RequestFacts, b: RequestFacts): number => {
+        if (a.startNs !== b.startNs) {
+            return a.startNs < b.startNs ? -1 : 1;
+        }
+        if (a.requestId !== b.requestId) {
+            return a.requestId < b.requestId ? -1 : 1;
+        }
+        const sa = keyOf.get(a)!;
+        const sb = keyOf.get(b)!;
+        return sa === sb ? 0 : sa < sb ? -1 : 1;
+    };
     let spanDecode: Map<string, DecodeWindow> | null = null;
     for (let i = 0; i < spans.length; i += 1) {
         const s = spans[i]!;
@@ -293,6 +333,8 @@ function buildRequestFacts(events: readonly ObservatoryEvent[]): {
         }
         const fact: RequestFacts = {
             requestId: s.requestId,
+            unitKey: tupleKey("req", streamScope.get(s.streamKey)?.scope ?? s.streamKey, s.requestId),
+            label: s.requestId,
             runId: null,
             turn: null,
             startNs: s.startNs,
@@ -316,6 +358,15 @@ function buildRequestFacts(events: readonly ObservatoryEvent[]): {
         } else {
             indexById.set(scoped, requests.length);
             requests.push(fact);
+        }
+    }
+    const idCount = new Map<string, number>();
+    for (const r of requests) {
+        idCount.set(r.requestId, (idCount.get(r.requestId) ?? 0) + 1);
+    }
+    for (const r of requests) {
+        if ((idCount.get(r.requestId) ?? 0) > 1) {
+            r.label = `${r.requestId} (${streamScope.get(keyOf.get(r)!)?.suffix ?? keyOf.get(r)!})`;
         }
     }
     let reportedRate: Map<string, number> | null = null;
@@ -383,13 +434,13 @@ function buildRequestFacts(events: readonly ObservatoryEvent[]): {
         }
         if (sorted && i > 0) {
             const prev = requests[i - 1]!;
-            if (prev.startNs > r.startNs || (prev.startNs === r.startNs && prev.requestId > r.requestId)) {
+            if (compareFacts(prev, r) > 0) {
                 sorted = false;
             }
         }
     }
     if (!sorted) {
-        requests.sort((a, b) => a.startNs - b.startNs || (a.requestId < b.requestId ? -1 : 1));
+        requests.sort(compareFacts);
         indexById.clear();
         for (let i = 0; i < requests.length; i += 1) {
             indexById.set(keyOf.get(requests[i]!)!, i);
@@ -568,8 +619,9 @@ export function analyzeSession(input: readonly ObservatoryEvent[]): SessionAnaly
         const misses = reqMisses[i]!;
         const decodeTok = r.decodeTokPerSec !== null && (r.completionTokens ?? r.streamedTokens) > 0 ? r.decodeTokPerSec : null;
         reqUnits[i] = {
-            key: r.requestId,
-            label: r.requestId,
+            key: r.unitKey,
+            label: r.label,
+            requestId: r.requestId,
             firstNs: Number.isFinite(firstNs) ? firstNs : 0,
             events: reqEvents[i]!,
             requests: 1,

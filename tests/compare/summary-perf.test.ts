@@ -37,7 +37,7 @@ describe("analyzeSession fused single-pass correctness", () => {
         expect(fromUnordered).toEqual(fromOrdered);
 
         expect(fromOrdered.groups.turn.keySource).toBe("inferred");
-        expect(fromOrdered.groups.request.units.map((u) => u.key)).toEqual(["r1", "r2"]);
+        expect(fromOrdered.groups.request.units.map((u) => u.requestId)).toEqual(["r1", "r2"]);
         expect(fromOrdered.groups.turn.units.map((u) => u.key)).toEqual(["#1", "#2"]);
 
         const r2Unit = fromOrdered.groups.request.units[1]!;

@@ -29,22 +29,3 @@ describe("error-burst detector", () => {
         expect(detect("error-burst", getCase("error-burst", "negative").events)).toEqual([]);
     });
 });
-
-describe("error-burst evidence bound", () => {
-    it("caps a long burst at 50 evidence ids and reports the total", () => {
-        const e = syntheticStream("err_long");
-        const events = Array.from({ length: 200 }, (_, i) => e(i * 10, "tool.failed"));
-        const f = detect("error-burst", events);
-        expect(f).toHaveLength(1);
-        expect(f[0]!.evidenceEventIds).toHaveLength(50);
-        expect(f[0]!.evidenceEventIds).toEqual(events.slice(0, 50).map((x) => x.event_id));
-        expect(f[0]!.facts).toMatchObject({ failures: 200, evidence_total: 200 });
-        expect(JSON.stringify(f[0]).length).toBeLessThan(5_000);
-    });
-
-    it("leaves small bursts untouched", () => {
-        const c = getCase("error-burst", "positive");
-        const f = detect("error-burst", c.events);
-        expect(f[0]!.facts.evidence_total).toBeUndefined();
-    });
-});

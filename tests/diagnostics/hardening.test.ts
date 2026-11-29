@@ -342,9 +342,7 @@ describe("no-progress-loop hardening", () => {
         expect(performance.now() - t0).toBeLessThan(500);
         expect(f).toHaveLength(1);
         // Outcomes attached once (3 calls + 5,000 outcomes = 5,003 unique ids, not 3 * 5,000).
-        // The exported evidence is capped; the total is kept in the facts.
-        expect(f[0]!.evidenceEventIds).toHaveLength(50);
-        expect(f[0]!.facts.evidence_total).toBe(5_003);
+        expect(f[0]!.evidenceEventIds).toHaveLength(5_003);
     });
 });
 

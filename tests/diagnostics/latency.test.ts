@@ -100,4 +100,27 @@ describe("latency baseline per producer and request kind", () => {
         }
         expect(detect("latency-outlier", events)).toEqual([]);
     });
+
+    it("takes the kind from the queued or completed event when the start event lacks it", () => {
+        const e = syntheticStream("lat_kindfb");
+        const events: ReturnType<typeof e>[] = [];
+        let t = 0;
+        const span = (id: string, dur: number, kind: string, where: "queued" | "completed") => {
+            if (where === "queued") {
+                events.push(e(t, "request.queued", { kind }, { request_id: id }));
+            }
+            events.push(e(t, "request.started", {}, { request_id: id }), e(t + dur, "request.completed", where === "completed" ? { kind } : {}, { request_id: id }));
+            t += dur + 10;
+        };
+        for (let i = 0; i < 6; i += 1) {
+            span(`emb${i}`, 20, "embed", "queued");
+        }
+        for (let i = 0; i < 6; i += 1) {
+            span(`chat${i}`, 600, "chat", "completed");
+        }
+        span("chat_slow", 5000, "chat", "completed");
+        const f = detect("latency-outlier", events);
+        expect(f.map((x) => x.facts.request_id)).toEqual(["chat_slow"]);
+        expect(f[0]!.facts.baseline_p95_ms).toBe(600);
+    });
 });

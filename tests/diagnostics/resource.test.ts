@@ -34,6 +34,7 @@ describe("resource-pressure detector", () => {
     });
 });
 
+// Style/robustness check of the tuple series key; it also passes on the previous implementation.
 describe("resource series keys", () => {
     it("keeps a null device and a device literally named null as separate series", () => {
         const e = syntheticStream("res_keys");
