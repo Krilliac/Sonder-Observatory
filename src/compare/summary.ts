@@ -291,23 +291,15 @@ function buildRequestFacts(events: readonly ObservatoryEvent[]): {
     // Requests are scoped by (stream, request_id): two streams, or a restarted
     // producer instance, may reuse a request_id and must stay separate.
     const keyOf = new Map<RequestFacts, string>();
-    // Stream -> cross-session scope: producer (name, node) + instance ordinal, so
-    // a restarted instance reusing a request_id stays distinct yet keys still match across sessions.
-    const streamScope = new Map<string, { scope: string; suffix: string }>();
-    {
-        const instances = new Map<string, number>();
-        for (let i = 0; i < events.length; i += 1) {
-            const e = events[i]!;
-            const stream = idKeys.stream(e);
-            if (!streamScope.has(stream)) {
-                const base = tupleKey("req-producer", e.producer.name, e.producer.node_id);
-                const ordinal = instances.get(base) ?? 0;
-                instances.set(base, ordinal + 1);
-                streamScope.set(stream, {
-                    scope: tupleKey("req-stream", e.producer.name, e.producer.node_id, String(ordinal)),
-                    suffix: ordinal === 0 ? `${e.producer.name}@${e.producer.node_id}` : `${e.producer.name}@${e.producer.node_id}#${ordinal + 1}`,
-                });
-            }
+    const streamOf = new Map<RequestFacts, string>();
+    // Stream -> producer (name, node). Instance ids are deliberately not part of a unit key:
+    // a producer restart must not move later requests onto different keys.
+    const streamProducer = new Map<string, { name: string; node: string }>();
+    for (let i = 0; i < events.length; i += 1) {
+        const e = events[i]!;
+        const stream = idKeys.stream(e);
+        if (!streamProducer.has(stream)) {
+            streamProducer.set(stream, { name: e.producer.name, node: e.producer.node_id });
         }
     }
     const requests: RequestFacts[] = [];
@@ -333,7 +325,7 @@ function buildRequestFacts(events: readonly ObservatoryEvent[]): {
         }
         const fact: RequestFacts = {
             requestId: s.requestId,
-            unitKey: tupleKey("req", streamScope.get(s.streamKey)?.scope ?? s.streamKey, s.requestId),
+            unitKey: "",
             label: s.requestId,
             runId: null,
             turn: null,
@@ -352,21 +344,13 @@ function buildRequestFacts(events: readonly ObservatoryEvent[]): {
         };
         const scoped = idKeys.request(s.streamKey, s.requestId);
         keyOf.set(fact, scoped);
+        streamOf.set(fact, s.streamKey);
         const existingIdx = indexById.get(scoped);
         if (existingIdx !== undefined) {
             requests[existingIdx] = fact;
         } else {
             indexById.set(scoped, requests.length);
             requests.push(fact);
-        }
-    }
-    const idCount = new Map<string, number>();
-    for (const r of requests) {
-        idCount.set(r.requestId, (idCount.get(r.requestId) ?? 0) + 1);
-    }
-    for (const r of requests) {
-        if ((idCount.get(r.requestId) ?? 0) > 1) {
-            r.label = `${r.requestId} (${streamScope.get(keyOf.get(r)!)?.suffix ?? keyOf.get(r)!})`;
         }
     }
     let reportedRate: Map<string, number> | null = null;
@@ -444,6 +428,23 @@ function buildRequestFacts(events: readonly ObservatoryEvent[]): {
         indexById.clear();
         for (let i = 0; i < requests.length; i += 1) {
             indexById.set(keyOf.get(requests[i]!)!, i);
+        }
+    }
+    // Unit keys and labels, in start order: (name, node, request id), plus the occurrence
+    // index only when that id repeats within the same (name, node) in this session.
+    const idCount = new Map<string, number>();
+    for (const r of requests) {
+        idCount.set(r.requestId, (idCount.get(r.requestId) ?? 0) + 1);
+    }
+    const occurrence = new Map<string, number>();
+    for (const r of requests) {
+        const prod = streamProducer.get(streamOf.get(r)!) ?? { name: "", node: "" };
+        const slot = tupleKey("req-slot", prod.name, prod.node, r.requestId);
+        const n = occurrence.get(slot) ?? 0;
+        occurrence.set(slot, n + 1);
+        r.unitKey = n === 0 ? tupleKey("req", prod.name, prod.node, r.requestId) : tupleKey("req", prod.name, prod.node, r.requestId, String(n));
+        if ((idCount.get(r.requestId) ?? 0) > 1) {
+            r.label = `${r.requestId} (${prod.name}@${prod.node}${n === 0 ? "" : ` #${n + 1}`})`;
         }
     }
     return { requests, indexById, idKeys };

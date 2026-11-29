@@ -77,7 +77,7 @@ export const detectLatencyOutliers: Detector = (events, config) => {
             }
         } else if (t === "request.completed" || t === "request.failed") {
             const start = starts.get(key);
-            const kind = requestKindOf(start ?? e) ?? requestKindOf(e) ?? queuedKinds.get(key) ?? "";
+            const kind = requestKindOf(start ?? e) ?? queuedKinds.get(key) ?? "";
             queuedKinds.delete(key);
             if (start) {
                 starts.delete(key);

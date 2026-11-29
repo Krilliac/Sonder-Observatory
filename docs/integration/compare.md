@@ -23,6 +23,8 @@ and the readers in `src/query/attributes.ts`.
   no event reports shows as "—" / "only in A|B", never as 0.
 - **Findings diff**: new in B, resolved (only in A) and persisting (with severity escalated or
   eased). Matching uses a signature of the kind plus subject facts, not event ids.
+  Request subjects are mapped from B to A by bare request id; when position alignment pairs a
+  reused id with different A ids, the first pairing wins.
 - **Call graph diff** over the topology model: added and removed nodes and edges, plus nodes
   and edges whose status, call count or failures changed.
 
