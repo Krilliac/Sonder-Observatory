@@ -22,6 +22,7 @@ import {
     type ChunkEntity,
     type HealthBackend,
     type HealthScheduler,
+    type KvPhysical,
     type KvPool,
     type Lane,
     type LayerEntity,
@@ -326,6 +327,9 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         // ----- KV pool (logical blocks)
         if (t.startsWith("kv.")) {
             f.kvEvents += 1;
+            if (t !== "kv.pool.configured" && t !== "kv.usage") {
+                f.kvLogicalEvents += 1;
+            }
             const pool = kvFor(kv, stream, e);
             const blocks = int(e.attributes.blocks) ?? 0;
             if (t === "kv.allocated") {
@@ -334,6 +338,40 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 pool.usedBlocks = Math.max(0, pool.usedBlocks - blocks);
             } else if (t === "kv.reused") {
                 pool.reusedTokens += int(e.attributes.tokens) ?? 0;
+            } else if (t === "kv.pool.configured") {
+                // Sonder Inference physical KV: one event per context created (model load).
+                const phys = physFor(pool, e);
+                phys.nCtx = int(e.attributes.n_ctx) ?? phys.nCtx;
+                phys.typeK = str(e.attributes.type_k) ?? phys.typeK;
+                phys.typeV = str(e.attributes.type_v) ?? phys.typeV;
+                phys.bytesPerToken = int(e.attributes.bytes_per_token) ?? phys.bytesPerToken;
+                phys.bytesTotal = int(e.attributes.total_bytes) ?? phys.bytesTotal;
+                phys.device = str(e.attributes.device) ?? phys.device;
+                // A reconfigure (model reload) empties the cache: drop the previous context's gauge.
+                phys.cellsUsed = null;
+                phys.cellsTotal = null;
+                phys.bytesUsed = null;
+                phys.occupancy = null;
+            } else if (t === "kv.usage") {
+                // Sonder Inference physical KV gauge (cells and bytes; occupancy 0..1).
+                const phys = physFor(pool, e);
+                phys.cellsUsed = int(e.attributes.cells_used) ?? phys.cellsUsed;
+                phys.cellsTotal = int(e.attributes.cells_total) ?? phys.cellsTotal;
+                phys.bytesUsed = int(e.attributes.bytes_used) ?? phys.bytesUsed;
+                phys.bytesTotal = int(e.attributes.bytes_total) ?? phys.bytesTotal;
+                phys.occupancy = num(e.attributes.occupancy) ?? phys.occupancy;
+            } else if (t === "kv.evicted") {
+                if (e.attributes.scope === "physical") {
+                    // Physical: seq_id, tokens, bytes, reason (idle_lru, slot_reset, prefix_trim).
+                    const phys = physFor(pool, e);
+                    phys.evictions += 1;
+                    phys.evictedTokens += int(e.attributes.tokens) ?? 0;
+                    phys.evictedBytes += int(e.attributes.bytes) ?? 0;
+                    phys.lastEvictReason = str(e.attributes.reason) ?? phys.lastEvictReason;
+                } else {
+                    // Logical (scheduler): blocks, trigger_scheduler_request_id, total_evictions.
+                    pool.logicalEvictions = int(e.attributes.total_evictions) ?? (pool.logicalEvictions ?? 0) + 1;
+                }
             } else if (t === "kv.pressure") {
                 pool.occupancy = num(e.attributes.occupancy) ?? num(e.attributes.utilization) ?? pool.occupancy;
                 pool.level = str(e.attributes.level) ?? pool.level;
@@ -345,7 +383,8 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         // ----- layers and operators (reserved event families, proposed shapes)
         if (t.startsWith("backend.layer.")) {
             f.layerEvents += 1;
-            const index = int(e.attributes.layer);
+            // SI emits `layer_index` (backend.layer.timing); `layer` is the legacy/proposed name.
+            const index = int(e.attributes.layer_index) ?? int(e.attributes.layer);
             if (index !== null && index >= 0) {
                 const id = tupleKey("layer", stream, String(index));
                 let l = layers.get(id);
@@ -381,7 +420,8 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             }
         } else if (t.startsWith("backend.operator.")) {
             f.operatorEvents += 1;
-            const name = str(e.attributes.operator);
+            // SI emits `op_type` (backend.operator.activity); `operator` is the legacy/proposed name.
+            const name = str(e.attributes.op_type) ?? str(e.attributes.operator);
             if (name) {
                 const layer = int(e.attributes.layer);
                 const id = tupleKey("operator", stream, name, String(layer ?? "-"));
@@ -396,6 +436,15 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                     o.ratePerSec += 1;
                 }
                 pushEvidence(o.evidence, e.event_id);
+            }
+        }
+
+        // ----- physical KV of an unloaded model (model.unload carries `model`, not `model_id`)
+        if (t === "model.unload") {
+            const unloaded = str(e.attributes.model);
+            const pool = kv.get(stream);
+            if (pool && unloaded !== null) {
+                pool.physical = pool.physical.filter((p) => p.model !== unloaded);
             }
         }
 
@@ -748,13 +797,13 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         }
     }
 
-    // Health snapshot: only a stream with no kv.* events, viewed live (not scrubbed back), and an active scheduler.
+    // Health snapshot: only a stream with no logical kv.* events (physical kv.pool.configured / kv.usage don't count), viewed live (not scrubbed back), and an active scheduler.
     // Otherwise the event-derived numbers stand unchanged.
     if (options.followLive === true) {
         for (const f of facts.values()) {
             const sched = f.instanceId ? options.schedulers?.get(f.instanceId) : undefined;
             const snap = sched?.active === true ? sched.kv : null;
-            if (f.kvEvents > 0 || !snap || snap.totalBlocks === null || snap.totalBlocks <= 0) {
+            if (f.kvLogicalEvents > 0 || !snap || snap.totalBlocks === null || snap.totalBlocks <= 0) {
                 continue;
             }
             let used: number;
@@ -777,6 +826,8 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                     occupancy: null,
                     level: null,
                     reusedTokens: 0,
+                    physical: [],
+                    logicalEvictions: null,
                     evidence: [],
                 };
                 kv.set(f.stream, pool);
@@ -816,6 +867,54 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     };
 }
 
+/** Numeric SI model_id, or null for a non-numeric / absent id (sorts last, never supersedes). */
+function numericId(id: string): number | null {
+    const n = id === "" || id === "-" ? Number.NaN : Number(id);
+    return Number.isFinite(n) ? n : null;
+}
+
+function physicalOrder(x: KvPhysical, y: KvPhysical): number {
+    const a = numericId(x.modelId);
+    const b = numericId(y.modelId);
+    if (a !== null && b !== null) {
+        return a - b || x.modelId.localeCompare(y.modelId);
+    }
+    return a !== null ? -1 : b !== null ? 1 : x.modelId.localeCompare(y.modelId);
+}
+
+/**
+ * Physical KV entry for the event's model_id. SI gives each load a new model_id, so per `model`
+ * name only the highest numeric id is kept: a lower id arriving later is a stale straggler and
+ * gets a detached entry that is not stored.
+ */
+function physFor(pool: KvPool, e: ObservatoryEvent): KvPhysical {
+    const raw = e.attributes.model_id;
+    const modelId = typeof raw === "number" || typeof raw === "string" ? String(raw) : "-";
+    const name = str(e.attributes.model);
+    let phys = pool.physical.find((p) => p.modelId === modelId);
+    const created = !phys;
+    if (!phys) {
+        phys = {
+            modelId, model: null, nCtx: null, typeK: null, typeV: null, bytesPerToken: null, device: null,
+            cellsUsed: null, cellsTotal: null, bytesUsed: null, bytesTotal: null, occupancy: null,
+            evictions: 0, evictedTokens: 0, evictedBytes: 0, lastEvictReason: null,
+        };
+    }
+    phys.model = name ?? phys.model;
+    const id = numericId(modelId);
+    if (phys.model !== null && id !== null) {
+        if (pool.physical.some((p) => p !== phys && p.model === phys!.model && (numericId(p.modelId) ?? -Infinity) > id)) {
+            return created ? phys : (pool.physical.splice(pool.physical.indexOf(phys), 1), phys);
+        }
+        pool.physical = pool.physical.filter((p) => p === phys || p.model !== phys!.model || (numericId(p.modelId) ?? Infinity) >= id);
+    }
+    if (created) {
+        pool.physical.push(phys);
+        pool.physical.sort(physicalOrder);
+    }
+    return phys;
+}
+
 function kvFor(kv: Map<string, KvPool>, stream: string, e: ObservatoryEvent): KvPool {
     let pool = kv.get(stream);
     if (!pool) {
@@ -829,6 +928,8 @@ function kvFor(kv: Map<string, KvPool>, stream: string, e: ObservatoryEvent): Kv
             occupancy: null,
             level: null,
             reusedTokens: 0,
+            physical: [],
+            logicalEvictions: null,
             evidence: [],
         };
         kv.set(stream, pool);

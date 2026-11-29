@@ -133,7 +133,34 @@ export interface KvPool {
     occupancy: number | null;
     level: string | null;
     reusedTokens: number;
+    /** Physical backend KV from kv.pool.configured / kv.usage (Sonder Inference), null until reported. */
+    physical: KvPhysical[];
+    /** Logical kv.evicted total (total_evictions), null until reported. */
+    logicalEvictions: number | null;
     evidence: string[];
+}
+
+/** Physical KV of one resident model (SI separates its events by `model_id`). */
+export interface KvPhysical {
+    /** SI `model_id` as a string, or "-" when the producer does not send one. */
+    modelId: string;
+    model: string | null;
+    nCtx: number | null;
+    typeK: string | null;
+    typeV: string | null;
+    bytesPerToken: number | null;
+    device: string | null;
+    cellsUsed: number | null;
+    cellsTotal: number | null;
+    bytesUsed: number | null;
+    bytesTotal: number | null;
+    /** kv.usage occupancy (0..1). */
+    occupancy: number | null;
+    /** Physical kv.evicted: events, tokens, bytes and the latest reason. */
+    evictions: number;
+    evictedTokens: number;
+    evictedBytes: number;
+    lastEvictReason: string | null;
 }
 
 export interface LayerEntity {
