@@ -13,6 +13,7 @@ import { runDiagnostics, type Finding } from "../diagnostics";
 import type { ObservatoryEvent } from "../protocol/events";
 import { outputTokenCount } from "../query/attributes";
 import { isErrorEvent } from "../query/classify";
+import { createIdentityKeys } from "../query/identity";
 import { deriveMetrics, type DecodeWindow } from "../query/metrics";
 import { isSyntheticProducer } from "../recording/sobs";
 import { isOrdered, markOrdered } from "../replay/lookup";
@@ -274,8 +275,13 @@ function sortUnitsIfNeeded(units: UnitStats[]): UnitStats[] {
 function buildRequestFacts(events: readonly ObservatoryEvent[]): {
     requests: RequestFacts[];
     indexById: Map<string, number>;
+    idKeys: ReturnType<typeof createIdentityKeys>;
 } {
     const spans = deriveMetrics(events).requests;
+    const idKeys = createIdentityKeys();
+    // Requests are scoped by (stream, request_id): two streams, or a restarted
+    // producer instance, may reuse a request_id and must stay separate.
+    const keyOf = new Map<RequestFacts, string>();
     const requests: RequestFacts[] = [];
     const indexById = new Map<string, number>();
     let spanDecode: Map<string, DecodeWindow> | null = null;
@@ -283,7 +289,7 @@ function buildRequestFacts(events: readonly ObservatoryEvent[]): {
         const s = spans[i]!;
         if (s.decode) {
             spanDecode ??= new Map();
-            spanDecode.set(s.requestId, s.decode);
+            spanDecode.set(idKeys.request(s.streamKey, s.requestId), s.decode);
         }
         const fact: RequestFacts = {
             requestId: s.requestId,
@@ -302,11 +308,13 @@ function buildRequestFacts(events: readonly ObservatoryEvent[]): {
             completionTokens: null,
             costUsd: null,
         };
-        const existingIdx = indexById.get(s.requestId);
+        const scoped = idKeys.request(s.streamKey, s.requestId);
+        keyOf.set(fact, scoped);
+        const existingIdx = indexById.get(scoped);
         if (existingIdx !== undefined) {
             requests[existingIdx] = fact;
         } else {
-            indexById.set(s.requestId, requests.length);
+            indexById.set(scoped, requests.length);
             requests.push(fact);
         }
     }
@@ -315,11 +323,12 @@ function buildRequestFacts(events: readonly ObservatoryEvent[]): {
     for (let i = 0; i < events.length; i += 1) {
         const e = events[i]!;
         const rid = str(e.request_id);
-        const idx = rid !== null ? indexById.get(rid) : undefined;
+        const idx = rid !== null ? indexById.get(idKeys.request(idKeys.stream(e), rid)) : undefined;
         if (idx === undefined) {
             continue;
         }
         const r = requests[idx]!;
+        const rkey = keyOf.get(r)!;
         r.runId ??= str(e.run_id);
         r.turn ??= turnId(e);
         const p = promptTokens(e);
@@ -332,14 +341,14 @@ function buildRequestFacts(events: readonly ObservatoryEvent[]): {
         const rate = reportedDecodeRate(e);
         if (rate !== null) {
             reportedRate ??= new Map();
-            reportedRate.set(r.requestId, rate);
+            reportedRate.set(rkey, rate);
         }
         if (isRequestOutcome(e)) {
             r.completionTokens ??= reportedCompletionTokens(e);
             const c = costUsd(e);
             if (c !== null) {
                 cost ??= new Map();
-                cost.set(r.requestId, (cost.get(r.requestId) ?? 0) + c);
+                cost.set(rkey, (cost.get(rkey) ?? 0) + c);
             }
             const ttft = e.attributes.ttft_ms;
             if (r.ttftMs === null && typeof ttft === "number" && Number.isFinite(ttft) && ttft >= 0) {
@@ -351,11 +360,12 @@ function buildRequestFacts(events: readonly ObservatoryEvent[]): {
     let sorted = true;
     for (let i = 0; i < requests.length; i += 1) {
         const r = requests[i]!;
-        r.costUsd = cost !== null ? (cost.get(r.requestId) ?? null) : null;
+        const rkey = keyOf.get(r)!;
+        r.costUsd = cost !== null ? (cost.get(rkey) ?? null) : null;
         if (r.completionTokens === null && r.streamedTokens > 0) {
             r.completionTokens = r.streamedTokens;
         }
-        const reported = reportedRate !== null ? reportedRate.get(r.requestId) : undefined;
+        const reported = reportedRate !== null ? reportedRate.get(rkey) : undefined;
         if (reported !== undefined) {
             r.decodeTokPerSec = reported;
             r.decodeSource = "reported";
@@ -365,7 +375,7 @@ function buildRequestFacts(events: readonly ObservatoryEvent[]): {
         } else if (spanDecode !== null) {
             // Chunk-streamed output (no per-token events): the backend count over
             // the request's decode window (query/metrics.ts), never the chunk count.
-            const d = spanDecode.get(r.requestId);
+            const d = spanDecode.get(rkey);
             if (d && d.tokens > 0 && d.ns > 0) {
                 r.decodeTokPerSec = d.tokens / (d.ns / 1e9);
                 r.decodeSource = "derived";
@@ -382,10 +392,10 @@ function buildRequestFacts(events: readonly ObservatoryEvent[]): {
         requests.sort((a, b) => a.startNs - b.startNs || (a.requestId < b.requestId ? -1 : 1));
         indexById.clear();
         for (let i = 0; i < requests.length; i += 1) {
-            indexById.set(requests[i]!.requestId, i);
+            indexById.set(keyOf.get(requests[i]!)!, i);
         }
     }
-    return { requests, indexById };
+    return { requests, indexById, idKeys };
 }
 
 /** Request facts in request start order (events must be in replay order). */
@@ -434,7 +444,7 @@ function orderForAnalysis(input: readonly ObservatoryEvent[]): readonly Observat
 /** Analyzes one session (events in any order; ordered here with the replay order rules). */
 export function analyzeSession(input: readonly ObservatoryEvent[]): SessionAnalysis {
     const events = orderForAnalysis(input);
-    const { requests, indexById } = buildRequestFacts(events);
+    const { requests, indexById, idKeys } = buildRequestFacts(events);
     const nReq = requests.length;
 
     let anyTurn = false;
@@ -497,7 +507,7 @@ export function analyzeSession(input: readonly ObservatoryEvent[]): SessionAnaly
         addEventToAcc(totalsAcc, e.mono_ns, retry, hit, miss, err, bp);
 
         const rid = str(e.request_id);
-        const rIdx = rid !== null ? indexById.get(rid) : undefined;
+        const rIdx = rid !== null ? indexById.get(idKeys.request(idKeys.stream(e), rid)) : undefined;
         const r = rIdx !== undefined ? requests[rIdx]! : undefined;
 
         if (rIdx !== undefined) {
