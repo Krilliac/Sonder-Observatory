@@ -169,10 +169,16 @@ describe("derivePipeline: scheduler health snapshot (KV)", () => {
         const physical = (["kv.pool.configured", "kv.usage"] as const).map((type, i) => ({
             ...base,
             event_id: `phys-${i}`,
+            sequence: 900_000 + i,
+            // After the last event: derivePipeline stops at the final event's mono_ns.
+            mono_ns: kvFree[kvFree.length - 1]!.mono_ns + 1 + i,
             event_type: type,
             attributes: { model_id: 1, n_ctx: 4096 },
         }));
-        const m = derivePipeline([...kvFree, ...physical], live({ total: 4096, free: 4000 }));
+        const withPhysical = [...kvFree, ...physical];
+        // The physical events do reach the pool (guards against a test that never feeds them).
+        expect(ws(derivePipeline(withPhysical))?.physical.length).toBeGreaterThan(0);
+        const m = derivePipeline(withPhysical, live({ total: 4096, free: 4000 }));
         expect(ws(m)).toMatchObject({ totalBlocks: 4096, usedBlocks: 96 });
     });
 
