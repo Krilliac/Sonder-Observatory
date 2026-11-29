@@ -259,12 +259,34 @@ connections, the discovery `links.health` document's `backends[]`. Layer,
 operator and candidate events are reserved and not emitted yet; their proposed
 shapes are in TELEMETRY_PROTOCOL.md.
 
+## What Sonder-Runtime sends for orchestration
+
+Sonder-Runtime (commit `a9c08a1f8` and later) exports these, in the shapes the
+detectors and the topology already read (captured in
+`tests/fixtures/sonder-runtime-orchestration.ndjson`):
+
+- `retry.scheduled`: `scope` (`provider`, `model_call` or `tool`), `attempt`
+  (the upcoming attempt), `reason_code`, optional `provider` / `tool`; envelope
+  `request_id` is the turn. Feeds retry-storm.
+- `guard.no_progress`: `tool`, `repeats`, `args_hash` (a per-process keyed
+  digest; never the arguments). Feeds no-progress-loop (producer-reported).
+- `context.compaction.started` / `.completed` / `.failed`: `compaction_id`,
+  `reason_code`, and for completed `chars_saved` (characters, not tokens; no
+  `tokens_before` / `tokens_after`). Feeds compaction.
+- `agent.spawned`: envelope `agent_id` is the child; attributes `parent`,
+  `role`, `delegation_id` and `task_hash` (a per-process keyed digest of the
+  delegated work, so equal work gives equal hashes within one runtime
+  process). Feeds duplicate-worker and the topology's delegation edges.
+- `agent.completed` / `agent.failed` / `agent.cancelled`: envelope `agent_id`,
+  `terminal_status`, `steps`, `delegation_id`, `error_code` (failed only).
+  `timed_out` children arrive as `agent.failed`. Runtime sends no
+  `agent.started`, so a child stays `pending` until it ends.
+
 ## What Observatory reads that no producer sends yet
 
-- agent topology beyond `route.*`: `agent.*`, `tool.*`, `memory.retrieval.*`,
-  `context.forked`
-- diagnostics: budget-pressure (`guard.budget_pressure`), compaction
-  (`context.compaction.*`), no-progress-loop, duplicate-worker, retry-storm
+- agent topology beyond `route.*` and the runtime's `agent.*`: `tool.*`,
+  `memory.retrieval.*`, `context.forked`
+- diagnostics: budget-pressure (`guard.budget_pressure`)
 - compute utilisation (`device.compute.sample`) and VRAM samples
 
 These run on the synthetic fixture only.
