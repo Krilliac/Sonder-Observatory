@@ -205,6 +205,7 @@ describe("LiveConnectionManager", () => {
         await waitFor(() => m.list()[0]!.health !== null, "health");
         expect(m.list()[0]!.health).toEqual({
             backends: [{ name: "ollama", available: true, capabilities: ["streaming", "remote_process"] }],
+            receivedAtMs: expect.any(Number),
             models: [{ id: "qwen3:14b", backend: "ollama" }],
             telemetryLevel: "standard",
         });

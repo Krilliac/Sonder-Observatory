@@ -21,6 +21,7 @@ import {
     type Alternative,
     type ChunkEntity,
     type HealthBackend,
+    type HealthScheduler,
     type KvPhysical,
     type KvPool,
     type Lane,
@@ -56,6 +57,10 @@ export interface DeriveOptions {
     health?: ReadonlyMap<string, readonly HealthBackend[]>;
     /** Declared telemetry level per producer instance id (discovery `sampling_level`, else health `telemetry.level`). */
     declaredLevels?: ReadonlyMap<string, string>;
+    /** Scheduler health snapshot per producer instance id; seeds the KV pool and wins over the event running sum. */
+    schedulers?: ReadonlyMap<string, HealthScheduler>;
+    /** True when the view follows the live end (cursor not scrubbed back); the health KV snapshot is used only then. */
+    followLive?: boolean;
     /** Most recent finished requests to keep (default MAX_FINISHED). */
     maxFinished?: number;
 }
@@ -322,6 +327,9 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         // ----- KV pool (logical blocks)
         if (t.startsWith("kv.")) {
             f.kvEvents += 1;
+            if (t !== "kv.pool.configured" && t !== "kv.usage") {
+                f.kvLogicalEvents += 1;
+            }
             const pool = kvFor(kv, stream, e);
             const blocks = int(e.attributes.blocks) ?? 0;
             if (t === "kv.allocated") {
@@ -786,6 +794,47 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                     f.completedProbsWithoutAlts += 1;
                 }
             }
+        }
+    }
+
+    // Health snapshot: only a stream with no logical kv.* events (physical kv.pool.configured / kv.usage don't count), viewed live (not scrubbed back), and an active scheduler.
+    // Otherwise the event-derived numbers stand unchanged.
+    if (options.followLive === true) {
+        for (const f of facts.values()) {
+            const sched = f.instanceId ? options.schedulers?.get(f.instanceId) : undefined;
+            const snap = sched?.active === true ? sched.kv : null;
+            if (f.kvLogicalEvents > 0 || !snap || snap.totalBlocks === null || snap.totalBlocks <= 0) {
+                continue;
+            }
+            let used: number;
+            if (snap.freeBlocks !== null) {
+                used = Math.min(snap.totalBlocks, Math.max(0, snap.totalBlocks - snap.freeBlocks));
+            } else if (snap.pinnedBlocks !== null) {
+                used = Math.min(snap.totalBlocks, snap.pinnedBlocks);
+            } else {
+                continue;
+            }
+            let pool = kv.get(f.stream);
+            if (!pool) {
+                pool = {
+                    id: tupleKey("kv", f.stream),
+                    stream: f.stream,
+                    producer: f.producer,
+                    nodeId: f.nodeId,
+                    usedBlocks: 0,
+                    totalBlocks: null,
+                    occupancy: null,
+                    level: null,
+                    reusedTokens: 0,
+                    physical: [],
+                    logicalEvictions: null,
+                    evidence: [],
+                };
+                kv.set(f.stream, pool);
+            }
+            pool.totalBlocks = snap.totalBlocks;
+            pool.usedBlocks = used;
+            f.kvSnapshot = true;
         }
     }
 

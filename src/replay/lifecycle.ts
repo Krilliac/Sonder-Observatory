@@ -21,7 +21,7 @@
 import type { ObservatoryEvent } from "../protocol/events";
 import { createIdentityKeys, tupleKey } from "../query/identity";
 import { HistoryIndexCache, isOrdered, isPureExtension, onPrefixExtended } from "./lookup";
-import { orderEvents, streamKey } from "./order";
+import { orderEvents } from "./order";
 
 export type RequestActivePhase = "queued" | "prefill" | "decode";
 export type RequestLifecyclePhase = RequestActivePhase | "completed" | "cancelled" | "failed";
@@ -372,25 +372,4 @@ export function deriveRequestLifecycles(events: readonly ObservatoryEvent[]): Re
         snapshots.set(events, snapshot);
     }
     return snapshot;
-}
-
-/** Looks up the latest lifecycle generation for `(stream, requestId)`, or undefined. */
-export function findRequestLifecycle(
-    lifecycles: readonly RequestLifecycle[],
-    event: Pick<ObservatoryEvent, "request_id" | "session_id" | "event_id" | "sequence" | "producer">,
-): RequestLifecycle | undefined {
-    const rid = nonEmptyStr(event.request_id);
-    if (rid === null) {
-        return undefined;
-    }
-    const stream = streamKey(event as ObservatoryEvent);
-    let match: RequestLifecycle | undefined;
-    for (const item of lifecycles) {
-        if (item.streamKey === stream && item.requestId === rid) {
-            if (match === undefined || item.generation >= match.generation) {
-                match = item;
-            }
-        }
-    }
-    return match;
 }

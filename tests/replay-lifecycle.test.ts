@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import type { ObservatoryEvent } from "../src/protocol/events";
 import {
     deriveRequestLifecycles,
-    findRequestLifecycle,
     MAX_LIFECYCLE_TRANSITIONS,
 } from "../src/replay/lifecycle";
 import { SessionStore } from "../src/replay/session";
@@ -131,7 +130,6 @@ describe("per-request lifecycle tracking", () => {
             lastActivePhase: "decode",
         });
         expect(lifecycles[1]!.transitions.map((t) => t.to)).toEqual(["prefill", "decode"]);
-        expect(findRequestLifecycle(lifecycles, events[4]!)?.generation).toBe(1);
     });
 
     it("locks terminal cancelled state against straggler prefill/decode/token/completed events", () => {

@@ -51,6 +51,7 @@ describe("3D view render error (R-8)", () => {
         };
         tabs.hooks = {
             healthByInstance: () => ({ map: new Map(), levels: new Map(), stamp: "" }),
+            isFollow: () => true,
             getCursor: () => ({ events: [], originNs: 0, position: 0 }),
             getStore: () => ({ events: [] }),
         };
