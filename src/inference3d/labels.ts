@@ -1,7 +1,9 @@
 /** Source labels for bounded output references, including omitted finished requests. */
 import type { ObservatoryEvent } from "../protocol/events";
-import { scopedRequestKey } from "../query/identity";
+import { scopedRequestKey, tupleKey } from "../query/identity";
 import { streamKey } from "../replay/order";
+
+const REQUEST_GEN_SUFFIX = /^([1-9]\d*)"\]$/;
 
 export interface RequestLabelRef {
     requestEntityId: string | null;
@@ -46,14 +48,26 @@ export function requestLabelsAt(
         }
         const keys = wanted.get(event.event_id);
         if (keys) {
-            const key = scopedRequestKey(streamKey(event), event.request_id);
-            if (keys.has(key)) {
-                // The original request ID, including embedded delimiters.
-                labels.set(key, event.request_id);
-                keys.delete(key);
-                if (keys.size === 0) {
-                    wanted.delete(event.event_id);
+            const stream = streamKey(event);
+            const baseKey = scopedRequestKey(stream, event.request_id);
+            let genPrefix: string | null = null;
+            for (const entityId of [...keys]) {
+                let matched = entityId === baseKey;
+                if (!matched) {
+                    genPrefix ??= tupleKey("request-gen", stream, event.request_id, "").slice(0, -2);
+                    if (entityId.startsWith(genPrefix)) {
+                        const gen = REQUEST_GEN_SUFFIX.exec(entityId.slice(genPrefix.length))?.[1];
+                        matched = gen !== undefined && entityId === tupleKey("request-gen", stream, event.request_id, gen);
+                    }
                 }
+                if (matched) {
+                    // The original request ID, including embedded delimiters.
+                    labels.set(entityId, event.request_id);
+                    keys.delete(entityId);
+                }
+            }
+            if (keys.size === 0) {
+                wanted.delete(event.event_id);
             }
         }
     }
