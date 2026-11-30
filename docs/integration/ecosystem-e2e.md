@@ -113,7 +113,7 @@ exits non-zero if any gate fails.
 | `inference.sigint`, `inference.engine-stopped` | SIGINT stops Inference with exit 0, and `engine.stopped` reaches the stream before it closes. |
 | `negative.inference-down` | Negative control 3: with Inference stopped and no fallback, `/v1/chat/completions` answers 503 promptly, names the base URL, and makes no Ollama attempt (no Ollama route event). |
 | `runtime.stop` | The Runtime drains on SIGINT. |
-| `negative.fallback-fails-closed` | Negative control 4: a Runtime with `SONDER_INFERENCE_FALLBACK=ollama` and Ollama absent still fails closed, promptly, and its stream shows `route.changed` from `sonder_inference` to `ollama`. |
+| `negative.fallback-fails-closed` | Negative control 4: starting Runtime with `SONDER_INFERENCE_FALLBACK=ollama` fails closed at startup (non-zero exit with the retired-fallback `ValueError` naming `SONDER_INFERENCE_FALLBACK`). |
 | `processes.none-left` | No running or stopped members remain in the supervised groups. On Linux, two matching process-state observations distinguish zombie-only remnants awaiting an init reaper; missing, changing or unreadable membership remains unknown/alive. Other POSIX hosts use conservative signal-zero checks. This is cleanup evidence after supervised exit, not an atomic census during arbitrary concurrent spawning. |
 | `hygiene.git-status-unchanged`, `hygiene.guarded-paths-untouched` | `git status` of all three repositories is unchanged, and `~/.sonder` plus `E2E_GUARD_PATHS` are untouched. |
 
@@ -124,8 +124,8 @@ exits non-zero if any gate fails.
 `runtime-fallback.log`, `viewer.log`, `*.migrate.log`; `inference-health.json`,
 `inference-discovery.json`, `inference-identity.json`, `ecosystem.json`,
 `doctor.json`, `chat-response.json`, `a2a-response.json`; the recorded
-streams `inference-stream.ndjson`, `runtime-stream.ndjson`,
-`runtime-fallback-stream.ndjson`; `conformance.log` and `conformance.json`;
+streams `inference-stream.ndjson` and `runtime-stream.ndjson`;
+`conformance.log` and `conformance.json`;
 `playwright.log`, `playwright-results.json`, `playwright-report/index.html`,
 `test-results/` (traces of failures); `screenshots/` (`e2e-inspector`,
 `e2e-connected-events`, `e2e-connected-overview`, `e2e-producers`,
