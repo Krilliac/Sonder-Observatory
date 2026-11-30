@@ -69,7 +69,7 @@ export function buildEntityRows(
             label: `${o.operator}${o.layer !== null ? ` @ L${o.layer}` : ""}`,
             where: streamLabel(o.stream),
             state: fmtRate(o.ratePerSec),
-            measures: `${o.events} events · ${o.totalDurationMs.toFixed(2)} ms total`,
+            measures: `${o.events} events · ${o.totalDurationMs !== null ? `${o.totalDurationMs.toFixed(2)} ms total` : "timing unavailable"}`,
             evidence: o.evidence,
         });
     }

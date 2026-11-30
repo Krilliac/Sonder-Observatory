@@ -189,7 +189,7 @@ export interface OperatorEntity {
     operator: string;
     layer: number | null;
     events: number;
-    totalDurationMs: number;
+    totalDurationMs: number | null;
     ratePerSec: number;
     evidence: string[];
 }

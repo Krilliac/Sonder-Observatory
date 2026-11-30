@@ -435,11 +435,14 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 const id = tupleKey("operator", stream, name, String(layer ?? "-"));
                 let o = operators.get(id);
                 if (!o) {
-                    o = { id, stream, operator: name, layer, events: 0, totalDurationMs: 0, ratePerSec: 0, evidence: [] };
+                    o = { id, stream, operator: name, layer, events: 0, totalDurationMs: null, ratePerSec: 0, evidence: [] };
                     operators.set(id, o);
                 }
                 o.events += 1;
-                o.totalDurationMs += num(e.attributes.duration_ms) ?? 0;
+                const d = num(e.attributes.duration_ms);
+                if (d !== null) {
+                    o.totalDurationMs = (o.totalDurationMs ?? 0) + d;
+                }
                 if (recent) {
                     o.ratePerSec += 1;
                 }

@@ -29,7 +29,7 @@ describe("Sonder Inference real telemetry names", () => {
         const m = derivePipeline(events);
         expect(m.hasLayers).toBe(true);
         expect(m.layers.map((l) => [l.layer, l.events, l.lastDurationMs])).toEqual([[0, 1, 1.5], [1, 2, null]]);
-        expect(m.operators.map((o) => [o.operator, o.layer, o.events, o.totalDurationMs]).sort()).toEqual([["MUL_MAT", null, 1, 4.25], ["ROPE", null, 1, 0]]);
+        expect(m.operators.map((o) => [o.operator, o.layer, o.events, o.totalDurationMs]).sort()).toEqual([["MUL_MAT", null, 1, 4.25], ["ROPE", null, 1, null]]);
         expect(m.kvPools).toHaveLength(1);
         expect(m.kvPools[0]!.physical).toEqual([{
             modelId: "-", model: null, evictions: 0, evictedTokens: 0, evictedBytes: 0, lastEvictReason: null,
@@ -48,6 +48,21 @@ describe("Sonder Inference real telemetry names", () => {
         expect(m.layers.map((l) => [l.layer, l.layerCount, l.lastDurationMs])).toEqual([[3, 8, 2]]);
         expect(m.operators.map((o) => [o.operator, o.layer])).toEqual([["attention", 3]]);
         expect(m.kvPools).toHaveLength(0);
+    });
+
+    it("keeps untimed operator duration null and renders timing unavailable in entity rows", () => {
+        const events = [
+            opActivity(1, "ROPE"),
+            opActivity(2, "MUL_MAT", { duration_ms: 1.5, timed_nodes: 16 }),
+            opActivity(3, "MUL_MAT", { duration_ms: 2.25, timed_nodes: 16 }),
+        ];
+        const m = derivePipeline(events);
+        const rows = [...buildEntityRows(m, events, () => "0s").values()].filter((r) => r.kind === "operator");
+        const rope = rows.find((r) => r.label === "ROPE")!;
+        const mulMat = rows.find((r) => r.label === "MUL_MAT")!;
+        expect(m.operators.find((o) => o.operator === "ROPE")?.totalDurationMs).toBeNull();
+        expect(rope.measures).toBe("1 events · timing unavailable");
+        expect(mulMat.measures).toBe("2 events · 3.75 ms total");
     });
 });
 
