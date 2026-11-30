@@ -25,6 +25,7 @@ import type { ObservatoryEvent } from "../../protocol/events";
 import { producerInstance } from "../../query/attributes";
 import type { SessionStore } from "../../replay/session";
 import type { WebSocketFactory } from "../../transport/live";
+import { Backoff, type BackoffOptions } from "./backoff";
 import { LiveIngestClient, type LiveIngestStatus } from "./client";
 import { DEFAULT_DISCOVERY_TIMEOUT_MS, classifyProducerUrl, corsHint, fetchDiscovery, selectStream } from "./discovery";
 import { isLoopbackHost, resolveEndpoint, type TransportPreference } from "./endpoint";
@@ -113,6 +114,8 @@ export interface LiveConnectionManagerOptions {
     fetch?: FetchLike;
     webSocketFactory?: WebSocketFactory;
     discoveryTimeoutMs?: number;
+    /** Backoff schedule for retrying transient initial discovery failures. Defaults to Backoff defaults. */
+    discoveryBackoff?: BackoffOptions;
     /** Passed to each LiveIngestClient (idle watchdog; 0 disables). Mainly for tests. */
     idleTimeoutMs?: number;
 }
@@ -354,6 +357,12 @@ interface Entry {
         node?: ChildMemo<ProducerNode>;
         discovery?: ChildMemo<NonNullable<ProducerConnection["discovery"]>>;
     };
+    /** Pending retry state while initial discovery backs off after a transient failure. */
+    discoveryRetry?: {
+        timer: ReturnType<typeof setTimeout> | null;
+        abort: AbortController | null;
+        backoff: Backoff;
+    };
     /** Health re-poll state (live connections with a `links.health`); null until the first fetch is scheduled. */
     healthPoll?: {
         url: string;
@@ -591,6 +600,7 @@ export class LiveConnectionManager {
             return;
         }
         entry.removed = true;
+        this.stopDiscoveryRetry(entry);
         this.stopHealthPoll(entry, false);
         entry.unsubscribe?.();
         entry.unsubscribe = null;
@@ -637,18 +647,51 @@ export class LiveConnectionManager {
         let streamUrl = input.url;
         let transport: TransportPreference = input.transport ?? "auto";
         if (classified.kind !== "stream") {
+            const retry = (entry.discoveryRetry ??= {
+                timer: null,
+                abort: null,
+                backoff: new Backoff(this.options.discoveryBackoff),
+            });
+            const abort = new AbortController();
+            retry.abort = abort;
             const fetched = await fetchDiscovery(classified.discoveryUrl!, {
                 token,
                 fetch: this.options.fetch,
                 timeoutMs: this.options.discoveryTimeoutMs,
+                signal: abort.signal,
             });
+            if (retry.abort === abort) {
+                retry.abort = null;
+            }
             if (entry.removed) {
                 return;
             }
             if (!fetched.ok || !fetched.discovery) {
+                if (fetched.transient) {
+                    const delay = retry.backoff.next();
+                    entry.connection.status = {
+                        ...entry.connection.status,
+                        state: "reconnecting",
+                        attempts: entry.connection.status.attempts + 1,
+                        lastError: fetched.error ?? "discovery failed",
+                        retryInMs: delay,
+                    };
+                    this.notify();
+                    retry.timer = setTimeout(() => {
+                        retry.timer = null;
+                        if (!entry.removed) {
+                            void this.connect(entry, input, token).catch((error) => {
+                                this.fail(entry, `unexpected error: ${(error as Error)?.message ?? String(error)}`);
+                            });
+                        }
+                    }, delay);
+                    (retry.timer as { unref?: () => void }).unref?.();
+                    return;
+                }
                 this.fail(entry, fetched.error ?? "discovery failed");
                 return;
             }
+            this.stopDiscoveryRetry(entry);
             entry.connection.discovery = fetched.discovery;
             entry.connection.identity = identityFromDiscovery(fetched.discovery);
             void this.loadHealth(entry, classified.discoveryUrl!, fetched.discovery.links?.health, token);
@@ -820,10 +863,26 @@ export class LiveConnectionManager {
         }
     }
 
+    /** Cancels any pending or in-flight initial discovery retry for an entry. */
+    private stopDiscoveryRetry(entry: Entry): void {
+        const retry = entry.discoveryRetry;
+        if (!retry) {
+            return;
+        }
+        entry.discoveryRetry = undefined;
+        if (retry.timer !== null) {
+            clearTimeout(retry.timer);
+            retry.timer = null;
+        }
+        retry.abort?.abort();
+        retry.abort = null;
+    }
+
     private fail(entry: Entry, message: string): void {
         if (entry.removed) {
             return;
         }
+        this.stopDiscoveryRetry(entry);
         this.stopHealthPoll(entry, true);
         entry.connection.status = { ...entry.connection.status, state: "failed", lastError: message, retryInMs: null };
         this.notify();

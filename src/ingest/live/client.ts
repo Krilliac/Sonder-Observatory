@@ -478,7 +478,7 @@ export class LiveIngestClient {
         }
         if (!fetched.ok || !fetched.discovery) {
             const reason = fetched.error ?? "discovery failed";
-            if (fetched.status !== null && fetched.status >= 200 && fetched.status < 300) {
+            if (!fetched.transient) {
                 this.stopped = true;
                 this.clearWatchdog();
                 this.update({ state: "failed", lastError: reason, retryInMs: null });

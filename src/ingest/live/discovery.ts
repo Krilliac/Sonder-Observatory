@@ -69,6 +69,8 @@ export interface DiscoveryFetchResult {
     error: string | null;
     /** The request failed at the network level from a page (typical of a CORS refusal). */
     corsSuspected: boolean;
+    /** True when retrying discovery later could succeed (network error, timeout, 408/425/429, or 5xx). */
+    transient: boolean;
 }
 
 export interface DiscoveryFetchOptions {
@@ -171,12 +173,18 @@ export async function fetchDiscovery(url: string, options: DiscoveryFetchOptions
     if (options.token !== undefined) {
         headers.Authorization = `Bearer ${options.token}`;
     }
-    const fail = (error: string, status: number | null = null, corsSuspected = false): DiscoveryFetchResult => ({
+    const fail = (
+        error: string,
+        status: number | null = null,
+        corsSuspected = false,
+        transient = false,
+    ): DiscoveryFetchResult => ({
         ok: false,
         discovery: null,
         status,
         error,
         corsSuspected,
+        transient,
     });
     try {
         let response: Response;
@@ -190,13 +198,17 @@ export async function fetchDiscovery(url: string, options: DiscoveryFetchOptions
             });
         } catch (error) {
             if ((error as { name?: string })?.name === "AbortError") {
+                const callerAborted = options.signal?.aborted === true;
                 return fail(
-                    options.signal?.aborted
+                    callerAborted
                         ? `discovery aborted at ${url}`
                         : `discovery timed out after ${timeoutMs} ms at ${url}`,
+                    null,
+                    false,
+                    !callerAborted,
                 );
             }
-            return fail(`could not reach ${url} (${(error as Error)?.message ?? String(error)}); ${corsHint()}`, null, true);
+            return fail(`could not reach ${url} (${(error as Error)?.message ?? String(error)}); ${corsHint()}`, null, true, true);
         }
         if (isRedirect(response)) {
             await response.body?.cancel().catch(() => undefined);
@@ -227,7 +239,12 @@ export async function fetchDiscovery(url: string, options: DiscoveryFetchOptions
         }
         if (!response.ok) {
             await response.body?.cancel().catch(() => undefined);
-            return fail(`discovery failed with HTTP ${response.status} at ${url}`, response.status);
+            const transient =
+                response.status === 408 ||
+                response.status === 425 ||
+                response.status === 429 ||
+                response.status >= 500;
+            return fail(`discovery failed with HTTP ${response.status} at ${url}`, response.status, false, transient);
         }
         let body: unknown;
         try {
@@ -238,10 +255,14 @@ export async function fetchDiscovery(url: string, options: DiscoveryFetchOptions
             body = JSON.parse(read.text);
         } catch (error) {
             if ((error as { name?: string })?.name === "AbortError") {
+                const callerAborted = options.signal?.aborted === true;
                 return fail(
-                    options.signal?.aborted
+                    callerAborted
                         ? `discovery aborted at ${url}`
                         : `discovery timed out after ${timeoutMs} ms at ${url}`,
+                    null,
+                    false,
+                    !callerAborted,
                 );
             }
             return fail(`the discovery document at ${url} is not JSON`, response.status);
@@ -253,7 +274,7 @@ export async function fetchDiscovery(url: string, options: DiscoveryFetchOptions
                 response.status,
             );
         }
-        return { ok: true, discovery: parsed.discovery, status: response.status, error: null, corsSuspected: false };
+        return { ok: true, discovery: parsed.discovery, status: response.status, error: null, corsSuspected: false, transient: false };
     } finally {
         clearTimeout(timer);
         options.signal?.removeEventListener("abort", onCallerAbort);
