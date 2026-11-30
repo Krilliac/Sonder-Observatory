@@ -4,7 +4,21 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Nightly cross-repo drift check (Observatory + Runtime + Inference + Flutter).
+    - cron: "17 6 * * *"
   workflow_dispatch:
+    inputs:
+      runtime_ref:
+        description: "Krilliac/Sonder-runtime git ref (branch, tag, or SHA)"
+        required: false
+        default: "main"
+        type: string
+      inference_ref:
+        description: "Krilliac/Sonder-Inference git ref (branch, tag, or SHA)"
+        required: false
+        default: "main"
+        type: string
 
 permissions:
   contents: read
@@ -22,6 +36,7 @@ env:
 jobs:
   e2e:
     name: Playwright (chromium)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -66,4 +81,138 @@ jobs:
             playwright-report/
             test-results/e2e/
           if-no-files-found: ignore
+          retention-days: 14
+
+  ecosystem-e2e:
+    name: Ecosystem E2E (Runtime + Inference + Flutter)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      E2E_WORKDIR: ${{ runner.temp }}/ecosystem-e2e
+    steps:
+      - name: Checkout Observatory
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: observatory
+      - name: Checkout Sonder Runtime
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Krilliac/Sonder-runtime
+          ref: ${{ inputs.runtime_ref || 'main' }}
+          token: ${{ secrets.ECOSYSTEM_READ_TOKEN || github.token }}
+          path: Sonder-runtime
+      - name: Checkout Sonder Inference
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Krilliac/Sonder-Inference
+          ref: ${{ inputs.inference_ref || 'main' }}
+          token: ${{ secrets.ECOSYSTEM_READ_TOKEN || github.token }}
+          path: Sonder-Inference
+      - name: Record repository revisions
+        id: revs
+        env:
+          RUNTIME_REF: ${{ inputs.runtime_ref || 'main' }}
+          INFERENCE_REF: ${{ inputs.inference_ref || 'main' }}
+        run: |
+          mkdir -p "$E2E_WORKDIR"
+          OBS_SHA=$(git -C observatory rev-parse HEAD)
+          RT_SHA=$(git -C Sonder-runtime rev-parse HEAD)
+          INF_SHA=$(git -C Sonder-Inference rev-parse HEAD)
+          echo "observatory_sha=$OBS_SHA" >> "$GITHUB_OUTPUT"
+          echo "runtime_sha=$RT_SHA" >> "$GITHUB_OUTPUT"
+          echo "inference_sha=$INF_SHA" >> "$GITHUB_OUTPUT"
+          OBS_SHA="$OBS_SHA" RT_SHA="$RT_SHA" INF_SHA="$INF_SHA" node -e '
+            const fs = require("node:fs");
+            const doc = {
+              observatory: process.env.OBS_SHA,
+              sonder_runtime: process.env.RT_SHA,
+              sonder_inference: process.env.INF_SHA,
+              runtime_ref: process.env.RUNTIME_REF,
+              inference_ref: process.env.INFERENCE_REF,
+            };
+            fs.writeFileSync(process.env.E2E_WORKDIR + "/revisions.json", JSON.stringify(doc, null, 2) + "\n");
+            const summary = [
+              "## Ecosystem E2E Revisions",
+              "",
+              "| Repository | Ref | Commit |",
+              "|---|---|---|",
+              `| Sonder-Observatory | \`${process.env.GITHUB_REF_NAME}\` | \`${doc.observatory}\` |`,
+              `| Sonder-runtime | \`${doc.runtime_ref}\` | \`${doc.sonder_runtime}\` |`,
+              `| Sonder-Inference | \`${doc.inference_ref}\` | \`${doc.sonder_inference}\` |`,
+              "",
+            ].join("\n") + "\n";
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
+          '
+      - name: Install native build tools (Ninja)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: observatory/package-lock.json
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: Sonder-runtime/requirements-runtime.txt
+      - name: Read Flutter version from Sonder Runtime
+        run: echo "FLUTTER_VERSION=$(tr -d '[:space:]' < Sonder-runtime/app/.flutter-version)" >> "$GITHUB_ENV"
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Cache offline Sonder-Inference mock build
+        id: si-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/ecosystem-e2e/inf
+          key: si-mock-${{ runner.os }}-${{ steps.revs.outputs.inference_sha }}
+      - name: Install Observatory dependencies and Chromium
+        working-directory: observatory
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - name: Install Sonder Runtime Python dependencies
+        run: python -m pip install --no-cache-dir -r Sonder-runtime/requirements-runtime.txt
+      - name: Populate Flutter pub cache for offline test step
+        working-directory: Sonder-runtime/app
+        run: flutter --no-version-check --suppress-analytics pub get
+      - name: Run cross-repo ecosystem E2E (conformance + Playwright + Flutter)
+        working-directory: observatory
+        env:
+          CI: "true"
+          SONDER_RUNTIME_DIR: ${{ github.workspace }}/Sonder-runtime
+          SONDER_INFERENCE_DIR: ${{ github.workspace }}/Sonder-Inference
+          SONDER_RUNTIME_PYTHON: python
+          E2E_INFERENCE_BIN: ${{ steps.si-cache.outputs.cache-hit == 'true' && format('{0}/ecosystem-e2e/inf/sonder-infer', runner.temp) || '' }}
+        run: npm run test:ecosystem
+      - name: Append gate results to job summary
+        if: always()
+        run: |
+          if [ -f "$E2E_WORKDIR/summary.json" ]; then
+            node -e '
+              const fs = require("node:fs");
+              const s = JSON.parse(fs.readFileSync(process.env.E2E_WORKDIR + "/summary.json", "utf8"));
+              const lines = ["## Ecosystem E2E Gates (" + (s.ok ? "PASSED" : "FAILED") + ")", "", "| Gate | Result | Detail |", "|---|---|---|"];
+              for (const g of s.gates || []) {
+                const detail = String(g.detail || "").replace(/\s+/g, " ").replace(/\|/g, "\\|").slice(0, 140);
+                lines.push(`| \`${g.name}\` | ${g.ok ? "PASS" : "FAIL"} | ${detail} |`);
+              }
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+            '
+          fi
+      - name: Upload ecosystem revisions, summary, logs, and Playwright report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ecosystem-e2e-results
+          path: |
+            ${{ runner.temp }}/ecosystem-e2e/revisions.json
+            ${{ runner.temp }}/ecosystem-e2e/summary.json
+            ${{ runner.temp }}/ecosystem-e2e/*.log
+            ${{ runner.temp }}/ecosystem-e2e/*.json
+            ${{ runner.temp }}/ecosystem-e2e/playwright-report/
+            ${{ runner.temp }}/ecosystem-e2e/screenshots/
+          if-no-files-found: warn
           retention-days: 14

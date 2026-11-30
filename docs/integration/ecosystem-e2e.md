@@ -89,6 +89,21 @@ itself (`playwright.config.ts` web server on 4173). A default
 No path of any particular machine is built in: the repositories default to
 sibling checkouts and everything else comes from the environment.
 
+## Automated CI job
+
+`.github/workflows/e2e.yml` includes a non-required `ecosystem-e2e` job on
+`ubuntu-latest` that runs on a nightly `schedule` (`17 6 * * *`) and on
+`workflow_dispatch` (with optional `runtime_ref` and `inference_ref` inputs,
+defaulting to `main`). It checks out `Krilliac/Sonder-runtime` and
+`Krilliac/Sonder-Inference` (using `secrets.ECOSYSTEM_READ_TOKEN` if set, else
+`github.token`), caches the offline `sonder-infer` mock build per Inference
+commit SHA, pre-populates the Flutter pub cache, runs `npm run test:ecosystem`
+(covering live producer conformance, `e2e/ecosystem.spec.ts`, negative
+controls, and `flutter test test/ecosystem_status_test.dart`), writes the
+checked-out SHAs and gate table to `$GITHUB_STEP_SUMMARY`, and uploads
+`revisions.json`, `summary.json`, logs, screenshots, and the Playwright report
+as the `ecosystem-e2e-results` artifact.
+
 ## What runs, and what each gate proves
 
 Gates are recorded in `summary.json` (`gates[]`, `failed[]`, `ok`). The run
