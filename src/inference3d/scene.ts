@@ -159,6 +159,39 @@ export function maxLayerActivationRms(layers: readonly LayerEntity[]): number {
     return maximum;
 }
 
+/** Zero-seeded maximum of every reported layer lastDurationMs (for SI `backend.layer.timing` without RMS). */
+export function maxLayerDurationMs(layers: readonly LayerEntity[]): number {
+    let maximum = 0;
+    for (const layer of layers) {
+        maximum = Math.max(maximum, layer.lastDurationMs ?? 0);
+    }
+    return maximum;
+}
+
+/** Layer plane fill opacity: scales by activation RMS when reported, else lastDurationMs, else a steady floor. */
+export function layerFillOpacity(layer: LayerEntity | undefined, maxRms: number, maxDurationMs: number): number {
+    const rms = layer?.activationRms ?? null;
+    if (rms !== null && maxRms > 0) {
+        return 0.05 + 0.22 * (rms / maxRms);
+    }
+    const dur = layer?.lastDurationMs ?? null;
+    if (dur !== null && maxDurationMs > 0) {
+        return 0.05 + 0.22 * (dur / maxDurationMs);
+    }
+    return 0.05 + 0.06;
+}
+
+/** Color encoding for both legacy (`attention`/`mlp`) and SI ggml (`FLASH_ATTN_EXT`, `MUL_MAT`, ...) operator names. */
+export function operatorColor(operator: string, p: ScenePalette): string {
+    if (/attention|attn|rope|soft_max/i.test(operator)) {
+        return p.purple;
+    }
+    if (/mlp|ffn|feed|mul_mat|glu|gelu|silu/i.test(operator)) {
+        return p.cyan;
+    }
+    return p.muted;
+}
+
 /** Particle radius from backend-reported tokens (completion, else prompt); base size when none reported. */
 export function requestRadius(r: RequestEntity): number {
     const tokens = r.completionTokens ?? r.promptTokens ?? 0;
@@ -728,12 +761,12 @@ export class InferenceScene {
         const stageRate = new Map(model.stages.map((s) => [`stage:${s.id}`, s.ratePerSec]));
         const layerById = new Map(model.layers.map((l) => [l.id, l]));
         const maxRms = maxLayerActivationRms(model.layers);
+        const maxDur = maxLayerDurationMs(model.layers);
         for (const plane of layout.planes) {
             const layer = layerById.get(plane.id);
             const isLayer = plane.stage === "layers";
             const color = isLayer ? p.cyan : plane.stage === "route" ? p.purple : p.primary;
-            const rms = layer?.activationRms ?? null;
-            const fillOpacity = quantize(isLayer ? 0.05 + (rms !== null && maxRms > 0 ? 0.22 * (rms / maxRms) : 0.06) : 0.07, 100);
+            const fillOpacity = quantize(isLayer ? layerFillOpacity(layer, maxRms, maxDur) : 0.07, 100);
             const fill = this.mesh(
                 `plane:${plane.id}`,
                 "plane",
@@ -762,19 +795,27 @@ export class InferenceScene {
 
         // Operators: small boxes above their layer plane (only when reported).
         const planeX = new Map(layout.planes.map((pl) => [tupleKey("stream-layer", pl.stream ?? "", String(pl.layer ?? -1)), pl.x]));
+        const fallbackOpX =
+            layout.stageX.layers ??
+            (layout.stageX.prefill !== undefined && layout.stageX.decode !== undefined
+                ? (layout.stageX.prefill + layout.stageX.decode) / 2
+                : layout.stageX.decode);
+        const opsPerRow = Math.max(1, Math.floor((PLANE_DEPTH - 1.2) / 0.55));
         const opsByLayer = new Map<string, number>();
         for (const op of model.operators) {
-            const x = op.layer !== null ? planeX.get(tupleKey("stream-layer", op.stream, String(op.layer))) : layout.stageX.layers;
+            const x = op.layer !== null ? planeX.get(tupleKey("stream-layer", op.stream, String(op.layer))) : fallbackOpX;
             if (x === undefined) {
                 continue;
             }
             const opKey = tupleKey("stream-layer", op.stream, String(op.layer ?? -1));
             const k = opsByLayer.get(opKey) ?? 0;
             opsByLayer.set(opKey, k + 1);
-            const color = /attention/i.test(op.operator) ? p.purple : /mlp|ffn|feed/i.test(op.operator) ? p.cyan : p.muted;
+            const color = operatorColor(op.operator, p);
             const box = this.mesh(`operator:${op.id}`, "box", this.standardMaterial(color, 0.35, 1));
             box.scale.setScalar(0.35);
-            box.position.set(x, halfH - 0.4, -PLANE_DEPTH / 2 + 0.6 + k * 0.55);
+            const col = k % opsPerRow;
+            const row = Math.floor(k / opsPerRow);
+            box.position.set(x, halfH - 0.4 - row * 0.45, -PLANE_DEPTH / 2 + 0.6 + col * 0.55);
             this.pickable(box, op.id, 2);
             this.positions.set(op.id, box.position.clone());
         }

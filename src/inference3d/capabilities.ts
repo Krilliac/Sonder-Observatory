@@ -207,7 +207,7 @@ export function producerCapabilities(f: StreamFacts, health?: readonly { name: s
                         panel(
                             id,
                             "unavailable",
-                            `${who} does not expose layer telemetry (no ${code("layer_telemetry")} capability advertised)${effLevel === "deep" ? "" : ` and telemetry level is ${code(level)}, not ${code("deep")}`}; layer data needs a backend advertising ${code("layer_telemetry")}${effLevel === "deep" ? "" : ` at ${code("--telemetry-level deep")}`}; no Sonder Inference backend advertises it yet`,
+                            `${who} does not expose layer telemetry (no ${code("layer_telemetry")} capability advertised)${effLevel === "deep" ? "" : ` and telemetry level is ${code(level)}, not ${code("deep")}`}; layer data needs a backend advertising ${code("layer_telemetry")} (e.g. ${code("llamacpp")})${effLevel === "deep" ? "" : ` at ${code("--telemetry-level deep")}`}`,
                         ),
                     );
                 } else if (has === true && effLevel !== "deep") {
