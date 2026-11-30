@@ -137,6 +137,16 @@ function tokenProblem(token: string): string | null {
     return null;
 }
 
+/** Canonicalizes an endpoint URL for duplicate-endpoint matching (lowercased scheme/host, normalized root path). */
+export function normalizeEndpointUrl(url: string): string {
+    const trimmed = url.trim();
+    try {
+        return new URL(trimmed).toString();
+    } catch {
+        return trimmed;
+    }
+}
+
 function normalizedToken(token: string | undefined): string | undefined {
     if (token === undefined) {
         return undefined;
@@ -329,6 +339,10 @@ interface ChildMemo<T> {
 
 interface Entry {
     connection: ProducerConnection;
+    normalizedUrl: string;
+    transport: TransportPreference;
+    /** In-flight initial connect promise, awaited by duplicate add() calls so they observe the settled state. */
+    connectPromise?: Promise<void>;
     client: LiveIngestClient | null;
     unsubscribe: (() => void) | null;
     removed: boolean;
@@ -506,14 +520,34 @@ export class LiveConnectionManager {
         this.options = options;
     }
 
+    private findExistingEntry(normalizedUrl: string, transport: TransportPreference): Entry | null {
+        for (const entry of this.entries.values()) {
+            if (!entry.removed && entry.normalizedUrl === normalizedUrl && entry.transport === transport) {
+                return entry;
+            }
+        }
+        return null;
+    }
+
     /**
      * Adds a producer: resolves the URL (discovery for base URLs), then opens
      * one LiveIngestClient streaming into the shared store. Resolves once the
-     * stream is started (not necessarily open). Network, policy and discovery
-     * errors yield a connection in state "failed" with a readable lastError;
-     * this method never throws.
+     * stream is started (not necessarily open). If a non-removed connection
+     * with the same normalized URL and transport already exists, returns that
+     * existing connection instead of creating a duplicate. Network, policy and
+     * discovery errors yield a connection in state "failed" with a readable
+     * lastError; this method never throws.
      */
     async add(input: ProducerEndpointInput): Promise<ProducerConnection> {
+        const normalizedUrl = normalizeEndpointUrl(input.url);
+        const transport: TransportPreference = input.transport ?? "auto";
+        const existing = this.findExistingEntry(normalizedUrl, transport);
+        if (existing !== null) {
+            if (existing.connectPromise) {
+                await existing.connectPromise;
+            }
+            return cachedSnapshot(existing);
+        }
         const id = `producer-${++this.counter}`;
         const token = normalizedToken(input.token);
         const entry: Entry = {
@@ -528,17 +562,25 @@ export class LiveConnectionManager {
                 health: null,
                 status: initialStatus(input.url),
             },
+            normalizedUrl,
+            transport,
             client: null,
             unsubscribe: null,
             removed: false,
         };
         this.entries.set(id, entry);
         this.notify();
-        try {
-            await this.connect(entry, input, token);
-        } catch (error) {
-            this.fail(entry, `unexpected error: ${(error as Error)?.message ?? String(error)}`);
-        }
+        const connectPromise = (async () => {
+            try {
+                await this.connect(entry, input, token);
+            } catch (error) {
+                this.fail(entry, `unexpected error: ${(error as Error)?.message ?? String(error)}`);
+            } finally {
+                entry.connectPromise = undefined;
+            }
+        })();
+        entry.connectPromise = connectPromise;
+        await connectPromise;
         return cachedSnapshot(entry);
     }
 
