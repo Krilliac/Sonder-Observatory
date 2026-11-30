@@ -232,9 +232,6 @@ export function connectedProducerUrls(connections: readonly ProducerConnection[]
 /** Minimum spacing between identity-triggered re-polls of one connection. */
 const IDENTITY_REPOLL_MIN_MS = 3000;
 
-/** A network-level failure that looks like a CORS refusal is retried this many times, then fails with the CORS hint. */
-const MAX_CORS_SUSPECTED_RETRIES = 5;
-
 /** Longest Retry-After the initial discovery retry will honour. */
 const MAX_RETRY_AFTER_MS = 60_000;
 
@@ -624,9 +621,9 @@ export class LiveConnectionManager {
             }
             return cachedSnapshot(existing);
         }
-        for (const old of stale) {
-            await this.remove(old.connection.id);
-        }
+        // remove() drops the entry from the map synchronously; only the client stop is awaited, so
+        // a same-tick add() for this URL sees the new entry below instead of the stale one.
+        const removals = stale.map((old) => this.remove(old.connection.id));
         const id = `producer-${++this.counter}`;
         const entry: Entry = {
             connection: {
@@ -651,6 +648,7 @@ export class LiveConnectionManager {
         this.notify();
         const connectPromise = (async () => {
             try {
+                await Promise.all(removals);
                 await this.connect(entry, input, token);
             } catch (error) {
                 this.fail(entry, `unexpected error: ${(error as Error)?.message ?? String(error)}`);
@@ -740,7 +738,7 @@ export class LiveConnectionManager {
                 return;
             }
             if (!fetched.ok || !fetched.discovery) {
-                if (fetched.transient && !(fetched.corsSuspected && retry.backoff.attempt >= MAX_CORS_SUSPECTED_RETRIES)) {
+                if (fetched.transient) {
                     const hinted = fetched.retryAfterMs ?? null;
                     const backoffDelay = retry.backoff.next();
                     const delay = hinted !== null && hinted > 0

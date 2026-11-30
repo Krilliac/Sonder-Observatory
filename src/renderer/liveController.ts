@@ -205,6 +205,12 @@ export class LiveController {
         this.hooks.onBeforeAddProducer();
         const remembered: RememberedInput = { url: input.url, transport: input.transport ?? "auto", ...(input.label ? { label: input.label } : {}) };
         void this.manager.add(input).then((connection) => {
+            const live = new Set(this.manager.list().map((c) => c.id));
+            for (const id of this.inputs.keys()) {
+                if (!live.has(id)) {
+                    this.inputs.delete(id);
+                }
+            }
             this.inputs.set(connection.id, remembered);
             this.hooks.onQueueRender();
         });

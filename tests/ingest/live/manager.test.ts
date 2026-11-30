@@ -3,7 +3,7 @@
  * WebSocket: discovery, transport choice, multi-producer merge, token
  * handling and the endpoint security policy.
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { classifyProducerUrl, fetchDiscovery, selectStream } from "../../../src/ingest/live/discovery";
 import {
     LOCAL_PRESETS,
@@ -427,6 +427,57 @@ describe("LiveConnectionManager", () => {
         expect(live.status.state).toBe("open");
         expect(live.streamUrl).toBe(`${RT}/v1/observability/events`);
         expect(live.identity?.instance_id).toBe("rt-bbbb");
+    });
+
+    it("keeps retrying an unreachable producer past 30 s with the default backoff and connects once it is up", async () => {
+        vi.useFakeTimers();
+        try {
+            let up = false;
+            let attempts = 0;
+            const fetch = async (input: string, init?: RequestInit): Promise<Response> => {
+                if (input === `${RT}/.well-known/sonder-telemetry`) {
+                    attempts += 1;
+                    if (!up) {
+                        throw new TypeError("Failed to fetch");
+                    }
+                    return Response.json(
+                        discoveryDoc("sonder-runtime", "runtime", "rt-bbbb", [{ transport: "sse", url: `${RT}/v1/observability/events` }]),
+                    );
+                }
+                if (input === `${RT}/v1/observability/events`) {
+                    return openStream(sse(rtEvents), "text/event-stream", init?.signal ?? undefined);
+                }
+                return new Response("not found", { status: 404 });
+            };
+            const store = new SessionStore();
+            const m = manager(store, { fetch });
+            await m.add({ url: RT });
+            await vi.advanceTimersByTimeAsync(35_000);
+            const waiting = m.list()[0]!;
+            expect(waiting.status.state).toBe("reconnecting");
+            expect(waiting.status.lastError).toMatch(/--cors-origin/);
+            expect(attempts).toBeGreaterThan(6);
+            up = true;
+            await vi.advanceTimersByTimeAsync(11_000);
+            expect(m.list()[0]!.status.state).toBe("open");
+            expect(m.list()[0]!.identity?.instance_id).toBe("rt-bbbb");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("two same-tick adds for a URL with a failed entry open exactly one connection", async () => {
+        const { fetch } = fakeFetch({
+            ...runtimeRoutes(),
+            [`${RT}/.well-known/sonder-telemetry`]: () => new Response("no", { status: 404 }),
+        });
+        const m = manager(new SessionStore(), { fetch });
+        const failed = await m.add({ url: RT });
+        expect(failed.status.state).toBe("failed");
+        const [a, b] = await Promise.all([m.add({ url: RT }), m.add({ url: RT })]);
+        expect(a.id).toBe(b.id);
+        expect(m.list()).toHaveLength(1);
+        expect(m.list()[0]!.id).not.toBe(failed.id);
     });
 
     it("classifies transient vs permanent discovery failures and cancels retries on remove()", async () => {

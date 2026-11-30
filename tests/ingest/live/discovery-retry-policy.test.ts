@@ -1,6 +1,6 @@
 /**
  * Initial discovery retry policy: Retry-After is honoured (bounded) and a CORS-looking network
- * failure stops retrying with the CORS hint instead of retrying forever.
+ * failure keeps retrying (it cannot be told from connection refused) with the CORS hint visible.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LiveConnectionManager } from "../../../src/ingest/live/manager";
@@ -32,7 +32,7 @@ describe("discovery retry policy", () => {
         expect(manager.list()[0]!.status.retryInMs).toBe(60_000);
     });
 
-    it("fails with the CORS hint after a bounded number of CORS-looking network failures", async () => {
+    it("keeps retrying CORS-looking network failures and keeps the CORS hint in lastError", async () => {
         vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
         let attempts = 0;
         const fetch = async (): Promise<Response> => {
@@ -46,10 +46,11 @@ describe("discovery retry policy", () => {
         await manager.add({ url: URL_ });
         await vi.advanceTimersByTimeAsync(10_000);
         const conn = manager.list()[0]!;
-        expect(conn.status.state).toBe("failed");
+        expect(conn.status.state).toBe("reconnecting");
         expect(conn.status.lastError).toMatch(/CORS|origin/i);
-        expect(attempts).toBe(6);
+        const seen = attempts;
+        expect(seen).toBeGreaterThan(6);
         await vi.advanceTimersByTimeAsync(10_000);
-        expect(attempts).toBe(6);
+        expect(attempts).toBeGreaterThan(seen);
     });
 });
