@@ -3,7 +3,7 @@ import type { Detector } from "../types";
 import { makeFinding } from "../util";
 import { findBurstsLinear, safeSpanMs } from "./shared";
 
-/** Failure events: `*.failed`, `*.*_failed`, `*.error`, and scheduler rejections/stalls (retries/guards are other detectors). */
+/** Failure events: `*.failed`, `*.*_failed`, `*.error`. Scheduler stalls and rejections are flow control, not failures (retries/guards are other detectors). */
 export { isFailureEvent };
 
 /**

@@ -3,7 +3,7 @@ import { isFailureEvent } from "../../src/diagnostics/detectors/errorBurst";
 import { syntheticStream } from "../../src/diagnostics/fixtures";
 import { detect } from "./helpers";
 
-describe("error-burst detector for SI stalls, rejections, and checkpoint failures", () => {
+describe("error-burst detector: SI checkpoint failures count, stalls and rejections do not", () => {
     it("treats kv.checkpoint.*_failed as failures but not scheduler.stalled or scheduler.rejected", () => {
         const e = syntheticStream("si_err_cls");
         expect(isFailureEvent(e(0, "scheduler.rejected"))).toBe(false);
