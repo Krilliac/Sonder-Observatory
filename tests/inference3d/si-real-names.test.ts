@@ -200,4 +200,34 @@ describe("KV readout", () => {
         ];
         expect(derivePipeline(events).kvPools[0]!.physical.map((p) => p.modelId)).toEqual(["9", "10", "-", "abc"]);
     });
+
+    it("labels physical-only, logical-only, and mixed KV streams accurately in Capabilities", () => {
+        const kvPanelReason = (events: ReturnType<typeof ev>[]) => {
+            const m = derivePipeline(events);
+            const kvPanel = m.capabilities[0]!.panels.find((x) => x.panel === "kv")!;
+            expect(kvPanel.status).toBe("available");
+            return kvPanel.reason;
+        };
+
+        const physicalOnly = kvPanelReason([
+            ev(1, "kv.pool.configured", { scope: "physical", n_ctx: 4096, total_bytes: 4096000 }),
+            ev(2, "kv.usage", { scope: "physical", cells_used: 512, cells_total: 4096, bytes_used: 512000, bytes_total: 4096000, occupancy: 0.125 }),
+        ]);
+        expect(physicalOnly).not.toContain("logical blocks, not device memory");
+        expect(physicalOnly).toContain("physical backend KV");
+
+        const logicalOnly = kvPanelReason([
+            ev(1, "kv.allocated", { blocks: 16 }),
+        ]);
+        expect(logicalOnly).toContain("logical blocks, not device memory");
+
+        const mixed = kvPanelReason([
+            ev(1, "kv.pool.configured", { scope: "physical", n_ctx: 4096, total_bytes: 4096000 }),
+            ev(2, "kv.usage", { scope: "physical", cells_used: 512, cells_total: 4096, occupancy: 0.125 }),
+            ev(3, "kv.allocated", { blocks: 16 }),
+        ]);
+        expect(mixed).not.toContain("not device memory");
+        expect(mixed).toContain("1 logical");
+        expect(mixed).toContain("2 physical");
+    });
 });

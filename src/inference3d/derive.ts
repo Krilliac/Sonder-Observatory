@@ -329,7 +329,9 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         if (t.startsWith("kv.")) {
             f.kvEvents += 1;
             const isPhysicalKv = t === "kv.pool.configured" || t === "kv.usage" || t === "kv.shifted" || e.attributes.scope === "physical";
-            if (!isPhysicalKv && !t.startsWith("kv.checkpoint.")) {
+            if (isPhysicalKv) {
+                f.kvPhysicalEvents += 1;
+            } else if (!t.startsWith("kv.checkpoint.")) {
                 f.kvLogicalEvents += 1;
             }
             const pool = kvFor(kv, stream, e);
