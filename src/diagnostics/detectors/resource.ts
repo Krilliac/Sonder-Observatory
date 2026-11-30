@@ -124,7 +124,8 @@ function gib(bytes: number): string {
  * - `kv.pressure` events are restated as producer-reported findings; severity
  *   from `occupancy` / `used_fraction` / `utilization` when present, otherwise warning.
  * - `kv.usage` series per producer/node/device/scope/model: each contiguous run
- *   with occupancy >= `resource.warnFraction` is one finding; severity from the peak.
+ *   with occupancy >= `resource.warnFraction` is one finding; severity from the peak, capped at
+ *   `warning` for physical scope (steady-state near-full is normal for SI's unified pool).
  */
 export const detectResourcePressure: Detector = (events, config) => {
     const { warnFraction, criticalFraction } = config.resource;
@@ -267,7 +268,8 @@ export const detectResourcePressure: Detector = (events, config) => {
             findings.push(
                 makeFinding(
                     "resource-pressure",
-                    severityFor(peak.occupancy, warnFraction, criticalFraction) ?? "warning",
+                    // Physical occupancy near 1.0 is SI's steady state (idle slots stay until idle_lru eviction), so never critical.
+                    scope === "physical" ? "warning" : (severityFor(peak.occupancy, warnFraction, criticalFraction) ?? "warning"),
                     ep.map((s) => s.event),
                     `${scopeLabel} usage at or above ${pct(warnFraction)} for ${ep.length} sample(s); peak ${pct(peak.occupancy)}${where}.`,
                     facts,

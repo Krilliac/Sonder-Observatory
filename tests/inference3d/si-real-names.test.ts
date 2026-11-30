@@ -65,14 +65,14 @@ describe("Sonder Inference real telemetry names", () => {
         expect(mulMat.measures).toBe("2 events · 3.75 ms total");
     });
 
-    it("reads layer_index on backend.operator.activity and guides non-layer_telemetry backends to llamacpp at deep", () => {
+    it("guides non-layer_telemetry backends to llamacpp at deep", () => {
         const events = [
             ev(1, "backend.registered", { backend: "ollama", capabilities: ["streaming"] }),
             ev(2, "session.created", { model: "qwen", backend: "ollama" }),
-            opActivity(3, "MUL_MAT", { layer_index: 5, duration_ms: 2 }),
+            opActivity(3, "MUL_MAT", { duration_ms: 2 }),
         ];
         const m = derivePipeline(events);
-        expect(m.operators[0]).toMatchObject({ operator: "MUL_MAT", layer: 5, totalDurationMs: 2 });
+        expect(m.operators[0]).toMatchObject({ operator: "MUL_MAT", layer: null, totalDurationMs: 2 });
         const layerPanel = m.capabilities[0]!.panels.find((x) => x.panel === "layers")!;
         expect(layerPanel.status).toBe("unavailable");
         expect(layerPanel.reason).not.toContain("no Sonder Inference backend advertises it yet");
@@ -230,6 +230,7 @@ describe("KV readout", () => {
         ]);
         expect(physicalOnly).not.toContain("logical blocks, not device memory");
         expect(physicalOnly).toContain("physical backend KV");
+        expect(physicalOnly).not.toContain("logical blocks");
 
         const logicalOnly = kvPanelReason([
             ev(1, "kv.allocated", { blocks: 16 }),
@@ -242,7 +243,7 @@ describe("KV readout", () => {
             ev(3, "kv.allocated", { blocks: 16 }),
         ]);
         expect(mixed).not.toContain("not device memory");
-        expect(mixed).toContain("1 logical");
+        expect(mixed).toContain("1 logical event(s)");
         expect(mixed).toContain("2 physical");
     });
 });

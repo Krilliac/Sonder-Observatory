@@ -30,9 +30,19 @@ describe("resource-pressure detector: kv.usage and kv.pressure utilization", () 
         const findings = detect("resource-pressure", events);
         assertEvidence(findings, events);
         expect(findings).toHaveLength(1);
-        expect(findings[0]!.severity).toBe("critical");
+        expect(findings[0]!.severity).toBe("warning");
         expect(findings[0]!.evidenceEventIds).toEqual([events[1]!.event_id, events[2]!.event_id]);
         expect(findings[0]!.facts).toMatchObject({ scope: "physical", occupancy: 0.96, samples: 2 });
+    });
+
+    it("caps physical kv.usage at warning even when fully occupied, while a non-physical scope can be critical", () => {
+        const e = syntheticStream("res_kv_usage_cap");
+        const physical = [e(100, "kv.usage", { scope: "physical", model_id: 1, occupancy: 1.0 })];
+        const pf = detect("resource-pressure", physical);
+        expect(pf).toHaveLength(1);
+        expect(pf[0]!.severity).toBe("warning");
+        const other = [e(200, "kv.usage", { scope: "logical", model_id: 1, occupancy: 0.99 })];
+        expect(detect("resource-pressure", other)[0]!.severity).toBe("critical");
     });
 
     it("emits warning for kv.usage between warn and critical thresholds and supports utilization fallback", () => {

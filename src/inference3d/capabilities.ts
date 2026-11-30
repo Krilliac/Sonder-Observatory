@@ -350,7 +350,7 @@ export function producerCapabilities(f: StreamFacts, health?: readonly { name: s
                             panel(
                                 id,
                                 "available",
-                                `${f.kvEvents} kv.* event(s) (${f.kvLogicalEvents} logical blocks, ${f.kvPhysicalEvents} physical backend KV)`,
+                                `${f.kvEvents} kv.* event(s) (${f.kvLogicalEvents} logical event(s), ${f.kvPhysicalEvents} physical backend KV)`,
                             ),
                         );
                     } else if (f.kvLogicalEvents > 0) {

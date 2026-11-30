@@ -433,7 +433,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             // SI emits `op_type` (backend.operator.activity); `operator` is the legacy/proposed name.
             const name = str(e.attributes.op_type) ?? str(e.attributes.operator);
             if (name) {
-                const layer = int(e.attributes.layer_index) ?? int(e.attributes.layer);
+                const layer = int(e.attributes.layer);
                 const id = tupleKey("operator", stream, name, String(layer ?? "-"));
                 let o = operators.get(id);
                 if (!o) {
@@ -810,7 +810,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         }
     }
 
-    // Health snapshot: only a stream with no logical kv.* events (physical kv.pool.configured / kv.usage don't count), viewed live (not scrubbed back), and an active scheduler.
+    // Health snapshot: only a stream with no logical kv.* events (physical kv.pool.configured / kv.usage / kv.shifted or scope "physical", and kv.checkpoint.*, don't count), viewed live (not scrubbed back), and an active scheduler.
     // Otherwise the event-derived numbers stand unchanged.
     if (options.followLive === true) {
         for (const f of facts.values()) {

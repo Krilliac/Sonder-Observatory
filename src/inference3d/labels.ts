@@ -14,8 +14,9 @@ export interface RequestLabelRef {
 /**
  * Resolve only requested labels from original events visible at the cursor.
  * Temporary maps are bounded by `references`, not the entire event history.
- * Never decode an entity ID, use future evidence, or require a finished
- * request to survive the scene's MAX_FINISHED bound.
+ * Entity IDs are only matched against keys rebuilt from the original events
+ * (never parsed to recover a request ID); future evidence is ignored, and a
+ * finished request need not survive the scene's MAX_FINISHED bound.
  */
 export function requestLabelsAt(
     events: readonly ObservatoryEvent[],
