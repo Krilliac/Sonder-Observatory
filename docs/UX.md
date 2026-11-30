@@ -44,7 +44,9 @@ Implemented (src/renderer/, see src/renderer/README.md):
 - Shell: header with the app mark, status badges and actions; a collapsible
   sidebar with **Producers** and **Sources**; views as tabs: **Overview**
   (metric cards and timeline), **Events** (table), **Diagnostics**,
-  **Agents**, **Compare** (two sessions, A = baseline and B = candidate, each
+  **Agents**, **3D Inference** (three.js pipeline, layer/operator, KV and
+  token-probability views in `src/inference3d/`), **Compare** (two sessions,
+  A = baseline and B = candidate, each
   a recording or the current session, aligned by run, request or turn; a
   growing live session is re-analysed at most once per second); one replay
   bar for all views; the inspector docked beside every
@@ -71,7 +73,7 @@ Implemented (src/renderer/, see src/renderer/README.md):
   role, checked by tests and axe), reduced-motion support, visible load
   progress with cancel, a polite warnings region.
 
-Planned (not built): Live Session scene views, Models, Memory and Settings views, the Flutter embedded view, 3D views,
+Planned (not built): Live Session scene views, Models, Memory and Settings views, the Flutter embedded view,
 multi-select class chips and event-type facets.
 
 UX decisions:
