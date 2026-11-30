@@ -9,7 +9,8 @@
  * `liveThrottleMs`; the host asks `pendingRefreshMs()` when to render again.
  */
 import type { ObservatoryEvent } from "../protocol/events";
-import { loadRecording } from "../recording/sobs";
+import type { RecordingTruncation } from "../recording/limits";
+import { loadRecording, type LoadedRecording } from "../recording/sobs";
 import { compareAnalyses, type Comparison } from "./compare";
 import { analyzeSession, type AlignMode, type SessionAnalysis } from "./summary";
 
@@ -18,7 +19,7 @@ export type SideId = "a" | "b";
 export type SideSource =
     | { kind: "empty" }
     | { kind: "current" }
-    | { kind: "recording"; label: string; events: readonly ObservatoryEvent[]; rejected: number };
+    | { kind: "recording"; label: string; events: readonly ObservatoryEvent[]; rejected: number; truncated: RecordingTruncation | null };
 
 export interface SideView {
     id: SideId;
@@ -27,6 +28,7 @@ export interface SideView {
     label: string;
     events: number | null;
     rejected: number;
+    truncated: RecordingTruncation | null;
     synthetic: boolean;
     error: string | null;
 }
@@ -35,6 +37,7 @@ export interface LoadResult {
     ok: boolean;
     events: number;
     rejected: number;
+    truncated: RecordingTruncation | null;
     error: string | null;
 }
 
@@ -101,22 +104,38 @@ export class CompareController {
     }
 
     loadRecordingText(side: SideId, text: string, label: string): LoadResult {
-        const loaded = loadRecording(text);
+        return this.applyLoadedRecording(side, loadRecording(text), label);
+    }
+
+    /** Applies the result of loadRecording / loadRecordingChunked / loadRecordingStream to a side. */
+    applyLoadedRecording(side: SideId, loaded: LoadedRecording, label: string): LoadResult {
         const rejected = loaded.rejected.length;
+        const truncated = loaded.truncated ?? null;
         if (loaded.events.length === 0) {
             const reason = loaded.rejected[0]?.reason;
             const error = `No events could be read from ${label}${reason ? `: ${reason}` : ""}.`;
-            this.errors[side] = error;
-            this.version += 1;
-            return { ok: false, events: 0, rejected, error };
+            this.setError(side, error);
+            return { ok: false, events: 0, rejected, truncated, error };
         }
-        this.setRecording(side, loaded.events, label, rejected);
-        return { ok: true, events: loaded.events.length, rejected, error: null };
+        this.setRecording(side, loaded.events, label, rejected, truncated);
+        return { ok: true, events: loaded.events.length, rejected, truncated, error: null };
+    }
+
+    /** Records an error on a side without discarding its previously loaded source. */
+    setError(side: SideId, error: string | null): void {
+        this.errors[side] = error;
+        this.version += 1;
     }
 
     /** Uses already parsed events as a recording side. */
-    setRecording(side: SideId, events: readonly ObservatoryEvent[], label: string, rejected = 0): void {
-        this.sources[side] = { kind: "recording", label, events, rejected };
+    setRecording(
+        side: SideId,
+        events: readonly ObservatoryEvent[],
+        label: string,
+        rejected = 0,
+        truncated: RecordingTruncation | null = null,
+    ): void {
+        this.sources[side] = { kind: "recording", label, events, rejected, truncated };
         this.errors[side] = null;
         this.version += 1;
         this.dropPendingIfCurrentUnused();
@@ -159,13 +178,13 @@ export class CompareController {
         const src = this.sources[id];
         const base = { id, title: SIDE_TITLES[id], kind: src.kind, error: this.errors[id] };
         if (src.kind === "empty") {
-            return { ...base, label: "No session selected", events: null, rejected: 0, synthetic: false };
+            return { ...base, label: "No session selected", events: null, rejected: 0, truncated: null, synthetic: false };
         }
         const analysis = this.analysis(id);
         if (src.kind === "current") {
-            return { ...base, label: this.currentLabel, events: this.current.length, rejected: 0, synthetic: analysis?.synthetic ?? false };
+            return { ...base, label: this.currentLabel, events: this.current.length, rejected: 0, truncated: null, synthetic: analysis?.synthetic ?? false };
         }
-        return { ...base, label: src.label, events: src.events.length, rejected: src.rejected, synthetic: analysis?.synthetic ?? false };
+        return { ...base, label: src.label, events: src.events.length, rejected: src.rejected, truncated: src.truncated, synthetic: analysis?.synthetic ?? false };
     }
 
     /** Analysis shown for a side (possibly a throttled, slightly stale one for a growing live session). */

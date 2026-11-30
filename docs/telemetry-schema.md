@@ -254,10 +254,15 @@ The 3D Inference tab (docs/integration/inference3d.md) additionally reads
 `backend.registered.capabilities` and `session.created.backend` /
 `model.load.*.backend` to name a producer's backend and what it can report,
 `request.started.sampler`, `scheduler.configured.kv_num_blocks`,
-`kv.allocated`/`kv.freed` `blocks`, `parent_request_id`, and, for live
-connections, the discovery `links.health` document's `backends[]`. Layer,
-operator and candidate events are reserved and not emitted yet; their proposed
-shapes are in TELEMETRY_PROTOCOL.md.
+`kv.allocated`/`kv.freed` `blocks`, `kv.pool.configured`/`kv.usage` (physical
+KV), `parent_request_id`, and, for live connections, the discovery
+`links.health` document's `backends[]`. Sonder-Inference emits
+`backend.layer.timing` and `backend.operator.activity` (native `llamacpp`
+backend at `deep` level) as well as `inference.sampling.candidates`
+(`llamacpp` and `llamaserver` backends at `standard` level or above, carrying
+`probability_basis` and top candidates); the 3D Inference tab derives and
+renders these alongside the legacy proposed names documented in
+TELEMETRY_PROTOCOL.md.
 
 ## What Sonder-Runtime sends for orchestration
 
