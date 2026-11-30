@@ -55,10 +55,9 @@ export const AUTO_CONNECT_LOOPBACK_PORTS: ReadonlySet<number> = new Set([
     18437,
 ]);
 
-/** True for localhost, [::1] and any 127.0.0.0/8 address. */
+/** True for the CSP-permitted loopback hosts: 127.0.0.1, localhost, and [::1]. */
 export function isLoopbackHost(hostname: string): boolean {
-    const lower = hostname.toLowerCase();
-    return LOOPBACK_HOSTS.has(lower) || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(lower);
+    return LOOPBACK_HOSTS.has(hostname.toLowerCase());
 }
 
 function decodeQueryKey(rawKey: string): string {
@@ -205,7 +204,7 @@ export function endpointPolicyViolation(parsed: URL): string | null {
     const plain = parsed.protocol === "http:" || parsed.protocol === "ws:";
     if (plain && !isLoopbackHost(parsed.hostname)) {
         const secure = parsed.protocol === "http:" ? "https://" : "wss://";
-        return `plain ${parsed.protocol}// is only allowed to a loopback host; use ${secure} for ${parsed.hostname}`;
+        return `plain ${parsed.protocol}// is only allowed to a loopback host (127.0.0.1, localhost, or [::1]); use ${secure} for ${parsed.hostname}`;
     }
     return null;
 }

@@ -70,7 +70,7 @@ Implemented and unit-tested in `src/launch.rs` (`parse`, `validate`,
 
 - `--connect` (alias `--endpoint`) is repeatable. Each URL must be `wss://` or
   `https://` (any host), or plain `ws://` / `http://` to a loopback host only
-  (`localhost`, any `127.0.0.0/8` address, `[::1]`). URLs with embedded
+  (`127.0.0.1`, `localhost`, or `[::1]` — matching the webview CSP). URLs with embedded
   credentials (`user:pass@`) or a `token` / `access_token` query parameter are
   refused. `connect` is the first accepted URL, `connectAll` lists all of them
   in order.

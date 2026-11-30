@@ -1,4 +1,7 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { BROWSER_CSP_HEADER, BROWSER_CSP_META } from "../../../vite.config";
 import { composeAdapters } from "../../../src/ingest/live/adapter";
 import { Backoff } from "../../../src/ingest/live/backoff";
 import { BoundedBuffer } from "../../../src/ingest/live/buffer";
@@ -7,6 +10,7 @@ import {
     AUTO_CONNECT_LOOPBACK_PORTS,
     findSecretQueryParams,
     isAutoConnectAllowedUrl,
+    isLoopbackHost,
     resolveEndpoint,
     stripSecretQueryParams,
     withQueryParam,
@@ -137,8 +141,15 @@ describe("resolveEndpoint", () => {
 
     it("keeps loopback behaviour and refuses unsafe URLs", () => {
         expect(resolveEndpoint("http://127.0.0.1:11435/v1/observability/events")).toMatchObject({ ok: true, loopback: true });
-        expect(resolveEndpoint("http://127.0.0.2:1/sse")).toMatchObject({ ok: true, loopback: true });
+        expect(resolveEndpoint("http://[::1]:11435/v1/observability/events")).toMatchObject({ ok: true, loopback: true });
         expect(resolveEndpoint("ws://[::1]:8765")).toMatchObject({ ok: true, kind: "websocket", loopback: true });
+        expect(isLoopbackHost("127.0.0.2")).toBe(false);
+        expect(isLoopbackHost("127.1.2.3")).toBe(false);
+        const nonCanonical = resolveEndpoint("http://127.0.0.2:1/sse");
+        expect(nonCanonical).toMatchObject({ ok: false, loopback: false });
+        expect(nonCanonical.message).toMatch(/127\.0\.0\.1/);
+        expect(nonCanonical.message).toMatch(/localhost/);
+        expect(nonCanonical.message).toMatch(/\[::1\]/);
         expect(resolveEndpoint("wss://node.example/ws")).toMatchObject({ ok: true, loopback: false });
         expect(resolveEndpoint("http://192.168.1.2:11435/sse").message).toMatch(/use https:\/\/ for 192\.168\.1\.2/);
         expect(resolveEndpoint("ws://10.0.0.1/ws").message).toMatch(/use wss:\/\//);
@@ -146,6 +157,27 @@ describe("resolveEndpoint", () => {
         expect(resolveEndpoint("https://node.example/sse?token=x").ok).toBe(false);
         expect(resolveEndpoint("ws://127.0.0.1/ws?ACCESS_TOKEN=x").ok).toBe(false);
         expect(resolveEndpoint("https://node.example/sse?format=ndjson&last_event_id=a-1").ok).toBe(true);
+    });
+
+    it("aligns browser, Vite, and Tauri CSP connect-src with the accepted loopback hosts", () => {
+        const html = readFileSync(fileURLToPath(new URL("../../../index.html", import.meta.url)), "utf8");
+        const tauriConf = JSON.parse(
+            readFileSync(fileURLToPath(new URL("../../../src-tauri/tauri.conf.json", import.meta.url)), "utf8"),
+        ) as { app?: { security?: { csp?: Record<string, string> } } };
+        const tauriConnect = tauriConf.app?.security?.csp?.["connect-src"] ?? "";
+        for (const source of [
+            "ws://127.0.0.1:*",
+            "ws://localhost:*",
+            "ws://[::1]:*",
+            "http://127.0.0.1:*",
+            "http://localhost:*",
+            "http://[::1]:*",
+        ]) {
+            expect(BROWSER_CSP_HEADER).toContain(source);
+            expect(BROWSER_CSP_META).toContain(source);
+            expect(html).toContain(source);
+            expect(tauriConnect).toContain(source);
+        }
     });
 
     it("sets a resume query parameter", () => {
