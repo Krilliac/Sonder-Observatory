@@ -379,10 +379,19 @@ interface Entry {
         /** Fingerprint of the last document, ignoring `receivedAtMs`. */
         lastKey: string;
     };
+    /** Node refresh state (live connections with `links.node`); re-fetched on reconnect and periodic health polls. */
+    nodeRefresh?: {
+        url: string;
+        token: string | undefined;
+        inFlight: boolean;
+        pollsSinceRefresh: number;
+    };
 }
 
 /** Health re-poll period; errors back off exponentially up to HEALTH_POLL_MAX_MS. */
 export const HEALTH_POLL_MS = 5000;
+/** Re-fetch `/v1/sonder/node` after this many successful health polls (~30 s at default HEALTH_POLL_MS). */
+export const NODE_REFRESH_POLL_STRIDE = 6;
 const HEALTH_POLL_MAX_MS = 60_000;
 /**
  * A health snapshot is flagged stale this long after the last successful poll. It must outlast one failed
@@ -602,6 +611,7 @@ export class LiveConnectionManager {
         entry.removed = true;
         this.stopDiscoveryRetry(entry);
         this.stopHealthPoll(entry, false);
+        entry.nodeRefresh = undefined;
         entry.unsubscribe?.();
         entry.unsubscribe = null;
         const client = entry.client;
@@ -744,9 +754,11 @@ export class LiveConnectionManager {
             if (!entry.removed) {
                 if (status.state === "failed" || status.state === "closed") {
                     this.stopHealthPoll(entry, true);
+                    entry.nodeRefresh = undefined;
                 }
+                const reconnected = status.state === "open" && prevState === "reconnecting";
                 const poll = entry.healthPoll;
-                if (status.state === "open" && prevState === "reconnecting" && poll && !poll.timer && !poll.inFlight) {
+                if (reconnected && poll && !poll.timer && !poll.inFlight) {
                     // A restarted server may now report a scheduler: decide again, at most once per cooldown.
                     const now = Date.now();
                     if (poll.lastRedecideAt === null || now < poll.lastRedecideAt || now - poll.lastRedecideAt >= REDECIDE_COOLDOWN_MS) {
@@ -754,6 +766,9 @@ export class LiveConnectionManager {
                         poll.decided = false;
                         void this.pollHealth(entry);
                     }
+                }
+                if (reconnected && entry.nodeRefresh) {
+                    void this.refreshNode(entry);
                 }
                 prevState = status.state;
                 entry.connection.status = status;
@@ -828,6 +843,14 @@ export class LiveConnectionManager {
             if (changed) {
                 this.notify();
             }
+            const nr = entry.nodeRefresh;
+            if (nr && !nr.inFlight) {
+                nr.pollsSinceRefresh += 1;
+                if (nr.pollsSinceRefresh >= NODE_REFRESH_POLL_STRIDE) {
+                    nr.pollsSinceRefresh = 0;
+                    void this.refreshNode(entry);
+                }
+            }
             if (!poll.decided) {
                 poll.decided = true;
                 if (health.scheduler === undefined) {
@@ -850,14 +873,31 @@ export class LiveConnectionManager {
         (poll.timer as { unref?: () => void }).unref?.();
     }
 
-    /** Fetches the optional `/v1/sonder/node` document; same-origin + private/loopback only, failures silent. */
+    /** Fetches the optional `/v1/sonder/node` document and remembers its link for reconnect/periodic refresh. */
     private async loadNode(entry: Entry, discoveryUrl: string, link: unknown, token: string | undefined): Promise<void> {
         const url = nodeUrl(discoveryUrl, link);
         if (url === null) {
             return;
         }
-        const node = await fetchProducerNode(url, { token, fetch: this.options.fetch, timeoutMs: this.options.discoveryTimeoutMs });
-        if (node !== null && !entry.removed) {
+        entry.nodeRefresh = { url, token, inFlight: false, pollsSinceRefresh: 0 };
+        await this.refreshNode(entry);
+    }
+
+    /** Re-fetches `/v1/sonder/node` without overlapping in-flight requests; failures are silent. */
+    private async refreshNode(entry: Entry): Promise<void> {
+        const nr = entry.nodeRefresh;
+        if (!nr || entry.removed || nr.inFlight) {
+            return;
+        }
+        nr.inFlight = true;
+        let node: ProducerNode | null;
+        try {
+            node = await fetchProducerNode(nr.url, { token: nr.token, fetch: this.options.fetch, timeoutMs: this.options.discoveryTimeoutMs });
+        } finally {
+            nr.inFlight = false;
+        }
+        if (node !== null && !entry.removed && entry.nodeRefresh === nr) {
+            nr.pollsSinceRefresh = 0;
             entry.connection.node = node;
             this.notify();
         }
@@ -884,6 +924,7 @@ export class LiveConnectionManager {
         }
         this.stopDiscoveryRetry(entry);
         this.stopHealthPoll(entry, true);
+        entry.nodeRefresh = undefined;
         entry.connection.status = { ...entry.connection.status, state: "failed", lastError: message, retryInMs: null };
         this.notify();
     }

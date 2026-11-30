@@ -57,6 +57,7 @@ function trimNonEmpty(value: string | null | undefined): string | null {
 export function liveNodeSnapshotOf(c: ProducerConnection, closed = false): LiveNodeSnapshot | null {
     const node = c.node ?? null;
     const health = c.health;
+    const freshHealth = c.healthFresh === true && health !== null ? health : null;
     const hasHealthHardware =
         health !== null &&
         ((health.gpus !== undefined && health.gpus.length > 0) ||
@@ -66,11 +67,32 @@ export function liveNodeSnapshotOf(c: ProducerConnection, closed = false): LiveN
         return null;
     }
     const source: "node" | "health" = node ? "node" : "health";
-    const gpus = node ? node.gpus : (health?.gpus ?? []);
-    const gpuPool = node?.gpuPool ?? health?.gpuPool ?? null;
-    const combinedGpuVramMib = node?.combinedGpuVramMib ?? health?.combinedGpuVramMib ?? gpuPool?.combinedGpuVramMib ?? null;
-    const backends = node && node.backends.length > 0 ? node.backends : (health?.backends ?? []);
-    const models = node && node.models.length > 0 ? node.models : (health?.models ?? []);
+    const gpus =
+        freshHealth?.gpus !== undefined && freshHealth.gpus.length > 0
+            ? freshHealth.gpus
+            : node
+                ? node.gpus
+                : (health?.gpus ?? []);
+    const gpuPool = freshHealth?.gpuPool ?? node?.gpuPool ?? health?.gpuPool ?? null;
+    const combinedGpuVramMib =
+        freshHealth?.combinedGpuVramMib ??
+        freshHealth?.gpuPool?.combinedGpuVramMib ??
+        node?.combinedGpuVramMib ??
+        health?.combinedGpuVramMib ??
+        gpuPool?.combinedGpuVramMib ??
+        null;
+    const backends =
+        freshHealth && freshHealth.backends.length > 0
+            ? freshHealth.backends
+            : node && node.backends.length > 0
+                ? node.backends
+                : (health?.backends ?? []);
+    const models =
+        freshHealth !== null
+            ? freshHealth.models
+            : node && node.models.length > 0
+                ? node.models
+                : (health?.models ?? []);
     const capabilities = node ? node.capabilities : {};
     const availableBackends = backends.filter((b) => b.available !== false).length;
 
