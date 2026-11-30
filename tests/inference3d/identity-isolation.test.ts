@@ -215,4 +215,23 @@ describe("scoped 3D identities and original source labels", () => {
         expect(m.chunks[0]?.id).toBe(`chunk:${events[1]!.event_id}`);
         expect(m.tokens[0]?.id).toBe(`tok:${events[1]!.event_id}`);
     });
+
+    it("scopes sessionModel and instanceModel lookups by producer stream", () => {
+        const events = [
+            event(1, "session.created", a, { session_id: "shared-sess", request_id: null, attributes: { model: "model-a" } }),
+            event(2, "session.created", b, { session_id: "shared-sess", request_id: null, attributes: { model: "model-b" } }),
+            event(3, "request.started", a, { session_id: "shared-sess", request_id: "req-a" }),
+            event(4, "request.started", b, { session_id: "shared-sess", request_id: "req-b" }),
+            event(5, "model.load.completed", a, { session_id: "inst-sess-a", request_id: null, model_instance_id: "mi-1", attributes: { model: "inst-model-a" } }),
+            event(6, "model.load.completed", b, { session_id: "inst-sess-b", request_id: null, model_instance_id: "mi-1", attributes: { model: "inst-model-b" } }),
+            event(7, "request.started", a, { session_id: "inst-sess-a", request_id: "req-inst-a", model_instance_id: "mi-1" }),
+            event(8, "request.started", b, { session_id: "inst-sess-b", request_id: "req-inst-b", model_instance_id: "mi-1" }),
+        ];
+        const m = derivePipeline(events);
+        const byReq = new Map(m.requests.map(r => [r.requestId, r]));
+        expect(byReq.get("req-a")?.model).toBe("model-a");
+        expect(byReq.get("req-b")?.model).toBe("model-b");
+        expect(byReq.get("req-inst-a")?.model).toBe("inst-model-a");
+        expect(byReq.get("req-inst-b")?.model).toBe("inst-model-b");
+    });
 });

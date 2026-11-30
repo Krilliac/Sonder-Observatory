@@ -168,6 +168,7 @@ interface RequestWork {
 
 function modelFor(
     w: RequestWork,
+    stream: string,
     sessionModel: ReadonlyMap<string, string>,
     instanceModel: ReadonlyMap<string, string>,
 ): { model: string; source: Lane["modelSource"] } {
@@ -180,12 +181,12 @@ function modelFor(
     if (w.requestedModel) {
         return { model: w.requestedModel, source: "requested_model" };
     }
-    const s = sessionModel.get(w.sessionId);
+    const s = sessionModel.get(scopedSessionKey(stream, w.sessionId));
     if (s) {
         return { model: s, source: "session.created" };
     }
     if (w.modelInstanceId) {
-        const m = instanceModel.get(w.modelInstanceId);
+        const m = instanceModel.get(tupleKey("model-instance", stream, w.modelInstanceId));
         return m ? { model: m, source: "model.load" } : { model: w.modelInstanceId, source: "model_instance_id" };
     }
     return { model: "unknown model", source: "unknown" };
@@ -292,7 +293,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         if (t === "session.created") {
             const m = str(e.attributes.model);
             if (m) {
-                sessionModel.set(e.session_id, m);
+                sessionModel.set(scopedSessionKey(stream, e.session_id), m);
             }
             const b = str(e.attributes.backend);
             if (b) {
@@ -301,7 +302,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         } else if (t.startsWith("model.load.") || t === "model.unload") {
             const m = str(e.attributes.model);
             if (m && e.model_instance_id) {
-                instanceModel.set(e.model_instance_id, m);
+                instanceModel.set(tupleKey("model-instance", stream, e.model_instance_id), m);
             }
             const b = str(e.attributes.backend);
             if (b) {
@@ -688,7 +689,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     // ----- lanes (node x model), resolved after the pass so late route/model facts apply
     const laneMap = new Map<string, Lane>();
     for (const w of requests.values()) {
-        const { model, source } = modelFor(w, sessionModel, instanceModel);
+        const { model, source } = modelFor(w, w.entity.stream, sessionModel, instanceModel);
         const node = w.entity.nodeId;
         const key = `${node}\u0000${model}`;
         let lane = laneMap.get(key);
