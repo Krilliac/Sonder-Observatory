@@ -5,7 +5,7 @@ import { makeEvent } from "../helpers";
 import { validateEvent } from "../../src/protocol/validate";
 import { deepSyntheticFixture, ollamaPoolFixture } from "../../src/inference3d/fixtures";
 import type { LayerEntity, RequestEntity } from "../../src/inference3d/model";
-import { ageOpacity, layoutScene, maxLayerActivationRms, pulseHz, requestRadius } from "../../src/inference3d/scene";
+import { ageOpacity, layerFillOpacity, layoutScene, maxLayerActivationRms, maxLayerDurationMs, operatorColor, pulseHz, requestRadius, type ScenePalette } from "../../src/inference3d/scene";
 
 describe("3D scene layout (pure)", () => {
     it("puts stage planes along x in pipeline order and groups lanes into node bands", () => {
@@ -145,5 +145,44 @@ describe("complete layer bounds without argument fan-out", () => {
         expect(empty.planes).toEqual([]);
         expect(Object.is(empty.xMin, +0)).toBe(true);
         expect(Object.is(empty.xMax, +0)).toBe(true);
+    });
+});
+
+describe("SI deep graph telemetry scene encoding", () => {
+    it("scales layer plane fill opacity by duration_ms when activation_rms is absent", () => {
+        const producer = { name: "sonder-inference", version: "test", node_id: "n1", instance_id: "i1", role: "inference" };
+        const events = [
+            makeEvent({ event_id: "l0", sequence: 0, mono_ns: 1000, event_type: "backend.layer.timing", producer, attributes: { layer_index: 0, duration_ms: 1.0 } }),
+            makeEvent({ event_id: "l1", sequence: 1, mono_ns: 2000, event_type: "backend.layer.timing", producer, attributes: { layer_index: 1, duration_ms: 4.0 } }),
+            makeEvent({ event_id: "l2", sequence: 2, mono_ns: 3000, event_type: "backend.layer.timing", producer, attributes: { layer_index: 2 } }),
+        ];
+        const m = derivePipeline(events);
+        const maxRms = maxLayerActivationRms(m.layers);
+        const maxDur = maxLayerDurationMs(m.layers);
+        expect(maxRms).toBe(0);
+        expect(maxDur).toBe(4.0);
+        const slow = layerFillOpacity(m.layers[1], maxRms, maxDur);
+        const fast = layerFillOpacity(m.layers[0], maxRms, maxDur);
+        const untimed = layerFillOpacity(m.layers[2], maxRms, maxDur);
+        expect(slow).toBeCloseTo(0.27);
+        expect(fast).toBeCloseTo(0.105);
+        expect(slow).toBeGreaterThan(fast);
+        expect(untimed).toBeCloseTo(0.11);
+    });
+
+    it("colors SI ggml operator names alongside legacy attention/mlp names", () => {
+        const palette: ScenePalette = {
+            text: "#fff", muted: "#888", border: "#333", surface: "#000", primary: "#00f",
+            cyan: "#0ff", purple: "#a0f", success: "#0f0", warning: "#ff0", error: "#f00", selected: "#fff",
+        };
+        expect(operatorColor("FLASH_ATTN_EXT", palette)).toBe(palette.purple);
+        expect(operatorColor("SOFT_MAX", palette)).toBe(palette.purple);
+        expect(operatorColor("ROPE", palette)).toBe(palette.purple);
+        expect(operatorColor("attention", palette)).toBe(palette.purple);
+        expect(operatorColor("MUL_MAT", palette)).toBe(palette.cyan);
+        expect(operatorColor("MUL_MAT_ID", palette)).toBe(palette.cyan);
+        expect(operatorColor("SILU", palette)).toBe(palette.cyan);
+        expect(operatorColor("mlp", palette)).toBe(palette.cyan);
+        expect(operatorColor("ADD", palette)).toBe(palette.muted);
     });
 });
