@@ -2,12 +2,13 @@
 
 Responsibility: Live/replay views, timeline, and future evidence-grounded spatial views.
 
-Web renderer (DOM + SVG/canvas, no 3D). `app.ts` builds the shell and wires
+Web renderer shell (DOM + SVG/canvas; the three.js **3D Inference** view lives
+in `src/inference3d/` as a lazy chunk). `app.ts` builds the shell and wires
 the modules below; everything shown is derived from received events.
 
 | Module | What it does |
 | --- | --- |
-| `app.ts` | Shell: header, sidebar, view tabs (Overview, Events, Diagnostics, Agents, Compare), the Export dialog, replay bar, docked inspector; owns the SessionStore and the LiveConnectionManager |
+| `app.ts` | Shell: header, sidebar, view tabs (Overview, Events, 3D Inference, Diagnostics, Agents, Compare), the Export dialog, replay bar, docked inspector; owns the SessionStore and the LiveConnectionManager |
 | `main.ts` | Injects the design-token stylesheet, sets the theme, starts the app and the desktop integration |
 | `connectionPanel.ts` | Sources panel (#connection-panel): URL, transport, in-memory token, Test, presets, recent endpoints |
 | `producersPanel.ts` | Producer cards (#producers) with the contract 8.6 hooks; built once per connection and patched in place, so buttons survive live counter updates |

@@ -89,6 +89,21 @@ itself (`playwright.config.ts` web server on 4173). A default
 No path of any particular machine is built in: the repositories default to
 sibling checkouts and everything else comes from the environment.
 
+## Automated CI job
+
+`.github/workflows/e2e.yml` includes a non-required `ecosystem-e2e` job on
+`ubuntu-latest` that runs on a nightly `schedule` (`17 6 * * *`) and on
+`workflow_dispatch` (with optional `runtime_ref` and `inference_ref` inputs,
+defaulting to `main`). It checks out `Krilliac/Sonder-runtime` and
+`Krilliac/Sonder-Inference` (using `secrets.ECOSYSTEM_READ_TOKEN` if set, else
+`github.token`), caches the offline `sonder-infer` mock build per Inference
+commit SHA, pre-populates the Flutter pub cache, runs `npm run test:ecosystem`
+(covering live producer conformance, `e2e/ecosystem.spec.ts`, negative
+controls, and `flutter test test/ecosystem_status_test.dart`), writes the
+checked-out SHAs and gate table to `$GITHUB_STEP_SUMMARY`, and uploads
+`revisions.json`, `summary.json`, logs, screenshots, and the Playwright report
+as the `ecosystem-e2e-results` artifact.
+
 ## What runs, and what each gate proves
 
 Gates are recorded in `summary.json` (`gates[]`, `failed[]`, `ok`). The run
@@ -113,7 +128,7 @@ exits non-zero if any gate fails.
 | `inference.sigint`, `inference.engine-stopped` | SIGINT stops Inference with exit 0, and `engine.stopped` reaches the stream before it closes. |
 | `negative.inference-down` | Negative control 3: with Inference stopped and no fallback, `/v1/chat/completions` answers 503 promptly, names the base URL, and makes no Ollama attempt (no Ollama route event). |
 | `runtime.stop` | The Runtime drains on SIGINT. |
-| `negative.fallback-fails-closed` | Negative control 4: a Runtime with `SONDER_INFERENCE_FALLBACK=ollama` and Ollama absent still fails closed, promptly, and its stream shows `route.changed` from `sonder_inference` to `ollama`. |
+| `negative.fallback-fails-closed` | Negative control 4: starting Runtime with `SONDER_INFERENCE_FALLBACK=ollama` fails closed at startup (non-zero exit with the retired-fallback `ValueError` naming `SONDER_INFERENCE_FALLBACK`). |
 | `processes.none-left` | No running or stopped members remain in the supervised groups. On Linux, two matching process-state observations distinguish zombie-only remnants awaiting an init reaper; missing, changing or unreadable membership remains unknown/alive. Other POSIX hosts use conservative signal-zero checks. This is cleanup evidence after supervised exit, not an atomic census during arbitrary concurrent spawning. |
 | `hygiene.git-status-unchanged`, `hygiene.guarded-paths-untouched` | `git status` of all three repositories is unchanged, and `~/.sonder` plus `E2E_GUARD_PATHS` are untouched. |
 
@@ -124,8 +139,8 @@ exits non-zero if any gate fails.
 `runtime-fallback.log`, `viewer.log`, `*.migrate.log`; `inference-health.json`,
 `inference-discovery.json`, `inference-identity.json`, `ecosystem.json`,
 `doctor.json`, `chat-response.json`, `a2a-response.json`; the recorded
-streams `inference-stream.ndjson`, `runtime-stream.ndjson`,
-`runtime-fallback-stream.ndjson`; `conformance.log` and `conformance.json`;
+streams `inference-stream.ndjson` and `runtime-stream.ndjson`;
+`conformance.log` and `conformance.json`;
 `playwright.log`, `playwright-results.json`, `playwright-report/index.html`,
 `test-results/` (traces of failures); `screenshots/` (`e2e-inspector`,
 `e2e-connected-events`, `e2e-connected-overview`, `e2e-producers`,

@@ -3,8 +3,11 @@
  * Implements ObservatoryPanel so the host can mount it as an analysis tab or
  * an extra panel; see docs/integration/compare.md for the wiring.
  */
+import { isDesktop as defaultIsDesktop, openRecordingNative, type OpenedRecording } from "../integrations/desktop";
 import type { ObservatoryEvent } from "../protocol/events";
+import { MAX_RECORDING_BYTES, recordingTooLarge } from "../recording/limits";
 import { RECORDING_EXTENSION } from "../recording/sobs";
+import { CHUNKED_LOAD_THRESHOLD_CHARS, loadRecordingChunked, loadRecordingStream } from "../renderer/chunkedLoad";
 import { h } from "../renderer/dom";
 import type { ObservatoryPanel, PanelContext } from "../renderer/panels";
 import type { Comparison } from "./compare";
@@ -34,6 +37,18 @@ const MODE_LABEL: Record<AlignMode, string> = { run: "Run", request: "Request", 
 export interface ComparePanelOptions extends CompareControllerOptions {
     /** Label for the viewer's current session, e.g. "live: ws://127.0.0.1:7878" or a file name. */
     describeCurrent?: () => string;
+    /** Largest raw file size accepted from the Compare file picker (default MAX_RECORDING_BYTES). */
+    maxBytes?: number;
+    /** Byte/char threshold above which Compare streams or chunks parsing (default CHUNKED_LOAD_THRESHOLD_CHARS). */
+    chunkedThresholdBytes?: number;
+    /** Desktop detection override (defaults to Tauri runtime check). */
+    isDesktop?: () => boolean;
+    /** Native recording open dialog override (defaults to desktop bridge openRecordingNative). */
+    openNative?: () => Promise<OpenedRecording | null>;
+}
+
+function errorMessage(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
 }
 
 export class ComparePanel implements ObservatoryPanel {
@@ -41,10 +56,18 @@ export class ComparePanel implements ObservatoryPanel {
     readonly title = "Compare";
     readonly controller: CompareController;
     private readonly describeCurrent: (() => string) | undefined;
+    private readonly maxBytes: number;
+    private readonly chunkedThresholdBytes: number;
+    private readonly isDesktopFn: () => boolean;
+    private readonly openNativeFn: () => Promise<OpenedRecording | null>;
     private container: HTMLElement | null = null;
     private ctx: PanelContext | null = null;
     private results: HTMLElement | null = null;
-    private sideEls: Partial<Record<SideId, { source: HTMLElement; error: HTMLElement; current: HTMLButtonElement; clear: HTMLButtonElement }>> = {};
+    private sideEls: Partial<
+        Record<SideId, { source: HTMLElement; warning: HTMLElement; error: HTMLElement; current: HTMLButtonElement; clear: HTMLButtonElement }>
+    > = {};
+    private sideLoadTokens: Record<SideId, number> = { a: 0, b: 0 };
+    private sideAborts: Record<SideId, AbortController | null> = { a: null, b: null };
     private modeInputs: HTMLInputElement[] = [];
     private lastStamp = "";
     private refreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -52,6 +75,10 @@ export class ComparePanel implements ObservatoryPanel {
     constructor(options: ComparePanelOptions = {}) {
         this.controller = new CompareController(options);
         this.describeCurrent = options.describeCurrent;
+        this.maxBytes = options.maxBytes ?? MAX_RECORDING_BYTES;
+        this.chunkedThresholdBytes = options.chunkedThresholdBytes ?? CHUNKED_LOAD_THRESHOLD_CHARS;
+        this.isDesktopFn = options.isDesktop ?? defaultIsDesktop;
+        this.openNativeFn = options.openNative ?? (() => openRecordingNative());
     }
 
     render(container: HTMLElement, ctx: PanelContext): void {
@@ -67,6 +94,7 @@ export class ComparePanel implements ObservatoryPanel {
 
     /** Loads recording text into a side (file picker, desktop "Compare with…", tests). */
     loadRecordingText(side: SideId, text: string, label: string): LoadResult {
+        this.supersedeSide(side);
         const result = this.controller.loadRecordingText(side, text, label);
         this.update();
         return result;
@@ -74,6 +102,7 @@ export class ComparePanel implements ObservatoryPanel {
 
     /** Uses parsed events as a side (for example a second live connection's events). */
     setRecording(side: SideId, events: readonly ObservatoryEvent[], label: string): void {
+        this.supersedeSide(side);
         this.controller.setRecording(side, events, label);
         this.update();
     }
@@ -82,12 +111,135 @@ export class ComparePanel implements ObservatoryPanel {
         return this.controller.comparison();
     }
 
+    private supersedeSide(side: SideId): number {
+        this.sideAborts[side]?.abort();
+        this.sideAborts[side] = null;
+        this.sideLoadTokens[side] += 1;
+        return this.sideLoadTokens[side];
+    }
+
+    private failSide(side: SideId, token: number, message: string): void {
+        if (token !== this.sideLoadTokens[side]) {
+            return;
+        }
+        this.sideAborts[side] = null;
+        this.controller.setError(side, message);
+        this.update();
+    }
+
+    private openFile(side: SideId, file: File): void {
+        const token = this.supersedeSide(side);
+        if (file.size > this.maxBytes) {
+            this.failSide(side, token, `Could not load ${file.name}: ${recordingTooLarge(this.maxBytes).message}`);
+            return;
+        }
+        if (file.size >= this.chunkedThresholdBytes && typeof file.stream === "function") {
+            this.loadStream(side, token, file.stream(), file.name, file.size);
+            return;
+        }
+        void file.text().then(
+            (text) => {
+                if (token !== this.sideLoadTokens[side]) {
+                    return;
+                }
+                if (text.length >= this.chunkedThresholdBytes) {
+                    this.loadChunkedText(side, token, text, file.name);
+                    return;
+                }
+                this.controller.loadRecordingText(side, text, file.name);
+                this.update();
+            },
+            (err: unknown) => {
+                this.failSide(side, token, `Could not read ${file.name}: ${errorMessage(err)}`);
+            },
+        );
+    }
+
+    private openNativeSide(side: SideId): void {
+        const token = this.supersedeSide(side);
+        void this.openNativeFn().then(
+            (opened) => {
+                if (!opened) {
+                    return;
+                }
+                if (token !== this.sideLoadTokens[side]) {
+                    if (opened.stream) {
+                        void opened.stream.cancel().catch(() => undefined);
+                    }
+                    return;
+                }
+                if (opened.stream) {
+                    this.loadStream(side, token, opened.stream, opened.label);
+                    return;
+                }
+                const text = opened.text ?? "";
+                if (text.length >= this.chunkedThresholdBytes) {
+                    this.loadChunkedText(side, token, text, opened.label);
+                    return;
+                }
+                this.controller.loadRecordingText(side, text, opened.label);
+                this.update();
+            },
+            (err: unknown) => {
+                this.failSide(side, token, `Could not open recording: ${errorMessage(err)}`);
+            },
+        );
+    }
+
+    private loadStream(side: SideId, token: number, stream: ReadableStream<Uint8Array>, label: string, totalBytes?: number): void {
+        const abort = new AbortController();
+        this.sideAborts[side] = abort;
+        void loadRecordingStream(stream, {
+            ...(totalBytes !== undefined ? { totalBytes } : {}),
+            maxBytes: this.maxBytes,
+            signal: abort.signal,
+        }).then(
+            (loaded) => {
+                if (token !== this.sideLoadTokens[side]) {
+                    return;
+                }
+                this.sideAborts[side] = null;
+                this.controller.applyLoadedRecording(side, loaded, label);
+                this.update();
+            },
+            (err: unknown) => {
+                if (err instanceof Error && err.name === "AbortError") {
+                    return;
+                }
+                this.failSide(side, token, `Could not load ${label}: ${errorMessage(err)}`);
+            },
+        );
+    }
+
+    private loadChunkedText(side: SideId, token: number, text: string, label: string): void {
+        const abort = new AbortController();
+        this.sideAborts[side] = abort;
+        void loadRecordingChunked(text, { signal: abort.signal }).then(
+            (loaded) => {
+                if (token !== this.sideLoadTokens[side]) {
+                    return;
+                }
+                this.sideAborts[side] = null;
+                this.controller.applyLoadedRecording(side, loaded, label);
+                this.update();
+            },
+            (err: unknown) => {
+                if (err instanceof Error && err.name === "AbortError") {
+                    return;
+                }
+                this.failSide(side, token, `Could not load ${label}: ${errorMessage(err)}`);
+            },
+        );
+    }
+
     // ------------------------------------------------------------------ DOM
 
     private build(): HTMLElement {
         const sides = (["a", "b"] as const).map((id) => this.buildSide(id));
         const swap = h("button", { type: "button", class: "compare-swap", text: "Swap A ↔ B" });
         swap.addEventListener("click", () => {
+            this.supersedeSide("a");
+            this.supersedeSide("b");
             this.controller.swap();
             this.update();
         });
@@ -127,38 +279,52 @@ export class ComparePanel implements ObservatoryPanel {
         });
         file.addEventListener("change", () => {
             const f = file.files?.[0];
+            file.value = "";
             if (!f) {
                 return;
             }
-            void f.text().then((text) => {
-                this.loadRecordingText(id, text, f.name);
-                file.value = "";
-            });
+            this.openFile(id, f);
         });
+        const openLabel = h("label", { class: "button-like", for: inputId, text: "Open recording…" });
+        if (this.isDesktopFn()) {
+            openLabel.title = "Open a .sobs / .ndjson recording with the native file dialog";
+            openLabel.addEventListener(
+                "click",
+                (ev) => {
+                    ev.preventDefault();
+                    this.openNativeSide(id);
+                },
+                { capture: true },
+            );
+        }
         const current = h("button", { type: "button", class: "compare-use-current", text: "Use current session" });
         current.addEventListener("click", () => {
+            this.supersedeSide(id);
             this.controller.useCurrent(id);
             this.update();
         });
         const clear = h("button", { type: "button", class: "compare-clear", text: "Clear" });
         clear.addEventListener("click", () => {
+            this.supersedeSide(id);
             this.controller.clear(id);
             this.update();
         });
         const source = h("p", { class: "compare-source" });
+        const warning = h("p", { class: "compare-warning muted", role: "status", hidden: true });
         const error = h("p", { class: "compare-error", role: "alert", hidden: true });
-        this.sideEls[id] = { source, error, current, clear };
+        this.sideEls[id] = { source, warning, error, current, clear };
         const title = this.controller.side(id).title;
         return h(
             "div",
             { class: `compare-side compare-side-${id}`, "data-side": id, role: "group", "aria-label": title },
             h("h3", { text: title }),
             source,
+            warning,
             error,
             h(
                 "div",
                 { class: "compare-side-actions" },
-                h("label", { class: "button-like", for: inputId, text: "Open recording…" }),
+                openLabel,
                 file,
                 current,
                 clear,
@@ -185,12 +351,19 @@ export class ComparePanel implements ObservatoryPanel {
             } else {
                 parts.push(h("span", { class: "compare-kind", text: v.kind === "current" ? "Current session: " : "Recording: " }));
                 parts.push(h("span", { class: "compare-label mono", text: v.label }));
-                parts.push(h("span", { class: "muted", text: ` · ${v.events ?? 0} events${v.rejected ? ` · ${v.rejected} rejected` : ""}` }));
+                parts.push(
+                    h("span", {
+                        class: "muted",
+                        text: ` · ${v.events ?? 0} events${v.rejected ? ` · ${v.rejected} rejected` : ""}${v.truncated ? " · truncated" : ""}`,
+                    }),
+                );
                 if (v.synthetic) {
                     parts.push(" ", h("span", { class: "badge badge-synthetic", text: "synthetic" }));
                 }
             }
             els.source.replaceChildren(...parts);
+            els.warning.hidden = v.truncated === null;
+            els.warning.textContent = v.truncated?.message ?? "";
             els.error.hidden = v.error === null;
             els.error.textContent = v.error ?? "";
             els.current.disabled = v.kind === "current";

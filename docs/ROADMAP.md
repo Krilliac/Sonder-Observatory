@@ -77,7 +77,7 @@ pressure (see [diagnostics notes](integration/diagnostics.md)).
 - [ ] batch scheduler view
 - [ ] model residency/device topology
 - [ ] speculative decoding visualization
-- [ ] layer/operator deep mode where supported (Observatory side done: draws `backend.layer.*` / `backend.operator.*` / `inference.sampling.candidates` in the proposed shapes; no Sonder Inference backend emits them yet)
+- [x] layer/operator deep mode where supported (Sonder-Inference emits `backend.layer.timing` and `backend.operator.activity` from the native `llamacpp` backend at `deep` level, and `inference.sampling.candidates` from `llamacpp` / `llamaserver` at `standard` level or above; Observatory derives and renders them in `src/inference3d/`)
 - [x] evidence inspector for every 3D entity
 
 Status 2026-09-27: the "3D Inference" tab is three.js in a lazy chunk. KV is
