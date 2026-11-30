@@ -278,6 +278,9 @@ function physicalOne(p: KvPhysical, label: boolean): string {
     if (p.evictions > 0) {
         parts.push(`${p.evictions} evictions (${p.evictedTokens} tokens, ${fmtBytes(p.evictedBytes)}${p.lastEvictReason ? `, last ${p.lastEvictReason}` : ""})`);
     }
+    if (p.shifts > 0) {
+        parts.push(`${p.shifts} shifts (${p.shiftedTokens} tokens discarded, ${fmtBytes(p.shiftedBytes)})`);
+    }
     if (parts.length === 0) {
         return "";
     }

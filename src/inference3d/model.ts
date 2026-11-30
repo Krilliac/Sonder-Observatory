@@ -161,6 +161,10 @@ export interface KvPhysical {
     evictedTokens: number;
     evictedBytes: number;
     lastEvictReason: string | null;
+    /** Physical kv.shifted: events, discarded tokens and bytes. */
+    shifts: number;
+    shiftedTokens: number;
+    shiftedBytes: number;
 }
 
 export interface LayerEntity {

@@ -325,10 +325,11 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             }
         }
 
-        // ----- KV pool (logical blocks)
+        // ----- KV pool (logical blocks + physical backend KV)
         if (t.startsWith("kv.")) {
             f.kvEvents += 1;
-            if (t !== "kv.pool.configured" && t !== "kv.usage") {
+            const isPhysicalKv = t === "kv.pool.configured" || t === "kv.usage" || t === "kv.shifted" || e.attributes.scope === "physical";
+            if (!isPhysicalKv && !t.startsWith("kv.checkpoint.")) {
                 f.kvLogicalEvents += 1;
             }
             const pool = kvFor(kv, stream, e);
@@ -373,6 +374,12 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                     // Logical (scheduler): blocks, trigger_scheduler_request_id, total_evictions.
                     pool.logicalEvictions = int(e.attributes.total_evictions) ?? (pool.logicalEvictions ?? 0) + 1;
                 }
+            } else if (t === "kv.shifted") {
+                // Physical context shift: seq_id, tokens_discarded, bytes_discarded.
+                const phys = physFor(pool, e);
+                phys.shifts += 1;
+                phys.shiftedTokens += int(e.attributes.tokens_discarded) ?? 0;
+                phys.shiftedBytes += int(e.attributes.bytes_discarded) ?? 0;
             } else if (t === "kv.pressure") {
                 pool.occupancy = num(e.attributes.occupancy) ?? num(e.attributes.utilization) ?? pool.occupancy;
                 pool.level = str(e.attributes.level) ?? pool.level;
@@ -899,6 +906,7 @@ function physFor(pool: KvPool, e: ObservatoryEvent): KvPhysical {
             modelId, model: null, nCtx: null, typeK: null, typeV: null, bytesPerToken: null, device: null,
             cellsUsed: null, cellsTotal: null, bytesUsed: null, bytesTotal: null, occupancy: null,
             evictions: 0, evictedTokens: 0, evictedBytes: 0, lastEvictReason: null,
+            shifts: 0, shiftedTokens: 0, shiftedBytes: 0,
         };
     }
     phys.model = name ?? phys.model;

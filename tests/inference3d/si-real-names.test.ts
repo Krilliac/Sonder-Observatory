@@ -33,6 +33,7 @@ describe("Sonder Inference real telemetry names", () => {
         expect(m.kvPools).toHaveLength(1);
         expect(m.kvPools[0]!.physical).toEqual([{
             modelId: "-", model: null, evictions: 0, evictedTokens: 0, evictedBytes: 0, lastEvictReason: null,
+            shifts: 0, shiftedTokens: 0, shiftedBytes: 0,
             nCtx: 4096, typeK: "f16", typeV: "q8_0", bytesPerToken: 1000, device: "gpu",
             cellsUsed: 1024, cellsTotal: 4096, bytesUsed: 1024000, bytesTotal: 4096000, occupancy: 0.25,
         }]);
@@ -136,6 +137,22 @@ describe("KV readout", () => {
         const text = kvRow(events)!.measures;
         expect(text).toContain("2 evictions (150 tokens, " + fmtBytes(6000) + ", last prefix_trim)");
         expect(text).toContain("5 logical evictions");
+    });
+
+    it("accumulates physical kv.shifted counts, discarded tokens, and discarded bytes per model", () => {
+        const events = [
+            ev(1, "kv.shifted", { scope: "physical", model_id: 1, seq_id: 0, tokens_discarded: 100, bytes_discarded: 4000 }),
+            ev(2, "kv.shifted", { scope: "physical", model_id: 1, seq_id: 0, tokens_discarded: 25, bytes_discarded: 1000 }),
+            ev(3, "kv.shifted", { scope: "physical", model_id: 2, seq_id: 0, tokens_discarded: 10, bytes_discarded: 400 }),
+        ];
+        for (const e of events) expect(validateEvent(e).ok).toBe(true);
+        const pool = derivePipeline(events).kvPools[0]!;
+        expect(pool.physical.map((p) => [p.modelId, p.shifts, p.shiftedTokens, p.shiftedBytes])).toEqual([
+            ["1", 2, 125, 5000],
+            ["2", 1, 10, 400],
+        ]);
+        const text = kvRow(events)!.measures;
+        expect(text).toContain("2 shifts (125 tokens discarded, " + fmtBytes(5000) + ")");
     });
 
     it("drops physical KV of an unloaded model by model name", () => {

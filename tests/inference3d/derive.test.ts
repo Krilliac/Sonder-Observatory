@@ -182,6 +182,40 @@ describe("derivePipeline: scheduler health snapshot (KV)", () => {
         expect(ws(m)).toMatchObject({ totalBlocks: 4096, usedBlocks: 96 });
     });
 
+    it("still seeds the logical pool when only physical kv.evicted, kv.shifted, or kv.checkpoint.* arrived", () => {
+        const base = kvFree.find((e) => e.producer.node_id === "workstation" && e.producer.name === "sonder-inference")!;
+        const lastNs = kvFree[kvFree.length - 1]!.mono_ns;
+        const nonLogical = [
+            {
+                ...base,
+                event_id: "phys-evict",
+                sequence: 900_010,
+                mono_ns: lastNs + 1,
+                event_type: "kv.evicted",
+                attributes: { scope: "physical", model_id: 1, tokens: 64, bytes: 2048, reason: "idle_lru" },
+            },
+            {
+                ...base,
+                event_id: "phys-shift",
+                sequence: 900_011,
+                mono_ns: lastNs + 2,
+                event_type: "kv.shifted",
+                attributes: { scope: "physical", model_id: 1, tokens_discarded: 128, bytes_discarded: 4096 },
+            },
+            {
+                ...base,
+                event_id: "kv-ckpt",
+                sequence: 900_012,
+                mono_ns: lastNs + 3,
+                event_type: "kv.checkpoint.saved",
+                attributes: { checkpoint_id: "cp-1" },
+            },
+        ];
+        const m = derivePipeline([...kvFree, ...nonLogical], live({ total: 4096, free: 4000 }));
+        expect(ws(m)).toMatchObject({ totalBlocks: 4096, usedBlocks: 96 });
+        expect(ws(m)!.physical[0]).toMatchObject({ evictions: 1, evictedTokens: 64, shifts: 1, shiftedTokens: 128, shiftedBytes: 4096 });
+    });
+
     it("a re-poll (newer snapshot) updates the seeded pool", () => {
         expect(ws(derivePipeline(kvFree, live({ total: 4096, free: 4000 })))!.usedBlocks).toBe(96);
         expect(ws(derivePipeline(kvFree, live({ total: 4096, free: 3000 })))!.usedBlocks).toBe(1096);
