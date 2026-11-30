@@ -207,7 +207,7 @@ export class LiveController {
         void this.manager.add(input).then((connection) => {
             const live = new Set(this.manager.list().map((c) => c.id));
             for (const id of this.inputs.keys()) {
-                if (!live.has(id)) {
+                if (!live.has(id) && !this.closed.has(id)) {
                     this.inputs.delete(id);
                 }
             }
@@ -239,6 +239,7 @@ export class LiveController {
             return;
         }
         const input = this.inputs.get(id) ?? { url: connection.url, transport: "auto" as const };
+        this.inputs.delete(id);
         this.addProducer({ url: input.url, transport: input.transport, ...(connection.label ? { label: connection.label } : {}) });
     }
 
@@ -255,6 +256,7 @@ export class LiveController {
 
     async removeProducer(id: string): Promise<void> {
         if (this.closed.delete(id)) {
+            this.inputs.delete(id);
             this.hooks.onRender();
             return;
         }
