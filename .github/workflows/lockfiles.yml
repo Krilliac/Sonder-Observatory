@@ -52,7 +52,7 @@ jobs:
         run: |
           npm --version
           npm install --package-lock-only --legacy-peer-deps --ignore-scripts --no-audit --no-fund
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch, 2026-09
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-09
         if: ${{ inputs.cargo }}
         with:
           toolchain: stable
