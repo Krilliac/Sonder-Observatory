@@ -4,7 +4,7 @@
  */
 import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
-import { streamLabel } from "./derive";
+import { MAX_CHUNKS, streamLabel } from "./derive";
 import { requestLabel, requestLabelsAt } from "./labels";
 import type { KvPhysical, KvPool, PipelineModel } from "./model";
 import { STAGES } from "./model";
@@ -19,8 +19,6 @@ export interface EntityRow {
     measures: string;
     evidence: string[];
 }
-
-const MAX_CHUNK_ROWS = 20;
 
 export function buildEntityRows(
     model: PipelineModel,
@@ -110,8 +108,14 @@ export function buildEntityRows(
         });
     }
     const latest = model.tokens.at(-1);
-    const chunks = model.chunks.slice(-MAX_CHUNK_ROWS);
-    const requestLabels = requestLabelsAt(visible, latest ? [...chunks, latest] : chunks, model.nowNs);
+    const latestWithAlts = [...model.tokens].reverse().find((t) => t.alternatives && t.alternatives.length > 0);
+    const selectableTokens = latest
+        ? latestWithAlts && latestWithAlts.id !== latest.id
+            ? [latest, latestWithAlts]
+            : [latest]
+        : [];
+    const chunks = model.chunks.slice(-MAX_CHUNKS);
+    const requestLabels = requestLabelsAt(visible, [...chunks, ...selectableTokens], model.nowNs);
     for (const c of chunks) {
         add({
             id: c.id,
@@ -123,17 +127,17 @@ export function buildEntityRows(
             evidence: [c.eventId],
         });
     }
-    if (latest) {
-        const probState = latest.probability !== null ? `p ${latest.probability.toFixed(3)}` : "no probability";
-        const basisLabel = fmtProbabilityBasis(latest.probabilityBasis);
+    for (const tok of selectableTokens) {
+        const probState = tok.probability !== null ? `p ${tok.probability.toFixed(3)}` : "no probability";
+        const basisLabel = fmtProbabilityBasis(tok.probabilityBasis);
         add({
-            id: latest.id,
+            id: tok.id,
             kind: "token",
-            label: `#${latest.index ?? "?"}`,
-            where: requestLabel(latest.requestEntityId, requestLabels),
+            label: `#${tok.index ?? "?"}`,
+            where: requestLabel(tok.requestEntityId, requestLabels),
             state: basisLabel ? `${probState} · ${basisLabel}` : probState,
-            measures: latest.alternatives ? `${latest.alternatives.length} alternatives` : "no alternatives",
-            evidence: latest.candidatesEventId ? [latest.eventId, latest.candidatesEventId] : [latest.eventId],
+            measures: tok.alternatives ? `${tok.alternatives.length} alternatives` : "no alternatives",
+            evidence: tok.candidatesEventId ? [tok.eventId, tok.candidatesEventId] : [tok.eventId],
         });
     }
     return rows;
