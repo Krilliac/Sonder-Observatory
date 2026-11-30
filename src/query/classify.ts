@@ -24,11 +24,22 @@ export const EVENT_CLASSES: readonly EventClass[] = [
     "other",
 ];
 
-export function isErrorEvent(event: ObservatoryEvent): boolean {
+/** Failure event types: `*.failed`, `*.*_failed`, `*.error`, and scheduler rejections/stalls. */
+export function isFailureEvent(event: ObservatoryEvent): boolean {
     const t = event.event_type;
     return (
         t.endsWith(".failed") ||
+        (t.includes(".") && t.endsWith("_failed")) ||
         t.endsWith(".error") ||
+        t === "scheduler.rejected" ||
+        t === "scheduler.stalled"
+    );
+}
+
+export function isErrorEvent(event: ObservatoryEvent): boolean {
+    const t = event.event_type;
+    return (
+        isFailureEvent(event) ||
         t === "retry.scheduled" ||
         t === "recovery.action" ||
         t.startsWith("guard.")
