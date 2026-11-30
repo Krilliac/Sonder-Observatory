@@ -43,9 +43,9 @@ Implemented (src/renderer/, see src/renderer/README.md):
 
 - Shell: header with the app mark, status badges and actions; a collapsible
   sidebar with **Producers** and **Sources**; views as tabs: **Overview**
-  (metric cards and timeline), **Events** (table), **Diagnostics**,
-  **Agents**, **3D Inference** (three.js pipeline, layer/operator, KV and
-  token-probability views in `src/inference3d/`), **Compare** (two sessions,
+  (metric cards and timeline), **Events** (table), **3D Inference** (three.js
+  pipeline, layer/operator, KV and token-probability views in
+  `src/inference3d/`), **Diagnostics**, **Agents**, **Compare** (two sessions,
   A = baseline and B = candidate, each
   a recording or the current session, aligned by run, request or turn; a
   growing live session is re-analysed at most once per second); one replay

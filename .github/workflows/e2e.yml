@@ -88,9 +88,9 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    env:
-      E2E_WORKDIR: ${{ runner.temp }}/ecosystem-e2e
     steps:
+      - name: Set E2E work directory
+        run: echo "E2E_WORKDIR=$RUNNER_TEMP/ecosystem-e2e" >> "$GITHUB_ENV"
       - name: Checkout Observatory
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

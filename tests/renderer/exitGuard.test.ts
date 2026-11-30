@@ -15,7 +15,6 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 const appMod = await import("../../src/renderer/app");
-const desktopMod = await import("../../src/integrations/desktop");
 
 function stubElement() {
     return {
@@ -97,41 +96,5 @@ describe("exit protection for unsaved live sessions", () => {
         internals.store.append([at(3, "request.completed")]);
         expect(app.unsavedLiveCount()).toBe(1);
         expect(app.hasUnsavedLiveSession()).toBe(true);
-    });
-
-    it("bindDesktopCloseGuard runs requestExit on desktop close event and invokes allow_window_close only on proceed", async () => {
-        const listeners: Record<string, (() => void)[]> = {};
-        const target = {
-            addEventListener: (type: string, fn: () => void) => {
-                (listeners[type] ??= []).push(fn);
-            },
-            removeEventListener: (type: string, fn: () => void) => {
-                listeners[type] = (listeners[type] ?? []).filter((f) => f !== fn);
-            },
-        };
-
-        let savedProceed: (() => void) | null = null;
-        const unbind = desktopMod.bindDesktopCloseGuard(target as unknown as EventTarget, (proceed) => {
-            savedProceed = proceed;
-        });
-
-        for (const fn of listeners[desktopMod.DESKTOP_CLOSE_REQUESTED_EVENT] ?? []) {
-            fn();
-        }
-        expect(savedProceed).not.toBeNull();
-        expect(tauri.calls).toEqual([]);
-
-        savedProceed!();
-        await Promise.resolve();
-        expect(tauri.calls).toEqual(["allow_window_close"]);
-
-        // Browser mode: allowWindowClose is inert.
-        tauri.desktop = false;
-        tauri.calls = [];
-        await desktopMod.allowWindowClose();
-        expect(tauri.calls).toEqual([]);
-
-        unbind();
-        expect(listeners[desktopMod.DESKTOP_CLOSE_REQUESTED_EVENT]).toEqual([]);
     });
 });

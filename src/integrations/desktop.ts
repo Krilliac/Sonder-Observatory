@@ -248,34 +248,3 @@ export async function saveTextNative(suggestedName: string, content: string, fil
         extensions: filter.extensions,
     });
 }
-
-/** DOM event dispatched by the Tauri shell when a window close is requested. */
-export const DESKTOP_CLOSE_REQUESTED_EVENT = "sonder:close-requested";
-
-/**
- * Asks the Tauri shell to destroy the main window after the webview has
- * finished its unsaved-session confirmation / save flow. Inert in browsers.
- */
-export async function allowWindowClose(): Promise<void> {
-    if (isTauri()) {
-        await invoke<null>("allow_window_close");
-    }
-}
-
-/**
- * Wires the desktop window close-request DOM event to the app's exit guard.
- * Returns an unsubscribe function.
- */
-export function bindDesktopCloseGuard(
-    target: Pick<EventTarget, "addEventListener" | "removeEventListener">,
-    requestExit: (proceed: () => void, declined?: () => void) => void,
-    onAllow: () => void | Promise<void> = allowWindowClose,
-): () => void {
-    const listener = () => {
-        requestExit(() => {
-            void onAllow();
-        });
-    };
-    target.addEventListener(DESKTOP_CLOSE_REQUESTED_EVENT, listener);
-    return () => target.removeEventListener(DESKTOP_CLOSE_REQUESTED_EVENT, listener);
-}
