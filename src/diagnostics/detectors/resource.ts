@@ -14,6 +14,26 @@ interface MemSample {
     scope: string;
 }
 
+interface KvUsageSample {
+    event: ObservatoryEvent;
+    occupancy: number;
+    scope: string;
+    modelId: string | null;
+}
+
+function kvUsageOccupancy(e: ObservatoryEvent): number | null {
+    const direct = num(e, "occupancy", "used_fraction", "utilization");
+    if (direct !== null && direct >= 0) {
+        return direct;
+    }
+    const used = nonnegativeFinite(e.attributes.cells_used);
+    const total = nonnegativeFinite(e.attributes.cells_total);
+    if (used !== null && total !== null && total > 0) {
+        return used / total;
+    }
+    return null;
+}
+
 const MIB = 1024 * 1024;
 
 function nonnegativeFinite(value: unknown): number | null {
@@ -102,13 +122,16 @@ function gib(bytes: number): string {
  *   findings, whereas intentional integrated UMA and hybrid discrete+iGPU UMA
  *   shared allocations never emit false-positive VRAM spill findings.
  * - `kv.pressure` events are restated as producer-reported findings; severity
- *   from `occupancy` when present, otherwise warning.
+ *   from `occupancy` / `used_fraction` / `utilization` when present, otherwise warning.
+ * - `kv.usage` series per producer/node/device/scope/model: each contiguous run
+ *   with occupancy >= `resource.warnFraction` is one finding; severity from the peak.
  */
 export const detectResourcePressure: Detector = (events, config) => {
     const { warnFraction, criticalFraction } = config.resource;
     const findings: Finding[] = [];
 
     const samples: MemSample[] = [];
+    const kvUsageSamples: KvUsageSample[] = [];
     let hasBackendGpuSamples = false;
     for (const e of events) {
         if (e.event_type === "device.memory.sample") {
@@ -118,6 +141,19 @@ export const detectResourcePressure: Detector = (events, config) => {
             }
         } else if (e.event_type === "backend.gpu_memory.sample") {
             hasBackendGpuSamples = true;
+        } else if (e.event_type === "kv.usage") {
+            const occupancy = kvUsageOccupancy(e);
+            if (occupancy !== null) {
+                const rawModelId = e.attributes.model_id;
+                const modelId =
+                    typeof rawModelId === "number" || typeof rawModelId === "string" ? String(rawModelId) : str(e, "model");
+                kvUsageSamples.push({
+                    event: e,
+                    occupancy,
+                    scope: str(e, "scope") ?? "physical",
+                    modelId,
+                });
+            }
         }
     }
 
@@ -201,18 +237,67 @@ export const detectResourcePressure: Detector = (events, config) => {
         }
     }
 
+    const kvSeriesKey = (s: KvUsageSample) =>
+        tupleKey(
+            "kv-usage-series",
+            s.event.producer.name,
+            s.event.producer.node_id,
+            opt(producerInstance(s.event)),
+            opt(s.event.device_id),
+            opt(s.scope),
+            opt(s.modelId),
+        );
+    for (const series of groupBy(kvUsageSamples, kvSeriesKey).values()) {
+        const scope = series[0]!.scope;
+        for (const ep of episodes(series, (s) => s.occupancy >= warnFraction)) {
+            const peak = ep.reduce((a, b) => (b.occupancy > a.occupancy ? b : a));
+            const model = str(peak.event, "model");
+            const device = peak.event.device_id;
+            const where = device ? ` on ${device}` : "";
+            const facts: Record<string, number | string> = {
+                scope,
+                signal: "kv-usage",
+                occupancy: peak.occupancy,
+                samples: ep.length,
+            };
+            if (model !== null) {
+                facts.model = model;
+            }
+            const scopeLabel = scope === "physical" ? "Physical KV cache" : `${scope} KV cache`;
+            findings.push(
+                makeFinding(
+                    "resource-pressure",
+                    severityFor(peak.occupancy, warnFraction, criticalFraction) ?? "warning",
+                    ep.map((s) => s.event),
+                    `${scopeLabel} usage at or above ${pct(warnFraction)} for ${ep.length} sample(s); peak ${pct(peak.occupancy)}${where}.`,
+                    facts,
+                    "derived",
+                    `kv-usage:${ep[0]!.event.event_id}`,
+                ),
+            );
+        }
+    }
+
     for (const e of events) {
         if (e.event_type !== "kv.pressure") {
             continue;
         }
-        const occupancy = num(e, "occupancy", "used_fraction");
+        const occupancy = num(e, "occupancy", "used_fraction", "utilization");
+        const scope = str(e, "scope");
+        const facts: Record<string, number | string> = {};
+        if (occupancy !== null) {
+            facts.occupancy = occupancy;
+        }
+        if (scope === "physical") {
+            facts.scope = "physical";
+        }
         findings.push(
             makeFinding(
                 "resource-pressure",
                 occupancy === null ? "warning" : (severityFor(occupancy, warnFraction, criticalFraction) ?? "info"),
                 [e],
                 `Producer reported KV cache pressure${occupancy === null ? "" : ` at ${pct(occupancy)} occupancy`}${e.device_id ? ` on ${e.device_id}` : ""}.`,
-                occupancy === null ? {} : { occupancy },
+                facts,
                 "producer-reported",
             ),
         );
