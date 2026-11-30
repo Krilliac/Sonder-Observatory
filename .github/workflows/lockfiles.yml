@@ -56,7 +56,7 @@ jobs:
         if: ${{ inputs.cargo }}
         with:
           toolchain: stable
-      # "fallback" prefers crate versions compatible with rust-version (1.88).
+      # "fallback" prefers crate versions compatible with rust-version (1.92).
       - name: src-tauri/Cargo.lock
         if: ${{ inputs.cargo }}
         working-directory: src-tauri

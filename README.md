@@ -52,7 +52,7 @@ verified; see [docs/ROADMAP.md](docs/ROADMAP.md).
 
 - Node.js 22.13+ or 24 LTS and npm (CI tests both; the supported range
   includes the requirements of Vite, ESLint and Vitest).
-- For the desktop shell: Rust 1.88 or later and the Tauri platform
+- For the desktop shell: Rust 1.92 or later and the Tauri platform
   prerequisites listed in [src-tauri/README.md](src-tauri/README.md).
 
 ## Install
