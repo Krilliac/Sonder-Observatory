@@ -29,7 +29,7 @@ export interface TransportCallbacks {
      * idle watchdog.
      */
     onActivity?(): void;
-    onClose(reason: string, failed: boolean): void;
+    onClose(reason: string, failed: boolean, terminal?: boolean): void;
     /**
      * Resolves when the consumer has room again. Pull-based transports
      * (HTTP streams) await it before reading more, so a slow consumer
@@ -149,6 +149,19 @@ export function isRedirect(response: Response): boolean {
 export const REDIRECT_REFUSED =
     "the producer answered with a redirect, which is not followed (the endpoint policy applies to the URL entered); enter the final URL instead";
 
+/**
+ * True for HTTP stream statuses that will not recover by retrying the same
+ * request: refused redirects (opaque / 3xx) and permanent client errors
+ * (400, 401, 403, 404, 410). Transient statuses (408, 425, 429, 5xx) stay
+ * retryable.
+ */
+export function isTerminalHttpStatus(status: number): boolean {
+    if (status === 0 || (status >= 300 && status < 400)) {
+        return true;
+    }
+    return status === 400 || status === 401 || status === 403 || status === 404 || status === 410;
+}
+
 export function describeHttpFailure(status: number): string {
     if (status === 0 || (status >= 300 && status < 400)) {
         return `${status === 0 ? "redirect" : `HTTP ${status}`}: ${REDIRECT_REFUSED}`;
@@ -243,12 +256,12 @@ export function openHttpStream(
 ): TransportHandle {
     const controller = new AbortController();
     let closed = false;
-    const finish = (reason: string, failed: boolean) => {
+    const finish = (reason: string, failed: boolean, terminal = false) => {
         if (closed) {
             return;
         }
         closed = true;
-        callbacks.onClose(reason, failed);
+        callbacks.onClose(reason, failed, terminal);
     };
 
     const run = async () => {
@@ -279,16 +292,19 @@ export function openHttpStream(
         });
         if (isRedirect(response)) {
             await response.body?.cancel().catch(() => undefined);
-            finish(describeHttpFailure(response.type === "opaqueredirect" ? 0 : response.status), true);
+            finish(describeHttpFailure(response.type === "opaqueredirect" ? 0 : response.status), true, true);
             return;
         }
         if (!response.ok || !response.body) {
-            const retryAfter = parseRetryAfterMs(response.headers.get("retry-after"));
-            if (retryAfter !== null) {
-                callbacks.onRetryHint(retryAfter);
+            const terminal = !response.ok && isTerminalHttpStatus(response.status);
+            if (!terminal) {
+                const retryAfter = parseRetryAfterMs(response.headers.get("retry-after"));
+                if (retryAfter !== null) {
+                    callbacks.onRetryHint(retryAfter);
+                }
             }
             await response.body?.cancel().catch(() => undefined);
-            finish(describeHttpFailure(response.status), true);
+            finish(describeHttpFailure(response.status), true, terminal);
             return;
         }
         const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
