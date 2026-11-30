@@ -24,11 +24,19 @@ export const EVENT_CLASSES: readonly EventClass[] = [
     "other",
 ];
 
+/**
+ * Failure event types: `*.failed`, `*.*_failed`, `*.error`. `scheduler.rejected` is not counted (its request
+ * ends with a terminal `request.failed`) and `scheduler.stalled` is routine flow control, not a failure.
+ */
+export function isFailureEvent(event: ObservatoryEvent): boolean {
+    const t = event.event_type;
+    return t !== "scheduler.rejected" && (t.endsWith(".failed") || (t.includes(".") && t.endsWith("_failed")) || t.endsWith(".error"));
+}
+
 export function isErrorEvent(event: ObservatoryEvent): boolean {
     const t = event.event_type;
     return (
-        t.endsWith(".failed") ||
-        t.endsWith(".error") ||
+        isFailureEvent(event) ||
         t === "retry.scheduled" ||
         t === "recovery.action" ||
         t.startsWith("guard.")
