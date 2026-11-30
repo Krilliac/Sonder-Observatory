@@ -168,6 +168,7 @@ interface RequestWork {
 
 function modelFor(
     w: RequestWork,
+    stream: string,
     sessionModel: ReadonlyMap<string, string>,
     instanceModel: ReadonlyMap<string, string>,
 ): { model: string; source: Lane["modelSource"] } {
@@ -180,12 +181,12 @@ function modelFor(
     if (w.requestedModel) {
         return { model: w.requestedModel, source: "requested_model" };
     }
-    const s = sessionModel.get(w.sessionId);
+    const s = sessionModel.get(scopedSessionKey(stream, w.sessionId));
     if (s) {
         return { model: s, source: "session.created" };
     }
     if (w.modelInstanceId) {
-        const m = instanceModel.get(w.modelInstanceId);
+        const m = instanceModel.get(tupleKey("model-instance", stream, w.modelInstanceId));
         return m ? { model: m, source: "model.load" } : { model: w.modelInstanceId, source: "model_instance_id" };
     }
     return { model: "unknown model", source: "unknown" };
@@ -292,7 +293,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         if (t === "session.created") {
             const m = str(e.attributes.model);
             if (m) {
-                sessionModel.set(e.session_id, m);
+                sessionModel.set(scopedSessionKey(stream, e.session_id), m);
             }
             const b = str(e.attributes.backend);
             if (b) {
@@ -301,7 +302,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         } else if (t.startsWith("model.load.") || t === "model.unload") {
             const m = str(e.attributes.model);
             if (m && e.model_instance_id) {
-                instanceModel.set(e.model_instance_id, m);
+                instanceModel.set(tupleKey("model-instance", stream, e.model_instance_id), m);
             }
             const b = str(e.attributes.backend);
             if (b) {
@@ -324,10 +325,13 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             }
         }
 
-        // ----- KV pool (logical blocks)
+        // ----- KV pool (logical blocks + physical backend KV)
         if (t.startsWith("kv.")) {
             f.kvEvents += 1;
-            if (t !== "kv.pool.configured" && t !== "kv.usage") {
+            const isPhysicalKv = t === "kv.pool.configured" || t === "kv.usage" || t === "kv.shifted" || e.attributes.scope === "physical";
+            if (isPhysicalKv) {
+                f.kvPhysicalEvents += 1;
+            } else if (!t.startsWith("kv.checkpoint.")) {
                 f.kvLogicalEvents += 1;
             }
             const pool = kvFor(kv, stream, e);
@@ -372,6 +376,12 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                     // Logical (scheduler): blocks, trigger_scheduler_request_id, total_evictions.
                     pool.logicalEvictions = int(e.attributes.total_evictions) ?? (pool.logicalEvictions ?? 0) + 1;
                 }
+            } else if (t === "kv.shifted") {
+                // Physical context shift: seq_id, tokens_discarded, bytes_discarded.
+                const phys = physFor(pool, e);
+                phys.shifts += 1;
+                phys.shiftedTokens += int(e.attributes.tokens_discarded) ?? 0;
+                phys.shiftedBytes += int(e.attributes.bytes_discarded) ?? 0;
             } else if (t === "kv.pressure") {
                 pool.occupancy = num(e.attributes.occupancy) ?? num(e.attributes.utilization) ?? pool.occupancy;
                 pool.level = str(e.attributes.level) ?? pool.level;
@@ -427,11 +437,14 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 const id = tupleKey("operator", stream, name, String(layer ?? "-"));
                 let o = operators.get(id);
                 if (!o) {
-                    o = { id, stream, operator: name, layer, events: 0, totalDurationMs: 0, ratePerSec: 0, evidence: [] };
+                    o = { id, stream, operator: name, layer, events: 0, totalDurationMs: null, ratePerSec: 0, evidence: [] };
                     operators.set(id, o);
                 }
                 o.events += 1;
-                o.totalDurationMs += num(e.attributes.duration_ms) ?? 0;
+                const d = num(e.attributes.duration_ms);
+                if (d !== null) {
+                    o.totalDurationMs = (o.totalDurationMs ?? 0) + d;
+                }
                 if (recent) {
                     o.ratePerSec += 1;
                 }
@@ -688,7 +701,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     // ----- lanes (node x model), resolved after the pass so late route/model facts apply
     const laneMap = new Map<string, Lane>();
     for (const w of requests.values()) {
-        const { model, source } = modelFor(w, sessionModel, instanceModel);
+        const { model, source } = modelFor(w, w.entity.stream, sessionModel, instanceModel);
         const node = w.entity.nodeId;
         const key = `${node}\u0000${model}`;
         let lane = laneMap.get(key);
@@ -797,7 +810,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         }
     }
 
-    // Health snapshot: only a stream with no logical kv.* events (physical kv.pool.configured / kv.usage don't count), viewed live (not scrubbed back), and an active scheduler.
+    // Health snapshot: only a stream with no logical kv.* events (physical kv.pool.configured / kv.usage / kv.shifted or scope "physical", and kv.checkpoint.*, don't count), viewed live (not scrubbed back), and an active scheduler.
     // Otherwise the event-derived numbers stand unchanged.
     if (options.followLive === true) {
         for (const f of facts.values()) {
@@ -898,6 +911,7 @@ function physFor(pool: KvPool, e: ObservatoryEvent): KvPhysical {
             modelId, model: null, nCtx: null, typeK: null, typeV: null, bytesPerToken: null, device: null,
             cellsUsed: null, cellsTotal: null, bytesUsed: null, bytesTotal: null, occupancy: null,
             evictions: 0, evictedTokens: 0, evictedBytes: 0, lastEvictReason: null,
+            shifts: 0, shiftedTokens: 0, shiftedBytes: 0,
         };
     }
     phys.model = name ?? phys.model;

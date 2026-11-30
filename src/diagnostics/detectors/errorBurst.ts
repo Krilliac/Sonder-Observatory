@@ -1,12 +1,10 @@
-import type { ObservatoryEvent } from "../../protocol/events";
+import { isFailureEvent } from "../../query/classify";
 import type { Detector } from "../types";
 import { makeFinding } from "../util";
 import { findBurstsLinear, safeSpanMs } from "./shared";
 
-/** Failure events: `*.failed` and `*.error` (retries/guards are other detectors). */
-export function isFailureEvent(e: ObservatoryEvent): boolean {
-    return e.event_type.endsWith(".failed") || e.event_type.endsWith(".error");
-}
+/** Failure events: `*.failed`, `*.*_failed`, `*.error`. Scheduler stalls and rejections are flow control, not failures (retries/guards are other detectors). */
+export { isFailureEvent };
 
 /**
  * Error bursts: `errorBurst.count` or more failure events within

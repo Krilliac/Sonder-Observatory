@@ -29,10 +29,11 @@ describe("Sonder Inference real telemetry names", () => {
         const m = derivePipeline(events);
         expect(m.hasLayers).toBe(true);
         expect(m.layers.map((l) => [l.layer, l.events, l.lastDurationMs])).toEqual([[0, 1, 1.5], [1, 2, null]]);
-        expect(m.operators.map((o) => [o.operator, o.layer, o.events, o.totalDurationMs]).sort()).toEqual([["MUL_MAT", null, 1, 4.25], ["ROPE", null, 1, 0]]);
+        expect(m.operators.map((o) => [o.operator, o.layer, o.events, o.totalDurationMs]).sort()).toEqual([["MUL_MAT", null, 1, 4.25], ["ROPE", null, 1, null]]);
         expect(m.kvPools).toHaveLength(1);
         expect(m.kvPools[0]!.physical).toEqual([{
             modelId: "-", model: null, evictions: 0, evictedTokens: 0, evictedBytes: 0, lastEvictReason: null,
+            shifts: 0, shiftedTokens: 0, shiftedBytes: 0,
             nCtx: 4096, typeK: "f16", typeV: "q8_0", bytesPerToken: 1000, device: "gpu",
             cellsUsed: 1024, cellsTotal: 4096, bytesUsed: 1024000, bytesTotal: 4096000, occupancy: 0.25,
         }]);
@@ -47,6 +48,36 @@ describe("Sonder Inference real telemetry names", () => {
         expect(m.layers.map((l) => [l.layer, l.layerCount, l.lastDurationMs])).toEqual([[3, 8, 2]]);
         expect(m.operators.map((o) => [o.operator, o.layer])).toEqual([["attention", 3]]);
         expect(m.kvPools).toHaveLength(0);
+    });
+
+    it("keeps untimed operator duration null and renders timing unavailable in entity rows", () => {
+        const events = [
+            opActivity(1, "ROPE"),
+            opActivity(2, "MUL_MAT", { duration_ms: 1.5, timed_nodes: 16 }),
+            opActivity(3, "MUL_MAT", { duration_ms: 2.25, timed_nodes: 16 }),
+        ];
+        const m = derivePipeline(events);
+        const rows = [...buildEntityRows(m, events, () => "0s").values()].filter((r) => r.kind === "operator");
+        const rope = rows.find((r) => r.label === "ROPE")!;
+        const mulMat = rows.find((r) => r.label === "MUL_MAT")!;
+        expect(m.operators.find((o) => o.operator === "ROPE")?.totalDurationMs).toBeNull();
+        expect(rope.measures).toBe("1 events · timing unavailable");
+        expect(mulMat.measures).toBe("2 events · 3.75 ms total");
+    });
+
+    it("guides non-layer_telemetry backends to llamacpp at deep", () => {
+        const events = [
+            ev(1, "backend.registered", { backend: "ollama", capabilities: ["streaming"] }),
+            ev(2, "session.created", { model: "qwen", backend: "ollama" }),
+            opActivity(3, "MUL_MAT", { duration_ms: 2 }),
+        ];
+        const m = derivePipeline(events);
+        expect(m.operators[0]).toMatchObject({ operator: "MUL_MAT", layer: null, totalDurationMs: 2 });
+        const layerPanel = m.capabilities[0]!.panels.find((x) => x.panel === "layers")!;
+        expect(layerPanel.status).toBe("unavailable");
+        expect(layerPanel.reason).not.toContain("no Sonder Inference backend advertises it yet");
+        expect(layerPanel.reason).toContain("llamacpp");
+        expect(layerPanel.reason).toContain("--telemetry-level deep");
     });
 });
 
@@ -138,6 +169,22 @@ describe("KV readout", () => {
         expect(text).toContain("5 logical evictions");
     });
 
+    it("accumulates physical kv.shifted counts, discarded tokens, and discarded bytes per model", () => {
+        const events = [
+            ev(1, "kv.shifted", { scope: "physical", model_id: 1, seq_id: 0, tokens_discarded: 100, bytes_discarded: 4000 }),
+            ev(2, "kv.shifted", { scope: "physical", model_id: 1, seq_id: 0, tokens_discarded: 25, bytes_discarded: 1000 }),
+            ev(3, "kv.shifted", { scope: "physical", model_id: 2, seq_id: 0, tokens_discarded: 10, bytes_discarded: 400 }),
+        ];
+        for (const e of events) expect(validateEvent(e).ok).toBe(true);
+        const pool = derivePipeline(events).kvPools[0]!;
+        expect(pool.physical.map((p) => [p.modelId, p.shifts, p.shiftedTokens, p.shiftedBytes])).toEqual([
+            ["1", 2, 125, 5000],
+            ["2", 1, 10, 400],
+        ]);
+        const text = kvRow(events)!.measures;
+        expect(text).toContain("2 shifts (125 tokens discarded, " + fmtBytes(5000) + ")");
+    });
+
     it("drops physical KV of an unloaded model by model name", () => {
         const events = [
             ev(1, "kv.pool.configured", { model_id: 1, model: "chat.gguf", n_ctx: 8192 }),
@@ -167,5 +214,36 @@ describe("KV readout", () => {
             ev(4, "kv.usage", { cells_used: 1, cells_total: 2, occupancy: 0.5 }),
         ];
         expect(derivePipeline(events).kvPools[0]!.physical.map((p) => p.modelId)).toEqual(["9", "10", "-", "abc"]);
+    });
+
+    it("labels physical-only, logical-only, and mixed KV streams accurately in Capabilities", () => {
+        const kvPanelReason = (events: ReturnType<typeof ev>[]) => {
+            const m = derivePipeline(events);
+            const kvPanel = m.capabilities[0]!.panels.find((x) => x.panel === "kv")!;
+            expect(kvPanel.status).toBe("available");
+            return kvPanel.reason;
+        };
+
+        const physicalOnly = kvPanelReason([
+            ev(1, "kv.pool.configured", { scope: "physical", n_ctx: 4096, total_bytes: 4096000 }),
+            ev(2, "kv.usage", { scope: "physical", cells_used: 512, cells_total: 4096, bytes_used: 512000, bytes_total: 4096000, occupancy: 0.125 }),
+        ]);
+        expect(physicalOnly).not.toContain("logical blocks, not device memory");
+        expect(physicalOnly).toContain("physical backend KV");
+        expect(physicalOnly).not.toContain("logical blocks");
+
+        const logicalOnly = kvPanelReason([
+            ev(1, "kv.allocated", { blocks: 16 }),
+        ]);
+        expect(logicalOnly).toContain("logical blocks, not device memory");
+
+        const mixed = kvPanelReason([
+            ev(1, "kv.pool.configured", { scope: "physical", n_ctx: 4096, total_bytes: 4096000 }),
+            ev(2, "kv.usage", { scope: "physical", cells_used: 512, cells_total: 4096, occupancy: 0.125 }),
+            ev(3, "kv.allocated", { blocks: 16 }),
+        ]);
+        expect(mixed).not.toContain("not device memory");
+        expect(mixed).toContain("1 logical event(s)");
+        expect(mixed).toContain("2 physical");
     });
 });
