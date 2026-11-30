@@ -1,7 +1,8 @@
 import tokens from "../../design/tokens.json";
 import { tokensToCss } from "../design/tokens";
+import { bindDesktopCloseGuard, isDesktop } from "../integrations/desktop";
 import { mountDesktopIntegration } from "../integrations/desktopUi";
-import { ObservatoryApp } from "./app";
+import { handleBeforeUnload, ObservatoryApp } from "./app";
 import type { ObservatoryPanel } from "./panels";
 import { ThemeController } from "./theme";
 import "./styles.css";
@@ -28,6 +29,13 @@ const panels: ObservatoryPanel[] = [];
 
 const app = new ObservatoryApp(root, panels, { theme });
 app.start(params);
+
+// Protect unsaved live sessions on browser tab/window exit, and wire the
+// desktop close-request hook when running inside the Tauri shell.
+window.addEventListener("beforeunload", (ev) => handleBeforeUnload(ev, app));
+if (isDesktop()) {
+    bindDesktopCloseGuard(window, (proceed, declined) => app.requestExit(proceed, declined));
+}
 
 // Desktop vs browser mode badge; in the Tauri shell also the native
 // "Open recording…" dialog, the recent-recordings menu and the --open /
