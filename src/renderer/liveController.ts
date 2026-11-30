@@ -49,14 +49,23 @@ function trimNonEmpty(value: string | null | undefined): string | null {
     return trimmed.length > 0 ? trimmed : null;
 }
 
+function instanceMatches(snapshotInstance: string | null | undefined, expectedInstance: string | null): boolean {
+    const snap = trimNonEmpty(snapshotInstance);
+    if (snap === null || expectedInstance === null) {
+        return true;
+    }
+    return snap === expectedInstance;
+}
+
 /**
  * Extracts a merged live node hardware & residency snapshot from a connection's
  * `/v1/sonder/node` payload (or GPU-enriched `/v1/sonder/health` fallback).
  * Returns null when the producer has neither a node document nor GPU inventory.
  */
 export function liveNodeSnapshotOf(c: ProducerConnection, closed = false): LiveNodeSnapshot | null {
-    const node = c.node ?? null;
-    const health = c.health;
+    const identityInst = trimNonEmpty(c.identity?.instance_id);
+    const node = c.node && instanceMatches(c.node.instanceId, identityInst) ? c.node : null;
+    const health = c.health && instanceMatches(c.health.instanceId, identityInst) ? c.health : null;
     const freshHealth = c.healthFresh === true && health !== null ? health : null;
     const hasHealthHardware =
         health !== null &&
@@ -292,16 +301,18 @@ export class LiveController {
         const levels = new Map<string, string>();
         const schedulers = new Map<string, HealthScheduler>();
         for (const c of this.activeConnections) {
-            const instance = c.identity?.instance_id;
-            if (instance && c.health) {
-                map.set(instance, c.health.backends);
+            const instance = trimNonEmpty(c.identity?.instance_id);
+            const healthOk = instance !== null && c.health !== null && instanceMatches(c.health.instanceId, instance);
+            if (healthOk) {
+                map.set(instance, c.health!.backends);
                 // Only a fresh snapshot reaches derive; freshness is in the stamp, so a flip re-renders an idle view.
                 const fresh = freshScheduler(c);
                 if (fresh) {
                     schedulers.set(instance, fresh);
                 }
             }
-            const declared = c.discovery?.sampling_level ?? c.health?.telemetryLevel ?? null;
+            const discoveryOk = instance !== null && c.discovery !== null && instanceMatches(c.discovery.producer.instance_id, instance);
+            const declared = (discoveryOk ? c.discovery!.sampling_level : null) ?? (healthOk ? c.health!.telemetryLevel : null) ?? null;
             if (instance && declared) {
                 levels.set(instance, declared);
             }
@@ -329,8 +340,12 @@ export class LiveController {
     nodeByInstance(): { map: Map<string, ProducerNode>; stamp: string } {
         const map = new Map<string, ProducerNode>();
         for (const c of this.activeConnections) {
-            const instance = c.node?.instanceId ?? c.identity?.instance_id;
-            if (instance && c.node) {
+            const identityInst = trimNonEmpty(c.identity?.instance_id);
+            if (!c.node || !instanceMatches(c.node.instanceId, identityInst)) {
+                continue;
+            }
+            const instance = trimNonEmpty(c.node.instanceId) ?? identityInst;
+            if (instance) {
                 map.set(instance, c.node);
             }
         }
