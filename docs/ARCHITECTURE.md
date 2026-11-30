@@ -15,7 +15,7 @@ Sonder Runtime / Sonder Inference / remote nodes
         |                          |
         v                          v
    live transport              recorder
-  WebSocket / IPC          session event log
+  SSE / NDJSON / WS        session event log
         |                          |
         +------------+-------------+
                      v
@@ -32,24 +32,26 @@ The renderer must be able to crash, restart, disconnect, or be absent without af
 
 ### 1. Producer adapters
 
-Producer adapters live with the runtime that owns the underlying state. Initial producers:
+Producer adapters live with the runtime that owns the underlying state. Active producers:
 
 - Sonder Runtime orchestration events
-- Sonder Inference execution events
-- compatibility adapter for Ollama/llama.cpp metrics where available
+- Sonder Inference execution events (including native llama.cpp / llama-server backend instrumentation)
 - system/device sampler
 - remote-node transport bridge
+
+(The earlier Ollama compatibility adapter plan is retired; the Sonder ecosystem is Sonder-Inference-only.)
 
 A producer may expose only the events it can prove. Unsupported fields remain absent; Observatory does not synthesize fake layer/attention information.
 
 ### 2. Transport
 
-Preferred initial transport:
+Live producer protocol (see [INTEGRATION.md](INTEGRATION.md) and [TELEMETRY_PROTOCOL.md](TELEMETRY_PROTOCOL.md)):
 
-- local: loopback WebSocket with a random session capability token
-- embedded: same loopback endpoint, consumed by Flutter WebView
-- standalone: Tauri/native shell connects to the endpoint
-- remote: authenticated TLS WebSocket through Sonder's existing trust model
+- **discovery:** Observatory connects directly to each producer (Runtime does not relay Inference telemetry), fetches `GET /.well-known/sonder-telemetry`, and validates the `sonder.telemetry.producer/1` discovery document
+- **stream order:** Server-Sent Events (SSE) first, then chunked NDJSON, then WebSocket
+- **local (browser, embedded WebView, standalone Tauri):** plain `http` / `ws` are restricted to loopback listeners (`127.0.0.1` / `localhost`)
+- **remote:** non-loopback endpoints require TLS (`https` / `wss`)
+- **authentication:** optional per-producer `Authorization: Bearer` token held in memory only (never placed in URLs or WebSocket query parameters; the desktop shell binds `--token-file` to the preceding `--connect` URL)
 
 Requirements:
 
@@ -174,6 +176,6 @@ Deep instrumentation must be opt-in and bounded. If telemetry backpressure devel
 - **Renderer:** Three.js + WebGPU/WebGL
 - **Standalone shell:** Tauri
 - **Flutter embedding:** WebView served from local Observatory bundle
-- **Live transport:** WebSocket initially
+- **Live transport:** SSE first (after `/.well-known/sonder-telemetry` discovery), with NDJSON and WebSocket fallbacks
 - **Serialization:** JSON/NDJSON for bring-up; evaluate MessagePack/Protobuf/FlatBuffers only after profiling
 - **Tracing interoperability:** export/import bridges rather than making a third-party tracing format the internal source of truth
