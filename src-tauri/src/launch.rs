@@ -392,6 +392,12 @@ mod tests {
             "http://127.0.0.1:11435/?token=abc",
             "https://node.example/sse?Access_Token=abc",
             "not a url",
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+            "http://127.0.0.1.evil.com:11435",
+            "http://localhost.evil.com:11435",
+            "ws://127.0.0.1.evil.com:1/t",
+            "ws://localhost.evil.com:1/t",
         ] {
             assert!(validate_connect_url(bad).is_err(), "{bad}");
         }

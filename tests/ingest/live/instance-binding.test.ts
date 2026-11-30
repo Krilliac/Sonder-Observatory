@@ -213,9 +213,9 @@ describe("cx-obs-004: bind cached snapshots to producer instance", () => {
         expect(after.node?.instanceId).toBe("inst-2");
         expect(after.node?.gpus[0]?.effectiveFreeVramMib).toBe(7_000);
         expect(after.discovery?.producer.instance_id).toBe("inst-2");
-        expect(calls.health).toBeGreaterThanOrEqual(2);
-        expect(calls.node).toBeGreaterThanOrEqual(2);
-        expect(calls.discovery).toBeGreaterThanOrEqual(2);
+        expect(calls.health).toBe(2);
+        expect(calls.node).toBe(2);
+        expect(calls.discovery).toBe(2);
     });
 
     it("rejects mismatched health, node, and discovery snapshots in LiveController", () => {

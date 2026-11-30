@@ -61,6 +61,19 @@ export function classifyProducerUrl(url: string): ClassifiedProducerUrl {
     return { ok: true, kind: "stream", discoveryUrl: null, message: null };
 }
 
+/** Parses a Retry-After value (delta-seconds or HTTP date) into ms, or null when absent/invalid. */
+function parseRetryAfterMs(value: string | null): number | null {
+    if (value === null) {
+        return null;
+    }
+    const text = value.trim();
+    if (/^\d{1,9}$/.test(text)) {
+        return Number(text) * 1000;
+    }
+    const at = Date.parse(text);
+    return Number.isNaN(at) ? null : Math.max(0, at - Date.now());
+}
+
 export interface DiscoveryFetchResult {
     ok: boolean;
     discovery: ProducerDiscovery | null;
@@ -71,6 +84,8 @@ export interface DiscoveryFetchResult {
     corsSuspected: boolean;
     /** True when retrying discovery later could succeed (network error, timeout, 408/425/429, or 5xx). */
     transient: boolean;
+    /** Server-requested wait from a Retry-After header (seconds form or HTTP date), in ms; null when absent or unparsable. */
+    retryAfterMs?: number | null;
 }
 
 export interface DiscoveryFetchOptions {
@@ -244,7 +259,11 @@ export async function fetchDiscovery(url: string, options: DiscoveryFetchOptions
                 response.status === 425 ||
                 response.status === 429 ||
                 response.status >= 500;
-            return fail(`discovery failed with HTTP ${response.status} at ${url}`, response.status, false, transient);
+            const failed = fail(`discovery failed with HTTP ${response.status} at ${url}`, response.status, false, transient);
+            failed.retryAfterMs = response.status === 429 || response.status === 503
+                ? parseRetryAfterMs(response.headers.get("retry-after"))
+                : null;
+            return failed;
         }
         let body: unknown;
         try {

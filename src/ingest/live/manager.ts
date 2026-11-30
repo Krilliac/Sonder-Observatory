@@ -213,6 +213,31 @@ function identityFromEvent(event: ObservatoryEvent): ProducerIdentity {
     };
 }
 
+/**
+ * A restart is proven only when both sides state an instance id and the identity differs.
+ * A null instance id means "not stated" and never counts as a change.
+ */
+function instanceDiffers(a: ProducerIdentity | null, b: ProducerIdentity): boolean {
+    return a !== null && a.instance_id !== null && b.instance_id !== null
+        && (a.instance_id !== b.instance_id || a.name !== b.name || a.node_id !== b.node_id);
+}
+
+/** URLs of connections that count as connected: neither failed nor closed. */
+export function connectedProducerUrls(connections: readonly ProducerConnection[]): string[] {
+    return connections
+        .filter((c) => c.status.state !== "failed" && c.status.state !== "closed")
+        .map((c) => c.url);
+}
+
+/** Minimum spacing between identity-triggered re-polls of one connection. */
+const IDENTITY_REPOLL_MIN_MS = 3000;
+
+/** A network-level failure that looks like a CORS refusal is retried this many times, then fails with the CORS hint. */
+const MAX_CORS_SUSPECTED_RETRIES = 5;
+
+/** Longest Retry-After the initial discovery retry will honour. */
+const MAX_RETRY_AFTER_MS = 60_000;
+
 /** Only a resolved instance with matching producer and node proves continuity. */
 function sameInstance(a: ProducerIdentity | null, b: ProducerIdentity): boolean {
     return a !== null && b.instance_id !== null && a.instance_id === b.instance_id
@@ -349,6 +374,10 @@ interface Entry {
     client: LiveIngestClient | null;
     unsubscribe: (() => void) | null;
     removed: boolean;
+    /** Normalized bearer token this connection was created with. */
+    token: string | undefined;
+    /** Rate limit state for identity-triggered re-polls. */
+    identityRepoll?: { lastAt: number; timer: ReturnType<typeof setTimeout> | null };
     /** Last frozen snapshot and the shallow field copy it was cloned from; reused while no field was replaced. */
     snapshotCache?: { source: ProducerConnection; frozen: ProducerConnection };
     /** Frozen copies of the large documents, keyed by the identity of the source object they were cloned from. */
@@ -549,13 +578,30 @@ export class LiveConnectionManager {
         this.options = options;
     }
 
-    private findExistingEntry(normalizedUrl: string, transport: TransportPreference): Entry | null {
+    /**
+     * Finds a live duplicate (same URL, transport and token). Failed or closed
+     * entries and entries created with a different token are never duplicates;
+     * they are returned in `stale` so the caller can replace them.
+     */
+    private findExistingEntry(
+        normalizedUrl: string,
+        transport: TransportPreference,
+        token: string | undefined,
+    ): { existing: Entry | null; stale: Entry[] } {
+        const stale: Entry[] = [];
+        let existing: Entry | null = null;
         for (const entry of this.entries.values()) {
-            if (!entry.removed && entry.normalizedUrl === normalizedUrl && entry.transport === transport) {
-                return entry;
+            if (entry.removed || entry.normalizedUrl !== normalizedUrl || entry.transport !== transport) {
+                continue;
+            }
+            const state = entry.connection.status.state;
+            if (state === "failed" || state === "closed" || entry.token !== token) {
+                stale.push(entry);
+            } else if (existing === null) {
+                existing = entry;
             }
         }
-        return null;
+        return { existing, stale };
     }
 
     /**
@@ -570,15 +616,18 @@ export class LiveConnectionManager {
     async add(input: ProducerEndpointInput): Promise<ProducerConnection> {
         const normalizedUrl = normalizeEndpointUrl(input.url);
         const transport: TransportPreference = input.transport ?? "auto";
-        const existing = this.findExistingEntry(normalizedUrl, transport);
+        const token = normalizedToken(input.token);
+        const { existing, stale } = this.findExistingEntry(normalizedUrl, transport, token);
         if (existing !== null) {
             if (existing.connectPromise) {
                 await existing.connectPromise;
             }
             return cachedSnapshot(existing);
         }
+        for (const old of stale) {
+            await this.remove(old.connection.id);
+        }
         const id = `producer-${++this.counter}`;
-        const token = normalizedToken(input.token);
         const entry: Entry = {
             connection: {
                 id,
@@ -593,6 +642,7 @@ export class LiveConnectionManager {
             },
             normalizedUrl,
             transport,
+            token,
             client: null,
             unsubscribe: null,
             removed: false,
@@ -620,6 +670,7 @@ export class LiveConnectionManager {
             return;
         }
         entry.removed = true;
+        this.stopIdentityRepoll(entry);
         this.stopDiscoveryRetry(entry);
         this.stopHealthPoll(entry, false);
         entry.nodeRefresh = undefined;
@@ -689,8 +740,12 @@ export class LiveConnectionManager {
                 return;
             }
             if (!fetched.ok || !fetched.discovery) {
-                if (fetched.transient) {
-                    const delay = retry.backoff.next();
+                if (fetched.transient && !(fetched.corsSuspected && retry.backoff.attempt >= MAX_CORS_SUSPECTED_RETRIES)) {
+                    const hinted = fetched.retryAfterMs ?? null;
+                    const backoffDelay = retry.backoff.next();
+                    const delay = hinted !== null && hinted > 0
+                        ? Math.min(MAX_RETRY_AFTER_MS, Math.max(backoffDelay, hinted))
+                        : backoffDelay;
                     entry.connection.status = {
                         ...entry.connection.status,
                         state: "reconnecting",
@@ -985,6 +1040,14 @@ export class LiveConnectionManager {
         }
     }
 
+    private stopIdentityRepoll(entry: Entry): void {
+        const timer = entry.identityRepoll?.timer ?? null;
+        if (timer !== null) {
+            clearTimeout(timer);
+        }
+        entry.identityRepoll = undefined;
+    }
+
     /** Cancels any pending or in-flight initial discovery retry for an entry. */
     private stopDiscoveryRetry(entry: Entry): void {
         const retry = entry.discoveryRetry;
@@ -1004,6 +1067,7 @@ export class LiveConnectionManager {
         if (entry.removed) {
             return;
         }
+        this.stopIdentityRepoll(entry);
         this.stopDiscoveryRetry(entry);
         this.stopHealthPoll(entry, true);
         entry.nodeRefresh = undefined;
@@ -1056,10 +1120,10 @@ export class LiveConnectionManager {
         }
 
         const instanceChanged =
-            (current !== null && !sameInstance(current, seen)) ||
+            instanceDiffers(current, seen) ||
             (seen.instance_id !== null && entry.connection.health?.instanceId != null && entry.connection.health.instanceId !== seen.instance_id) ||
             (seen.instance_id !== null && entry.connection.node?.instanceId != null && entry.connection.node.instanceId !== seen.instance_id) ||
-            (entry.connection.discovery !== null && !sameInstance(identityFromDiscovery(entry.connection.discovery), seen));
+            (entry.connection.discovery !== null && instanceDiffers(identityFromDiscovery(entry.connection.discovery), seen));
 
         entry.connection.identity = seen;
 
@@ -1087,6 +1151,36 @@ export class LiveConnectionManager {
             invalidated = true;
         }
 
+        this.scheduleIdentityRepoll(entry);
+        if (invalidated) {
+            this.notify();
+        }
+    }
+
+    /** Re-polls health, node and discovery after a proven restart, at most once per IDENTITY_REPOLL_MIN_MS. */
+    private scheduleIdentityRepoll(entry: Entry): void {
+        const state = (entry.identityRepoll ??= { lastAt: -Infinity, timer: null });
+        if (state.timer !== null) {
+            return;
+        }
+        const wait = state.lastAt + IDENTITY_REPOLL_MIN_MS - Date.now();
+        if (wait > 0) {
+            state.timer = setTimeout(() => {
+                state.timer = null;
+                if (!entry.removed) {
+                    this.runIdentityRepoll(entry);
+                }
+            }, wait);
+            (state.timer as { unref?: () => void }).unref?.();
+            return;
+        }
+        this.runIdentityRepoll(entry);
+    }
+
+    private runIdentityRepoll(entry: Entry): void {
+        if (entry.identityRepoll) {
+            entry.identityRepoll.lastAt = Date.now();
+        }
         if (entry.healthPoll) {
             const poll = entry.healthPoll;
             if (poll.expiryTimer) {
@@ -1122,9 +1216,6 @@ export class LiveConnectionManager {
             } else {
                 void this.refreshDiscovery(entry);
             }
-        }
-        if (invalidated) {
-            this.notify();
         }
     }
 

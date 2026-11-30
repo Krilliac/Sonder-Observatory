@@ -230,7 +230,7 @@ describe("cx-obs-003: node inventory refresh and fresh-health precedence", () =>
             await settle();
         }
 
-        expect(nodeCalls).toBeGreaterThanOrEqual(2);
+        expect(nodeCalls).toBe(2);
         expect(m.list()[0]!.node?.gpus[0]?.effectiveFreeVramMib).toBe(7_500);
         expect(m.list()[0]!.node?.models).toEqual([]);
     });

@@ -230,7 +230,11 @@ export interface ConnectionPanelCallbacks {
     onConnect(input: ProducerEndpointInput): void;
     /** Injected for tests; defaults to probeProducer. */
     probe?: (url: string, opts: ProbeOptions) => Promise<ProbeResult>;
-    /** Returns currently active producer URLs so Connect stack can skip duplicates and update its button state. */
+    /**
+     * Returns currently active producer URLs so Connect stack can skip duplicates and update its button state.
+     * Contract: only connections that are neither "failed" nor "closed" count as connected; a failed stack must
+     * not read as "Stack connected". Build the list with `connectedProducerUrls(manager.list())`.
+     */
     getConnectedUrls?: () => readonly string[];
 }
 
