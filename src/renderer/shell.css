@@ -5,7 +5,7 @@
 
 /* ---------------------------------------------------------------- app bar */
 
-/* One row at 1440: brand, Sources, status group, spacer, actions.
+/* One row at 1440 and wider: brand, Sources, status group, spacer, actions.
    Flat surface: no gradient, no shadow, one hairline. */
 #shell .topbar {
     position: relative;
@@ -50,6 +50,8 @@
    faster), each cut with an ellipsis; the connection chip, the synthetic
    marker and the mode badge keep their size. */
 #shell .badges {
+    /* Floor of the source and capture pills: 60 px of text inside their padding and border. */
+    --pill-min: 86px;
     flex: 1 1 0;
     display: flex;
     flex-wrap: nowrap;
@@ -64,7 +66,7 @@
 #shell .badges > *,
 #shell #source-badge {
     flex: 0 1 auto;
-    min-width: 0; /* the pill's padding is the real floor, see the note on .source-slot */
+    min-width: 0; /* the pills' floor (--pill-min) is set on #source-badge and #capture-badge below */
     max-width: 100%;
     white-space: nowrap;
     overflow: hidden;
@@ -79,24 +81,58 @@
 
 /* The source badge sits in a slot with a large shrink factor (100), so it
    gives up width much faster than the capture badge when the row is full.
-   Both shrink together. Measured with Linux fonts at 1360 px (partly
-   connected): both pills end at 26 px, which is their 2 x --space-5 padding
-   plus the 2 px border (border-box), with a content box of 0. So the pill
-   never disappears and stays a hover target (the full text is in the title),
-   but no ellipsis shows at that width, only a clipped fragment of the text.
-   An explicit min-width (2ch) would sit below that 26 px and not bind; one
-   above the padding (3ch, 4ch) overflowed the bar under Linux fonts. */
+   Both shrink together, but neither below a floor (--pill-min, 86 px: 60 px
+   of text inside the 2 x --space-5 padding and the 2 px border). Without a
+   floor, measured with Linux fonts (the CI fallback is wider than Inter or
+   Segoe) in the one-row bar at 1440 px, the source pill ended at its padding
+   box (content width 0, a clipped fragment of text and no ellipsis) when
+   partly connected. The floor binds because the room exists: the chip, the
+   synthetic marker and the mode badge are 148 + 140 + 74 px, the two floors
+   86 + 86, gaps 24, so 558 px of the 574 the group gets at 1440. Where that
+   is still tight (1440 to 1519 px), the capture badge drops its "text
+   capture: " prefix visually (statusChrome.ts keeps it for assistive
+   technology and in the title), so the policy value shows, not the label;
+   SYNTHETIC DATA drops "DATA" and the actions pack closer (rule below).
+   Below 1440 px the group has a row of its own (media query below). */
 #shell .source-slot {
     display: flex;
     flex: 0 100 auto;
-    min-width: 0; /* see above */
+    min-width: var(--pill-min);
     max-width: max-content;
     overflow: visible;
 }
 
 #shell #source-badge {
     max-width: 220px;
+    min-width: var(--pill-min);
     overflow-wrap: normal;
+}
+
+#shell #capture-badge {
+    min-width: var(--pill-min);
+}
+
+/* One-row bar, tight (the worst case is partly connected with a synthetic producer: the
+   chip is 214 px and SYNTHETIC DATA 140): the capture prefix and the word DATA are clipped
+   away, not removed (the declarations of .sr-only), and the actions pack a little closer. */
+@media (min-width: 1440px) and (max-width: 1519px) {
+    #shell .actions {
+        gap: var(--space-2);
+    }
+
+    #shell .actions button,
+    #shell .actions .button-like {
+        padding-inline: var(--space-4);
+    }
+
+    #shell #capture-badge .badge-prefix,
+    #shell #synthetic-badge .badge-prefix {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip: rect(0 0 0 0);
+    }
 }
 
 /* Text is being captured: the badge says so in words; the tone repeats it. */
@@ -114,10 +150,10 @@
     margin-left: auto;
 }
 
-/* Below 1360 px, and in the desktop shell (which adds a Recent menu), the
+/* Below 1440 px, and in the desktop shell (which adds a Recent menu), the
    status group is a second row under the brand and the actions. The two rows
    are packed tighter than the single one, so the bar stays under 68 px. */
-@media (max-width: 1359px) {
+@media (max-width: 1439px) {
     #shell .topbar {
         padding-block: var(--space-2);
         row-gap: var(--space-1);

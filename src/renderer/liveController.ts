@@ -10,7 +10,7 @@ import { producerState, type ProducerState } from "../ingest/live/status";
 import type { SessionStore } from "../replay/session";
 import { byId, h } from "./dom";
 import { redactUrlSecrets } from "./params";
-import { producerCardModel, type ProducerCardModel } from "./producersPanel";
+import { producerCardModel, sameCardModel, type ProducerCardModel } from "./producersPanel";
 
 /** Live hardware, hybrid-GPU pool, and residency snapshot for one connected producer. */
 export interface LiveNodeSnapshot {
@@ -132,6 +132,10 @@ export class LiveController {
     /** Query-supplied ?connect= / ?ws= URLs outside the local Sonder allowlist awaiting confirmation. */
     private pendingQueryConnects: string[] = [];
     private pendingConnectStamp = "";
+    /** Bumped by every addProducer: an afterLiveStopped that began earlier must not load over the new producer. */
+    private connectEpoch = 0;
+    /** Card model per connection id with a version that moves only when the model's content does (R-12). */
+    private readonly cardVersions = new Map<string, { model: ProducerCardModel; version: number }>();
 
     constructor(store: SessionStore, hooks: LiveControllerHooks) {
         this.store = store;
@@ -172,9 +176,13 @@ export class LiveController {
     /** Adds a live producer; its events merge into the current live session. */
     addProducer(input: ProducerEndpointInput): void {
         this.hooks.onBeforeAddProducer();
+        this.connectEpoch += 1;
         const remembered: RememberedInput = { url: input.url, transport: input.transport ?? "auto", ...(input.label ? { label: input.label } : {}) };
         void this.manager.add(input).then((connection) => {
-            this.inputs.set(connection.id, remembered);
+            // Removed while it connected (a disconnect-all, or Remove): nothing will ever delete this entry later.
+            if (this.manager.list().some((c) => c.id === connection.id)) {
+                this.inputs.set(connection.id, remembered);
+            }
             this.hooks.onQueueRender();
         });
         this.hooks.onRender();
@@ -202,6 +210,8 @@ export class LiveController {
             return;
         }
         const input = this.inputs.get(id) ?? { url: connection.url, transport: "auto" as const };
+        // The card is replaced by a new connection with a new id.
+        this.inputs.delete(id);
         this.addProducer({ url: input.url, transport: input.transport, ...(connection.label ? { label: connection.label } : {}) });
     }
 
@@ -217,6 +227,7 @@ export class LiveController {
     }
 
     async removeProducer(id: string): Promise<void> {
+        this.inputs.delete(id);
         if (this.closed.delete(id)) {
             this.hooks.onRender();
             return;
@@ -225,18 +236,30 @@ export class LiveController {
         this.hooks.onRender();
     }
 
-    /** Runs `load` once every live stream has stopped and flushed (so none appends into the new source). */
-    afterLiveStopped(load: () => void): void {
+    /**
+     * Runs `load` once every live stream has stopped and flushed (so none appends into the new source).
+     * If a producer is added while the streams are stopping, that later Connect wins: `load` is not run
+     * (it would replace a store the new producer is appending to) and `abandoned` runs instead.
+     * A failing disconnect does not leave the caller hanging: it settles like a successful one.
+     */
+    afterLiveStopped(load: () => void, abandoned?: () => void): void {
         this.closed.clear();
+        this.inputs.clear();
         liveNodesByStore.set(this.store, []);
         if (this.manager.list().length === 0) {
             load();
             return;
         }
-        void this.manager.disconnectAll().then(() => {
+        const epoch = this.connectEpoch;
+        const settle = (): void => {
             this.syncStoreNodes();
+            if (epoch !== this.connectEpoch) {
+                abandoned?.();
+                return;
+            }
             load();
-        });
+        };
+        void this.manager.disconnectAll().then(settle, settle);
     }
 
     confirmPendingQueryConnects(): void {
@@ -254,9 +277,24 @@ export class LiveController {
     }
 
     producerCardModels(): ProducerCardModel[] {
-        return [...this.activeConnections.map((c) => producerCardModel(c)), ...[...this.closed.values()].map((c) => producerCardModel(c, true))].sort(
-            (a, b) => Number(a.id.replace(/\D+/g, "")) - Number(b.id.replace(/\D+/g, "")),
-        );
+        const models = [...this.activeConnections.map((c) => producerCardModel(c)), ...[...this.closed.values()].map((c) => producerCardModel(c, true))];
+        const seen = new Set<string>();
+        for (const m of models) {
+            seen.add(m.id);
+            const known = this.cardVersions.get(m.id);
+            if (known && sameCardModel(known.model, m)) {
+                m.cardVersion = known.version;
+            } else {
+                m.cardVersion = (known?.version ?? 0) + 1;
+                this.cardVersions.set(m.id, { model: m, version: m.cardVersion });
+            }
+        }
+        for (const id of this.cardVersions.keys()) {
+            if (!seen.has(id)) {
+                this.cardVersions.delete(id);
+            }
+        }
+        return models.sort((a, b) => Number(a.id.replace(/\D+/g, "")) - Number(b.id.replace(/\D+/g, "")));
     }
 
     /** Health backends per producer instance (live connections that fetched their health link). */

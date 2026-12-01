@@ -4,6 +4,27 @@
  */
 import type { ObservatoryEvent } from "../protocol/events";
 import { isSyntheticProducer } from "../recording/sobs";
+import { ReplayCursor } from "../replay/controller";
+import { HistoryIndexCache, isPureExtension } from "../replay/lookup";
+import { eventPosition, getEventIndex, TRACKS } from "./timelineModel";
+
+/** The event with this id via the shared id->position map (timelineModel), not a scan of the session. */
+export function eventById(events: readonly ObservatoryEvent[], id: string): ObservatoryEvent | undefined {
+    const position = eventPosition(getEventIndex(events), id);
+    return position >= 0 ? events[position] : undefined;
+}
+
+/**
+ * A cursor over `events` that keeps the viewer's place: following lands on the end; otherwise the
+ * paused instant is kept as an absolute time (origin + position), so a retention drop that moves
+ * the session origin does not move the cursor along the session.
+ */
+export function rebuildReplayCursor(previous: ReplayCursor, events: readonly ObservatoryEvent[], follow: boolean): ReplayCursor {
+    const absoluteNs = previous.originNs + previous.position;
+    const cursor = new ReplayCursor(events);
+    cursor.seek(follow ? cursor.durationNs : absoluteNs - cursor.originNs);
+    return cursor;
+}
 
 /**
  * Index of the next (dir 1) or previous (dir -1) event matching `predicate`,
@@ -42,21 +63,23 @@ export interface ProducerSummary {
     events: number;
 }
 
-const summaryCache = new WeakMap<readonly ObservatoryEvent[], ProducerSummary[]>();
+/** Per-name tallies of the first `built` events; extended in place along a session's in-order appends. */
+interface ProducerTally {
+    byName: Map<string, ProducerSummary>;
+    built: number;
+    /** Sorted copy handed to callers; rebuilt only when `built` moved past `outBuilt`. */
+    out: ProducerSummary[];
+    outBuilt: number;
+}
 
-/** Producers present in a session (by producer.name), cached per events array. */
-export function producersInSession(events: readonly ObservatoryEvent[]): ProducerSummary[] {
-    const cached = summaryCache.get(events);
-    if (cached) {
-        return cached;
-    }
-    const byName = new Map<string, ProducerSummary>();
-    for (const e of events) {
+function tallyFrom(events: readonly ObservatoryEvent[], tally: ProducerTally): void {
+    for (let i = tally.built; i < events.length; i += 1) {
+        const e = events[i]!;
         const name = e.producer.name;
-        let s = byName.get(name);
+        let s = tally.byName.get(name);
         if (!s) {
             s = { name, role: null, synthetic: false, events: 0 };
-            byName.set(name, s);
+            tally.byName.set(name, s);
         }
         s.events += 1;
         if (s.role === null && typeof e.producer.role === "string") {
@@ -66,9 +89,64 @@ export function producersInSession(events: readonly ObservatoryEvent[]): Produce
             s.synthetic = true;
         }
     }
-    const out = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
-    summaryCache.set(events, out);
-    return out;
+    tally.built = events.length;
+}
+
+const tallies = new HistoryIndexCache<ProducerTally>((tally, _next, change) => isPureExtension(change) && tally.built <= change.previousLength);
+
+/** Producers present in a session (by producer.name); extends incrementally along in-order store appends. */
+export function producersInSession(events: readonly ObservatoryEvent[]): ProducerSummary[] {
+    let tally = tallies.get(events);
+    if (tally && tally.built > events.length) {
+        tally = undefined;
+    }
+    if (!tally) {
+        tally = { byName: new Map(), built: 0, out: [], outBuilt: -1 };
+        tallyFrom(events, tally);
+        tallies.set(events, tally);
+    } else if (tally.built < events.length) {
+        tallyFrom(events, tally);
+    }
+    if (tally.outBuilt !== tally.built) {
+        tally.out = [...tally.byName.values()].map((s) => ({ ...s })).sort((a, b) => a.name.localeCompare(b.name));
+        tally.outBuilt = tally.built;
+    }
+    return tally.out;
+}
+
+interface ClassTally {
+    counts: number[];
+    built: number;
+    /** Copy handed to callers, rebuilt when `built` moved past `outBuilt`. */
+    out: readonly number[];
+    outBuilt: number;
+}
+
+const classTallies = new HistoryIndexCache<ClassTally>((tally, _next, change) => isPureExtension(change) && tally.built <= change.previousLength);
+
+/** Event count per class (track order); extends incrementally along in-order store appends. */
+export function classCounts(events: readonly ObservatoryEvent[]): readonly number[] {
+    let tally = classTallies.get(events);
+    if (tally && tally.built > events.length) {
+        tally = undefined;
+    }
+    if (!tally) {
+        tally = { counts: new Array<number>(TRACKS.length).fill(0), built: 0, out: [], outBuilt: -1 };
+        classTallies.set(events, tally);
+    }
+    if (tally.built < events.length) {
+        const cls = getEventIndex(events).cls;
+        for (let i = tally.built; i < events.length; i += 1) {
+            const c = cls[i]!;
+            tally.counts[c] = (tally.counts[c] ?? 0) + 1;
+        }
+        tally.built = events.length;
+    }
+    if (tally.outBuilt !== tally.built) {
+        tally.out = tally.counts.slice();
+        tally.outBuilt = tally.built;
+    }
+    return tally.out;
 }
 
 /** "a", "a and b", "a, b and c" */
