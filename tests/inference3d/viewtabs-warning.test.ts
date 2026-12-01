@@ -42,13 +42,17 @@ describe("3D view render error (R-8)", () => {
     it("adds at most one warning node however many frames fail, and shows the newest message", () => {
         let n = 0;
         const tabs = Object.create(ViewTabsController.prototype) as Record<string, unknown>;
-        tabs.inference3d = {
-            setActive: () => undefined,
-            update: () => {
-                n += 1;
-                throw new Error(`boom ${n}`);
+        // The panel is already loaded and mounted: render3d reads it through the lazy holder.
+        tabs.inference3dLazy = {
+            value: {
+                setActive: () => undefined,
+                update: () => {
+                    n += 1;
+                    throw new Error(`boom ${n}`);
+                },
             },
         };
+        tabs.inference3dPainted = "ready";
         tabs.hooks = {
             healthByInstance: () => ({ map: new Map(), levels: new Map(), stamp: "" }),
             isFollow: () => true,
