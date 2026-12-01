@@ -215,4 +215,59 @@ describe("scoped 3D identities and original source labels", () => {
         expect(m.chunks[0]?.id).toBe(`chunk:${events[1]!.event_id}`);
         expect(m.tokens[0]?.id).toBe(`tok:${events[1]!.event_id}`);
     });
+
+    it("scopes sessionModel and instanceModel lookups by producer stream", () => {
+        const events = [
+            event(1, "session.created", a, { session_id: "shared-sess", request_id: null, attributes: { model: "model-a" } }),
+            event(2, "session.created", b, { session_id: "shared-sess", request_id: null, attributes: { model: "model-b" } }),
+            event(3, "request.started", a, { session_id: "shared-sess", request_id: "req-a" }),
+            event(4, "request.started", b, { session_id: "shared-sess", request_id: "req-b" }),
+            event(5, "model.load.completed", a, { session_id: "inst-sess-a", request_id: null, model_instance_id: "mi-1", attributes: { model: "inst-model-a" } }),
+            event(6, "model.load.completed", b, { session_id: "inst-sess-b", request_id: null, model_instance_id: "mi-1", attributes: { model: "inst-model-b" } }),
+            event(7, "request.started", a, { session_id: "inst-sess-a", request_id: "req-inst-a", model_instance_id: "mi-1" }),
+            event(8, "request.started", b, { session_id: "inst-sess-b", request_id: "req-inst-b", model_instance_id: "mi-1" }),
+        ];
+        const m = derivePipeline(events);
+        const byReq = new Map(m.requests.map(r => [r.requestId, r]));
+        expect(byReq.get("req-a")?.model).toBe("model-a");
+        expect(byReq.get("req-b")?.model).toBe("model-b");
+        expect(byReq.get("req-inst-a")?.model).toBe("inst-model-a");
+        expect(byReq.get("req-inst-b")?.model).toBe("inst-model-b");
+    });
+
+    it("resolves requestLabelsAt for reused request_id generations while still rejecting foreign or mismatched events", () => {
+        const events = [
+            event(1, "request.started", a, { request_id: "reused|req" }),
+            event(2, "inference.token.generated", a, { request_id: "reused|req", attributes: { index: 0, probability: 0.6 } }),
+            event(3, "request.completed", a, { request_id: "reused|req" }),
+            event(4, "request.started", a, { request_id: "reused|req" }),
+            event(5, "inference.token.generated", a, { request_id: "reused|req", attributes: { index: 0, probability: 0.8 } }),
+            event(6, "inference.sampling.candidates", a, { request_id: "reused|req", attributes: { index: 0, ...alts("gen1") } }),
+            event(7, "request.completed", a, { request_id: "reused|req" }),
+        ];
+        const m = derivePipeline(events);
+        expect(m.requests).toHaveLength(2);
+        const gen0Key = m.requests[0]!.id;
+        const gen1Key = m.requests[1]!.id;
+        expect(gen1Key).toBe(tupleKey("request-gen", streamKey(events[3]!), "reused|req", "1"));
+
+        const gen1Chunk = m.chunks.find(c => c.eventId === events[4]!.event_id)!;
+        const gen1Token = m.tokens.find(t => t.eventId === events[4]!.event_id)!;
+        expect(gen1Chunk.requestEntityId).toBe(gen1Key);
+        expect(gen1Token.requestEntityId).toBe(gen1Key);
+
+        const resolved = requestLabelsAt(events, [...m.chunks, ...m.tokens], m.nowNs);
+        expect(requestLabel(gen0Key, resolved)).toBe("reused|req");
+        expect(requestLabel(gen1Key, resolved)).toBe("reused|req");
+
+        // Candidate-only resolution for gen 1 also works.
+        const candOnly = [{ eventId: "missing", candidatesEventId: events[5]!.event_id, requestEntityId: gen1Key }];
+        expect(requestLabel(gen1Key, requestLabelsAt([events[5]!], candOnly, events[5]!.mono_ns))).toBe("reused|req");
+
+        // Foreign producer or wrong request_id must still fail to resolve gen 1.
+        const foreign = { ...events[4]!, producer: b };
+        expect(requestLabel(gen1Key, requestLabelsAt([foreign], [gen1Chunk], foreign.mono_ns))).toBe("request evidence unavailable");
+        const wrongReq = { ...events[4]!, request_id: "other|req" };
+        expect(requestLabel(gen1Key, requestLabelsAt([wrongReq], [gen1Chunk], wrongReq.mono_ns))).toBe("request evidence unavailable");
+    });
 });

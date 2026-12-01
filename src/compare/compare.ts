@@ -36,8 +36,13 @@ function requestSubjectMap(a: SessionAnalysis, b: SessionAnalysis, requestAlignm
     const alignment = requestAlignment ?? alignUnits(a.groups.request, b.groups.request);
     const map = new Map<string, string>();
     for (const p of alignment.pairs) {
-        if (p.a && p.b && p.a.key !== p.b.key) {
-            map.set(p.b.key, p.a.key);
+        // Finding subjects carry bare request ids; unit keys are stream-scoped. Limitation: the
+        // map is by bare id, so when position alignment pairs a reused id with different A ids,
+        // the first pairing wins.
+        const aId = p.a?.requestId ?? p.a?.key;
+        const bId = p.b?.requestId ?? p.b?.key;
+        if (aId !== undefined && bId !== undefined && aId !== bId && !map.has(bId)) {
+            map.set(bId, aId);
         }
     }
     return (id) => map.get(id) ?? id;

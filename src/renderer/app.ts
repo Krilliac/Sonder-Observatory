@@ -60,6 +60,21 @@ export interface AppOptions {
     storage?: Storage | null;
 }
 
+/**
+ * Browser exit protection: prompts before closing or reloading the tab when a
+ * live session has unsaved events (reuses `ObservatoryApp.hasUnsavedLiveSession`).
+ */
+export function handleBeforeUnload(
+    ev: BeforeUnloadEvent,
+    app: Pick<ObservatoryApp, "hasUnsavedLiveSession">,
+): void {
+    if (app.hasUnsavedLiveSession()) {
+        ev.preventDefault();
+        // Legacy Chromium / WebView compatibility alongside preventDefault().
+        ev.returnValue = "";
+    }
+}
+
 export class ObservatoryApp {
     private readonly root: HTMLElement;
     private readonly store = new SessionStore();
@@ -319,6 +334,27 @@ export class ObservatoryApp {
         this.live.connectProducers(inputs);
     }
 
+    /** Number of live events ingested since the last whole-session `.sobs` save (0 for non-live sources). */
+    unsavedLiveCount(): number {
+        return unsavedLiveEvents(
+            { source: this.store.source, ingested: this.store.events.length + this.store.droppedByRetention },
+            this.saveMark,
+        );
+    }
+
+    /** True when closing or leaving the app would lose unsaved live telemetry. */
+    hasUnsavedLiveSession(): boolean {
+        return this.unsavedLiveCount() > 0;
+    }
+
+    /**
+     * Runs `proceed` immediately unless unsaved live events would be lost, in
+     * which case it runs the existing close confirmation / save flow first.
+     */
+    requestExit(proceed: () => void, declined?: () => void): void {
+        this.guardLiveDiscard(true, proceed, declined);
+    }
+
     // -------------------------------------------------------------- controls
 
     private bindControls(): void {
@@ -555,7 +591,7 @@ export class ObservatoryApp {
      */
     private guardLiveDiscard(closing: boolean, proceed: () => void, declined?: () => void): void {
         void this.discardGuard.run({
-            events: unsavedLiveEvents({ source: this.store.source, ingested: this.store.events.length + this.store.droppedByRetention }, this.saveMark),
+            events: this.unsavedLiveCount(),
             producers: this.live.connections.length + this.live.closedCount,
             closing,
             ask: confirmDiscardLive,

@@ -41,8 +41,10 @@ export interface StreamFacts {
     tokenUnitEvents: number;
     chunkEvents: number;
     kvEvents: number;
-    /** Logical kv.* events only (not SI's physical kv.pool.configured / kv.usage); gates the health snapshot. */
+    /** Logical kv.* events only (not physical backend KV or kv.checkpoint.*); gates the health snapshot. */
     kvLogicalEvents: number;
+    /** Physical backend KV events (kv.pool.configured, kv.usage, kv.shifted, scope=physical kv.evicted). */
+    kvPhysicalEvents: number;
     schedulerConfigured: boolean;
     /** Health `scheduler.active` is true (KV snapshot source). */
     kvSnapshot: boolean;
@@ -74,6 +76,7 @@ export function emptyFacts(stream: string, producer: string, nodeId: string): St
         chunkEvents: 0,
         kvEvents: 0,
         kvLogicalEvents: 0,
+        kvPhysicalEvents: 0,
         schedulerConfigured: false,
         kvSnapshot: false,
         textEvents: 0,
@@ -204,7 +207,7 @@ export function producerCapabilities(f: StreamFacts, health?: readonly { name: s
                         panel(
                             id,
                             "unavailable",
-                            `${who} does not expose layer telemetry (no ${code("layer_telemetry")} capability advertised)${effLevel === "deep" ? "" : ` and telemetry level is ${code(level)}, not ${code("deep")}`}; layer data needs a backend advertising ${code("layer_telemetry")}${effLevel === "deep" ? "" : ` at ${code("--telemetry-level deep")}`}; no Sonder Inference backend advertises it yet`,
+                            `${who} does not expose layer telemetry (no ${code("layer_telemetry")} capability advertised)${effLevel === "deep" ? "" : ` and telemetry level is ${code(level)}, not ${code("deep")}`}; layer data needs a backend advertising ${code("layer_telemetry")} (e.g. ${code("llamacpp")})${effLevel === "deep" ? "" : ` at ${code("--telemetry-level deep")}`}`,
                         ),
                     );
                 } else if (has === true && effLevel !== "deep") {
@@ -342,7 +345,36 @@ export function producerCapabilities(f: StreamFacts, health?: readonly { name: s
             }
             case "kv":
                 if (f.kvEvents > 0) {
-                    panels.push(panel(id, "available", `${f.kvEvents} kv.* event(s) (logical blocks, not device memory)`));
+                    if (f.kvLogicalEvents > 0 && f.kvPhysicalEvents > 0) {
+                        panels.push(
+                            panel(
+                                id,
+                                "available",
+                                `${f.kvEvents} kv.* event(s) (${f.kvLogicalEvents} logical event(s), ${f.kvPhysicalEvents} physical backend KV)`,
+                            ),
+                        );
+                    } else if (f.kvLogicalEvents > 0) {
+                        panels.push(panel(id, "available", `${f.kvEvents} kv.* event(s) (logical blocks, not device memory)`));
+                    } else if (f.kvPhysicalEvents > 0) {
+                        const snapshotSuffix = f.kvSnapshot ? ` + logical snapshot from ${code("/v1/sonder/health")} scheduler.kv` : "";
+                        panels.push(
+                            panel(
+                                id,
+                                "available",
+                                `${f.kvPhysicalEvents} physical backend KV event(s) (cells and bytes from kv.pool.configured / kv.usage)${snapshotSuffix}`,
+                            ),
+                        );
+                    } else if (f.kvSnapshot) {
+                        panels.push(
+                            panel(
+                                id,
+                                "available",
+                                `snapshot from ${code("/v1/sonder/health")} scheduler.kv (logical blocks, not device memory); ${f.kvEvents} kv.* event(s)`,
+                            ),
+                        );
+                    } else {
+                        panels.push(panel(id, "available", `${f.kvEvents} kv.* event(s)`));
+                    }
                 } else if (f.kvSnapshot) {
                     panels.push(panel(id, "available", `snapshot from ${code("/v1/sonder/health")} scheduler.kv (logical blocks, not device memory)`));
                 } else if (f.schedulerConfigured) {

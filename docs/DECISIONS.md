@@ -162,6 +162,13 @@ Update: raised to `rust-version = "1.88"` because the committed `Cargo.lock`
 pins `time` 0.3.55 (dependabot #9), whose `time`, `time-core` 0.1.9 and
 `time-macros` 0.2.32 all declare `rust-version = "1.88.0"` (ported from #21).
 
+Update (2026-11-30): raised to `rust-version = "1.92"` for Tauri 2.13, whose
+`tauri` 2.13.0 crate declares `rust-version = "1.92"`. The dialog plugin is
+built with `default-features = false` and the `xdg-portal` feature: its default
+`gtk3` feature pulls `gtk-sys` 0.18, which conflicts (`links = "gtk-3"`) with the
+`gtk-sys` 0.19 that Tauri 2.13 uses. Linux file dialogs therefore need
+xdg-desktop-portal and a portal backend at runtime (see `src-tauri/README.md`).
+
 ## 2026-09-26 — Live ingest in the renderer
 
 The renderer connects through `src/ingest/live` (`connectLiveSession`) instead

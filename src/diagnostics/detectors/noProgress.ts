@@ -1,7 +1,7 @@
 import type { ObservatoryEvent } from "../../protocol/events";
 import { createIdentityKeys } from "../../query/identity";
 import type { Detector, Finding } from "../types";
-import { groupBy, makeFinding, str } from "../util";
+import { groupBy, makeFinding, num, str } from "../util";
 
 const REDACTED = /^\s*(?:\[redacted(?:[:\s][^\]]*)?\]|<redacted(?:[:\s][^>]*)?>|redacted|\*+)\s*$/i;
 
@@ -86,8 +86,36 @@ export const detectNoProgress: Detector = (events, config) => {
 
     for (const e of events) {
         if (e.event_type === "guard.no_progress") {
+            const tool = str(e, "tool", "tool_name");
+            const repeats = num(e, "repeats");
+            const argsHash = unredactedStr(e, "args_hash");
+            const facts: Record<string, number | string> = {};
+            if (tool !== null) {
+                facts.tool = tool;
+            }
+            if (repeats !== null) {
+                facts.repeats = repeats;
+            }
+            if (argsHash !== null) {
+                facts.args_hash = argsHash;
+            }
+            const detail =
+                tool !== null && repeats !== null
+                    ? `: repeated ${tool} x${repeats}`
+                    : tool !== null
+                      ? `: repeated ${tool}`
+                      : repeats !== null
+                        ? `: ${repeats} repeats`
+                        : "";
             findings.push(
-                makeFinding("no-progress-loop", "warning", [e], `Producer guard reported no progress${e.agent_id ? ` for ${e.agent_id}` : ""}.`, {}, "producer-reported"),
+                makeFinding(
+                    "no-progress-loop",
+                    "warning",
+                    [e],
+                    `Producer guard reported no progress${e.agent_id ? ` for ${e.agent_id}` : ""}${detail}.`,
+                    facts,
+                    "producer-reported",
+                ),
             );
         }
     }

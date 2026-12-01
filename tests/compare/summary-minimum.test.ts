@@ -90,7 +90,7 @@ describe("Compare minimum over complete request facts", () => {
         }
         for (let i = 0; i < count; i += 1) {
             const id = `compare_min_req_${String(i).padStart(6, "0")}`;
-            if (a.requests[i]!.requestId !== id || a.groups.request.units[i]!.key !== id || a.requests[i]!.startNs !== 1000 + i) throw new Error(`Complete request order lost at ${i}`);
+            if (a.requests[i]!.requestId !== id || a.groups.request.units[i]!.requestId !== id || a.requests[i]!.startNs !== 1000 + i) throw new Error(`Complete request order lost at ${i}`);
         }
         for (const key of ["ttftMs", "ttftP95Ms", "decodeTokPerSec", "promptTokens", "completionTokens", "costUsd", "budgetPeakFraction", "cacheHitRate"] as const) expect(a.totals[key]).toBeNull();
         for (const g of Object.values(a.groups)) expect(g.unattributedEvents).toBe(0);

@@ -47,9 +47,9 @@ partial overrides per detector).
 | retry-storm | `retry.scheduled` | >= 3 within 10 s; critical at 6 |
 | cache-thrash | `kv.reused` (hit), `kv.allocated` (miss), `kv.evicted` | per 5 s window (>= 10 lookups) hit rate <= 0.5x the mean of previous <= 3 windows when that baseline >= 50%; eviction churn >= 20 per 5 s |
 | model-churn | `model.load.completed`, `model.unload` | >= 4 transitions within 60 s; critical at 8 |
-| latency-outlier | `request.started` -> `request.completed`/`request.failed` | duration > 2x p95 of previous 20 requests (min 5) and >= 250 ms over it; critical at 4x |
-| error-burst | `*.failed`, `*.error` | >= 3 within 5 s; critical at 6 |
-| resource-pressure | `device.memory.sample` (`used_bytes`/`total_bytes` or `used_fraction`, `kind`), `kv.pressure` (`occupancy`) | runs >= 85% per device/kind, critical >= 95%; kv.pressure restated |
+| latency-outlier | `request.started` -> `request.completed`/`request.failed` | duration > 2x p95 of the previous 20 requests of the same stream and kind (min 5; kind from the start event, else the queued or completed event) and >= 250 ms over it; critical at 4x |
+| error-burst | `isFailureEvent`: `*.failed`, `*.*_failed` (incl. `kv.checkpoint.save_failed` / `restore_failed`), `*.error`; not `scheduler.stalled` (routine flow control) and not `scheduler.rejected` (its terminal `request.failed` is the failure) | >= 3 within 5 s; critical at 6 |
+| resource-pressure | `device.memory.sample` (`used_bytes`/`total_bytes` or `used_fraction`, `kind`), `kv.usage` series (`occupancy`/`used_fraction`/`utilization`, else `cells_used`/`cells_total`; per producer/device/scope/`model_id`), `kv.pressure` (`occupancy`/`used_fraction`/`utilization`) | runs >= 85% per device/kind, critical >= 95%; `kv.usage` runs >= 85% as one finding per run, but physical scope (the default) is capped at warning because near-full occupancy is SI's steady state (idle slots stay until `idle_lru` eviction); kv.pressure restated with its existing levels |
 
 Attribute names are **assumptions** (the envelope schema leaves `attributes`
 open). They follow `docs/TELEMETRY_PROTOCOL.md` and the lead's synthetic
@@ -113,8 +113,11 @@ the branch builds whether or not the renderer has landed.
 ## Open points for the lead
 
 - `src/query/classify.ts#isErrorEvent` counts retries and guards as errors;
-  diagnostics uses a narrower `isFailureEvent` (`*.failed`, `*.error`) so
-  error bursts do not double-count retry storms / guards.
+  diagnostics uses a narrower `isFailureEvent` (`*.failed`, `*.*_failed`,
+  `*.error`) so error bursts do not double-count retry storms / guards.
+  `isFailureEvent` excludes `scheduler.stalled` (routine per-step grant
+  deadline flow control) and `scheduler.rejected` (the request also ends as
+  `request.failed`, which is the one that counts); both classify as `resource`.
 - `renderFindingsPanel` is not unit-tested (no DOM environment in vitest
   config); its behaviour is in `FindingsController`, which is tested.
 - Findings over a live stream are recomputed from scratch; fine for M1-sized

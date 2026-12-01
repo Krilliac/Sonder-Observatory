@@ -23,7 +23,7 @@ export const STAGES: readonly StageDef[] = [
     { id: "route", label: "Route", evidence: "Runtime request.started, route.selected, route.changed" },
     { id: "queue", label: "Queue", evidence: "request.queued, scheduler.enqueued, scheduler.preempted" },
     { id: "prefill", label: "Prefill", evidence: "request.started, scheduler.admitted, scheduler.prefill.*, kv.allocated, kv.reused" },
-    { id: "layers", label: "Layers", evidence: "backend.layer.* (reserved; deep telemetry only)" },
+    { id: "layers", label: "Layers", evidence: "backend.layer.* (deep telemetry only)" },
     { id: "decode", label: "Decode", evidence: "inference.decode.started, inference.token.generated" },
     { id: "output", label: "Output", evidence: "request.completed, request.failed, request.cancelled" },
 ];
@@ -161,6 +161,10 @@ export interface KvPhysical {
     evictedTokens: number;
     evictedBytes: number;
     lastEvictReason: string | null;
+    /** Physical kv.shifted: events, discarded tokens and bytes. */
+    shifts: number;
+    shiftedTokens: number;
+    shiftedBytes: number;
 }
 
 export interface LayerEntity {
@@ -185,7 +189,7 @@ export interface OperatorEntity {
     operator: string;
     layer: number | null;
     events: number;
-    totalDurationMs: number;
+    totalDurationMs: number | null;
     ratePerSec: number;
     evidence: string[];
 }
