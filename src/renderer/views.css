@@ -25,14 +25,17 @@
    cut off fades out. Set only while the rail overflows on that side; a mask paints
    only, so no layout budget changes. Only the alpha of the mask colour counts; a token keeps the CSS token rule. */
 .tabs[data-fade-start] {
+    -webkit-mask-image: linear-gradient(to right, transparent, var(--color-surface) var(--space-6));
     mask-image: linear-gradient(to right, transparent, var(--color-surface) var(--space-6));
 }
 
 .tabs[data-fade-end] {
+    -webkit-mask-image: linear-gradient(to left, transparent, var(--color-surface) var(--space-6));
     mask-image: linear-gradient(to left, transparent, var(--color-surface) var(--space-6));
 }
 
 .tabs[data-fade-start][data-fade-end] {
+    -webkit-mask-image: linear-gradient(to right, transparent, var(--color-surface) var(--space-6), var(--color-surface) calc(100% - var(--space-6)), transparent);
     mask-image: linear-gradient(to right, transparent, var(--color-surface) var(--space-6), var(--color-surface) calc(100% - var(--space-6)), transparent);
 }
 

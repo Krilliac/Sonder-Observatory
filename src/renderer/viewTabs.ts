@@ -14,6 +14,7 @@ import { VIEWS, type ViewId } from "./appLayout";
 import { byId, h } from "./dom";
 import { fmtRelNs } from "./format";
 import type { ObservatoryPanel, PanelContext } from "./panels";
+import { LazyPanel, paintLazyState } from "./lazyPanel";
 import { LIVE_PANEL_REFRESH_MS, refreshDue } from "./renderPolicy";
 
 export interface ViewTabsHooks {
@@ -53,17 +54,35 @@ export class ViewTabsController {
      * throttled while live. Loaded on first use (it and src/export are split
      * out of the main bundle).
      */
-    private compare: ComparePanel | null = null;
-    private compareLoading = false;
+    private readonly compareLazy: LazyPanel<ComparePanel>;
+    /** Which lazy state the Compare container shows (so a steady state is not repainted every frame). */
+    private comparePainted = "";
     /** 3D Inference tab (src/inference3d, with three.js): its own lazy chunk, loaded on first use. */
-    private inference3d: Inference3DPanel | null = null;
-    private inference3dLoading = false;
+    private readonly inference3dLazy: LazyPanel<Inference3DPanel>;
+    private inference3dPainted = "";
     /** The one warning element of the 3D tab: reused for every failed update, so failures do not pile up nodes. */
     private inference3dWarning: HTMLElement | null = null;
 
     constructor(panels: readonly ObservatoryPanel[], hooks: ViewTabsHooks) {
         this.panels = panels;
         this.hooks = hooks;
+        this.compareLazy = new LazyPanel(
+            async () => {
+                const { ComparePanel } = await import("../compare/panel");
+                return new ComparePanel({ describeCurrent: () => this.hooks.describeSource() });
+            },
+            () => this.hooks.onRender(),
+        );
+        this.inference3dLazy = new LazyPanel(
+            async () => {
+                const { Inference3DPanel } = await import("../inference3d/inference3dPanel");
+                return new Inference3DPanel({
+                    onInspect: (event) => this.hooks.selectEvent(event),
+                    onEvidence: (ids) => this.hooks.setHighlighted(ids),
+                });
+            },
+            () => this.hooks.onRender(),
+        );
         this.diag = new FindingsController({
             highlightEvents: (ids) => this.hooks.setHighlighted(ids),
             selectEvent: (id) => this.hooks.selectEventById(id),
@@ -88,7 +107,7 @@ export class ViewTabsController {
     }
 
     invalidatePalette(): void {
-        this.inference3d?.invalidatePalette();
+        this.inference3dLazy.value?.invalidatePalette();
     }
 
     render(view: ViewId, visible: readonly ObservatoryEvent[]): void {
@@ -143,25 +162,19 @@ export class ViewTabsController {
         if (container.hidden) {
             return;
         }
-        if (!this.compare) {
-            if (!this.compareLoading) {
-                this.compareLoading = true;
-                container.replaceChildren(h("p", { class: "muted", text: "Loading Compare…" }));
-                import("../compare/panel").then(
-                    ({ ComparePanel }) => {
-                        this.compare = new ComparePanel({ describeCurrent: () => this.hooks.describeSource() });
-                        this.hooks.onRender();
-                    },
-                    (error: unknown) => {
-                        this.compareLoading = false;
-                        container.replaceChildren(h("p", { class: "warning", text: `Compare failed to load: ${(error as Error)?.message ?? String(error)}` }));
-                    },
-                );
-            }
+        const compare = this.compareLazy.value;
+        if (!compare) {
+            this.comparePainted = paintLazyState(
+                container,
+                this.compareLazy,
+                { loading: "Loading Compare…", failed: "Compare failed to load" },
+                this.comparePainted,
+                () => this.hooks.onRender(),
+            );
             return;
         }
         try {
-            this.compare.render(container, this.panelContext(visible));
+            compare.render(container, this.panelContext(visible));
         } catch (error) {
             container.replaceChildren(h("p", { class: "warning", text: `Compare failed: ${(error as Error).message}` }));
         }
@@ -171,36 +184,30 @@ export class ViewTabsController {
     private render3d(visible: readonly ObservatoryEvent[]): void {
         const container = byId("view-3d");
         if (container.hidden) {
-            this.inference3d?.setActive(false);
+            this.inference3dLazy.value?.setActive(false);
             return;
         }
-        if (!this.inference3d) {
-            if (!this.inference3dLoading) {
-                this.inference3dLoading = true;
-                container.replaceChildren(h("p", { class: "muted", text: "Loading the 3D view…" }));
-                import("../inference3d/inference3dPanel").then(
-                    ({ Inference3DPanel }) => {
-                        this.inference3d = new Inference3DPanel({
-                            onInspect: (event) => this.hooks.selectEvent(event),
-                            onEvidence: (ids) => this.hooks.setHighlighted(ids),
-                        });
-                        container.replaceChildren(this.inference3d.element);
-                        this.hooks.onRender();
-                    },
-                    (error: unknown) => {
-                        this.inference3dLoading = false;
-                        container.replaceChildren(h("p", { class: "warning", text: `The 3D view failed to load: ${(error as Error)?.message ?? String(error)}` }));
-                    },
-                );
-            }
+        const inference3d = this.inference3dLazy.value;
+        if (!inference3d) {
+            this.inference3dPainted = paintLazyState(
+                container,
+                this.inference3dLazy,
+                { loading: "Loading the 3D view…", failed: "The 3D view failed to load" },
+                this.inference3dPainted,
+                () => this.hooks.onRender(),
+            );
             return;
         }
-        this.inference3d.setActive(true);
+        if (this.inference3dPainted !== "ready") {
+            this.inference3dPainted = "ready";
+            container.replaceChildren(inference3d.element);
+        }
+        inference3d.setActive(true);
         const health = this.hooks.healthByInstance();
         const cursor = this.hooks.getCursor();
         const store = this.hooks.getStore();
         try {
-            this.inference3d.update({
+            inference3d.update({
                 all: store.events,
                 visible,
                 nowNs: cursor.events.length > 0 ? cursor.originNs + cursor.position : null,

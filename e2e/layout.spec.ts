@@ -116,6 +116,27 @@ async function barGeometry(page: Page): Promise<BarGeometry> {
     );
 }
 
+/** Least content width (inside padding) of a status pill: room for the state word and an ellipsis. */
+const MIN_PILL_CONTENT = 60;
+
+/**
+ * Content width (inside padding) of the source and capture pills. A pill squeezed to its padding box has
+ * a content width of 0: it is on screen and hoverable but shows only a clipped fragment of its text.
+ * Measured with Linux fonts (CI): the bar must leave them room to show text.
+ */
+async function expectPillsReadable(page: Page): Promise<void> {
+    const widths = await page.evaluate(() =>
+        ["source-badge", "capture-badge"].map((id) => {
+            const el = document.getElementById(id)!;
+            const cs = getComputedStyle(el);
+            return { id, content: el.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) };
+        }),
+    );
+    for (const w of widths) {
+        expect(w.content, `#${w.id} content width (a clipped fragment at 0)`).toBeGreaterThanOrEqual(MIN_PILL_CONTENT);
+    }
+}
+
 function expectStatusClearOfActions(g: BarGeometry): void {
     // The check measured something: four status items at least (chip, source, capture, mode) and the six actions.
     expect(g.statusCount, "status items measured").toBeGreaterThanOrEqual(4);
@@ -244,6 +265,8 @@ test.describe("app bar", () => {
                 expect(b.x, `${order[i]} comes after ${order[i - 1]}`).toBeGreaterThanOrEqual(boxes[i - 1]!.x + boxes[i - 1]!.width - 1);
             }
         }
+        // One row does not cost the pills their text: the source and capture pills keep room to read.
+        await expectPillsReadable(page);
         // The page title stays in the document for assistive technology.
         await expect(page.locator(".topbar h1")).toHaveText("Sonder Observatory");
         await expect(page.locator("#file-input + #file-open")).toHaveCount(1);
@@ -283,8 +306,10 @@ test.describe("app bar", () => {
 });
 
 test.describe("app bar with long status text", () => {
-    /** Widths around each tier of the bar: one row (1440, 1360), two rows (1359, 1280, 1024), narrow (420). */
-    const WIDTHS = [1440, 1360, 1359, 1280, 1024, 420] as const;
+    /** Widths around each tier of the bar: one row (1440 to 1520; the condensed band ends at 1519), two rows (1439, 1360, 1359, 1280, 1024), narrow (420). */
+    const WIDTHS = [1520, 1519, 1440, 1439, 1360, 1359, 1280, 1024, 420] as const;
+    /** Widths where the pills must be readable, not clipped to their padding (the one-row bar at 1440 included). */
+    const READABLE_PILL_WIDTHS: readonly number[] = [1520, 1519, 1440, 1439, 1360, 1359, 1280, 1024];
 
     for (const width of WIDTHS) {
         test(`${width} wide: a long capture policy never covers the actions`, async ({ page }, testInfo) => {
@@ -303,6 +328,9 @@ test.describe("app bar with long status text", () => {
             await expect(capture).toHaveAttribute("title", `text capture: ${LONG_POLICY}`);
             await shot(page, testInfo, `layout-appbar-long-status-${width}`);
             expectStatusClearOfActions(await barGeometry(page));
+            if (READABLE_PILL_WIDTHS.includes(width)) {
+                await expectPillsReadable(page);
+            }
             for (const selector of ["#conn-chip", "#source-badge", "#capture-badge", "#mode-badge", "#file-open", "#save-btn", "#shortcuts-btn"]) {
                 await expect(page.locator(selector), `${selector} is hidden`).toBeVisible();
                 const b = await box(page, selector);
@@ -340,6 +368,7 @@ test.describe("app bar with long status text", () => {
                 await expect(page.locator("#source-badge")).toContainText("live · 2 producers");
                 await shot(page, testInfo, `layout-appbar-partly-connected-${width}`);
                 expectStatusClearOfActions(await barGeometry(page));
+                await expectPillsReadable(page);
             });
         }
     });

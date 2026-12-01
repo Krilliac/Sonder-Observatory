@@ -78,6 +78,22 @@ function setStatusText(el: HTMLElement, text: string, tone?: string): void {
     }
 }
 
+const CAPTURE_PREFIX = "text capture: ";
+
+/**
+ * #capture-badge reads "text capture: <policy>". The prefix is its own span so shell.css can drop it
+ * visually (kept for assistive technology) where the one-row bar is tight, which leaves the policy,
+ * the part that matters, readable. textContent stays the whole sentence.
+ */
+function setCaptureBadge(el: HTMLElement, policy: string, tone: string): void {
+    if (el.textContent !== `${CAPTURE_PREFIX}${policy}`) {
+        el.replaceChildren(h("span", { class: "badge-prefix", text: CAPTURE_PREFIX }), policy);
+    }
+    if (el.dataset.tone !== tone) {
+        el.dataset.tone = tone;
+    }
+}
+
 /** Sets or removes a tooltip, only when it changed. */
 function setTitle(el: HTMLElement, title: string): void {
     if (title === "") {
@@ -122,7 +138,7 @@ export function renderHeaderStatus(input: HeaderStatusInput): void {
     const policy = s.capturePolicy;
     const capture = byId("capture-badge");
     const captureText = `text capture: ${policy}`;
-    setStatusText(capture, captureText, captureTone(policy));
+    setCaptureBadge(capture, policy, captureTone(policy));
     // A long declared policy is cut with an ellipsis where the bar is narrow (shell.css); the tooltip has all of it.
     setTitle(capture, captureText);
     const save = byId<HTMLButtonElement>("save-btn");
