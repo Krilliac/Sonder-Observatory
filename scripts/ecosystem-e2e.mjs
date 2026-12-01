@@ -578,7 +578,7 @@ function runtimeState(label) {
 function runtimeBinding(extra = {}) {
     return {
         SONDER_MODEL_BACKEND: "sonder-inference",
-        SONDER_EMBEDDING_PROVIDER: "ollama",
+        SONDER_EMBEDDING_PROVIDER: "sonder-inference",
         SONDER_INFERENCE_BASE_URL: INFERENCE_URL,
         SONDER_INFERENCE_MODEL: "mock:tiny",
         ...extra,
@@ -1148,31 +1148,24 @@ async function main() {
                 skip("negative.fallback-fails-closed", "the fallback home was not migrated");
                 return;
             }
-            if (await portAnswers(PORTS.inference)) {
-                throw new Error(`something still answers on ${INFERENCE_URL}; the control needs Inference down`);
-            }
             const logFile = path.join(WORKDIR, "runtime-fallback.log");
             artifact("runtime_fallback_log", logFile);
-            await startRuntime("runtime-fallback", PORTS.runtimeAlt, { ...fallbackState, ...runtimeBinding({ SONDER_INFERENCE_FALLBACK: "ollama" }) }, logFile);
-            const stream = recordStream("runtime_fallback", `${RUNTIME_ALT_URL}/v1/observability/events?format=ndjson`, path.join(WORKDIR, "runtime-fallback-stream.ndjson"));
-            await waitFor(() => stream.events.some((e) => e.event_type === "session.started"), { timeoutMs: 10_000, what: "the fallback runtime stream" });
-            const r = await chatTurn(RUNTIME_ALT_URL, 30_000);
-            await waitFor(() => eventsFor(stream, (e) => e.request_id === r.turnId && e.event_type.startsWith("request.") && e.event_type !== "request.started").length > 0, {
-                timeoutMs: 10_000,
-                what: "the fallback turn's terminal event",
-            }).catch(() => undefined);
-            const events = eventsFor(stream, (e) => e.request_id === r.turnId);
-            const changed = events.find((e) => e.event_type === "route.changed");
-            stream.close();
-            await stopProcess("runtime-fallback", { signal: "SIGINT", graceMs: 30_000 });
+            const t0 = Date.now();
+            const r = await runLogged(PYTHON, ["-m", "sonder_runtime", "serve", "--skip-ollama", String(PORTS.runtimeAlt)], {
+                cwd: RUNTIME_DIR,
+                env: childEnv({ ...fallbackState, ...runtimeBinding({ SONDER_INFERENCE_FALLBACK: "ollama" }) }),
+                logFile,
+                timeoutMs: 30_000,
+            });
+            const ms = Date.now() - t0;
+            const output = existsSync(logFile) ? readFileSync(logFile, "utf8") : "";
+            const refused = !r.timedOut && r.code !== 0 && r.code !== null;
+            const namesFallback = output.includes("SONDER_INFERENCE_FALLBACK");
+            const namesRetired = /retired/i.test(output);
             gate(
                 "negative.fallback-fails-closed",
-                r.status >= 500 &&
-                    r.ms < 15_000 &&
-                    changed?.attributes?.from_provider === "sonder_inference" &&
-                    changed?.attributes?.to_provider === "ollama" &&
-                    events.some((e) => e.event_type === "request.failed"),
-                `HTTP ${r.status} in ${r.ms} ms; route.changed ${changed ? `${changed.attributes.from_provider} -> ${changed.attributes.to_provider} (${changed.attributes.reason_code})` : "missing"}; events [${events.map((e) => e.event_type).join(", ")}]`,
+                refused && namesFallback && namesRetired,
+                `exit ${r.code} (timedOut ${r.timedOut}) in ${ms} ms; names SONDER_INFERENCE_FALLBACK ${namesFallback}; mentions retired ${namesRetired}`,
             );
         });
         await stopProcess("viewer");

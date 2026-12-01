@@ -15,6 +15,7 @@
 import type { ObservatoryEvent } from "../protocol/events";
 import { boundRejectedLine } from "../protocol/size";
 import { totalDroppedEvents } from "../query/attributes";
+import { tupleKey } from "../query/identity";
 import {
     MAX_RECORDING_EVENTS,
     MAX_RECORDING_HEAP_BYTES,
@@ -83,8 +84,18 @@ export function buildManifest(
     createdAt: Date = new Date(),
 ): RecordingManifest {
     const producers = new Map<string, RecordingManifest["producers"][number]>();
+    // Scope completeness by producer + session_id so two producers sharing a
+    // session_id cannot mask each other's missing terminal event.
+    // Terminal events: session.ended (protocol / Runtime), session.closed
+    // (Sonder-Inference sessions) and engine.stopped (Inference's engine scope).
+    // A (producer, session) holding only producer housekeeping (Inference
+    // reports telemetry.dropped under its telemetry instance id) has no end to
+    // wait for.
+    const sessionScopes = new Set<string>();
+    const ended = new Set<string>();
+    const substantive = new Set<string>();
     for (const e of events) {
-        const key = `${e.producer.name}\u0000${e.producer.version}\u0000${e.producer.node_id}`;
+        const key = tupleKey("producer", e.producer.name, e.producer.version, e.producer.node_id);
         const role = typeof e.producer.role === "string" ? e.producer.role : null;
         const known = producers.get(key);
         if (!known) {
@@ -99,15 +110,17 @@ export function buildManifest(
             known.role ??= role;
             known.synthetic ||= isSyntheticProducer(e.producer);
         }
+        const scopeKey = tupleKey("producer-session", key, e.session_id);
+        sessionScopes.add(scopeKey);
+        if (SESSION_END_EVENTS.has(e.event_type)) {
+            ended.add(scopeKey);
+        }
+        if (!e.event_type.startsWith("telemetry.")) {
+            substantive.add(scopeKey);
+        }
     }
     const sessions = unique(events.map((e) => e.session_id));
-    // Terminal events: session.ended (protocol / Runtime), session.closed
-    // (Sonder-Inference sessions) and engine.stopped (Inference's engine scope).
-    const ended = new Set(events.filter((e) => SESSION_END_EVENTS.has(e.event_type)).map((e) => e.session_id));
-    // A "session" holding only producer housekeeping (Inference reports
-    // telemetry.dropped under its telemetry instance id) has no end to wait for.
-    const substantive = new Set(events.filter((e) => !e.event_type.startsWith("telemetry.")).map((e) => e.session_id));
-    const judged = sessions.filter((s) => substantive.has(s));
+    const judged = [...sessionScopes].filter((s) => substantive.has(s));
     const policies = unique(
         events
             .filter((e) => e.event_type === "session.started" || e.event_type === "session.created")
