@@ -12,7 +12,14 @@
 import { classifyProducerUrl } from "../ingest/live/discovery";
 import type { TransportPreference } from "../ingest/live/endpoint";
 import type { ProducerNode } from "../ingest/live/health";
-import { LOCAL_PRESETS, probeProducer, type ProbeOptions, type ProbeResult, type ProducerEndpointInput } from "../ingest/live/manager";
+import {
+    LOCAL_PRESETS,
+    normalizeEndpointUrl,
+    probeProducer,
+    type ProbeOptions,
+    type ProbeResult,
+    type ProducerEndpointInput,
+} from "../ingest/live/manager";
 import { h } from "./dom";
 import { fmtBytes } from "./format";
 import { redactUrlSecrets } from "./params";
@@ -223,6 +230,12 @@ export interface ConnectionPanelCallbacks {
     onConnect(input: ProducerEndpointInput): void;
     /** Injected for tests; defaults to probeProducer. */
     probe?: (url: string, opts: ProbeOptions) => Promise<ProbeResult>;
+    /**
+     * Returns currently active producer URLs so Connect stack can skip duplicates and update its button state.
+     * Contract: only connections that are neither "failed" nor "closed" count as connected; a failed stack must
+     * not read as "Stack connected". Build the list with `connectedProducerUrls(manager.list())`.
+     */
+    getConnectedUrls?: () => readonly string[];
 }
 
 export class ConnectionPanel {
@@ -233,6 +246,8 @@ export class ConnectionPanel {
     private readonly result: HTMLElement;
     private readonly recentList: HTMLUListElement;
     private readonly recentSection: HTMLElement;
+    private readonly connectStackBtn: HTMLButtonElement;
+    private connectedUrls = new Set<string>();
     private recent: RecentEndpoint[];
     private probeRun = 0;
 
@@ -306,18 +321,18 @@ export class ConnectionPanel {
                 return h("li", {}, btn);
             }),
         );
-        const connectStack = h("button", {
+        this.connectStackBtn = h("button", {
             id: "connect-stack-btn",
             type: "button",
             class: "small",
             text: "Connect stack",
             title: "Connect Runtime bridge (:5174), local Inference (:11437), and Node1 Inference (:5175)",
         });
-        connectStack.addEventListener("click", () => this.connectStack());
+        this.connectStackBtn.addEventListener("click", () => this.connectStack());
         const bridgeSection = h(
             "div",
             { class: "preset-group" },
-            h("div", { class: "subhead" }, h("h3", { text: "Bridged telemetry" }), connectStack),
+            h("div", { class: "subhead" }, h("h3", { text: "Bridged telemetry" }), this.connectStackBtn),
             bridgePresets,
         );
         this.recentList = h("ul", { id: "recent-endpoints", class: "endpoint-list" });
@@ -340,6 +355,7 @@ export class ConnectionPanel {
             this.recentSection,
         );
         this.renderRecent();
+        this.updateStackButton();
     }
 
     get url(): string {
@@ -373,11 +389,37 @@ export class ConnectionPanel {
         return token === "" ? undefined : token;
     }
 
+    /** Updates the active endpoint list used to disable/relabel Connect stack when all stack endpoints are connected. */
+    setConnectedUrls(urls: readonly string[]): void {
+        this.connectedUrls = new Set(urls.map(normalizeEndpointUrl));
+        this.updateStackButton();
+    }
+
+    private currentConnectedUrls(): ReadonlySet<string> {
+        const live = this.callbacks.getConnectedUrls?.();
+        if (live !== undefined) {
+            return new Set(live.map(normalizeEndpointUrl));
+        }
+        return this.connectedUrls;
+    }
+
+    private updateStackButton(): void {
+        const connected = this.currentConnectedUrls();
+        const allConnected = FULL_STACK_ENDPOINTS.every((url) => connected.has(normalizeEndpointUrl(url)));
+        this.connectStackBtn.disabled = allConnected;
+        this.connectStackBtn.textContent = allConnected ? "Stack connected" : "Connect stack";
+    }
+
     private connectStack(): void {
         this.setResult(null);
+        const connected = this.currentConnectedUrls();
         for (const url of FULL_STACK_ENDPOINTS) {
+            if (connected.has(normalizeEndpointUrl(url))) {
+                continue;
+            }
             this.callbacks.onConnect({ url, transport: "auto" });
         }
+        this.updateStackButton();
     }
 
     private connect(): void {

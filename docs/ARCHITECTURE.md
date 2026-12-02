@@ -49,7 +49,7 @@ Live producer protocol (see [INTEGRATION.md](INTEGRATION.md) and [TELEMETRY_PROT
 
 - **discovery:** Observatory connects directly to each producer (Runtime does not relay Inference telemetry), fetches `GET /.well-known/sonder-telemetry`, and validates the `sonder.telemetry.producer/1` discovery document
 - **stream order:** Server-Sent Events (SSE) first, then chunked NDJSON, then WebSocket
-- **local (browser, embedded WebView, standalone Tauri):** plain `http` / `ws` are restricted to loopback listeners (`localhost`, `[::1]` and any `127.0.0.0/8` address)
+- **local (browser, embedded WebView, standalone Tauri):** plain `http` / `ws` are restricted to loopback listeners (`127.0.0.1` and `localhost`; `[::1]` is refused because CSP host sources cannot express IPv6 literals)
 - **remote:** non-loopback endpoints require TLS (`https` / `wss`)
 - **authentication:** optional per-producer `Authorization: Bearer` token held in memory only (never placed in URLs or WebSocket query parameters; the desktop shell binds `--token-file` to the preceding `--connect` URL)
 

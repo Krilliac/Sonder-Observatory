@@ -49,14 +49,24 @@ function trimNonEmpty(value: string | null | undefined): string | null {
     return trimmed.length > 0 ? trimmed : null;
 }
 
+function instanceMatches(snapshotInstance: string | null | undefined, expectedInstance: string | null): boolean {
+    const snap = trimNonEmpty(snapshotInstance);
+    if (snap === null || expectedInstance === null) {
+        return true;
+    }
+    return snap === expectedInstance;
+}
+
 /**
  * Extracts a merged live node hardware & residency snapshot from a connection's
  * `/v1/sonder/node` payload (or GPU-enriched `/v1/sonder/health` fallback).
  * Returns null when the producer has neither a node document nor GPU inventory.
  */
 export function liveNodeSnapshotOf(c: ProducerConnection, closed = false): LiveNodeSnapshot | null {
-    const node = c.node ?? null;
-    const health = c.health;
+    const identityInst = trimNonEmpty(c.identity?.instance_id);
+    const node = c.node && instanceMatches(c.node.instanceId, identityInst) ? c.node : null;
+    const health = c.health && instanceMatches(c.health.instanceId, identityInst) ? c.health : null;
+    const freshHealth = c.healthFresh === true && health !== null ? health : null;
     const hasHealthHardware =
         health !== null &&
         ((health.gpus !== undefined && health.gpus.length > 0) ||
@@ -66,11 +76,32 @@ export function liveNodeSnapshotOf(c: ProducerConnection, closed = false): LiveN
         return null;
     }
     const source: "node" | "health" = node ? "node" : "health";
-    const gpus = node ? node.gpus : (health?.gpus ?? []);
-    const gpuPool = node?.gpuPool ?? health?.gpuPool ?? null;
-    const combinedGpuVramMib = node?.combinedGpuVramMib ?? health?.combinedGpuVramMib ?? gpuPool?.combinedGpuVramMib ?? null;
-    const backends = node && node.backends.length > 0 ? node.backends : (health?.backends ?? []);
-    const models = node && node.models.length > 0 ? node.models : (health?.models ?? []);
+    const gpus =
+        freshHealth?.gpus !== undefined && freshHealth.gpus.length > 0
+            ? freshHealth.gpus
+            : node
+                ? node.gpus
+                : (health?.gpus ?? []);
+    const gpuPool = freshHealth?.gpuPool ?? node?.gpuPool ?? health?.gpuPool ?? null;
+    const combinedGpuVramMib =
+        freshHealth?.combinedGpuVramMib ??
+        freshHealth?.gpuPool?.combinedGpuVramMib ??
+        node?.combinedGpuVramMib ??
+        health?.combinedGpuVramMib ??
+        gpuPool?.combinedGpuVramMib ??
+        null;
+    const backends =
+        freshHealth && freshHealth.backends.length > 0
+            ? freshHealth.backends
+            : node && node.backends.length > 0
+                ? node.backends
+                : (health?.backends ?? []);
+    const models =
+        freshHealth !== null
+            ? freshHealth.models
+            : node && node.models.length > 0
+                ? node.models
+                : (health?.models ?? []);
     const capabilities = node ? node.capabilities : {};
     const availableBackends = backends.filter((b) => b.available !== false).length;
 
@@ -179,8 +210,14 @@ export class LiveController {
         this.connectEpoch += 1;
         const remembered: RememberedInput = { url: input.url, transport: input.transport ?? "auto", ...(input.label ? { label: input.label } : {}) };
         void this.manager.add(input).then((connection) => {
+            const live = new Set(this.manager.list().map((c) => c.id));
+            for (const id of this.inputs.keys()) {
+                if (!live.has(id) && !this.closed.has(id)) {
+                    this.inputs.delete(id);
+                }
+            }
             // Removed while it connected (a disconnect-all, or Remove): nothing will ever delete this entry later.
-            if (this.manager.list().some((c) => c.id === connection.id)) {
+            if (live.has(connection.id)) {
                 this.inputs.set(connection.id, remembered);
             }
             this.hooks.onQueueRender();
@@ -229,6 +266,7 @@ export class LiveController {
     async removeProducer(id: string): Promise<void> {
         this.inputs.delete(id);
         if (this.closed.delete(id)) {
+            this.inputs.delete(id);
             this.hooks.onRender();
             return;
         }
@@ -308,16 +346,18 @@ export class LiveController {
         const levels = new Map<string, string>();
         const schedulers = new Map<string, HealthScheduler>();
         for (const c of this.activeConnections) {
-            const instance = c.identity?.instance_id;
-            if (instance && c.health) {
-                map.set(instance, c.health.backends);
+            const instance = trimNonEmpty(c.identity?.instance_id);
+            const healthOk = instance !== null && c.health !== null && instanceMatches(c.health.instanceId, instance);
+            if (healthOk) {
+                map.set(instance, c.health!.backends);
                 // Only a fresh snapshot reaches derive; freshness is in the stamp, so a flip re-renders an idle view.
                 const fresh = freshScheduler(c);
                 if (fresh) {
                     schedulers.set(instance, fresh);
                 }
             }
-            const declared = c.discovery?.sampling_level ?? c.health?.telemetryLevel ?? null;
+            const discoveryOk = instance !== null && c.discovery !== null && instanceMatches(c.discovery.producer.instance_id, instance);
+            const declared = (discoveryOk ? c.discovery!.sampling_level : null) ?? (healthOk ? c.health!.telemetryLevel : null) ?? null;
             if (instance && declared) {
                 levels.set(instance, declared);
             }
@@ -345,8 +385,12 @@ export class LiveController {
     nodeByInstance(): { map: Map<string, ProducerNode>; stamp: string } {
         const map = new Map<string, ProducerNode>();
         for (const c of this.activeConnections) {
-            const instance = c.node?.instanceId ?? c.identity?.instance_id;
-            if (instance && c.node) {
+            const identityInst = trimNonEmpty(c.identity?.instance_id);
+            if (!c.node || !instanceMatches(c.node.instanceId, identityInst)) {
+                continue;
+            }
+            const instance = trimNonEmpty(c.node.instanceId) ?? identityInst;
+            if (instance) {
                 map.set(instance, c.node);
             }
         }

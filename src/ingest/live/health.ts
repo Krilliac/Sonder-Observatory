@@ -89,6 +89,8 @@ export interface HealthSchedulerCounters {
 }
 
 export interface ProducerHealth {
+    /** Optional producer instance identity reported on `/v1/sonder/health` (`instance_id` or `producer.instance_id`). */
+    instanceId?: string | null;
     backends: HealthBackend[];
     /** Optional scheduler snapshot (newer servers only). */
     scheduler?: HealthScheduler;
@@ -326,6 +328,12 @@ export function parseHealth(value: unknown): ProducerHealth | null {
         models,
         telemetryLevel: telemetry && typeof telemetry.level === "string" ? telemetry.level : null,
     };
+    const instanceId =
+        boundedText(value.instance_id) ??
+        (isObject(value.producer) ? boundedText(value.producer.instance_id) : null);
+    if (instanceId !== null) {
+        out.instanceId = instanceId;
+    }
     if (Array.isArray(value.gpus)) {
         out.gpus = parseGpuInventory(value.gpus);
     }
