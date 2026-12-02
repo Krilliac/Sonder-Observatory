@@ -410,7 +410,7 @@ mod tests {
         assert!(err.contains("127.0.0.1"), "{err}");
         assert!(err.contains("localhost"), "{err}");
         let v6 = validate_connect_url("http://[::1]:11435/sse").unwrap_err();
-        assert!(v6.contains("[::1]") && v6.contains("127.0.0.1") && v6.contains("localhost"), "{v6}");
+        assert!(v6.contains("[::1] is not supported") && v6.contains("IPv6 literals") && v6.contains("127.0.0.1"), "{v6}");
     }
 
     #[test]

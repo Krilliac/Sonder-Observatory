@@ -144,7 +144,7 @@ describe("resolveEndpoint", () => {
         for (const url of ["http://[::1]:11435/v1/observability/events", "ws://[::1]:8765"]) {
             const v6 = resolveEndpoint(url);
             expect(v6).toMatchObject({ ok: false, loopback: false });
-            expect(v6.message).toMatch(/\[::1\]/);
+            expect(v6.message).toMatch(/\[::1\] is not supported.*IPv6 literals/);
             expect(v6.message).toMatch(/127\.0\.0\.1/);
             expect(v6.message).toMatch(/localhost/);
         }
