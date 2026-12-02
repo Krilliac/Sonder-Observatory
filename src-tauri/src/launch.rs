@@ -277,13 +277,13 @@ fn is_ws(url: &str) -> bool {
 fn is_loopback(host: &str) -> bool {
     matches!(
         host.to_ascii_lowercase().as_str(),
-        "127.0.0.1" | "localhost" | "[::1]" | "::1"
+        "127.0.0.1" | "localhost"
     )
 }
 
 /// Live telemetry URL policy (docs/SECURITY_PRIVACY.md): `wss`/`https` to any
-/// host, plain `ws`/`http` only to CSP-permitted loopback hosts (`127.0.0.1`,
-/// `localhost`, or `[::1]`). Credentials and token query parameters in the URL
+/// host, plain `ws`/`http` only to CSP-permitted loopback hosts (`127.0.0.1`
+/// or `localhost`; CSP host sources cannot express IPv6 literals, so `[::1]` is refused). Credentials and token query parameters in the URL
 /// are refused.
 pub fn validate_connect_url(input: &str) -> Result<String, String> {
     let url = Url::parse(input).map_err(|e| format!("invalid URL ({e})"))?;
@@ -300,10 +300,15 @@ pub fn validate_connect_url(input: &str) -> Result<String, String> {
     match url.scheme() {
         "wss" | "https" => {}
         scheme @ ("ws" | "http") => {
+            if host == "[::1]" {
+                return Err(format!(
+                    "plain {scheme}:// to [::1] is not supported: the webview CSP cannot allow IPv6 literals; use 127.0.0.1 or localhost"
+                ));
+            }
             if !is_loopback(host) {
                 let secure = if scheme == "ws" { "wss" } else { "https" };
                 return Err(format!(
-                    "plain {scheme}:// is only allowed to a loopback host (127.0.0.1, localhost, or [::1]); use {secure}:// for {host}"
+                    "plain {scheme}:// is only allowed to a loopback host (127.0.0.1 or localhost); use {secure}:// for {host}"
                 ));
             }
         }
@@ -370,9 +375,7 @@ mod tests {
         for ok in [
             "ws://127.0.0.1:1/t",
             "ws://localhost:1/t",
-            "ws://[::1]:1/t",
             "http://127.0.0.1:11435",
-            "http://[::1]:11435/sse",
             "http://localhost:11437/.well-known/sonder-telemetry",
             "wss://node.example:443/t",
             "https://node.example/v1/observability/events?format=ndjson",
@@ -380,6 +383,8 @@ mod tests {
             assert!(validate_connect_url(ok).is_ok(), "{ok}");
         }
         for bad in [
+            "ws://[::1]:1/t",
+            "http://[::1]:11435/sse",
             "http://127.0.0.2:1/sse",
             "http://127.1.2.3:1/sse",
             "ws://127.1.2.3:1/t",
@@ -404,7 +409,8 @@ mod tests {
         let err = validate_connect_url("http://127.1.2.3:1/sse").unwrap_err();
         assert!(err.contains("127.0.0.1"), "{err}");
         assert!(err.contains("localhost"), "{err}");
-        assert!(err.contains("[::1]"), "{err}");
+        let v6 = validate_connect_url("http://[::1]:11435/sse").unwrap_err();
+        assert!(v6.contains("[::1]") && v6.contains("127.0.0.1") && v6.contains("localhost"), "{v6}");
     }
 
     #[test]

@@ -141,15 +141,20 @@ describe("resolveEndpoint", () => {
 
     it("keeps loopback behaviour and refuses unsafe URLs", () => {
         expect(resolveEndpoint("http://127.0.0.1:11435/v1/observability/events")).toMatchObject({ ok: true, loopback: true });
-        expect(resolveEndpoint("http://[::1]:11435/v1/observability/events")).toMatchObject({ ok: true, loopback: true });
-        expect(resolveEndpoint("ws://[::1]:8765")).toMatchObject({ ok: true, kind: "websocket", loopback: true });
+        for (const url of ["http://[::1]:11435/v1/observability/events", "ws://[::1]:8765"]) {
+            const v6 = resolveEndpoint(url);
+            expect(v6).toMatchObject({ ok: false, loopback: false });
+            expect(v6.message).toMatch(/\[::1\]/);
+            expect(v6.message).toMatch(/127\.0\.0\.1/);
+            expect(v6.message).toMatch(/localhost/);
+        }
+        expect(isLoopbackHost("[::1]")).toBe(false);
         expect(isLoopbackHost("127.0.0.2")).toBe(false);
         expect(isLoopbackHost("127.1.2.3")).toBe(false);
         const nonCanonical = resolveEndpoint("http://127.0.0.2:1/sse");
         expect(nonCanonical).toMatchObject({ ok: false, loopback: false });
         expect(nonCanonical.message).toMatch(/127\.0\.0\.1/);
         expect(nonCanonical.message).toMatch(/localhost/);
-        expect(nonCanonical.message).toMatch(/\[::1\]/);
         expect(resolveEndpoint("wss://node.example/ws")).toMatchObject({ ok: true, loopback: false });
         expect(resolveEndpoint("http://192.168.1.2:11435/sse").message).toMatch(/use https:\/\/ for 192\.168\.1\.2/);
         expect(resolveEndpoint("ws://10.0.0.1/ws").message).toMatch(/use wss:\/\//);
@@ -168,15 +173,17 @@ describe("resolveEndpoint", () => {
         for (const source of [
             "ws://127.0.0.1:*",
             "ws://localhost:*",
-            "ws://[::1]:*",
             "http://127.0.0.1:*",
             "http://localhost:*",
-            "http://[::1]:*",
         ]) {
             expect(BROWSER_CSP_HEADER).toContain(source);
             expect(BROWSER_CSP_META).toContain(source);
             expect(html).toContain(source);
             expect(tauriConnect).toContain(source);
+        }
+        // CSP host-source grammar has no IPv6-literal form; Chromium logs a console error for it.
+        for (const csp of [BROWSER_CSP_HEADER, BROWSER_CSP_META, html, tauriConnect]) {
+            expect(csp).not.toContain("[::1]");
         }
     });
 
@@ -207,7 +214,7 @@ describe("resolveEndpoint", () => {
             expect(isAutoConnectAllowedUrl(`http://127.0.0.1:${port}`), `port ${port}`).toBe(true);
         }
         expect(isAutoConnectAllowedUrl("http://localhost:11437/v1/telemetry/sse")).toBe(true);
-        expect(isAutoConnectAllowedUrl("http://[::1]:11435")).toBe(true);
+        expect(isAutoConnectAllowedUrl("http://[::1]:11435")).toBe(false);
         expect(isAutoConnectAllowedUrl("ws://127.0.0.1:8765/ws")).toBe(true);
         // Arbitrary loopback ports, implicit ports, non-canonical loopback, and remote hosts must be gated.
         expect(isAutoConnectAllowedUrl("http://127.0.0.1:5173")).toBe(false);

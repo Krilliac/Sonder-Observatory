@@ -24,7 +24,7 @@ export interface LiveEndpoint {
     message?: string;
 }
 
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost"]);
 
 /** Query parameters that would carry a secret in a URL; always refused. */
 export const SECRET_QUERY_PARAMS = ["token", "access_token", "api_key"] as const;
@@ -55,7 +55,7 @@ export const AUTO_CONNECT_LOOPBACK_PORTS: ReadonlySet<number> = new Set([
     18437,
 ]);
 
-/** True for the CSP-permitted loopback hosts: 127.0.0.1, localhost, and [::1]. */
+/** True for the CSP-permitted loopback hosts: 127.0.0.1 and localhost (CSP host sources cannot express IPv6 literals). */
 export function isLoopbackHost(hostname: string): boolean {
     return LOOPBACK_HOSTS.has(hostname.toLowerCase());
 }
@@ -202,9 +202,12 @@ export function endpointPolicyViolation(parsed: URL): string | null {
         }
     }
     const plain = parsed.protocol === "http:" || parsed.protocol === "ws:";
+    if (plain && parsed.hostname === "[::1]") {
+        return "plain http/ws to [::1] is not supported: the webview CSP cannot allow IPv6 literals; use 127.0.0.1 or localhost";
+    }
     if (plain && !isLoopbackHost(parsed.hostname)) {
         const secure = parsed.protocol === "http:" ? "https://" : "wss://";
-        return `plain ${parsed.protocol}// is only allowed to a loopback host (127.0.0.1, localhost, or [::1]); use ${secure} for ${parsed.hostname}`;
+        return `plain ${parsed.protocol}// is only allowed to a loopback host (127.0.0.1 or localhost); use ${secure} for ${parsed.hostname}`;
     }
     return null;
 }
