@@ -61,6 +61,40 @@ for (const theme of ["dark", "light"] as const) {
             await scan(page, testInfo, `events-${theme}`);
         });
 
+        // Producer telemetry can carry attribute values far wider than the inspector, which makes
+        // the attributes block a scrollable region (axe scrollable-region-focusable). The synthetic
+        // fixture's values are short, so widen one here.
+        test("events inspector with overflowing attributes", async ({ page }, testInfo) => {
+            const text = readFileSync(fileURLToPath(new URL("../fixtures/synthetic-session.ndjson", import.meta.url)), "utf8")
+                .split("\n")
+                .filter((line) => line.trim() !== "")
+                .map((line) => {
+                    const event = JSON.parse(line) as { event_type: string; attributes: Record<string, unknown> };
+                    if (event.event_type === "request.completed") {
+                        event.attributes.a11y_long_value = "wide-attribute-value-".repeat(40);
+                    }
+                    return JSON.stringify(event);
+                })
+                .join("\n");
+            await page.goto(`./?fixture=0&theme=${theme}&view=events`);
+            await page.locator("#file-input").setInputFiles({ name: "long-attributes.ndjson", mimeType: "application/x-ndjson", buffer: Buffer.from(text + "\n") });
+            await expect(page.locator("#source-badge")).toContainText("long-attributes.ndjson");
+            await page.locator("#filter-text").fill("request.completed");
+            await page.locator("#table-wrap [data-testid=event-row]").first().click();
+            const attributes = page.locator("#inspector pre.json");
+            await expect(attributes).toContainText("a11y_long_value");
+            // The scan below only means something while the block really overflows.
+            expect(await attributes.evaluate((el) => el.scrollWidth > el.clientWidth), "attributes block overflows horizontally").toBe(true);
+            await scan(page, testInfo, `events-long-attributes-${theme}`);
+            // Reachable by keyboard, named, and visibly focused.
+            await expect(page.getByRole("region", { name: "Event attributes (JSON)" })).toBeVisible();
+            // The block follows the inspector's last button in the Tab order.
+            await page.locator("#inspector button").last().focus();
+            await page.keyboard.press("Tab");
+            await expect(attributes).toBeFocused();
+            expect(await attributes.evaluate((el) => getComputedStyle(el).outlineStyle), "focus ring on the attributes block").toBe("solid");
+        });
+
         test("diagnostics with a finding selected", async ({ page }, testInfo) => {
             await openFixture(page, `theme=${theme}&view=diagnostics`);
             await page.locator("#view-diagnostics .diag-finding").first().click();

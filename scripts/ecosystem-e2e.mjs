@@ -851,10 +851,13 @@ async function main() {
         gate("runtime.ecosystem", problems.length === 0, problems.join("; ") || `sonder_inference ready (mock, synthetic); connect_urls ${connect.join(" ")}`);
     });
 
+    // No --skip-ollama: since the Sonder-Inference-only migration that flag means "no inference
+    // backend is running" and also drops the sonder_inference check this gate grades. The remaining
+    // probes target the mock Sonder Inference started above (bounded GETs of a few seconds each).
     await step("runtime.doctor", async () => {
         const logFile = path.join(WORKDIR, "doctor.log");
         const out = path.join(WORKDIR, "doctor.json");
-        const r = spawnSync(PYTHON, ["-m", "sonder_runtime", "doctor", "--skip-ollama", "--json"], {
+        const r = spawnSync(PYTHON, ["-m", "sonder_runtime", "doctor", "--json"], {
             cwd: RUNTIME_DIR,
             env: childEnv({ ...mainState, ...runtimeBinding() }),
             encoding: "utf8",
@@ -863,10 +866,28 @@ async function main() {
         writeFileSync(out, r.stdout ?? "");
         writeFileSync(logFile, r.stderr ?? "");
         artifact("doctor", out);
-        const doc = JSON.parse(r.stdout);
-        const check = (doc.checks ?? []).find((c) => c.name === "sonder_inference");
-        const verdict = String(check?.status ?? "missing").toLowerCase();
-        gate("runtime.doctor", verdict === "ok" || verdict === "warn", `sonder_inference ${verdict}: ${check?.detail ?? ""}`);
+        artifact("doctor_log", logFile);
+        // doctor exits 1 when any check fails; only the sonder_inference verdict is graded here,
+        // so the exit code is reported but does not decide the gate.
+        const exit = r.error ? `did not finish (${r.error.message})` : r.signal ? `killed by ${r.signal}` : `exit ${r.status}`;
+        let doc;
+        try {
+            doc = JSON.parse(r.stdout ?? "");
+        } catch {
+            doc = null;
+        }
+        if (doc === null || typeof doc !== "object" || !Array.isArray(doc.checks)) {
+            const stderrTail = String(r.stderr ?? "").trim().split("\n").slice(-8).join("\n");
+            gate("runtime.doctor", false, `doctor --json printed no parseable report (${exit}); stderr tail: ${stderrTail || "(empty)"}`);
+            return;
+        }
+        const check = doc.checks.find((c) => c.name === "sonder_inference");
+        if (!check) {
+            gate("runtime.doctor", false, `doctor report has no sonder_inference check (${exit}); checks: ${doc.checks.map((c) => c.name).join(", ") || "(none)"}`);
+            return;
+        }
+        const verdict = String(check.status ?? "unknown").toLowerCase();
+        gate("runtime.doctor", verdict === "ok" || verdict === "warn", `sonder_inference ${verdict}: ${check.detail ?? ""} (doctor ${exit})`);
     });
 
     // Step 5 at the API level: both chat paths, Ollama absent, correlated across producers.

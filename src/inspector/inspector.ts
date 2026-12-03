@@ -166,6 +166,7 @@ export function renderInspector(
         ...(samplerSection ? [samplerSection] : []),
         ...(related ? [related] : []),
         h("h3", { text: "attributes (as received)" }),
-        h("pre", { class: "json", text: JSON.stringify(event.attributes, null, 2) }),
+        // Long attribute values overflow this block, so it scrolls: keyboard users reach it with Tab and scroll with the arrow keys.
+        h("pre", { class: "json", tabindex: 0, role: "region", "aria-label": "Event attributes (JSON)", text: JSON.stringify(event.attributes, null, 2) }),
     ];
 }
