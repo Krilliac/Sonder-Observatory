@@ -478,7 +478,7 @@ export class LiveIngestClient {
         }
         if (!fetched.ok || !fetched.discovery) {
             const reason = fetched.error ?? "discovery failed";
-            if (fetched.status !== null && fetched.status >= 200 && fetched.status < 300) {
+            if (!fetched.transient) {
                 this.stopped = true;
                 this.clearWatchdog();
                 this.update({ state: "failed", lastError: reason, retryInMs: null });
@@ -564,12 +564,12 @@ export class LiveIngestClient {
                     this.lastActivityAt = Date.now();
                 }
             },
-            onClose: (reason, failed) => {
+            onClose: (reason, failed, terminal = false) => {
                 if (!current()) {
                     return;
                 }
                 this.handle = null;
-                this.onDisconnected(reason, failed);
+                this.onDisconnected(reason, failed, terminal);
             },
             waitForCapacity: () => this.waitForCapacity(),
         };
@@ -592,11 +592,16 @@ export class LiveIngestClient {
         }
     }
 
-    private onDisconnected(reason: string, failed: boolean): void {
+    private onDisconnected(reason: string, failed: boolean, terminal = false): void {
         this.clearWatchdog();
         this.connectionOpen = false;
         this.releaseWaiters();
         if (this.stopped) {
+            return;
+        }
+        if (terminal) {
+            this.stopped = true;
+            this.update({ state: "failed", lastError: reason, retryInMs: null });
             return;
         }
         if (this.options.reconnect === false) {

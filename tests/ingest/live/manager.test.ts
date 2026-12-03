@@ -3,8 +3,8 @@
  * WebSocket: discovery, transport choice, multi-producer merge, token
  * handling and the endpoint security policy.
  */
-import { afterEach, describe, expect, it } from "vitest";
-import { classifyProducerUrl, selectStream } from "../../../src/ingest/live/discovery";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { classifyProducerUrl, fetchDiscovery, selectStream } from "../../../src/ingest/live/discovery";
 import {
     LOCAL_PRESETS,
     LiveConnectionManager,
@@ -317,18 +317,18 @@ describe("LiveConnectionManager", () => {
                 return new FakeSocket(url);
             },
         });
-        const attempts = [
-            { url: "http://127.0.0.1:1" }, // unreachable (network error)
-            { url: RT }, // 404, no discovery document
-            { url: INF }, // refused schema major
-            { url: "http://127.0.0.1:11438", token: "abc" }, // only a websocket stream, token given
-            { url: "ws://127.0.0.1:8765", token: "abc" }, // token over ws
-            { url: "ws://127.0.0.1:8765", transport: "sse" as const }, // transport the URL cannot carry
-            { url: "http://10.0.0.1:11435" }, // policy refusal
+        const attempts: Array<{ input: Parameters<LiveConnectionManager["add"]>[0]; expectedState: "failed" | "reconnecting" }> = [
+            { input: { url: "http://127.0.0.1:1" }, expectedState: "reconnecting" }, // unreachable (transient network error)
+            { input: { url: RT }, expectedState: "failed" }, // 404, no discovery document
+            { input: { url: INF }, expectedState: "failed" }, // refused schema major
+            { input: { url: "http://127.0.0.1:11438", token: "abc" }, expectedState: "failed" }, // only a websocket stream, token given
+            { input: { url: "ws://127.0.0.1:8765", token: "abc" }, expectedState: "failed" }, // token over ws
+            { input: { url: "ws://127.0.0.1:8765", transport: "sse" as const }, expectedState: "failed" }, // transport the URL cannot carry
+            { input: { url: "http://10.0.0.1:11435" }, expectedState: "failed" }, // policy refusal
         ];
-        for (const input of attempts) {
+        for (const { input, expectedState } of attempts) {
             const conn = await m.add(input);
-            expect(conn.status.state, input.url).toBe("failed");
+            expect(conn.status.state, input.url).toBe(expectedState);
             expect(store.source, input.url).toBe("file");
             expect(store.sourceLabel, input.url).toBe("my-recording.sobs");
             expect(store.events, input.url).toHaveLength(3);
@@ -351,18 +351,21 @@ describe("LiveConnectionManager", () => {
         expect(store.events).toHaveLength(4);
     });
 
-    it("turns a failed discovery into a failed connection with a readable error", async () => {
+    it("retries transient discovery failures and fails permanently on non-transient errors", async () => {
         const { fetch } = fakeFetch({
             [`${RT}/.well-known/sonder-telemetry`]: () => new Response("not found", { status: 404 }),
         });
         const m = manager(new SessionStore(), { fetch });
         const unreachable = await m.add({ url: "http://127.0.0.1:1" });
-        expect(unreachable.status.state).toBe("failed");
+        expect(unreachable.status.state).toBe("reconnecting");
+        expect(unreachable.status.retryInMs).toBeGreaterThan(0);
+        expect(producerState(unreachable.status)).toBe("reconnecting");
         expect(unreachable.status.lastError).toMatch(/could not reach/);
         expect(unreachable.status.lastError).toMatch(/SONDER_OBSERVATORY_ORIGINS/);
         expect(unreachable.status.lastError).toMatch(/--cors-origin/);
         const missing = await m.add({ url: RT });
         expect(missing.status.state).toBe("failed");
+        expect(missing.status.retryInMs).toBeNull();
         expect(missing.status.lastError).toMatch(/HTTP 404/);
         expect(producerState(missing.status)).toBe("failed");
 
@@ -372,8 +375,150 @@ describe("LiveConnectionManager", () => {
         });
         const m2 = manager(new SessionStore(), { fetch: invalid.fetch });
         const refused = await m2.add({ url: RT });
+        expect(refused.status.state).toBe("failed");
+        expect(refused.status.retryInMs).toBeNull();
         expect(refused.status.lastError).toMatch(/unsupported discovery schema major/);
         expect(refused.status.lastError).toMatch(/stream URL directly/);
+    });
+
+    it("automatically connects when a producer starts late after transient discovery failures", async () => {
+        let discoveryAttempts = 0;
+        const retryDelays: number[] = [];
+        const fetch = async (input: string, init?: RequestInit): Promise<Response> => {
+            if (input === `${RT}/.well-known/sonder-telemetry`) {
+                discoveryAttempts += 1;
+                if (discoveryAttempts === 1) {
+                    throw new TypeError("Failed to fetch");
+                }
+                if (discoveryAttempts === 2) {
+                    return new Response("starting up", { status: 503 });
+                }
+                return Response.json(
+                    discoveryDoc("sonder-runtime", "runtime", "rt-bbbb", [
+                        { transport: "sse", url: `${RT}/v1/observability/events` },
+                    ]),
+                );
+            }
+            if (input === `${RT}/v1/observability/events`) {
+                return openStream(sse(rtEvents), "text/event-stream", init?.signal ?? undefined);
+            }
+            return new Response("not found", { status: 404 });
+        };
+        const store = new SessionStore();
+        const m = manager(store, {
+            fetch,
+            discoveryBackoff: { initialMs: 10, maxMs: 40, factor: 2, jitter: 0 },
+        });
+        m.subscribe((conns) => {
+            const c = conns[0];
+            if (c?.status.state === "reconnecting" && c.status.retryInMs !== null) {
+                retryDelays.push(c.status.retryInMs);
+            }
+        });
+
+        const initial = await m.add({ url: RT });
+        expect(initial.status.state).toBe("reconnecting");
+        expect(initial.status.retryInMs).toBe(10);
+
+        await waitFor(() => store.events.length === 2, "late producer events");
+        const live = m.list()[0]!;
+        expect(discoveryAttempts).toBe(3);
+        expect(retryDelays).toEqual([10, 20]);
+        expect(live.status.state).toBe("open");
+        expect(live.streamUrl).toBe(`${RT}/v1/observability/events`);
+        expect(live.identity?.instance_id).toBe("rt-bbbb");
+    });
+
+    it("keeps retrying an unreachable producer past 30 s with the default backoff and connects once it is up", async () => {
+        vi.useFakeTimers();
+        try {
+            let up = false;
+            let attempts = 0;
+            const fetch = async (input: string, init?: RequestInit): Promise<Response> => {
+                if (input === `${RT}/.well-known/sonder-telemetry`) {
+                    attempts += 1;
+                    if (!up) {
+                        throw new TypeError("Failed to fetch");
+                    }
+                    return Response.json(
+                        discoveryDoc("sonder-runtime", "runtime", "rt-bbbb", [{ transport: "sse", url: `${RT}/v1/observability/events` }]),
+                    );
+                }
+                if (input === `${RT}/v1/observability/events`) {
+                    return openStream(sse(rtEvents), "text/event-stream", init?.signal ?? undefined);
+                }
+                return new Response("not found", { status: 404 });
+            };
+            const store = new SessionStore();
+            const m = manager(store, { fetch });
+            await m.add({ url: RT });
+            await vi.advanceTimersByTimeAsync(35_000);
+            const waiting = m.list()[0]!;
+            expect(waiting.status.state).toBe("reconnecting");
+            expect(waiting.status.lastError).toMatch(/--cors-origin/);
+            expect(attempts).toBeGreaterThan(6);
+            up = true;
+            await vi.advanceTimersByTimeAsync(11_000);
+            expect(m.list()[0]!.status.state).toBe("open");
+            expect(m.list()[0]!.identity?.instance_id).toBe("rt-bbbb");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("two same-tick adds for a URL with a failed entry open exactly one connection", async () => {
+        const { fetch } = fakeFetch({
+            ...runtimeRoutes(),
+            [`${RT}/.well-known/sonder-telemetry`]: () => new Response("no", { status: 404 }),
+        });
+        const m = manager(new SessionStore(), { fetch });
+        const failed = await m.add({ url: RT });
+        expect(failed.status.state).toBe("failed");
+        const [a, b] = await Promise.all([m.add({ url: RT }), m.add({ url: RT })]);
+        expect(a.id).toBe(b.id);
+        expect(m.list()).toHaveLength(1);
+        expect(m.list()[0]!.id).not.toBe(failed.id);
+    });
+
+    it("classifies transient vs permanent discovery failures and cancels retries on remove()", async () => {
+        const url = `${RT}/.well-known/sonder-telemetry`;
+        expect((await fetchDiscovery(url, { fetch: async () => { throw new TypeError("offline"); } })).transient).toBe(true);
+        expect((await fetchDiscovery(url, { fetch: async () => new Response("err", { status: 503 }) })).transient).toBe(true);
+        expect((await fetchDiscovery(url, { fetch: async () => new Response("err", { status: 500 }) })).transient).toBe(true);
+        expect((await fetchDiscovery(url, { fetch: async () => new Response("busy", { status: 429 }) })).transient).toBe(true);
+        expect((await fetchDiscovery(url, { fetch: async () => new Response("no", { status: 404 }) })).transient).toBe(false);
+        expect((await fetchDiscovery(url, { fetch: async () => new Response("no", { status: 401 }) })).transient).toBe(false);
+        expect((await fetchDiscovery(url, { fetch: async () => new Response("no", { status: 403 }) })).transient).toBe(false);
+        expect(
+            (
+                await fetchDiscovery(url, {
+                    fetch: async () => new Response(null, { status: 302, headers: { location: "https://other.example" } }),
+                })
+            ).transient,
+        ).toBe(false);
+        expect(
+            (
+                await fetchDiscovery(url, {
+                    fetch: async () =>
+                        Response.json({ ...discoveryDoc("sonder-runtime", "runtime", "rt-1"), schema: "sonder.telemetry.producer/2" }),
+                })
+            ).transient,
+        ).toBe(false);
+
+        let attempts = 0;
+        const m = manager(new SessionStore(), {
+            fetch: async () => {
+                attempts += 1;
+                throw new TypeError("offline");
+            },
+            discoveryBackoff: { initialMs: 15, maxMs: 30, jitter: 0 },
+        });
+        const conn = await m.add({ url: RT });
+        expect(conn.status.state).toBe("reconnecting");
+        await m.remove(conn.id);
+        const afterRemove = attempts;
+        await new Promise((r) => setTimeout(r, 50));
+        expect(attempts).toBe(afterRemove);
     });
 
     it("sends Authorization on HTTP requests only when a token is given", async () => {

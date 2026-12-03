@@ -745,9 +745,8 @@ describe("SSRF host and URL guards (isAllowedNodeHost, nodeUrl, healthUrl, fetch
         expect(nodeUrl("http://localhost:11437/.well-known/sonder-telemetry", "/v1/sonder/node")).toBe(
             "http://localhost:11437/v1/sonder/node",
         );
-        expect(nodeUrl("http://[::1]:11437/.well-known/sonder-telemetry", "/v1/sonder/node")).toBe(
-            "http://[::1]:11437/v1/sonder/node",
-        );
+        // Plain http to [::1] is refused by the endpoint policy (the webview CSP cannot allow IPv6 literals).
+        expect(nodeUrl("http://[::1]:11437/.well-known/sonder-telemetry", "/v1/sonder/node")).toBeNull();
         expect(nodeUrl("https://10.77.0.2:8443/.well-known/sonder-telemetry", "/v1/sonder/node")).toBe(
             "https://10.77.0.2:8443/v1/sonder/node",
         );
