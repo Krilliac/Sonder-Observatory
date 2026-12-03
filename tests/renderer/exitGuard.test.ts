@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { at } from "../helpers";
 
@@ -61,13 +63,14 @@ describe("exit protection for unsaved live sessions", () => {
         expect(dirty.returnValue).toBe("");
     });
 
-    it("ObservatoryApp exposes unsavedLiveCount, hasUnsavedLiveSession, and requestExit", () => {
+    it("ObservatoryApp exposes unsavedLiveCount and hasUnsavedLiveSession without dead requestExit", () => {
         const app = new appMod.ObservatoryApp({} as HTMLElement, [], { storage: null });
         const internals = app as unknown as {
             store: { reset(s: string, l: string): void; append(e: unknown[]): void };
             saveMark: { ingested: number } | null;
         };
 
+        expect("requestExit" in app).toBe(false);
         expect(app.unsavedLiveCount()).toBe(0);
         expect(app.hasUnsavedLiveSession()).toBe(false);
 
@@ -87,14 +90,17 @@ describe("exit protection for unsaved live sessions", () => {
         expect(app.unsavedLiveCount()).toBe(0);
         expect(app.hasUnsavedLiveSession()).toBe(false);
 
-        // Proceeding when nothing is unsaved runs immediately without prompting.
-        const proceed = vi.fn();
-        app.requestExit(proceed);
-        expect(proceed).toHaveBeenCalledTimes(1);
-
         // New event after save makes the session unsaved again.
         internals.store.append([at(3, "request.completed")]);
         expect(app.unsavedLiveCount()).toBe(1);
         expect(app.hasUnsavedLiveSession()).toBe(true);
+    });
+
+    it("docs/ARCHITECTURE.md restricts local plain http/ws loopback docs to 127.0.0.1, localhost, and [::1]", () => {
+        const arch = readFileSync(resolve(process.cwd(), "docs/ARCHITECTURE.md"), "utf8");
+        expect(arch).not.toContain("127.0.0.0/8");
+        expect(arch).toContain("127.0.0.1");
+        expect(arch).toContain("localhost");
+        expect(arch).toContain("[::1]");
     });
 });

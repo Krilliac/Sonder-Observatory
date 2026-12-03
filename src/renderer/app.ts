@@ -347,14 +347,6 @@ export class ObservatoryApp {
         return this.unsavedLiveCount() > 0;
     }
 
-    /**
-     * Runs `proceed` immediately unless unsaved live events would be lost, in
-     * which case it runs the existing close confirmation / save flow first.
-     */
-    requestExit(proceed: () => void, declined?: () => void): void {
-        this.guardLiveDiscard(true, proceed, declined);
-    }
-
     // -------------------------------------------------------------- controls
 
     private bindControls(): void {
