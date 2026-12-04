@@ -34,6 +34,16 @@ export type Xray3dMode = "tensors" | "layers" | "none";
  */
 export type Xray3dTableState = "complete" | "unsupported" | "awaited" | "interrupted";
 
+/**
+ * The smallest move of a tensor's resident ratio that counts as a residency change: 5 points, the threshold from
+ * which Sonder X-ray sends an xray.tensors.changed entry. A difference between two tensor tables is held to the
+ * same threshold, so a slow drift is dated when it adds up to 5 points and a wobble below it never is.
+ */
+export const XRAY3D_CHANGE_MIN = 0.05;
+
+/** Keeps a difference of exactly 5 points (0.6 - 0.55 is a little under 0.05 in binary) on the counting side. */
+const CHANGE_EPSILON = 1e-9;
+
 /** The first Sonder X-ray version that sends xray.model.tensors (Sonder-Xray docs/EVENTS.md). */
 export const XRAY_TABLE_MIN_VERSION: readonly [number, number, number] = [0, 2, 0];
 
@@ -80,6 +90,17 @@ export interface Xray3dTensor {
      * tick). Always false while no residency sample is visible.
      */
     faultedNow: boolean;
+    /**
+     * `mono_ns` of the tensor's newest residency change in view at the cursor, by one rule for two sources. The
+     * tensor has a baseline: the ratio at its last dated change, or the ratio of its first table row when it has
+     * none. An xray.tensors.changed entry for it always dates it and makes its `to` the baseline. A complete table
+     * dates it only when its `resident_ratio` is `XRAY3D_CHANGE_MIN` (5 points) or more away from the baseline; the
+     * time is then that of the table part with the row, and the row's ratio becomes the baseline (when X-ray sends
+     * a table it sends no change entries for the model). Kept across the table repeats. Null when no change of the
+     * tensor is in view since the model's per-tensor state was last reset (a new mapping, an unmap, a gap in the
+     * main stream): "no change in view", which is not "never changed".
+     */
+    lastChangeNs: number | null;
     /**
      * Id of the newest visible main-stream event that says something about this tensor since the table in use
      * began: its table part, a later change, or a later fault entry.
@@ -186,7 +207,8 @@ interface TableMeta {
 
 /**
  * Per-model state while the events are read. `pending`, `best`, `changes`,
- * `faults`, `pulses` and `meta` are the per-tensor state a reset clears.
+ * `faults`, `pulses`, `meta`, `baseline` and `lastChange` are the per-tensor
+ * state a reset clears.
  */
 interface ModelState {
     key: string;
@@ -209,6 +231,16 @@ interface ModelState {
     changes: Map<string, ChangeRec>;
     /** Per tensor, the largest totals of the fault entries after the base table. Empty while there is no base. */
     faults: Map<string, FaultRec>;
+    /**
+     * Per tensor name, the ratio its next table row is compared with: the ratio at its last dated change (`to` of a
+     * change entry, or the row of the table that dated it), or its first table row since the last reset.
+     */
+    baseline: Map<string, number>;
+    /**
+     * Per tensor name, `mono_ns` of its newest residency change since the last reset: a change entry, or a complete
+     * table whose ratio is 5 points or more away from `baseline`. Unlike `changes`, a complete table does not clear it.
+     */
+    lastChange: Map<string, number>;
     /** Fault events since the last reset that are not older than the newest residency sample: mono_ns and the tensors with `hard_faults` > 0. */
     pulses: { ns: number; names: string[] }[];
     meta: TableMeta | null;
@@ -255,8 +287,16 @@ function resetPerTensor(s: ModelState): void {
     s.best = null;
     s.changes.clear();
     s.faults.clear();
+    s.baseline.clear();
+    s.lastChange.clear();
     s.pulses = [];
     s.meta = null;
+}
+
+/** Records a residency change of `name` at `ns`; the newest one stands. */
+function noteChange(s: ModelState, name: string, ns: number): void {
+    const prev = s.lastChange.get(name);
+    if (prev === undefined || ns > prev) s.lastChange.set(name, ns);
 }
 
 function parseRows(v: unknown): RawTensor[] {
@@ -329,14 +369,17 @@ function readFilter(): (e: ObservatoryEvent) => boolean {
  * 4. Fault totals: the row's fields (null when absent), then the larger of
  *    that and every fault entry after the base.
  * 5. Pulse: see `Xray3dTensor.faultedNow`.
- * 6. Without a base there are no tensors (mode "layers" or "none").
+ * 6. Last change: see `Xray3dTensor.lastChangeNs`. Unlike 3 and 4 it is kept
+ *    across complete tables; only the resets of 1 clear it.
+ * 7. Without a base there are no tensors (mode "layers" or "none").
  *
  * "After" is the position in `events`. Within one producer's main stream that
  * is the stream's own order, because any step of its `sequence` other than +1
  * resets the state.
  *
  * Cost: one pass over the events, a few map writes per table row, change and
- * fault entry, then one pass over the tensors of each model. Allocates the
+ * fault entry (one more read per row when a table completes, for the
+ * tensor's baseline), then one pass over the tensors of each model. Allocates the
  * per-model maps and the result; nothing is kept between calls.
  */
 export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView {
@@ -381,6 +424,8 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
                 gapped: false,
                 changes: new Map(),
                 faults: new Map(),
+                baseline: new Map(),
+                lastChange: new Map(),
                 pulses: [],
                 meta: null,
                 residencyNs: null,
@@ -499,6 +544,21 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
                     for (const p of t.got.values()) rows += p.rows.length;
                     if (rows === t.count) {
                         // Complete: this part is the table's last. Everything recorded so far is before it.
+                        // A row 5 points or more away from the tensor's baseline changed without a change entry
+                        // (X-ray sends none for a model when it sends its table, and none for a smaller move): the
+                        // table dates that change and its ratio is the new baseline. A tensor's first row since a
+                        // reset only sets the baseline, so nothing is compared across a reset.
+                        for (const p of t.got.values()) {
+                            for (const r of p.rows) {
+                                const was = s.baseline.get(r.name);
+                                if (was === undefined) {
+                                    s.baseline.set(r.name, r.ratio);
+                                } else if (Math.abs(r.ratio - was) >= XRAY3D_CHANGE_MIN - CHANGE_EPSILON) {
+                                    noteChange(s, r.name, p.ev.mono_ns);
+                                    s.baseline.set(r.name, r.ratio);
+                                }
+                            }
+                        }
                         s.best = t;
                         s.pending = null;
                         s.gapped = false;
@@ -510,15 +570,20 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
             }
             case "xray.tensors.changed": {
                 const s = stateFor(e, a);
-                // Without a base no change can count: any later table is positioned after it.
-                if (s.best === null || !Array.isArray(a.changes)) break;
+                if (!Array.isArray(a.changes)) break;
                 for (const item of a.changes as unknown[]) {
                     if (item === null || typeof item !== "object") continue;
                     const c = item as Record<string, unknown>;
                     const name = str(c.tensor);
                     const to = num(c.to);
                     if (name === null || to === null) continue;
-                    s.changes.set(name, { pos, to: clamp01(to), ev: e });
+                    const ratio = clamp01(to);
+                    // When the tensor changed is known with or without a base table; an entry always dates it.
+                    noteChange(s, name, e.mono_ns);
+                    s.baseline.set(name, ratio);
+                    // Without a base no change can count towards a ratio: any later table is positioned after it.
+                    if (s.best === null) continue;
+                    s.changes.set(name, { pos, to: ratio, ev: e });
                 }
                 break;
             }
@@ -592,6 +657,7 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
                         faultsTotal: r.faults,
                         faultBytesTotal: r.faultBytes,
                         faultedNow: false,
+                        lastChangeNs: s.lastChange.get(r.name) ?? null,
                         evidenceId: part.ev.event_id,
                     });
                 }

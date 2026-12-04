@@ -3,9 +3,11 @@
  *
  * One block per GGUF tensor of the model Sonder X-ray watches, placed by
  * layer and tensor group, sized by bytes and coloured by how much of it is
- * resident in RAM at the replay cursor. The scene is drawn by scene.ts from
- * the layout of layout.ts; this module owns the DOM around it: the model
- * picker, the camera buttons, the colour key inside the canvas frame, the
+ * resident in RAM at the replay cursor, or, by the "Colour by" switch, by its
+ * cumulative hard faults or by the time since its residency last changed. The
+ * scene is drawn by scene.ts from the layout of layout.ts; this module owns
+ * the DOM around it: the model picker, the "Colour by" switch, the camera
+ * buttons, the colour key inside the canvas frame, the
  * hover label, the selection readout under the canvas, the legend, the GPU
  * list and the tensor table (the text alternative of the canvas and the whole
  * view without WebGL).
@@ -15,7 +17,7 @@
  */
 import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
-import { fmtBytes, residencyTone, xrayMappingSuffix, xrayMappingTitle, type XrayGpuAdapter } from "../xray/model";
+import { fmtBytes, xrayMappingSuffix, xrayMappingTitle, type XrayGpuAdapter } from "../xray/model";
 // The tone classes (.xray-cold ... .xray-full) of the flat Memory panel colour the legend and the table here too.
 import "../xray/xray.css";
 import { layoutKey, layoutModel, type Bounds, type MemoryLayout } from "./layout";
@@ -24,6 +26,15 @@ import {
     buildRows,
     canvasNoteText,
     chooseModel,
+    COLOUR_LABEL,
+    COLOUR_LEDE,
+    COLOUR_STATUS_ID,
+    colourKey,
+    colourLegend,
+    colourReasonId,
+    colourReasonText,
+    colourScale,
+    colourUnavailable,
     cullLabels,
     faultLegendText,
     faultsTraced,
@@ -32,12 +43,15 @@ import {
     modelFacts,
     modelOptionLabels,
     nextSort,
+    resolveColourBy,
     rowFacts,
+    rowTone,
     sortRows,
     summaryText,
     tableCountText,
     UNTRACED_TEXT,
     XRAY3D_HINT,
+    type ColourScale,
     type MemoryRow,
     type ProjectedLabel,
     type SortState,
@@ -53,7 +67,7 @@ import {
     type SceneHit,
 } from "./scene";
 import { TensorTable } from "./tensorTable";
-import { fmtPercent, TONE_KEY, TONE_TEXT, toneIndex, TONES } from "./tones";
+import { COLOUR_MODES, fmtPercent, TONES, type Xray3dColourBy } from "./tones";
 import "./xray3d.css";
 
 export interface Xray3dCallbacks {
@@ -96,6 +110,10 @@ export interface Xray3dTestHook {
     sceneStats(): MemorySceneStats | null;
     /** The colours the scene was last given (null without WebGL). */
     palette(): MemoryPalette | null;
+    /** What the blocks are coloured by at the cursor: the user's choice, or "resident" while the choice's data is not in view. */
+    colourBy(): Xray3dColourBy;
+    /** The tone index (a position in TONES) the scene last drew each block in, in block order (empty without WebGL). */
+    blockTones(): number[];
 }
 
 declare global {
@@ -171,12 +189,23 @@ export class Xray3dPanel {
     private readonly syntheticTag: HTMLElement;
     private readonly unmappedTag: HTMLElement;
     private readonly facts: HTMLElement;
+    private readonly lede: HTMLElement;
+    /** The radio button of each mode of "Colour by". */
+    private readonly colourInputs = new Map<Xray3dColourBy, HTMLInputElement>();
+    /** Under the control, for everyone and always while an option is disabled: one line per disabled option saying why. Not a live region. */
+    private readonly colourReasons: HTMLElement;
+    /** Says once that a chosen mode's data went away and Resident is shown; empty otherwise. */
+    private readonly colourStatus: HTMLElement;
     private readonly camera: HTMLElement;
     private readonly notices: HTMLElement;
     private readonly canvasWrap: HTMLElement;
     private readonly canvas: HTMLCanvasElement;
     private readonly labels: HTMLElement;
     private readonly key: HTMLElement;
+    private readonly keyTitle: HTMLElement;
+    /** The key's five entries in the order shown: each one's list item, swatch and text follow the mode (`renderKey`). */
+    private readonly keyItems: { item: HTMLElement; swatch: HTMLElement; text: Text }[];
+    private readonly keyNote: HTMLElement;
     private readonly hoverLabel: HTMLElement;
     private readonly canvasNote: HTMLElement;
     private readonly legend: HTMLElement;
@@ -216,7 +245,17 @@ export class Xray3dPanel {
      * them, so the GPU columns stay where and as large as they were. At most `EXTENTS_KEPT` entries, oldest out.
      */
     private readonly extents = new Map<string, Bounds>();
+    /**
+     * The user's sort. A sort by "Last change" is kept while that column is away with its mode (the table is then in
+     * file order, `shownSort`) and applies again when the mode returns, as the colour choice does.
+     */
     private sort: SortState = FILE_ORDER;
+    /** The user's choice of "Colour by". Kept as long as the panel lives (not across reloads), also while its data is not in view. */
+    private colourChosen: Xray3dColourBy = "resident";
+    /** What the blocks are coloured by at the cursor (the choice, or Resident while the choice's data is away) and the numbers its tones are fitted to. */
+    private scale: ColourScale = colourScale("resident", null, []);
+    private colourStamp = "";
+    private keyStamp = "";
     private selectedId: string | null = null;
     /** How the selection reads when its row is no longer shown: the row's display name, never its id. */
     private selectedLabel: { name: string; what: "tensor" | "layer cell" } | null = null;
@@ -252,6 +291,30 @@ export class Xray3dPanel {
         this.syntheticTag = h("span", { class: "tag tag-synthetic", hidden: true, text: "synthetic" });
         this.unmappedTag = h("span", { class: "tag x3d-unmapped", hidden: true, text: "unmapped" });
         this.facts = h("span", { class: "muted small x3d-facts" });
+        // Native radio buttons: Tab reaches the group once and the arrow keys move the choice, skipping a disabled mode.
+        const colourOptions = COLOUR_MODES.map((by) => {
+            const input = h("input", { type: "radio", name: "x3d-colour-by", value: by, checked: by === this.colourChosen });
+            this.colourInputs.set(by, input);
+            // "change" covers the arrow keys and a click on another mode; "click" also a click on Resident while it
+            // stands in for a mode whose data is away (it is already checked then, so nothing changes).
+            const choose = (): void => {
+                if (input.checked) {
+                    this.setColourBy(by);
+                }
+            };
+            input.addEventListener("change", choose);
+            input.addEventListener("click", choose);
+            return h("label", { class: "x3d-colour-option", "data-colour": by }, input, COLOUR_LABEL[by]);
+        });
+        this.colourReasons = h("p", { class: "muted small x3d-colour-reasons" });
+        this.colourStatus = h("p", { id: COLOUR_STATUS_ID, class: "muted small x3d-colour-status", role: "status" });
+        const colour = h(
+            "div",
+            { class: "x3d-colour" },
+            h("div", { class: "x3d-colour-by", role: "radiogroup", "aria-labelledby": "x3d-colour-label" }, h("span", { id: "x3d-colour-label", class: "x3d-colour-label", text: "Colour by" }), ...colourOptions),
+            this.colourReasons,
+            this.colourStatus,
+        );
         this.camera = cameraControls((action) => {
             if (action === "reset") {
                 this.scene?.reset();
@@ -265,12 +328,24 @@ export class Xray3dPanel {
         this.hoverLabel = h("div", { class: "x3d-hover", "aria-hidden": "true", hidden: true });
         this.canvasNote = h("p", { class: "muted x3d-canvas-note", hidden: true });
         // The five tones, inside the canvas frame so the colours are explained without scrolling. Text, not a picture:
-        // it is the legend of the block colours for everyone. Pointer events pass through it to the canvas.
+        // it is the legend of the block colours for everyone. Pointer events pass through it to the canvas. Its name,
+        // heading and entries follow "Colour by" (`renderKey`): the same five swatches in every mode, listed in the
+        // order of the mode's values, each beside what it means there.
+        const key = colourKey(this.scale);
+        this.keyTitle = h("span", { class: "x3d-key-title", text: key.title });
+        this.keyItems = key.entries.map((entry) => {
+            const tone = TONES[entry.tone]!;
+            const swatch = h("span", { class: `x3d-tone xray-${tone}`, "aria-hidden": "true" });
+            const text = document.createTextNode(entry.text);
+            return { item: h("li", { "data-tone": tone }, swatch, text), swatch, text };
+        });
+        this.keyNote = h("span", { class: "x3d-key-note", hidden: true });
         this.key = h(
             "div",
-            { class: "x3d-key", role: "group", "aria-label": "Block colour: resident share", hidden: true },
-            h("span", { class: "x3d-key-title", text: "Resident" }),
-            h("ul", { class: "x3d-key-tones" }, ...TONES.map((tone) => h("li", { "data-tone": tone }, h("span", { class: `x3d-tone xray-${tone}`, "aria-hidden": "true" }), TONE_KEY[tone]))),
+            { class: "x3d-key", role: "group", "aria-label": key.label, "data-colour": this.scale.by, hidden: true },
+            this.keyTitle,
+            h("ul", { class: "x3d-key-tones" }, ...this.keyItems.map((k) => k.item)),
+            this.keyNote,
         );
         this.canvasWrap = h("div", { class: "x3d-canvas-wrap" }, this.canvas, this.labels, this.key, this.canvasNote, this.hoverLabel);
         this.legend = h("ul", { class: "legend x3d-legend", "aria-label": "3D Memory legend" });
@@ -282,9 +357,10 @@ export class Xray3dPanel {
         this.tableCount = h("span", { class: "muted small x3d-table-count" });
         this.fileOrder = h("button", { type: "button", class: "small", text: "File order", title: "Sort the table in the order of the model file" });
         this.motionNote = h("span", { class: "muted small x3d-motion" });
+        this.lede = h("p", { class: "muted small x3d-lede", text: COLOUR_LEDE[this.scale.by] });
         this.table = new TensorTable({
             onActivate: (row) => this.select(row.id, "table"),
-            onSort: (key) => this.setSort(nextSort(this.sort, key)),
+            onSort: (key) => this.setSort(nextSort(this.shownSort(), key)),
         });
         // After layout, so measuring costs no extra one; it also fires when the tab is shown (the box gets its size).
         this.tableObserver = typeof ResizeObserver === "function" ? new ResizeObserver(() => this.measureTable()) : null;
@@ -305,6 +381,7 @@ export class Xray3dPanel {
                 "div",
                 { class: "x3d-bar" },
                 h("div", { class: "x3d-model" }, this.pickerLabel, this.modelName, this.syntheticTag, this.unmappedTag, this.facts),
+                colour,
                 this.camera,
             ),
             this.notices,
@@ -328,10 +405,7 @@ export class Xray3dPanel {
                 "div",
                 { class: "x3d-head" },
                 h("h2", { id: "x3d-title", text: "3D Memory" }),
-                h("p", {
-                    class: "muted small x3d-lede",
-                    text: "One block per tensor of the model file, coloured by how much of it is resident in RAM at the replay cursor (Sonder X-ray).",
-                }),
+                this.lede,
                 this.motionNote,
             ),
             this.hint,
@@ -385,6 +459,8 @@ export class Xray3dPanel {
             frameStats: () => this.scene?.frameStats ?? null,
             sceneStats: () => (this.scene ? { ...this.scene.stats } : null),
             palette: () => (this.palette ? { ...this.palette, tones: { ...this.palette.tones } } : null),
+            colourBy: () => this.scale.by,
+            blockTones: () => this.scene?.blockTones ?? [],
         };
     }
 
@@ -467,6 +543,9 @@ export class Xray3dPanel {
         for (const row of this.rows) {
             this.rowsById.set(row.id, row);
         }
+        // The chosen mode where its data is, else Resident; the choice itself is kept and returns with the data.
+        const colour = resolveColourBy(this.colourChosen, model, this.rows);
+        this.scale = colourScale(colour.by, model, this.rows);
         const gpu = view.present ? view.gpu : [];
         if (layoutKey(model, gpu) !== this.layout.key) {
             this.layout = layoutModel(model, gpu, model ? (this.extents.get(model.key) ?? null) : null);
@@ -482,7 +561,7 @@ export class Xray3dPanel {
             const tones = new Uint8Array(this.rows.length);
             const faulted: number[] = [];
             for (const row of this.rows) {
-                tones[row.index] = toneIndex(row.ratio);
+                tones[row.index] = rowTone(row, this.scale);
                 if (row.faultedNow) {
                     faulted.push(row.index);
                 }
@@ -497,6 +576,8 @@ export class Xray3dPanel {
         }
         this.renderPicker();
         this.renderBar();
+        this.renderColour(colour.fallback);
+        this.renderKey();
         this.renderNotices();
         this.renderCanvasNote();
         this.renderLegend();
@@ -547,6 +628,112 @@ export class Xray3dPanel {
         }
     }
 
+    /** The user picked a mode of "Colour by": everything that follows the mode is drawn again from the events already read. */
+    private setColourBy(by: Xray3dColourBy): void {
+        if (by === this.colourChosen) {
+            return;
+        }
+        this.colourChosen = by;
+        if (by !== "recency" && this.sort.key === "change") {
+            // The user left the mode of the "Last change" column: a sort by it has nothing to return to.
+            this.sort = FILE_ORDER;
+        }
+        this.dirty = true;
+        this.render();
+    }
+
+    /**
+     * The sort the table shows: the user's, except that a sort by "Last change" reads as file order while the column
+     * is away (its mode's data is not in view).
+     */
+    private shownSort(): SortState {
+        return this.sort.key === "change" && !(this.scale.by === "recency" && this.scale.perTensor) ? FILE_ORDER : this.sort;
+    }
+
+    /**
+     * The "Colour by" control at the cursor: which mode is shown, which modes are disabled and why (the line under
+     * the control, which the disabled radio button names as its description, and the `title`), and the status line
+     * while the chosen mode's data is away. The status line gives the chosen mode's reason itself, so that mode has
+     * no line of its own meanwhile and its radio button names the status line as its description
+     * (`colourReasonId`). Written only when one of these changed, so the status line (`role="status"`) is
+     * announced once per change.
+     */
+    private renderColour(fallback: string): void {
+        const by = this.scale.by;
+        const reasons = COLOUR_MODES.map((mode) => colourUnavailable(mode, this.model, this.rows));
+        const stamp = `${by}\u0001${reasons.map((r) => r ?? "").join("\u0001")}\u0001${fallback}`;
+        if (stamp === this.colourStamp) {
+            return;
+        }
+        this.colourStamp = stamp;
+        let refocus = false;
+        const lines: HTMLElement[] = [];
+        COLOUR_MODES.forEach((mode, i) => {
+            const input = this.colourInputs.get(mode);
+            const label = input?.parentElement;
+            if (!input || !label) {
+                return;
+            }
+            const reason = reasons[i] ?? null;
+            // A disabled control cannot keep the focus: it moves to the mode that is shown instead.
+            refocus = refocus || (reason !== null && document.activeElement === input);
+            input.disabled = reason !== null;
+            input.checked = mode === by;
+            label.classList.toggle("disabled", reason !== null);
+            if (reason === null) {
+                input.removeAttribute("title");
+                input.removeAttribute("aria-describedby");
+                label.removeAttribute("title");
+            } else {
+                // The visible line is the radio button's description; the titles repeat it for a pointer. While the
+                // status line says why the chosen mode is away, that line is the description and no second one is added.
+                const id = colourReasonId(mode, this.colourChosen, fallback);
+                if (id !== COLOUR_STATUS_ID) {
+                    lines.push(h("span", { id, "data-colour": mode, text: colourReasonText(mode, reason) }));
+                }
+                input.setAttribute("aria-describedby", id);
+                input.title = reason;
+                label.title = reason;
+            }
+        });
+        this.colourReasons.replaceChildren(...lines);
+        if (refocus) {
+            this.colourInputs.get(by)?.focus();
+        }
+        if (this.colourStatus.textContent !== fallback) {
+            this.colourStatus.textContent = fallback;
+        }
+        const lede = COLOUR_LEDE[by];
+        if (this.lede.textContent !== lede) {
+            this.lede.textContent = lede;
+        }
+    }
+
+    /** The key inside the canvas frame in the mode shown: its name, heading, five entries (swatch and text) and note. */
+    private renderKey(): void {
+        const key = colourKey(this.scale);
+        const stamp = `${this.scale.by}\u0001${key.title}\u0001${key.note}\u0001${key.entries.map((e) => `${e.tone}:${e.text}`).join("\u0001")}`;
+        if (stamp === this.keyStamp) {
+            return;
+        }
+        this.keyStamp = stamp;
+        this.key.setAttribute("aria-label", key.label);
+        this.key.dataset.colour = this.scale.by;
+        this.keyTitle.textContent = key.title;
+        key.entries.forEach((entry, i) => {
+            const shown = this.keyItems[i];
+            if (!shown) {
+                return;
+            }
+            const tone = TONES[entry.tone]!;
+            shown.item.dataset.tone = tone;
+            shown.swatch.className = `x3d-tone xray-${tone}`;
+            shown.text.data = entry.text;
+        });
+        this.keyNote.textContent = key.note;
+        this.keyNote.hidden = key.note === "";
+    }
+
     private renderNotices(): void {
         const items = memoryNotices(this.model, this.webgl);
         const stamp = items.map((i) => `${i.id}|${i.text}`).join("\u0001");
@@ -577,16 +764,29 @@ export class Xray3dPanel {
         const traced = this.model !== null && faultsTraced(this.model);
         // The key of the five tones is in the canvas frame while something is drawn in them.
         this.key.hidden = layout.mode === "empty";
-        const stamp = `${this.webgl}|${layout.mode}|${rows}|${layout.gpu.length}|${reduced}|${this.model?.layerBucket ?? 1}|${traced}`;
+        // The legend follows "Colour by": in a mode other than Resident its first line says what the colour is and by
+        // which rule, and without WebGL it lists the tones of the mode shown as well. The tones are listed whether
+        // or not anything is drawn, as they were before the modes; the first line and the note are about rows that
+        // are coloured, so an empty layout has neither.
+        const words = colourLegend(this.scale);
+        const coloured = layout.mode !== "empty";
+        const stamp = `${this.webgl}|${layout.mode}|${rows}|${layout.gpu.length}|${reduced}|${this.model?.layerBucket ?? 1}|${traced}|${words.lead}|${words.note}|${words.tones.map((t) => `${t.tone}:${t.text}`).join("|")}`;
         if (stamp === this.legendStamp) {
             return;
         }
         this.legendStamp = stamp;
         const item = (swatch: string, text: string): HTMLElement => h("li", {}, h("span", { class: `swatch x3d-sw ${swatch}`, "aria-hidden": "true" }), text);
         const items: HTMLElement[] = [];
+        if (coloured && words.lead !== "") {
+            // With or without the canvas (the key in its frame takes no pointer, so it has no tooltip to say this).
+            items.push(h("li", { class: "x3d-legend-text", "data-legend": "colour", text: words.lead }));
+        }
         if (!this.webgl) {
             // Without the canvas there is no key in its frame: the tones (the table uses them) are listed here.
-            items.push(...TONES.map((tone) => item(`xray-${tone}`, `${TONE_TEXT[tone][0]!.toUpperCase()}${TONE_TEXT[tone].slice(1)}`)));
+            items.push(...words.tones.map((t) => item(`xray-${TONES[t.tone]!}`, t.text)));
+            if (coloured && words.note !== "") {
+                items.push(h("li", { class: "x3d-legend-text", "data-legend": "colour-note", text: words.note }));
+            }
         }
         if (this.webgl && layout.mode === "tensors") {
             items.push(
@@ -621,7 +821,7 @@ export class Xray3dPanel {
         const model = this.model;
         // " · mapping N" where another listed model has the same name, as in the picker.
         const mapping = model ? xrayMappingSuffix(model, this.view.models) : "";
-        const text = model ? summaryText(model, this.rows, isSynthetic(this.view, model), mapping) : "No model file is mapped at the replay cursor.";
+        const text = model ? summaryText(model, this.rows, isSynthetic(this.view, model), mapping, this.scale) : "No model file is mapped at the replay cursor.";
         if (this.summary.textContent !== text) {
             this.summary.textContent = text;
             this.canvas.setAttribute("aria-label", model ? `3D memory map of ${model.modelFile}${mapping}` : "3D memory map");
@@ -654,15 +854,17 @@ export class Xray3dPanel {
         const layers = this.layout.mode === "layers";
         const n = this.rows.length;
         this.tableTitle.textContent = layers ? "Layers" : "Tensors";
-        const sorted = this.sort.key !== "file";
+        const sort = this.shownSort();
+        const sorted = sort.key !== "file";
         this.fileOrder.hidden = !sorted || n === 0;
         const model = this.model;
         this.table.render({
             structureKey: this.layout.key,
             mode: layers ? "layers" : "tensors",
-            rows: sortRows(this.rows, this.sort),
-            sort: this.sort,
+            rows: sortRows(this.rows, sort),
+            sort,
             selectedId: this.selectedId,
+            colour: this.scale,
             caption: `${layers ? "Layers" : "Tensors"} of ${model ? `${model.modelFile}${xrayMappingSuffix(model, this.view.models)}` : "the model"} at the replay cursor. Activate a row to open its evidence event in the Inspector; Up and Down move between rows.`,
             emptyText: !model
                 ? "No model file is mapped at the replay cursor."
@@ -679,7 +881,7 @@ export class Xray3dPanel {
 
     /** The count line beside the table's title, with the scroll cue while the tensor table is wider than its box. */
     private renderTableCount(): void {
-        const text = tableCountText(this.rows.length, this.layout.mode === "layers" ? "layers" : "tensors", this.sort.key !== "file", this.tableOverflows);
+        const text = tableCountText(this.rows.length, this.layout.mode === "layers" ? "layers" : "tensors", this.shownSort().key !== "file", this.tableOverflows);
         if (this.tableCount.textContent !== text) {
             this.tableCount.textContent = text;
         }
@@ -702,7 +904,7 @@ export class Xray3dPanel {
     private renderSelection(): void {
         const row = this.selectedRow();
         const event = row && row.evidenceId !== "" ? this.view.events.get(row.evidenceId) : undefined;
-        const stamp = this.selectedId === null ? "none" : !row ? `gone|${this.selectedId}` : `${row.id}|${rowFacts(row).join("|")}|${event?.event_id ?? ""}`;
+        const stamp = this.selectedId === null ? "none" : !row ? `gone|${this.selectedId}` : `${row.id}|${rowFacts(row, this.scale).join("|")}|${event?.event_id ?? ""}`;
         if (stamp === this.selectionStamp) {
             return;
         }
@@ -727,7 +929,7 @@ export class Xray3dPanel {
             open.disabled = true;
         }
         this.selection.replaceChildren(
-            h("p", {}, h("strong", { class: "x3d-selected-name", text: `Selected ${row.name}` }), ` · ${rowFacts(row).join(" · ")}`),
+            h("p", {}, h("strong", { class: "x3d-selected-name", text: `Selected ${row.name}` }), ` · ${rowFacts(row, this.scale).join(" · ")}`),
             h("p", { class: "x3d-selection-actions" }, h("span", { class: "muted small", text: "Evidence: " }), open, clear),
         );
     }
@@ -783,8 +985,9 @@ export class Xray3dPanel {
             const row = this.rows[hit.index];
             if (row) {
                 name = row.name;
-                lines = rowFacts(row);
-                tone = residencyTone(row.ratio);
+                lines = rowFacts(row, this.scale);
+                // The swatch beside the name is the block's colour in the mode shown.
+                tone = TONES[rowTone(row, this.scale)] ?? "";
             }
         } else if (hit?.kind === "gpu") {
             const g = this.view.gpu[hit.index];

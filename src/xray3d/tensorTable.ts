@@ -8,6 +8,11 @@
  * in place afterwards: an update that only moves residency rewrites the cells
  * that changed, so focus and scroll position survive live data.
  *
+ * The one tone swatch of a row stands beside the measure the blocks are
+ * coloured by ("Colour by" of the panel): in the Resident cell, in the Hard
+ * faults cell, or in the "Last change" column, which the tensor table has
+ * only while that mode is shown (the rows are then built again).
+ *
  * Keyboard, in Tab order: the scroll region itself (focusable so the arrow
  * keys scroll it, as the 3D Inference tab's table region is), each column
  * header's sort button, then the rows as one stop (roving tabindex on the row
@@ -16,8 +21,8 @@
  */
 import { fmtBytes, residencyTone } from "../xray/model";
 import { h } from "../renderer/dom";
-import { FAULTING_NOW, faultsText, type MemoryRow, type SortKey, type SortState } from "./readout";
-import { fmtResident, TONE_TEXT } from "./tones";
+import { changeText, FAULTING_NOW, faultsText, rowTone, type ColourScale, type MemoryRow, type SortKey, type SortState } from "./readout";
+import { FAULT_TEXT, fmtResident, RECENCY_TEXT, TONE_TEXT, TONES, type ResidencyTone } from "./tones";
 
 export type TableMode = "tensors" | "layers";
 
@@ -45,17 +50,31 @@ const COLUMNS: Record<TableMode, readonly Column[]> = {
     ],
 };
 
+/** Only while the blocks are coloured by the last change: second, so the measure of the colours is beside the name. */
+const CHANGE_COLUMN: Column = { key: "change", title: "Last change", numeric: true };
+
+/** The columns of a table: the mode's, with "Last change" after the name in a tensor table coloured by it. */
+function columnsFor(mode: TableMode, withChange: boolean): readonly Column[] {
+    const columns = COLUMNS[mode];
+    return withChange ? [columns[0]!, CHANGE_COLUMN, ...columns.slice(1)] : columns;
+}
+
 const PAGE_ROWS = 10;
 
 interface RowEls {
     tr: HTMLTableRowElement;
     button: HTMLButtonElement;
     swatch: HTMLElement;
+    residentCell: HTMLElement;
     percent: HTMLElement;
+    faultsCell: HTMLElement;
     faults: HTMLElement;
     now: HTMLElement;
+    /** The "Last change" cell and its text; null when the table has no such column. */
+    changeCell: HTMLElement | null;
+    change: HTMLElement | null;
     /** What the patched cells show, to skip writes that would change nothing. */
-    shown: { tone: string; percent: string; faults: string; now: boolean; selected: boolean };
+    shown: { by: string; tone: string; resident: string; percent: string; faults: string; faultsTitle: string; change: string; changeTitle: string; now: boolean; selected: boolean };
 }
 
 export interface TensorTableCallbacks {
@@ -73,6 +92,8 @@ export interface TensorTableInput {
     rows: readonly MemoryRow[];
     sort: SortState;
     selectedId: string | null;
+    /** What the blocks are coloured by: decides the tone of a row's swatch, the cell it stands in and the "Last change" column. */
+    colour: ColourScale;
     caption: string;
     /** Shown instead of the table when there are no rows. */
     emptyText: string;
@@ -91,6 +112,8 @@ export class TensorTable {
     private readonly byId = new Map<string, MemoryRow>();
     private structure = "";
     private mode: TableMode | null = null;
+    /** Whether the table has the "Last change" column. */
+    private withChange = false;
     private order: string[] = [];
     /** The row whose button is the table's Tab stop. */
     private tabStop: string | null = null;
@@ -171,9 +194,9 @@ export class TensorTable {
         }
     }
 
-    private buildHead(mode: TableMode): void {
+    private buildHead(mode: TableMode, withChange: boolean): void {
         this.head.replaceChildren(
-            ...COLUMNS[mode].map((c) =>
+            ...columnsFor(mode, withChange).map((c) =>
                 h(
                     "th",
                     { scope: "col", class: c.numeric ? "x3d-num" : "", "data-column": c.key },
@@ -183,7 +206,7 @@ export class TensorTable {
         );
     }
 
-    private buildRow(row: MemoryRow, mode: TableMode): RowEls {
+    private buildRow(row: MemoryRow, mode: TableMode, withChange: boolean): RowEls {
         const button = h("button", { type: "button", class: "link x3d-row-button", "data-row-button": row.id, tabindex: -1, "aria-pressed": "false", text: row.name });
         const swatch = h("span", { class: "x3d-tone", "aria-hidden": "true" });
         const percent = h("span", {});
@@ -191,6 +214,8 @@ export class TensorTable {
         const now = h("span", { class: "tag x3d-now", hidden: true, text: FAULTING_NOW });
         const residentCell = h("td", { class: "x3d-num x3d-resident" }, swatch, percent);
         const faultsCell = h("td", { class: "x3d-num x3d-faults" }, faults, now);
+        const change = withChange ? h("span", {}) : null;
+        const changeCell = change ? h("td", { class: "x3d-num x3d-change" }, change) : null;
         const name = h("th", { scope: "row", class: "x3d-name" }, button);
         const tr =
             mode === "tensors"
@@ -198,6 +223,7 @@ export class TensorTable {
                       "tr",
                       { "data-row": row.id },
                       name,
+                      changeCell,
                       residentCell,
                       faultsCell,
                       h("td", { class: "x3d-num", text: row.bytes === null ? "—" : fmtBytes(row.bytes) }),
@@ -206,17 +232,42 @@ export class TensorTable {
                       h("td", { text: row.type }),
                   )
                 : h("tr", { "data-row": row.id }, name, residentCell, faultsCell);
-        return { tr, button, swatch, percent, faults, now, shown: { tone: "", percent: "", faults: "", now: false, selected: false } };
+        return {
+            tr,
+            button,
+            swatch,
+            residentCell,
+            percent,
+            faultsCell,
+            faults,
+            now,
+            changeCell,
+            change,
+            // The swatch starts in the Resident cell.
+            shown: { by: "resident", tone: "", resident: "", percent: "", faults: "", faultsTitle: "", change: "", changeTitle: "", now: false, selected: false },
+        };
     }
 
-    private patchRow(els: RowEls, row: MemoryRow, selected: boolean): void {
-        const tone = residencyTone(row.ratio);
+    private patchRow(els: RowEls, row: MemoryRow, selected: boolean, colour: ColourScale): void {
         const shown = els.shown;
+        // The swatch stands first in the cell of the measure the blocks are coloured by (a row has the "Last change"
+        // cell whenever the blocks are coloured by it: `render` builds the rows again for that mode).
+        const by = colour.by;
+        if (by !== shown.by) {
+            (by === "faults" ? els.faultsCell : by === "recency" ? (els.changeCell ?? els.residentCell) : els.residentCell).prepend(els.swatch);
+            shown.by = by;
+        }
+        const index = rowTone(row, colour);
+        const tone: ResidencyTone = TONES[index]!;
         if (tone !== shown.tone) {
             // The flat Memory panel's tone classes (src/xray/xray.css), so both views use one colour per tone.
             els.swatch.className = `x3d-tone xray-${tone}`;
-            els.percent.title = TONE_TEXT[tone];
             shown.tone = tone;
+        }
+        const resident = residencyTone(row.ratio);
+        if (resident !== shown.resident) {
+            els.percent.title = TONE_TEXT[resident];
+            shown.resident = resident;
         }
         // The tone's own percentage, so the number never contradicts the swatch beside it.
         const percent = fmtResident(row.ratio);
@@ -228,13 +279,32 @@ export class TensorTable {
         const faults = faultsText(row);
         if (faults !== shown.faults) {
             els.faults.textContent = faults;
-            els.faults.title =
-                row.faults !== null
-                    ? "Cumulative hard faults"
-                    : row.faultsUnreported
-                      ? "X-ray's per-layer fault totals have no entry for this cell"
-                      : "Hard-fault tracing is off: X-ray reports no total for this row";
             shown.faults = faults;
+        }
+        // Beside the swatch (Hard faults) the tooltip also says the tone in words, as the Resident cell's does.
+        const faultsTitle =
+            row.faults === null
+                ? row.faultsUnreported
+                    ? "X-ray's per-layer fault totals have no entry for this cell"
+                    : "Hard-fault tracing is off: X-ray reports no total for this row"
+                : colour.by === "faults"
+                  ? `Cumulative hard faults: ${FAULT_TEXT[index]}${row.faults > 0 ? ` of ${colour.faultMax}` : ""}`
+                  : "Cumulative hard faults";
+        if (faultsTitle !== shown.faultsTitle) {
+            els.faults.title = faultsTitle;
+            shown.faultsTitle = faultsTitle;
+        }
+        if (els.change) {
+            const change = changeText(row, colour);
+            if (change !== shown.change) {
+                els.change.textContent = change;
+                shown.change = change;
+            }
+            const changeTitle = row.lastChangeNs === null ? "No residency change of this tensor is in view" : `Last residency change, before X-ray's latest sample: ${RECENCY_TEXT[index]}`;
+            if (changeTitle !== shown.changeTitle) {
+                els.change.title = changeTitle;
+                shown.changeTitle = changeTitle;
+            }
         }
         if (row.faultedNow !== shown.now) {
             els.now.hidden = !row.faultedNow;
@@ -255,12 +325,20 @@ export class TensorTable {
         if (this.caption.textContent !== input.caption) {
             this.caption.textContent = input.caption;
         }
-        if (mode !== this.mode) {
+        // Layer cells have no change times, so only the tensor table gets the column.
+        const withChange = mode === "tensors" && input.colour.by === "recency";
+        if (mode !== this.mode || withChange !== this.withChange) {
             this.mode = mode;
+            this.withChange = withChange;
             this.structure = "";
-            // The seven-column table has a minimum width (xray3d.css); the three-column one fits any box.
+            // The tensor table has a minimum width (xray3d.css), a larger one with its eighth column; the three-column one fits any box.
             this.table.dataset.mode = mode;
-            this.buildHead(mode);
+            if (withChange) {
+                this.table.dataset.change = "";
+            } else {
+                delete this.table.dataset.change;
+            }
+            this.buildHead(mode, withChange);
         }
         for (const th of this.head.children) {
             const key = (th as HTMLElement).dataset.column;
@@ -282,13 +360,15 @@ export class TensorTable {
         }
         const order = rows.map((r) => r.id);
         let moved = false;
-        if (input.structureKey !== this.structure) {
-            this.structure = input.structureKey;
+        // The rows are built again for another set of rows and for another set of columns.
+        const structure = `${input.structureKey}|${withChange ? "change" : ""}`;
+        if (structure !== this.structure) {
+            this.structure = structure;
             this.els.clear();
             this.tabStop = null;
             const fragment = document.createDocumentFragment();
             for (const row of rows) {
-                const els = this.buildRow(row, mode);
+                const els = this.buildRow(row, mode, withChange);
                 this.els.set(row.id, els);
                 fragment.append(els.tr);
             }
@@ -310,7 +390,7 @@ export class TensorTable {
         for (const row of rows) {
             const els = this.els.get(row.id);
             if (els) {
-                this.patchRow(els, row, row.id === input.selectedId);
+                this.patchRow(els, row, row.id === input.selectedId, input.colour);
             }
         }
 

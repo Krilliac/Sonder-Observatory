@@ -255,6 +255,27 @@ describe("3D Memory scene: one instanced mesh for all blocks", () => {
         expect(hex(7)).toBe(hex(4));
     });
 
+    it("blockTones is the tone each block was last drawn in: two blocks have one colour exactly when they have one tone", () => {
+        const h = makeScene();
+        const layout = layoutOf();
+        // Every tone of the ramp, in an order no mode's ramp has: the scene draws the index it is given.
+        const given = Int8Array.from({ length: layout.blocks.length }, (_, i) => [0, 4, 3, 2, 1, 1, 4][i % 7]!);
+        h.scene.show(layout, stateOf(layout, { tones: given }));
+        expect(h.scene.blockTones).toEqual(Array.from(given));
+        const colors = h.inner.blocks!.instanceColor!;
+        const drawn = (i: number): string => [0, 1, 2].map((c) => colors.array[i * 3 + c]!.toFixed(4)).join(",");
+        const colourOfTone = new Map<number, string>();
+        given.forEach((tone, i) => {
+            const seen = colourOfTone.get(tone);
+            if (seen === undefined) colourOfTone.set(tone, drawn(i));
+            else if (seen !== drawn(i)) expect.fail(`block ${i} of tone ${tone} is drawn ${drawn(i)}, another block of that tone ${seen}`);
+        });
+        expect(new Set(colourOfTone.values()).size).toBe(5);
+        // The next state replaces them.
+        h.scene.show(layout, stateOf(layout, { tone: 2 }));
+        expect(new Set(h.scene.blockTones)).toEqual(new Set([2]));
+    });
+
     it("a new layout that fits the buffers reuses them; one that does not replaces both meshes once", () => {
         const h = makeScene();
         const small = layoutOf(12, 9);

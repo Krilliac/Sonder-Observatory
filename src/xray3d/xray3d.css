@@ -100,6 +100,68 @@
     font-variant-numeric: tabular-nums;
 }
 
+/* "Colour by": native radio buttons on one line, between the model's facts and the camera buttons. The status line
+   under them is empty (and so takes no room) unless a chosen mode's data is not in view. */
+.x3d-colour {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+
+.x3d-colour-by {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1) var(--space-4);
+    font-size: var(--font-size-sm);
+}
+
+.x3d-colour-label {
+    color: var(--color-muted);
+}
+
+.x3d-colour-option {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    white-space: nowrap;
+}
+
+/* The app's text-field box (padding, 32px minimum height) is not for a radio button: the row stays one text line high. */
+.x3d-colour-option input {
+    margin: 0;
+    padding: 0;
+    min-height: 0;
+}
+
+/* The app's text-field focus glow is not for a radio button either; the keyboard ring (the global :focus-visible
+   outline) stays. */
+.x3d-colour-option input:focus {
+    box-shadow: none;
+}
+
+/* A mode whose data is not in view; the line under the control and its title say what it needs. */
+.x3d-colour-option.disabled {
+    color: var(--color-muted);
+}
+
+/* Under the control: why an option is disabled (always readable, not only on hover), and the status line. Both
+   are empty, and so take no room, in a session that has the data of all three modes. */
+.x3d-colour-reasons,
+.x3d-colour-status {
+    margin: 0;
+    max-width: 60ch;
+}
+
+.x3d-colour-reasons:not(:empty),
+.x3d-colour-status:not(:empty) {
+    margin-top: var(--space-2);
+}
+
+.x3d-colour-reasons span {
+    display: block;
+}
+
 .x3d-camera {
     display: flex;
     flex-wrap: wrap;
@@ -204,8 +266,9 @@
     color: var(--color-text);
 }
 
-/* The five residency tones, inside the canvas frame (bottom left). Opaque surface and text-role colours, so it
-   reads the same in both themes whatever is drawn behind it; the pointer goes through it to the canvas. */
+/* The five tones of the mode shown ("Colour by"), inside the canvas frame (bottom left). Opaque surface and
+   text-role colours, so it reads the same in both themes whatever is drawn behind it; the pointer goes through it
+   to the canvas. */
 .x3d-key {
     position: absolute;
     left: var(--space-4);
@@ -225,7 +288,8 @@
     pointer-events: none;
 }
 
-.x3d-key-title {
+.x3d-key-title,
+.x3d-key-note {
     color: var(--color-muted);
 }
 
@@ -461,6 +525,11 @@
     min-width: 40rem;
 }
 
+/* With the "Last change" column (only while the blocks are coloured by it) there are eight. */
+.x3d-table[data-mode="tensors"][data-change] {
+    min-width: 47rem;
+}
+
 .x3d-table thead th {
     position: sticky;
     top: 0;
@@ -498,7 +567,8 @@
     background: var(--color-elevated);
 }
 
-.x3d-resident .x3d-tone {
+/* The row's swatch, in the cell of the measure the blocks are coloured by. */
+.x3d-table td > .x3d-tone {
     margin-right: var(--space-3);
     vertical-align: -1px;
 }

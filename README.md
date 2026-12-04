@@ -36,7 +36,9 @@ drawing placeholders.
   ([docs/integration/inference3d.md](docs/integration/inference3d.md)).
 - **3D Memory** (`src/xray3d`, three.js, loaded on demand): one block per
   tensor of the model file Sonder X-ray watches, coloured by how much of it is
-  resident in RAM, with hard faults per tensor when X-ray traces them
+  resident in RAM, or through the "Colour by" switch by its hard faults
+  against the model's largest total (when X-ray traces them) or by the time
+  since its resident share last changed
   ([docs/integration/xray3d.md](docs/integration/xray3d.md)).
 - **Scrub and live indexes** for metrics, topology, timeline and inspector
   lookups, so scrubbing and live appends do not recompute the whole session.

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { MAX_ATTRIBUTE_ARRAY_LENGTH, MAX_ATTRIBUTE_NODES, type ObservatoryEvent } from "../../src/protocol/events";
 import { validateEvent } from "../../src/protocol/validate";
-import { buildXray3dView, XRAY3D_GROUP_ORDER, xray3dStamp, xrayPredatesTables, type Xray3dModel } from "../../src/xray3d/model";
+import { buildXray3dView, XRAY3D_CHANGE_MIN, XRAY3D_GROUP_ORDER, xray3dStamp, xrayPredatesTables, type Xray3dModel } from "../../src/xray3d/model";
 import { buildXrayView } from "../../src/xray/model";
 import { DEFAULT_INSTANCE_ID, TABLE_CHUNK, xrayFixtureEvents, xrayFixtureSession } from "../../scripts/xray-fixture-events.mjs";
 import { at } from "../helpers";
@@ -1400,6 +1400,249 @@ describe("xray3dStamp", () => {
         // Both kinds occur: events the view does not depend on, and events it does.
         expect(same).toBeGreaterThan(10);
         expect(differ).toBeGreaterThan(base.length - 1);
+    });
+});
+
+describe("buildXray3dView: the last residency change (lastChangeNs)", () => {
+    const NS = 1_000_000;
+    const times = (m: Xray3dModel): Record<string, number | null> => Object.fromEntries(m.tensors.map((t) => [t.name, t.lastChangeNs]));
+
+    it("is the mono_ns of the newest change entry of the tensor, and null for a tensor without one", () => {
+        const m = build([
+            xr(1, "xray.model.mapped", MAPPED),
+            table(10, 1, 0, 1, [row("a", 1), row("b", 1)]),
+            changed(20, [["a", 0.5]]),
+            changed(30, [["a", 0.7]]),
+        ]);
+        expect(times(m)).toEqual({ a: 30 * NS, b: null });
+        expect(tensorOf(m, "a").ratio).toBe(0.7);
+    });
+
+    it("follows the cursor: null before the change, the first change between the two, the second after", () => {
+        const events = seq([xr(1, "xray.model.mapped", MAPPED), table(10, 1, 0, 1, [row("a", 1), row("b", 1)]), changed(20, [["a", 0.5]]), changed(30, [["a", 0.7]])]);
+        expect(times(only(events.slice(0, 2)))).toEqual({ a: null, b: null });
+        expect(times(only(events.slice(0, 3)))).toEqual({ a: 20 * NS, b: null });
+        expect(times(only(events))).toEqual({ a: 30 * NS, b: null });
+    });
+
+    it("a change, then a repeat of the table with the same ratio: the time is kept", () => {
+        const m = build([
+            xr(1, "xray.model.mapped", MAPPED),
+            table(10, 1, 0, 1, [row("a", 1), row("b", 1)]),
+            changed(20, [["a", 0.5]]),
+            // X-ray repeats the full table (every 60 s by default); this one says what the change already said.
+            table(70, 2, 0, 1, [row("a", 0.5), row("b", 1)]),
+            table(130, 3, 0, 1, [row("a", 0.5), row("b", 1)]),
+        ]);
+        expect(m.tableSeq).toBe(3);
+        expect(times(m)).toEqual({ a: 20 * NS, b: null });
+    });
+
+    it("two tables whose ratio differs with no change event between them: the time is the second table's", () => {
+        const m = build([
+            xr(1, "xray.model.mapped", MAPPED),
+            table(10, 1, 0, 1, [row("a", 1), row("b", 1)]),
+            // The tick that sends a table sends no xray.tensors.changed for the model: the difference is all there is.
+            table(70, 2, 0, 1, [row("a", 0.6), row("b", 1)]),
+        ]);
+        expect(times(m)).toEqual({ a: 70 * NS, b: null });
+        expect(tensorOf(m, "a").ratio).toBe(0.6);
+    });
+
+    it("a table that differs from the ratio the last change left is a newer change; one that differs only from the older table is not", () => {
+        const moved = build([
+            xr(1, "xray.model.mapped", MAPPED),
+            table(10, 1, 0, 1, [row("a", 1), row("b", 1)]),
+            changed(20, [["a", 0.5]]),
+            table(70, 2, 0, 1, [row("a", 0.8), row("b", 1)]),
+        ]);
+        expect(times(moved)).toEqual({ a: 70 * NS, b: null });
+        // Back at the first table's ratio by a change: the second table agrees with the change, so the change's time stands.
+        const back = build([
+            xr(1, "xray.model.mapped", MAPPED),
+            table(10, 1, 0, 1, [row("a", 1)]),
+            table(70, 2, 0, 1, [row("a", 0.5)]),
+            changed(80, [["a", 1]]),
+            table(130, 3, 0, 1, [row("a", 1)]),
+        ]);
+        expect(times(back)).toEqual({ a: 80 * NS });
+    });
+
+    it("a table in several parts: a row's time is its own part's", () => {
+        const m = build([
+            xr(1, "xray.model.mapped", MAPPED),
+            table(10, 1, 0, 2, [row("a", 1)], 2),
+            table(11, 1, 1, 2, [row("b", 1)], 2),
+            table(70, 2, 0, 2, [row("a", 0.4)], 2),
+            table(71, 2, 1, 2, [row("b", 0.3)], 2),
+        ]);
+        expect(times(m)).toEqual({ a: 70 * NS, b: 71 * NS });
+        // The second table alone, not yet complete, changes nothing.
+        const partial = build([xr(1, "xray.model.mapped", MAPPED), table(10, 1, 0, 2, [row("a", 1)], 2), table(11, 1, 1, 2, [row("b", 1)], 2), table(70, 2, 0, 2, [row("a", 0.4)], 2)]);
+        expect(times(partial)).toEqual({ a: null, b: null });
+        expect(tensorOf(partial, "a").ratio).toBe(1);
+    });
+
+    it("a re-map starts over: the new mapping's tensors have no change in view", () => {
+        const m = build([
+            xr(1, "xray.model.mapped", MAPPED),
+            table(10, 1, 0, 1, [row("a", 1), row("b", 1)]),
+            changed(20, [["a", 0.5]]),
+            xr(30, "xray.model.unmapped", FILE),
+            xr(40, "xray.model.mapped", MAPPED),
+            // Another ratio than before the re-map: nothing is compared across it.
+            table(50, 1, 0, 1, [row("a", 0.2), row("b", 0.9)]),
+        ]);
+        expect(m.mode).toBe("tensors");
+        expect(times(m)).toEqual({ a: null, b: null });
+        // And a change of the new mapping counts again.
+        const after = build([
+            xr(1, "xray.model.mapped", MAPPED),
+            table(10, 1, 0, 1, [row("a", 1)]),
+            changed(20, [["a", 0.5]]),
+            xr(30, "xray.model.unmapped", FILE),
+            xr(40, "xray.model.mapped", MAPPED),
+            table(50, 1, 0, 1, [row("a", 0.2)]),
+            changed(60, [["a", 0.3]]),
+        ]);
+        expect(times(after)).toEqual({ a: 60 * NS });
+    });
+
+    it("a re-map with mapping ids: the new mapping is a new model without the old one's times", () => {
+        const one = { ...FILE, mapping: 1 };
+        const two = { ...FILE, mapping: 2 };
+        const m = build([
+            xr(1, "xray.model.mapped", { ...MAPPED, mapping: 1 }),
+            table(10, 1, 0, 1, [row("a", 1)], 1, one),
+            changed(20, [["a", 0.5]], one),
+            xr(30, "xray.model.unmapped", one),
+            xr(40, "xray.model.mapped", { ...MAPPED, mapping: 2 }),
+            table(50, 1, 0, 1, [row("a", 0.2)], 1, two),
+        ]);
+        expect(m.mapping).toBe(2);
+        expect(times(m)).toEqual({ a: null });
+    });
+
+    it("a gap in the main-stream sequence starts over too", () => {
+        const events = seq([
+            xr(1, "xray.model.mapped", MAPPED),
+            table(10, 1, 0, 1, [row("a", 1), row("b", 1)]),
+            changed(20, [["a", 0.5]]),
+            xr(30, "producer.heartbeat", {}),
+            table(70, 2, 0, 1, [row("a", 0.9), row("b", 0.1)]),
+        ]);
+        expect(times(only(events))).toEqual({ a: 70 * NS, b: 70 * NS });
+        // The same list without one main-stream event between the change and the table.
+        const gapped = events.filter((_, i) => i !== 3);
+        const m = only(gapped);
+        expect(m.mode).toBe("tensors");
+        expect(times(m)).toEqual({ a: null, b: null });
+    });
+
+    it("a change entry without a finite `to` is no change, and one for a tensor the table does not list is not shown", () => {
+        const m = build([
+            xr(1, "xray.model.mapped", MAPPED),
+            table(10, 1, 0, 1, [row("a", 1), row("b", 1)]),
+            xr(20, "xray.tensors.changed", { ...FILE, changes: [{ tensor: "a", from: 1 }, { tensor: "b", from: 1, to: "0.5" }, null, { tensor: "zz", from: 1, to: 0.5 }] }),
+        ]);
+        expect(times(m)).toEqual({ a: null, b: null });
+    });
+
+    it("a change in view before the first complete table still dates the tensor", () => {
+        const m = build([xr(1, "xray.model.mapped", MAPPED), changed(5, [["a", 0.5]]), table(10, 1, 0, 1, [row("a", 0.5), row("b", 1)])]);
+        expect(times(m)).toEqual({ a: 5 * NS, b: null });
+        // The ratio is the table's, as before: a change before the table never counts towards it.
+        expect(tensorOf(m, "a").ratio).toBe(0.5);
+    });
+
+    it("a drift of 1 point per table is dated at the table where it adds up to 5 points, and again 5 points later", () => {
+        const ratios = [1, 0.99, 0.98, 0.97, 0.96, 0.95, 0.94, 0.93, 0.92, 0.91, 0.9];
+        const events = seq([xr(1, "xray.model.mapped", MAPPED), ...ratios.map((ratio, i) => table(10 + 60 * i, i + 1, 0, 1, [row("a", ratio), row("b", 1)]))]);
+        // After each table: nothing for the first five, then the sixth table (0.95, 5 points under the first row),
+        // which stands until the eleventh (0.90, 5 points under the sixth).
+        const dated = ratios.map((_, i) => only(events.slice(0, i + 2)).tensors[0]!.lastChangeNs);
+        const sixth = (10 + 60 * 5) * NS;
+        const eleventh = (10 + 60 * 10) * NS;
+        expect(dated).toEqual([null, null, null, null, null, sixth, sixth, sixth, sixth, sixth, eleventh]);
+        // The ratio shown is always the newest table's, dated or not.
+        expect(only(events.slice(0, 4)).tensors[0]!.ratio).toBe(0.98);
+        expect(times(only(events))).toEqual({ a: eleventh, b: null });
+    });
+
+    it("exactly 5 points counts, although 0.6 - 0.55 is a little under 0.05 in binary; 4.9 points does not", () => {
+        expect(0.6 - 0.55).toBeLessThan(XRAY3D_CHANGE_MIN);
+        const exact = build([xr(1, "xray.model.mapped", MAPPED), table(10, 1, 0, 1, [row("a", 0.55), row("b", 0.5)]), table(70, 2, 0, 1, [row("a", 0.6), row("b", 0.549)])]);
+        expect(times(exact)).toEqual({ a: 70 * NS, b: null });
+    });
+
+    it("a wobble under 5 points around the first row is never dated", () => {
+        const ratios = [0.5, 0.52, 0.49, 0.53, 0.47, 0.5, 0.54, 0.46];
+        const m = build([xr(1, "xray.model.mapped", MAPPED), ...ratios.map((ratio, i) => table(10 + 60 * i, i + 1, 0, 1, [row("a", ratio)]))]);
+        expect(m.tableSeq).toBe(ratios.length);
+        expect(times(m)).toEqual({ a: null });
+        expect(tensorOf(m, "a").ratio).toBe(0.46);
+    });
+
+    it("a change entry, then repeat tables within 5 points of its `to`: not dated again until a table is 5 points away", () => {
+        const events = seq([
+            xr(1, "xray.model.mapped", MAPPED),
+            table(10, 1, 0, 1, [row("a", 1)]),
+            changed(20, [["a", 0.5]]),
+            // 2 points from the change's 0.5 (and 48 from the first table's 1, which no longer counts).
+            table(70, 2, 0, 1, [row("a", 0.52)]),
+            table(130, 3, 0, 1, [row("a", 0.54)]),
+            // 6 points from 0.5: the entry's `to` is still the baseline, the two tables between did not move it.
+            table(190, 4, 0, 1, [row("a", 0.56)]),
+        ]);
+        expect(times(only(events.slice(0, 4)))).toEqual({ a: 20 * NS });
+        expect(only(events.slice(0, 4)).tensors[0]!.ratio).toBe(0.52);
+        expect(times(only(events.slice(0, 5)))).toEqual({ a: 20 * NS });
+        expect(times(only(events))).toEqual({ a: 190 * NS });
+    });
+
+    it("a change entry between the parts of a pending table: the entry dates the tensor, and the table's own row does not date it again", () => {
+        const head = [xr(1, "xray.model.mapped", MAPPED), table(10, 1, 0, 2, [row("a", 1)], 2), table(11, 1, 1, 2, [row("b", 1)], 2)];
+        // The second table's first part (with a's row) is sent, then the entry for a, then the last part.
+        const agreeing = build([...head, table(70, 2, 0, 2, [row("a", 0.4)], 2), changed(71, [["a", 0.4]]), table(72, 2, 1, 2, [row("b", 1)], 2)]);
+        expect(agreeing.tableSeq).toBe(2);
+        expect(times(agreeing)).toEqual({ a: 71 * NS, b: null });
+        expect(tensorOf(agreeing, "a").ratio).toBe(0.4);
+        // The row and the entry disagree: the newest time in view (the entry's) stands, and the complete table's row
+        // is the ratio shown and the new baseline, so the next table that repeats it dates nothing.
+        const disagreeing = build([
+            ...head,
+            table(70, 2, 0, 2, [row("a", 0.4)], 2),
+            changed(71, [["a", 0.7]]),
+            table(72, 2, 1, 2, [row("b", 1)], 2),
+            table(130, 3, 0, 2, [row("a", 0.4)], 2),
+            table(131, 3, 1, 2, [row("b", 1)], 2),
+        ]);
+        expect(times(disagreeing)).toEqual({ a: 71 * NS, b: null });
+        expect(tensorOf(disagreeing, "a").ratio).toBe(0.4);
+        // While the table is still pending the entry already dates the tensor and sets its ratio over the old base.
+        const pending = build([...head, table(70, 2, 0, 2, [row("a", 0.4)], 2), changed(71, [["a", 0.7]])]);
+        expect(pending.tableSeq).toBe(1);
+        expect(times(pending)).toEqual({ a: 71 * NS, b: null });
+        expect(tensorOf(pending, "a").ratio).toBe(0.7);
+    });
+
+    it("the fixture: every change time is an event's mono_ns at or before the cursor, and the table repeats do not clear them", () => {
+        const events = xrayFixtureEvents();
+        const lastTable = events.map((e) => e.event_type).lastIndexOf("xray.model.tensors");
+        const firstTable = events.findIndex((e) => e.event_type === "xray.model.tensors");
+        expect(events.slice(firstTable, lastTable).some((e) => e.event_type === "xray.tensors.changed")).toBe(true);
+        // Right after the last table repeat: the changes from before it are still dated.
+        const m = buildXray3dView(events.slice(0, lastTable + 1)).models[0]!;
+        const dated = m.tensors.filter((t) => t.lastChangeNs !== null);
+        expect(dated.length).toBeGreaterThan(0);
+        expect(dated.length).toBeLessThan(m.tensors.length);
+        const stamps = new Set(events.slice(0, lastTable + 1).map((e) => e.mono_ns));
+        for (const t of dated) {
+            expect(stamps.has(t.lastChangeNs!), t.name).toBe(true);
+        }
+        // A layers-mode model has no tensors and so no change times at all.
+        const older = buildXray3dView(events.filter((e) => e.event_type !== "xray.model.tensors").slice(0, 40)).models[0];
+        expect(older?.tensors ?? []).toEqual([]);
     });
 });
 

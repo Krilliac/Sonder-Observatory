@@ -78,6 +78,7 @@ describe("buildRows", () => {
                 faults: null,
                 faultBytes: null,
                 faultedNow: false,
+                lastChangeNs: null,
                 evidenceId: "ev:token_embd.weight",
             },
             {
@@ -93,6 +94,7 @@ describe("buildRows", () => {
                 faults: null,
                 faultBytes: null,
                 faultedNow: false,
+                lastChangeNs: null,
                 evidenceId: "ev:change",
             },
         ]);
@@ -209,6 +211,7 @@ function row(index: number, extra: Partial<MemoryRow>): MemoryRow {
         faults: 0,
         faultBytes: 0,
         faultedNow: false,
+        lastChangeNs: null,
         evidenceId: "",
         ...extra,
     };
@@ -385,7 +388,7 @@ describe("the words of the view", () => {
     it("no text of the view says \"the cursor's tick\"", () => {
         const model = tensorModel([tensor("a", 0, "attn", GIB, { faultsTotal: 3, faultedNow: true }), tensor("b", 0, "attn", GIB)]);
         const rows = buildRows(model);
-        const texts = [summaryText(model, rows, true), ...rows.flatMap(rowFacts), faultLegendText(false), faultLegendText(true), UNTRACED_TEXT, FAULTING_NOW];
+        const texts = [summaryText(model, rows, true), ...rows.flatMap((r) => rowFacts(r)), faultLegendText(false), faultLegendText(true), UNTRACED_TEXT, FAULTING_NOW];
         for (const t of texts) expect(t).not.toMatch(/tick/i);
         for (const file of ["xray3dPanel.ts", "tensorTable.ts", "readout.ts"]) {
             // Outside comments: no string of these modules names a tick.
