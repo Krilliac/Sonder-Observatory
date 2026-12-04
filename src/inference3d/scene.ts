@@ -1137,7 +1137,10 @@ export class InferenceScene {
         }
     }
 
-    /** One frame. Per frame: no allocation besides the label array handed to `onFrame`, and no layout read. */
+    /**
+     * One frame. Per frame: no allocation besides the label array handed to `onFrame`, and no layout read here.
+     * (The panel's label placement reads layout once when a layer label text is new, to measure it.)
+     */
     private draw(t: number): void {
         if (!this.canWork()) {
             return;

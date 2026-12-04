@@ -412,8 +412,13 @@ export interface LabelSize {
     h: number;
 }
 
-/** Clear space kept between two layer labels that are both drawn (CSS pixels). */
-export const LAYER_LABEL_GAP_PX = 1;
+/**
+ * Clear space required between two layer labels that are both drawn, on their unrounded projected positions (CSS
+ * pixels). Labels are drawn at rounded positions, so a pair can end up almost 1 px closer than decided: at least
+ * 1 px is needed for drawn boxes never to intersect, and 2 px leaves 1 px visibly clear. The default view of 8
+ * layers has 2.3 px clear at its tightest pair, so 2 px is also the largest whole gap that still labels all eight.
+ */
+export const LAYER_LABEL_GAP_PX = 2;
 
 /** `--font-size-xs`, the layer label font size: used only to estimate a size that could not be measured. */
 const LAYER_LABEL_FONT_PX = 11;
@@ -436,25 +441,46 @@ function boxesCollide(a: LabelBox, b: LabelBox, gap: number): boolean {
 }
 
 /**
- * Which layer labels to draw so that none is drawn partly under another (ids of the kept labels). Per producer
- * stream, in label order: the first and the last visible label are kept, and a label between them is kept only
- * when its box, plus `gap`, is clear of both the last label kept and the stream's last label. A label of a later
- * stream that really intersects a kept label of an earlier stream is left out first. When a stream's first and
- * last labels collide (the planes are seen nearly edge-on), only the first is kept.
+ * Which layer labels to draw so that none is drawn partly under another (ids of the kept labels).
  *
- * Pure and deterministic: the same positions and sizes give the same set. Boxes are the labels as drawn: centred
- * on the rounded x, bottom edge on the rounded y (the `.i3d-label` translate).
+ * Per producer stream, in label order. Three labels are placed before the rest, each only if it is clear (by
+ * `gap`) of the ones placed before it: the label of the selected layer (`selectedId`, when it is a visible layer
+ * label), the stream's first visible label, then its last. So a neighbour yields to the selected label, and when
+ * the first and last collide (the planes are seen nearly edge-on) the last is dropped. A label between them is
+ * kept only when it is clear of those three and of the last label kept before it; when the last was dropped,
+ * labels between that are clear of the first are still kept.
+ *
+ * Streams are taken in order. A label that really intersects (gap 0) a label already kept for another stream, or
+ * the selected label of another stream, is left out before its own stream is thinned, so "first and last kept"
+ * always holds for the first stream and for a later one only among its labels that are clear of earlier streams.
+ *
+ * Relies on a stream's layer labels being collinear on screen, in label order (the scene puts them on one line
+ * along the pipeline axis): only then does being clear of the last kept label mean being clear of all before it.
+ * The direction on screen does not matter.
+ *
+ * Pure and deterministic. The decision uses the unrounded projected positions (box centred on x, bottom edge on
+ * y, as the `.i3d-label` translate places it): rounding first would make neighbour distances alternate by 1 px
+ * while the camera moves and the kept set flicker. With `gap` >= 1 the labels as drawn (rounded) cannot intersect.
  */
-export function keptLayerLabels(labels: readonly ProjectedLabel[], sizeOf: (label: ProjectedLabel) => LabelSize, gap = LAYER_LABEL_GAP_PX): Set<string> {
-    const streams = new Map<string, { id: string; box: LabelBox }[]>();
+export function keptLayerLabels(
+    labels: readonly ProjectedLabel[],
+    sizeOf: (label: ProjectedLabel) => LabelSize,
+    gap = LAYER_LABEL_GAP_PX,
+    selectedId: string | null = null,
+): Set<string> {
+    interface Entry {
+        id: string;
+        box: LabelBox;
+    }
+    const streams = new Map<string, Entry[]>();
+    let selected: Entry | null = null;
+    let selectedStream = "";
     for (const l of labels) {
         if (l.kind !== "layer" || !l.visible) {
             continue;
         }
         const size = sizeOf(l);
-        const x = Math.round(l.x);
-        const y = Math.round(l.y);
-        const entry = { id: l.id, box: { left: x - size.w / 2, right: x + size.w / 2, top: y - size.h, bottom: y } };
+        const entry: Entry = { id: l.id, box: { left: l.x - size.w / 2, right: l.x + size.w / 2, top: l.y - size.h, bottom: l.y } };
         const key = l.stream ?? "";
         const run = streams.get(key);
         if (run) {
@@ -462,32 +488,36 @@ export function keptLayerLabels(labels: readonly ProjectedLabel[], sizeOf: (labe
         } else {
             streams.set(key, [entry]);
         }
+        if (l.id === selectedId) {
+            selected = entry;
+            selectedStream = key;
+        }
     }
     const kept = new Set<string>();
+    /** Boxes kept for the streams already done. */
     const keptBoxes: LabelBox[] = [];
-    for (const run of streams.values()) {
-        const earlier = keptBoxes.slice();
-        const free = earlier.length === 0 ? run : run.filter((c) => !earlier.some((box) => boxesCollide(c.box, box, 0)));
-        const first = free[0];
-        if (!first) {
-            continue;
-        }
-        kept.add(first.id);
-        keptBoxes.push(first.box);
-        const tail = free[free.length - 1]!;
-        const last = tail !== first && !boxesCollide(tail.box, first.box, gap) ? tail : null;
-        let previous = first;
-        for (let i = 1; i < free.length - 1; i += 1) {
-            const c = free[i]!;
-            if (!boxesCollide(c.box, previous.box, gap) && (last === null || !boxesCollide(c.box, last.box, gap))) {
-                kept.add(c.id);
-                keptBoxes.push(c.box);
-                previous = c;
+    for (const [key, run] of streams) {
+        const own = selected !== null && key === selectedStream ? selected : null;
+        // Labels of other streams that are (or will be) drawn: the streams already done, and the selected label.
+        const others = selected !== null && own === null && !kept.has(selected.id) ? [...keptBoxes, selected.box] : keptBoxes.slice();
+        const free = others.length === 0 ? run : run.filter((c) => c === own || !others.some((box) => boxesCollide(c.box, box, 0)));
+        const anchors: Entry[] = own ? [own] : [];
+        for (const candidate of [free[0], free[free.length - 1]]) {
+            if (candidate && !anchors.includes(candidate) && !anchors.some((a) => boxesCollide(candidate.box, a.box, gap))) {
+                anchors.push(candidate);
             }
         }
-        if (last) {
-            kept.add(last.id);
-            keptBoxes.push(last.box);
+        let previous: Entry | null = null;
+        for (const c of free) {
+            if (anchors.includes(c)) {
+                previous = c;
+            } else if ((previous === null || !boxesCollide(c.box, previous.box, gap)) && !anchors.some((a) => boxesCollide(c.box, a.box, gap))) {
+                previous = c;
+            } else {
+                continue;
+            }
+            kept.add(c.id);
+            keptBoxes.push(c.box);
         }
     }
     return kept;
@@ -495,6 +525,11 @@ export function keptLayerLabels(labels: readonly ProjectedLabel[], sizeOf: (labe
 
 /** Rendered size of each layer label text, per label container: measured once per text, then reused. */
 const layerLabelSizes = new WeakMap<HTMLElement, Map<string, LabelSize>>();
+
+/** Forgets the measured layer label sizes of a container (text zoom or OS text scaling changed them): the next placement measures again. */
+export function forgetLayerLabelSizes(container: HTMLElement): void {
+    layerLabelSizes.delete(container);
+}
 
 /**
  * Sizes of the layer labels without a layout read per frame: a text not seen before is measured once (all new
@@ -528,14 +563,19 @@ function layerLabelSizer(container: HTMLElement, labels: readonly ProjectedLabel
     return { sizeOf: (l) => known.get(l.text) ?? estimateLayerLabelSize(l.text), measured };
 }
 
-export function placeProjectedLabels(container: HTMLElement, labels: readonly ProjectedLabel[], previousStamp: string): string {
-    const stamp = labels.map((l) => `${l.id}:${Math.round(l.x)},${Math.round(l.y)},${l.visible}`).join("|");
+/**
+ * Draws the projected labels. `selectedId` is the selected entity: when it is a layer, its label is always among
+ * the layer labels drawn. Returns the stamp of what was placed; nothing is done while it equals `previousStamp`.
+ */
+export function placeProjectedLabels(container: HTMLElement, labels: readonly ProjectedLabel[], previousStamp: string, selectedId: string | null = null): string {
+    // The selection is part of the stamp: selecting a layer places the labels again although nothing moved.
+    const stamp = labels.length === 0 ? "" : `${selectedId ?? ""}#${labels.map((l) => `${l.id}:${Math.round(l.x)},${Math.round(l.y)},${l.visible}`).join("|")}`;
     if (stamp === previousStamp) {
         return previousStamp;
     }
     // Layer labels that would collide are left out (keptLayerLabels); stage, lane and node labels are all drawn.
     const sizer = layerLabelSizer(container, labels);
-    const keptLayers = keptLayerLabels(labels, sizer.sizeOf);
+    const keptLayers = keptLayerLabels(labels, sizer.sizeOf, LAYER_LABEL_GAP_PX, selectedId);
     container.replaceChildren(
         ...labels
             .filter((l) => l.visible && (l.kind !== "layer" || keptLayers.has(l.id)))

@@ -20,6 +20,7 @@ import {
 } from "./panelEntities";
 import {
     createCameraControls,
+    forgetLayerLabelSizes,
     placeProjectedLabels,
     renderCapabilities,
     renderLegend,
@@ -144,6 +145,9 @@ export class Inference3DPanel {
     };
     private readonly onVisibilityChange = (): void => this.scene?.setActive(this.active && !document.hidden);
     private readonly onWindowResize = (): void => {
+        // Text zoom and OS text scaling arrive as a resize and change the label sizes: measure them again.
+        forgetLayerLabelSizes(this.labels);
+        this.labelStamp = "";
         this.scene?.resize();
         this.scene?.requestRender();
     };
@@ -402,7 +406,7 @@ export class Inference3DPanel {
     }
 
     private placeLabels(labels: ProjectedLabel[]): void {
-        this.labelStamp = placeProjectedLabels(this.labels, labels, this.labelStamp);
+        this.labelStamp = placeProjectedLabels(this.labels, labels, this.labelStamp, this.selected);
     }
 
     /** Removes the listeners this panel added and releases the scene with its WebGL context. */

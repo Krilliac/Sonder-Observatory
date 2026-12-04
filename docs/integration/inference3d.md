@@ -134,8 +134,18 @@ change, and WebGL needs none.
   picking in the scene updates the Inspector, keyboard path, cursor
   following, reduced motion, WebGL fallback, axe (WCAG 2.2 AA) in both themes
   for both fixtures.
-  The scene palette equals the theme's design tokens when the page opens in either theme, after a theme toggle, and when `prefers-color-scheme` picks and then changes the theme.
-  Layer labels that would be drawn over each other are left out per producer stream (first and last kept; `keptLayerLabels` in `panelViews.ts`, sizes measured once per text): `tests/inference3d/layer-labels.test.ts` and a 32-layer e2e case.
+  The scene palette equals the theme's design tokens when the page opens in
+  either theme, after a theme toggle, and when `prefers-color-scheme` picks
+  and then changes the theme. With 32 layers no two layer labels are drawn
+  over each other, and the first, the last and the selected layer's label
+  are shown.
+- `tests/inference3d/layer-labels.test.ts`: which layer labels are drawn
+  (`keptLayerLabels` in `panelViews.ts`). Labels that would be drawn over
+  each other are left out per producer stream: the selected layer's label is
+  kept first, then the stream's first label, then its last unless it
+  collides with those; a later stream's labels that intersect ones already
+  kept are left out. Sizes are measured once per text; the decision uses the
+  unrounded projected positions, so a slow pan does not change the set.
 
 Fixtures (`src/inference3d/fixtures.ts`, used by tests only):
 `ollamaPoolFixture()` (Runtime + Inference on `workstation` serving
@@ -145,5 +155,5 @@ hand-built, marked synthetic when displayed) and `deepSyntheticFixture()`
 
 `window.__observatory3d` is a read-only test hook: `webgl`, `animating()`,
 `reducedMotion()`, `entities()`, `screenPoint(id)`, `selected()`,
-`frameStats()`.
-`palette()` returns a copy of the theme colours the scene holds (null without WebGL).
+`frameStats()`. `palette()` returns a copy of the theme colours the scene
+holds (null without WebGL).

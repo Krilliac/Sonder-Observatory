@@ -97,6 +97,40 @@ function expectDistinctThemePalettes(): void {
     }
 }
 
+interface LabelRect {
+    text: string;
+    left: number;
+    right: number;
+    top: number;
+    bottom: number;
+    shown: boolean;
+}
+
+/** One snapshot of the layer labels as drawn (the scene replaces them when the camera moves). */
+async function layerLabelBoxes(page: Page): Promise<LabelRect[]> {
+    return page.locator(".i3d-labels .i3d-label-layer").evaluateAll((els) =>
+        els.map((el) => {
+            const r = el.getBoundingClientRect();
+            return { text: el.textContent ?? "", left: r.left, right: r.right, top: r.top, bottom: r.bottom, shown: r.width > 0 && r.height > 0 };
+        }),
+    );
+}
+
+/** Pairs of labels whose boxes intersect ("L3/L4"). */
+function intersectingLabels(boxes: readonly LabelRect[]): string[] {
+    const pairs: string[] = [];
+    for (let i = 0; i < boxes.length; i += 1) {
+        for (let j = i + 1; j < boxes.length; j += 1) {
+            const a = boxes[i]!;
+            const b = boxes[j]!;
+            if (a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom) {
+                pairs.push(`${a.text}/${b.text}`);
+            }
+        }
+    }
+    return pairs;
+}
+
 /** The palette the scene holds. */
 async function scenePalette(page: Page): Promise<ScenePalette | null> {
     return page.evaluate(() => window.__observatory3d!.palette());
@@ -275,37 +309,35 @@ test.describe("3D Inference", () => {
         });
     }
 
-    test("32 layers: layer labels that would collide are left out, and the first and last stay", async ({ page }) => {
+    test("32 layers: layer labels that would collide are left out; the first, the last and the selected layer's stay", async ({ page }) => {
         await openRecording(page, "deep-synthetic-32.ndjson", toNdjson(deepSyntheticFixture(32)));
-        await expect(page.getByRole("list", { name: "Layers" }).getByRole("button")).toHaveCount(32);
+        const layerButtons = page.getByRole("list", { name: "Layers" }).getByRole("button");
+        await expect(layerButtons).toHaveCount(32);
         await page.locator("#view-3d canvas").scrollIntoViewIfNeeded();
         const labels = page.locator(".i3d-labels .i3d-label-layer");
         await expect(labels.first()).toHaveText("L0");
         await expect(labels.last()).toHaveText("L31");
-        // One snapshot of the labels as drawn (the scene replaces them when the camera moves).
-        const boxes = await labels.evaluateAll((els) =>
-            els.map((el) => {
-                const r = el.getBoundingClientRect();
-                return { text: el.textContent ?? "", left: r.left, right: r.right, top: r.top, bottom: r.bottom, shown: r.width > 0 && r.height > 0 };
-            }),
-        );
+        const boxes = await layerLabelBoxes(page);
         expect(boxes.every((b) => b.shown), "every layer label in the DOM is drawn").toBe(true);
         expect(boxes[0]!.text).toBe("L0");
         expect(boxes[boxes.length - 1]!.text).toBe("L31");
         // Thinned out, not removed.
         expect(boxes.length).toBeGreaterThan(2);
         expect(boxes.length).toBeLessThan(32);
-        const intersecting: string[] = [];
-        for (let i = 0; i < boxes.length; i += 1) {
-            for (let j = i + 1; j < boxes.length; j += 1) {
-                const a = boxes[i]!;
-                const b = boxes[j]!;
-                if (a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom) {
-                    intersecting.push(`${a.text}/${b.text}`);
-                }
-            }
-        }
-        expect(intersecting, "layer labels drawn over each other").toEqual([]);
+        expect(intersectingLabels(boxes), "layer labels drawn over each other").toEqual([]);
+
+        // Selecting a layer whose label was left out brings its label back; its neighbours yield.
+        const shown = new Set(boxes.map((b) => b.text));
+        const layer = Array.from({ length: 20 }, (_, i) => i + 6).find((i) => !shown.has(`L${i}`));
+        expect(layer, "a layer in the middle whose label is left out").toBeDefined();
+        await layerButtons.nth(layer!).click();
+        await expect(layerButtons.nth(layer!)).toHaveAttribute("aria-pressed", "true");
+        await expect(labels.filter({ hasText: new RegExp(`^L${layer}$`) })).toBeVisible();
+        const selectedBoxes = await layerLabelBoxes(page);
+        expect(selectedBoxes.map((b) => b.text)).toContain(`L${layer}`);
+        expect(selectedBoxes[0]!.text).toBe("L0");
+        expect(selectedBoxes[selectedBoxes.length - 1]!.text).toBe("L31");
+        expect(intersectingLabels(selectedBoxes), "layer labels drawn over each other with a layer selected").toEqual([]);
     });
 
     test("the scene uses the colours of the theme prefers-color-scheme picks, and follows it live", async ({ page }) => {
