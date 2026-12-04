@@ -269,8 +269,9 @@ export function buildAppLayout(deps: AppLayoutDeps): HTMLElement {
                             h(
                                 "div",
                                 { id: "view-overview", class: "view view-overview", role: "tabpanel", "aria-labelledby": "tab-overview" },
-                                // Focusable: with the timeline in the dock the cards are the only content of the scrolling column on
-                                // Overview, and a scrolling region needs a keyboard stop (axe scrollable-region-focusable).
+                                // Focusable: with the timeline in the dock the cards (and #extra-panels below this view) are the
+                                // content of the scrolling column on Overview, and a scrolling region needs a keyboard stop
+                                // (axe scrollable-region-focusable).
                                 h("section", { id: "cards", class: "cards", tabindex: 0, "aria-label": "Metrics" }),
                             ),
                             h(

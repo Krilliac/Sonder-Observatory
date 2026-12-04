@@ -712,7 +712,8 @@ test.describe("Overview and the extra panels below it", () => {
     // them as one column. The Overview has to keep its content height there: when
     // it may shrink, a non-empty #extra-panels takes the room and is drawn over
     // the Overview's own panels (seen with the Memory (X-ray) panel).
-    for (const viewport of [WIDE, LAPTOP, { width: 1024, height: 768 }]) {
+    // NARROW is the stacked layout (900px and below), where the page scrolls instead.
+    for (const viewport of [WIDE, LAPTOP, { width: 1024, height: 768 }, NARROW]) {
         test(`${viewport.width}x${viewport.height}: the extra panels start below everything in the Overview`, async ({ page }) => {
             await page.setViewportSize(viewport);
             await openFixture(page, "view=overview");
