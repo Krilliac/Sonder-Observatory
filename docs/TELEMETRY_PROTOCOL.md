@@ -86,7 +86,9 @@ what one event is:
   counts. Sonder-Inference emits them with `token_id` and `probability` when it
   samples tokens itself, and for backend-sampled tokens whose probabilities the
   backend reports (`llamaserver`), which also adds `probability_basis`
-  (`"post_sampling"` or `"pre_sampling"`).
+  (`"post_sampling"` or `"pre_sampling"`). `token_id` is sent only when the
+  request's text capture policy is `on` or `full`: a token id maps one to one
+  to output text, so it follows the same policy as the text.
 - `"chunk"` (or any other non-`token` unit): a piece of backend-streamed text
   whose token count is unknown. Hidden reasoning ("thinking") tokens produce no
   chunk at all, so the number of chunk events says nothing about how many
@@ -173,15 +175,16 @@ first output to the end of the request), never by session wall time.
 
 ## 3D Inference: sampling candidates (implemented by Sonder-Inference)
 
-Status: **implemented by Sonder-Inference** for backend-sampled token
-probabilities on backends advertising `logprobs` (`llamaserver`; see
-Sonder-Inference `docs/TELEMETRY.md`, "Backend-sampled token probabilities").
-Sonder's own sampler (`token_logits`) does not emit
-`inference.sampling.candidates` yet.
+Status: **implemented by Sonder-Inference** for tokens it samples itself
+(`token_logits`) and for backend-sampled token probabilities on backends
+advertising `logprobs` (`llamaserver`; see Sonder-Inference
+`docs/TELEMETRY.md`, "Backend-sampled token probabilities"). For one token the
+`inference.token.generated` event is sent first and its
+`inference.sampling.candidates` event after it.
 
 | Event | Level | Attributes (envelope carries `request_id`, `model_instance_id`, `device_id`) |
 | --- | --- | --- |
-| `inference.sampling.candidates` | standard | per backend-sampled token with a reported probability and at least one alternative, bounded per request (`token_probability_top_k` default 5, max 10; `token_candidates_stride` default 1; `token_candidates_max_events` default 256 per request): `index` int (same as the `inference.token.generated` `index`), `sampled_token_id` int, optional `probability_basis` str (`post_sampling` / `pre_sampling`, matching `inference.token.generated.probability_basis`), `candidates` arr of `{token_id int, probability num, text str (only with text capture)}`, most probable first. Older producers that omit `probability_basis` remain supported. |
+| `inference.sampling.candidates` | standard | per sampled token with a reported probability and at least one alternative, bounded per request (`token_probability_top_k` default 5, max 10; `token_candidates_stride` default 1; `token_candidates_max_events` default 256 per request): `index` int (same as the `inference.token.generated` `index`), `sampled_token_id` int (only when the request's text capture policy is `on` or `full`), optional `probability_basis` str (`post_sampling` / `pre_sampling`, matching `inference.token.generated.probability_basis`), `candidates` arr of `{token_id int (only with text capture `on` or `full`), probability num, text str (only with text capture, and only when the candidate has text)}`, most probable first. Without text capture the event carries probabilities only, so it does not say which candidate was sampled. After `token_candidates_max_events` events the request sends no more candidates events, while its token events continue. Older producers that omit `probability_basis` remain supported. |
 
 ## 3D Inference: reserved and proposed events
 
