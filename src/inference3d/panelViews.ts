@@ -406,14 +406,139 @@ export function renderPipelineSummary(summaryEl: HTMLElement, canvasEl: HTMLCanv
     }
 }
 
+/** Rendered size of a label, in CSS pixels. */
+export interface LabelSize {
+    w: number;
+    h: number;
+}
+
+/** Clear space kept between two layer labels that are both drawn (CSS pixels). */
+export const LAYER_LABEL_GAP_PX = 1;
+
+/** `--font-size-xs`, the layer label font size: used only to estimate a size that could not be measured. */
+const LAYER_LABEL_FONT_PX = 11;
+
+/** Size estimate from the text length and the label font size (no layout read). */
+export function estimateLayerLabelSize(text: string): LabelSize {
+    return { w: text.length * LAYER_LABEL_FONT_PX * 0.6, h: LAYER_LABEL_FONT_PX * 1.4 };
+}
+
+interface LabelBox {
+    left: number;
+    right: number;
+    top: number;
+    bottom: number;
+}
+
+/** True when the boxes are closer than `gap` on both axes (gap 0: they really intersect). */
+function boxesCollide(a: LabelBox, b: LabelBox, gap: number): boolean {
+    return a.left < b.right + gap && b.left < a.right + gap && a.top < b.bottom + gap && b.top < a.bottom + gap;
+}
+
+/**
+ * Which layer labels to draw so that none is drawn partly under another (ids of the kept labels). Per producer
+ * stream, in label order: the first and the last visible label are kept, and a label between them is kept only
+ * when its box, plus `gap`, is clear of both the last label kept and the stream's last label. A label of a later
+ * stream that really intersects a kept label of an earlier stream is left out first. When a stream's first and
+ * last labels collide (the planes are seen nearly edge-on), only the first is kept.
+ *
+ * Pure and deterministic: the same positions and sizes give the same set. Boxes are the labels as drawn: centred
+ * on the rounded x, bottom edge on the rounded y (the `.i3d-label` translate).
+ */
+export function keptLayerLabels(labels: readonly ProjectedLabel[], sizeOf: (label: ProjectedLabel) => LabelSize, gap = LAYER_LABEL_GAP_PX): Set<string> {
+    const streams = new Map<string, { id: string; box: LabelBox }[]>();
+    for (const l of labels) {
+        if (l.kind !== "layer" || !l.visible) {
+            continue;
+        }
+        const size = sizeOf(l);
+        const x = Math.round(l.x);
+        const y = Math.round(l.y);
+        const entry = { id: l.id, box: { left: x - size.w / 2, right: x + size.w / 2, top: y - size.h, bottom: y } };
+        const key = l.stream ?? "";
+        const run = streams.get(key);
+        if (run) {
+            run.push(entry);
+        } else {
+            streams.set(key, [entry]);
+        }
+    }
+    const kept = new Set<string>();
+    const keptBoxes: LabelBox[] = [];
+    for (const run of streams.values()) {
+        const earlier = keptBoxes.slice();
+        const free = earlier.length === 0 ? run : run.filter((c) => !earlier.some((box) => boxesCollide(c.box, box, 0)));
+        const first = free[0];
+        if (!first) {
+            continue;
+        }
+        kept.add(first.id);
+        keptBoxes.push(first.box);
+        const tail = free[free.length - 1]!;
+        const last = tail !== first && !boxesCollide(tail.box, first.box, gap) ? tail : null;
+        let previous = first;
+        for (let i = 1; i < free.length - 1; i += 1) {
+            const c = free[i]!;
+            if (!boxesCollide(c.box, previous.box, gap) && (last === null || !boxesCollide(c.box, last.box, gap))) {
+                kept.add(c.id);
+                keptBoxes.push(c.box);
+                previous = c;
+            }
+        }
+        if (last) {
+            kept.add(last.id);
+            keptBoxes.push(last.box);
+        }
+    }
+    return kept;
+}
+
+/** Rendered size of each layer label text, per label container: measured once per text, then reused. */
+const layerLabelSizes = new WeakMap<HTMLElement, Map<string, LabelSize>>();
+
+/**
+ * Sizes of the layer labels without a layout read per frame: a text not seen before is measured once (all new
+ * texts in one layout pass, through hidden probes with the label's own classes) and cached. While the container
+ * has no layout (hidden), sizes are estimated and `measured` is false so the next frame measures again.
+ */
+function layerLabelSizer(container: HTMLElement, labels: readonly ProjectedLabel[]): { sizeOf: (label: ProjectedLabel) => LabelSize; measured: boolean } {
+    let sizes = layerLabelSizes.get(container);
+    if (!sizes) {
+        sizes = new Map();
+        layerLabelSizes.set(container, sizes);
+    }
+    const known = sizes;
+    const unknown = [...new Set(labels.filter((l) => l.kind === "layer" && l.visible && !known.has(l.text)).map((l) => l.text))];
+    let measured = true;
+    if (unknown.length > 0) {
+        const probes = unknown.map((text) => h("span", { class: "i3d-label i3d-label-layer", style: "visibility: hidden", text }));
+        container.append(...probes);
+        probes.forEach((probe, i) => {
+            const rect = probe.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) {
+                known.set(unknown[i]!, { w: rect.width, h: rect.height });
+            } else {
+                measured = false;
+            }
+        });
+        for (const probe of probes) {
+            probe.remove();
+        }
+    }
+    return { sizeOf: (l) => known.get(l.text) ?? estimateLayerLabelSize(l.text), measured };
+}
+
 export function placeProjectedLabels(container: HTMLElement, labels: readonly ProjectedLabel[], previousStamp: string): string {
     const stamp = labels.map((l) => `${l.id}:${Math.round(l.x)},${Math.round(l.y)},${l.visible}`).join("|");
     if (stamp === previousStamp) {
         return previousStamp;
     }
+    // Layer labels that would collide are left out (keptLayerLabels); stage, lane and node labels are all drawn.
+    const sizer = layerLabelSizer(container, labels);
+    const keptLayers = keptLayerLabels(labels, sizer.sizeOf);
     container.replaceChildren(
         ...labels
-            .filter((l) => l.visible)
+            .filter((l) => l.visible && (l.kind !== "layer" || keptLayers.has(l.id)))
             .map((l) =>
                 h("span", {
                     class: `i3d-label i3d-label-${l.kind}`,
@@ -422,5 +547,6 @@ export function placeProjectedLabels(container: HTMLElement, labels: readonly Pr
                 }),
             ),
     );
-    return stamp;
+    // An estimated frame is not remembered, so the labels are placed again once they can be measured.
+    return sizer.measured ? stamp : "";
 }

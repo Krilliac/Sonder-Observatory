@@ -117,7 +117,7 @@ cursor or the session changes (O(events)).
 
 ## Build and CSP
 
-three.js (MIT, pinned `0.186.1`) is imported only by
+three.js (MIT, pinned `0.187.0`) is imported only by
 `src/inference3d/scene.ts`, which `inference3dPanel.ts` imports; the app
 loads that module with `import()`, so three is in its own chunk
 (`inference3dPanel-*.js`) and never in the main bundle. The chunk contains no
@@ -134,6 +134,8 @@ change, and WebGL needs none.
   picking in the scene updates the Inspector, keyboard path, cursor
   following, reduced motion, WebGL fallback, axe (WCAG 2.2 AA) in both themes
   for both fixtures.
+  The scene palette equals the theme's design tokens when the page opens in either theme, after a theme toggle, and when `prefers-color-scheme` picks and then changes the theme.
+  Layer labels that would be drawn over each other are left out per producer stream (first and last kept; `keptLayerLabels` in `panelViews.ts`, sizes measured once per text): `tests/inference3d/layer-labels.test.ts` and a 32-layer e2e case.
 
 Fixtures (`src/inference3d/fixtures.ts`, used by tests only):
 `ollamaPoolFixture()` (Runtime + Inference on `workstation` serving
@@ -144,3 +146,4 @@ hand-built, marked synthetic when displayed) and `deepSyntheticFixture()`
 `window.__observatory3d` is a read-only test hook: `webgl`, `animating()`,
 `reducedMotion()`, `entities()`, `screenPoint(id)`, `selected()`,
 `frameStats()`.
+`palette()` returns a copy of the theme colours the scene holds (null without WebGL).

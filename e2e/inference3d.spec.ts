@@ -1,6 +1,10 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
+import { themeVariables, type ThemeName } from "../src/design/tokens";
 import { deepSyntheticFixture, ollamaPoolFixture, toNdjson } from "../src/inference3d/fixtures";
+import type { ScenePalette } from "../src/inference3d/scene";
 import { inspectorEventId, openFixture, scrubTo, shot } from "./helpers";
 
 /**
@@ -23,6 +27,7 @@ interface Hook {
     screenPoint(id: string): { x: number; y: number } | null;
     selected(): string | null;
     frameStats(): { calls: number; triangles: number; frames: number } | null;
+    palette(): ScenePalette | null;
 }
 
 declare global {
@@ -40,6 +45,61 @@ async function openRecording(page: Page, name: string, text: string, query = "")
     await expect(page.locator("#view-3d .i3d")).toBeVisible();
     await expect.poll(() => page.evaluate(() => window.__observatory3d?.entities().length ?? 0)).toBeGreaterThan(0);
     expect(errors, "uncaught page errors").toEqual([]);
+}
+
+/** Scene palette field -> the design token it is read from (readPalette in src/inference3d/scene.ts). */
+const PALETTE_TOKENS: Record<keyof ScenePalette, string> = {
+    text: "--color-text",
+    muted: "--color-muted",
+    border: "--color-borderStrong",
+    surface: "--color-surface",
+    primary: "--semantic-token",
+    cyan: "--semantic-activation",
+    purple: "--semantic-attention",
+    success: "--semantic-healthy",
+    warning: "--semantic-warning",
+    error: "--semantic-error",
+    selected: "--color-markSelected",
+};
+
+const DESIGN_TOKENS: object = JSON.parse(readFileSync(fileURLToPath(new URL("../design/tokens.json", import.meta.url)), "utf8"));
+const PALETTE_FIELDS = Object.keys(PALETTE_TOKENS) as (keyof ScenePalette)[];
+
+/** The palette a theme defines, resolved from design/tokens.json (not read from the page). */
+function themePalette(theme: ThemeName): ScenePalette {
+    const vars = themeVariables(DESIGN_TOKENS, theme);
+    const value = (field: keyof ScenePalette): string => vars[PALETTE_TOKENS[field]] ?? "";
+    return {
+        text: value("text"),
+        muted: value("muted"),
+        border: value("border"),
+        surface: value("surface"),
+        primary: value("primary"),
+        cyan: value("cyan"),
+        purple: value("purple"),
+        success: value("success"),
+        warning: value("warning"),
+        error: value("error"),
+        selected: value("selected"),
+    };
+}
+
+/** Both themes define every palette token, and their colours differ, so one palette cannot pass as both. */
+function expectDistinctThemePalettes(): void {
+    const dark = themePalette("dark");
+    const light = themePalette("light");
+    for (const field of PALETTE_FIELDS) {
+        expect(dark[field], `${PALETTE_TOKENS[field]} (dark)`).not.toBe("");
+        expect(light[field], `${PALETTE_TOKENS[field]} (light)`).not.toBe("");
+    }
+    for (const field of ["text", "surface", "cyan"] as const) {
+        expect(light[field], `${PALETTE_TOKENS[field]} differs between themes`).not.toBe(dark[field]);
+    }
+}
+
+/** The palette the scene holds. */
+async function scenePalette(page: Page): Promise<ScenePalette | null> {
+    return page.evaluate(() => window.__observatory3d!.palette());
 }
 
 test.describe("3D Inference", () => {
@@ -198,6 +258,68 @@ test.describe("3D Inference", () => {
         await expect(page.locator("#mode-chip")).toHaveText("Replay · paused at cursor");
         await scrubTo(page, 1000);
         await shot(page, testInfo, "overview-dark");
+    });
+
+    for (const theme of ["dark", "light"] as const) {
+        test(`the scene uses the ${theme} theme's colours when the page opens in it, and the other theme's after a toggle`, async ({ page }) => {
+            const other = theme === "dark" ? "light" : "dark";
+            expectDistinctThemePalettes();
+            await openRecording(page, "deep-synthetic.ndjson", toNdjson(deepSyntheticFixture()), `theme=${theme}`);
+            await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+            expect(await page.evaluate(() => window.__observatory3d!.webgl)).toBe(true);
+            expect(await scenePalette(page), `scene palette after opening with theme=${theme}`).toEqual(themePalette(theme));
+
+            await page.locator("#theme-toggle").click();
+            await expect(page.locator("html")).toHaveAttribute("data-theme", other);
+            expect(await scenePalette(page), `scene palette after toggling to ${other}`).toEqual(themePalette(other));
+        });
+    }
+
+    test("32 layers: layer labels that would collide are left out, and the first and last stay", async ({ page }) => {
+        await openRecording(page, "deep-synthetic-32.ndjson", toNdjson(deepSyntheticFixture(32)));
+        await expect(page.getByRole("list", { name: "Layers" }).getByRole("button")).toHaveCount(32);
+        await page.locator("#view-3d canvas").scrollIntoViewIfNeeded();
+        const labels = page.locator(".i3d-labels .i3d-label-layer");
+        await expect(labels.first()).toHaveText("L0");
+        await expect(labels.last()).toHaveText("L31");
+        // One snapshot of the labels as drawn (the scene replaces them when the camera moves).
+        const boxes = await labels.evaluateAll((els) =>
+            els.map((el) => {
+                const r = el.getBoundingClientRect();
+                return { text: el.textContent ?? "", left: r.left, right: r.right, top: r.top, bottom: r.bottom, shown: r.width > 0 && r.height > 0 };
+            }),
+        );
+        expect(boxes.every((b) => b.shown), "every layer label in the DOM is drawn").toBe(true);
+        expect(boxes[0]!.text).toBe("L0");
+        expect(boxes[boxes.length - 1]!.text).toBe("L31");
+        // Thinned out, not removed.
+        expect(boxes.length).toBeGreaterThan(2);
+        expect(boxes.length).toBeLessThan(32);
+        const intersecting: string[] = [];
+        for (let i = 0; i < boxes.length; i += 1) {
+            for (let j = i + 1; j < boxes.length; j += 1) {
+                const a = boxes[i]!;
+                const b = boxes[j]!;
+                if (a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom) {
+                    intersecting.push(`${a.text}/${b.text}`);
+                }
+            }
+        }
+        expect(intersecting, "layer labels drawn over each other").toEqual([]);
+    });
+
+    test("the scene uses the colours of the theme prefers-color-scheme picks, and follows it live", async ({ page }) => {
+        expectDistinctThemePalettes();
+        // No ?theme= and no stored choice (a new browser context): the system setting decides.
+        await page.emulateMedia({ colorScheme: "light" });
+        await openRecording(page, "deep-synthetic.ndjson", toNdjson(deepSyntheticFixture()));
+        await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+        expect(await page.evaluate(() => window.__observatory3d!.webgl)).toBe(true);
+        expect(await scenePalette(page), "scene palette after opening with a light system setting").toEqual(themePalette("light"));
+
+        await page.emulateMedia({ colorScheme: "dark" });
+        await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+        expect(await scenePalette(page), "scene palette after the system setting changed to dark").toEqual(themePalette("dark"));
     });
 });
 

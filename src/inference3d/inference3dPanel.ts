@@ -29,7 +29,7 @@ import {
     renderProbabilities,
     renderStageRail,
 } from "./panelViews";
-import { createRenderer, InferenceScene, readPalette, type ProjectedLabel } from "./scene";
+import { createRenderer, InferenceScene, readPalette, type ProjectedLabel, type ScenePalette } from "./scene";
 import "./inference3d.css";
 
 export interface Inference3DCallbacks {
@@ -69,6 +69,8 @@ export interface Inference3DTestHook {
     selected(): string | null;
     /** Last frame's WebGL draw calls and triangles (null without WebGL). */
     frameStats(): { calls: number; triangles: number; frames: number } | null;
+    /** A copy of the theme colours the scene holds (null without WebGL). */
+    palette(): ScenePalette | null;
 }
 
 declare global {
@@ -236,7 +238,7 @@ export class Inference3DPanel {
         const renderer = createRenderer(this.canvas);
         this.webgl = renderer !== null;
         if (renderer) {
-            this.scene = new InferenceScene(renderer, readPalette(this.element), {
+            this.scene = new InferenceScene(renderer, this.readThemePalette(), {
                 reducedMotion: this.reducedMotion(),
                 onPick: (id) => this.select(id),
                 onFrame: (labels) => this.placeLabels(labels),
@@ -259,11 +261,24 @@ export class Inference3DPanel {
             screenPoint: (id) => this.scene?.screenPoint(id) ?? null,
             selected: () => this.selected,
             frameStats: () => this.scene?.frameStats ?? null,
+            palette: () => {
+                const palette = this.scene?.activePalette;
+                return palette ? { ...palette } : null;
+            },
         };
     }
 
     private reducedMotion(): boolean {
         return this.motion?.matches ?? false;
+    }
+
+    /**
+     * The theme tokens are read from the root (`<html data-theme>`), where the theme defines them, not from this
+     * panel's element: the panel is built before it is mounted, and a detached element has no computed token
+     * values, so every colour would fall back to the dark defaults.
+     */
+    private readThemePalette(): ScenePalette {
+        return readPalette(document.documentElement);
     }
 
     private renderMotionNote(): void {
@@ -319,7 +334,7 @@ export class Inference3DPanel {
     /** Re-reads the theme colours (theme toggle). */
     invalidatePalette(): void {
         if (this.scene) {
-            this.scene.setPalette(readPalette(this.element));
+            this.scene.setPalette(this.readThemePalette());
             this.memo.invalidate();
         }
     }

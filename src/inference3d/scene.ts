@@ -267,6 +267,8 @@ export interface ProjectedLabel {
     x: number;
     y: number;
     visible: boolean;
+    /** Layer labels only: the producer stream of the layer (colliding layer labels thin out per stream). */
+    stream?: string;
 }
 
 export interface SceneOptions {
@@ -374,7 +376,7 @@ export class InferenceScene {
     private readonly materials = new Map<string, Material>();
     private pulsing: Pulsing[] = [];
     private hasPulse = false;
-    private labels: { id: string; text: string; kind: ProjectedLabel["kind"]; at: Vector3 }[] = [];
+    private labels: { id: string; text: string; kind: ProjectedLabel["kind"]; at: Vector3; stream?: string }[] = [];
     private selectionMarker: LineSegments | null = null;
     private selectionDirty = false;
     private palette: ScenePalette;
@@ -479,6 +481,11 @@ export class InferenceScene {
 
     setPalette(palette: ScenePalette): void {
         this.palette = palette;
+    }
+
+    /** The theme colours the scene holds: the ones it was built with, or the last `setPalette` (drawn from the next `update`). */
+    get activePalette(): ScenePalette {
+        return this.palette;
     }
 
     setReducedMotion(reduced: boolean): void {
@@ -789,7 +796,13 @@ export class InferenceScene {
             const rate = isLayer ? (layer?.ratePerSec ?? 0) : (stageRate.get(plane.id) ?? 0);
             this.pulsing.push({ material: edgeMaterial, hz: pulseHz(rate), base: rate > 0 ? 0.75 : 0.4 });
             this.positions.set(plane.id, new Vector3(plane.x, halfH, 0));
-            this.labels.push({ id: plane.id, text: plane.label, kind: isLayer ? "layer" : "stage", at: new Vector3(plane.x, halfH + 0.3, PLANE_DEPTH / 2) });
+            this.labels.push({
+                id: plane.id,
+                text: plane.label,
+                kind: isLayer ? "layer" : "stage",
+                at: new Vector3(plane.x, halfH + 0.3, PLANE_DEPTH / 2),
+                stream: isLayer ? (plane.stream ?? undefined) : undefined,
+            });
         }
         this.hasPulse = this.pulsing.some((pulse) => pulse.hz > 0);
 
@@ -1148,7 +1161,7 @@ export class InferenceScene {
                     const inFront = tmp.z <= 1;
                     const x = inFront ? ((tmp.x + 1) / 2) * w : 0;
                     const y = inFront ? ((1 - tmp.y) / 2) * h : 0;
-                    return { id: l.id, text: l.text, kind: l.kind, x, y, visible: inFront && x >= 0 && x <= w && y >= 0 && y <= h };
+                    return { id: l.id, text: l.text, kind: l.kind, x, y, visible: inFront && x >= 0 && x <= w && y >= 0 && y <= h, stream: l.stream };
                 }),
             );
         }
