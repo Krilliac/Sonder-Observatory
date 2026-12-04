@@ -184,7 +184,7 @@ advertising `logprobs` (`llamaserver`; see Sonder-Inference
 
 | Event | Level | Attributes (envelope carries `request_id`, `model_instance_id`, `device_id`) |
 | --- | --- | --- |
-| `inference.sampling.candidates` | standard | per sampled token with a reported probability and at least one alternative, bounded per request (`token_probability_top_k` default 5, max 10; `token_candidates_stride` default 1; `token_candidates_max_events` default 256 per request): `index` int (same as the `inference.token.generated` `index`), `sampled_token_id` int (only when the request's text capture policy is `on` or `full`), optional `probability_basis` str (`post_sampling` / `pre_sampling`, matching `inference.token.generated.probability_basis`), `candidates` arr of `{token_id int (only with text capture `on` or `full`), probability num, text str (only with text capture, and only when the candidate has text)}`, most probable first. Without text capture the event carries probabilities only, so it does not say which candidate was sampled. After `token_candidates_max_events` events the request sends no more candidates events, while its token events continue. Older producers that omit `probability_basis` remain supported. |
+| `inference.sampling.candidates` | standard | per sampled token with a reported probability and at least one alternative, bounded per request (`token_probability_top_k` default 5, max 10; `token_candidates_stride` default 1; `token_candidates_max_events` default 256 per request): `index` int (same as the `inference.token.generated` `index`), `sampled_token_id` int (only when the request's text capture policy is `on` or `full`), optional `probability_basis` str (`post_sampling` / `pre_sampling`, matching `inference.token.generated.probability_basis`), `candidates` arr of `{token_id int (only with text capture `on` or `full`), probability num, text str (only with text capture; omitted when the producer cannot detokenize the candidate)}`, most probable first. Without text capture the event carries probabilities only, so it does not say which candidate was sampled. After `token_candidates_max_events` events (0 means no limit) the request sends no more candidates events, while its token events continue. Older producers that omit `probability_basis` remain supported. |
 
 ## 3D Inference: reserved and proposed events
 
@@ -222,7 +222,8 @@ same origin only); `request.started.sampler`; and the declared telemetry level
 probability-bearing `inference.token.generated` events arrive or a backend
 advertises `logprobs` or `token_logits` at `standard` level or above; top
 alternatives work when `inference.sampling.candidates` events arrive (emitted
-at `standard` level or above by `logprobs` backends). Sonder-Inference
+at `standard` level or above by `logprobs` backends and by Sonder's own
+`token_logits` sampler). Sonder-Inference
 backends advertise: `ollama` streaming, remote_process; `llamacpp`
 tokenization, streaming, batched_prefill, deterministic; `llamaserver`
 streaming, remote_process, embeddings, tool_calling, multimodal, logprobs
