@@ -11,7 +11,7 @@ import {
 } from "../../src/renderer/metricsPref";
 
 const NONE: MetricsPref = { overview: null, other: null };
-const OTHER_VIEWS = ["events", "3d", "diagnostics", "agents"] as const;
+const OTHER_VIEWS = ["events", "3d", "xray3d", "diagnostics", "agents"] as const;
 
 /** A Storage that holds one map; `fail` makes every call throw, as a blocked localStorage does. */
 function fakeStorage(fail = false): Storage {

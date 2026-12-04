@@ -28,12 +28,16 @@ drawing placeholders.
   `.json`), replay with a scrubber, large recordings loaded in chunks
   ([docs/RECORDING_FORMAT.md](docs/RECORDING_FORMAT.md)).
 - **Views**: Overview (metric cards and timeline), Events (table and evidence
-  inspector), 3D Inference, Diagnostics, Agents (topology) and Compare
-  (baseline against candidate).
+  inspector), 3D Inference, 3D Memory, Diagnostics, Agents (topology) and
+  Compare (baseline against candidate).
 - **3D Inference** (`src/inference3d`, three.js, loaded on demand): request
   pipeline stages by model and node, KV-cache pools, and layer, operator and
   sampling data only when a producer sends them
   ([docs/integration/inference3d.md](docs/integration/inference3d.md)).
+- **3D Memory** (`src/xray3d`, three.js, loaded on demand): one block per
+  tensor of the model file Sonder X-ray watches, coloured by how much of it is
+  resident in RAM, with hard faults per tensor when X-ray traces them
+  ([docs/integration/xray3d.md](docs/integration/xray3d.md)).
 - **Scrub and live indexes** for metrics, topology, timeline and inspector
   lookups, so scrubbing and live appends do not recompute the whole session.
   Measurements and budgets are in
@@ -134,6 +138,7 @@ is set ([tests/README.md](tests/README.md)).
 | `src/query/` | Metric derivation and metrics index |
 | `src/renderer/` | App shell, timeline, event table, panels |
 | `src/inference3d/` | 3D Inference view |
+| `src/xray/`, `src/xray3d/` | Memory (X-ray) panel and 3D Memory view |
 | `src/diagnostics/`, `src/topology/`, `src/compare/`, `src/inspector/`, `src/export/` | Diagnostics, agent topology, run comparison, evidence inspector, export |
 | `src/integrations/` | Tauri desktop bridge |
 | `src-tauri/` | Tauri v2 desktop shell (Rust) |

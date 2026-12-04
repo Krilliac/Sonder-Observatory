@@ -6,7 +6,7 @@
  *   allowlisted local Sonder loopback endpoints auto-connect on load; all
  *   other query-supplied endpoints require explicit user confirmation;
  * - `?fixture=0` starts without the synthetic fixture;
- * - `?view=overview|events|3d|diagnostics|agents|compare` picks the tab;
+ * - `?view=overview|events|3d|xray3d|diagnostics|agents|compare` picks the tab;
  * - `?theme=light|dark` overrides the theme for this load.
  *
  * Tokens never travel in URLs: `token`, `access_token` and `api_key`

@@ -16,6 +16,7 @@ const TABS = [
     { id: "overview", name: "Overview" },
     { id: "events", name: "Events" },
     { id: "3d", name: "3D Inference" },
+    { id: "xray3d", name: "3D Memory" },
     { id: "diagnostics", name: "Diagnostics" },
     { id: "agents", name: "Agents" },
     { id: "compare", name: "Compare" },

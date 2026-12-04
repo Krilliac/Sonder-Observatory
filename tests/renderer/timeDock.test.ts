@@ -16,7 +16,7 @@ const NONE: DockPref = { overview: null, other: null };
 const WIDE = { width: 1440, height: 1000 };
 const SHORT = { width: 1440, height: 700 };
 const TALL_NARROW = { width: 800, height: 1000 };
-const OTHER_VIEWS = ["events", "3d", "diagnostics", "agents"] as const;
+const OTHER_VIEWS = ["events", "3d", "xray3d", "diagnostics", "agents"] as const;
 
 /** A Storage that holds one map; `fail` makes every call throw, as a blocked localStorage does. */
 function fakeStorage(fail = false): Storage {

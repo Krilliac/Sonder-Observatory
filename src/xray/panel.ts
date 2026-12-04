@@ -10,7 +10,7 @@
 import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
 import type { ObservatoryPanel, PanelContext } from "../renderer/panels";
-import { buildXrayView, fmtBytes, isXrayEvent, residencyTone, type XrayModel, type XrayProcess, type XrayView } from "./model";
+import { buildXrayView, fmtBytes, isXrayEvent, residencyTone, XRAY_MAPPING_TITLE, xrayMappingSuffix, type XrayModel, type XrayProcess, type XrayView } from "./model";
 import "./xray.css";
 
 const HINT = "No X-ray producer in this session. Run `sonder-xray attach` next to Sonder-Inference and add http://127.0.0.1:11439 as a producer.";
@@ -46,7 +46,7 @@ export class XrayPanel implements ObservatoryPanel {
 export function renderXray(view: XrayView, ctx: Pick<PanelContext, "select">): HTMLElement {
     const root = h("div", { class: "xray" });
     for (const p of view.processes) root.append(renderProcess(p));
-    for (const m of view.models) root.append(renderModel(m));
+    for (const m of view.models) root.append(renderModel(m, xrayMappingSuffix(m, view.models)));
     if (view.changes.length > 0) {
         const list = h("ul", { class: "xray-changes", "aria-label": "Recent tensor residency changes" });
         for (const c of view.changes) {
@@ -109,9 +109,10 @@ function bar(ratio: number, label: string): HTMLElement {
     );
 }
 
-function renderModel(m: XrayModel): HTMLElement {
-    const head = `${m.modelFile}${m.architecture ? ` · ${m.architecture}` : ""}${m.layerCount ? ` · ${m.layerCount} layers` : ""}${m.siModel ? ` · SI model ${m.siModel}` : ""}${m.unmapped ? " · unmapped" : ""}`;
-    const el = h("section", { class: "xray-model", "aria-label": `X-ray ${m.modelFile}` }, h("h3", { class: "xray-sub", text: head }));
+/** `mapping`: " · mapping N" when another listed model has the same name (`xrayMappingSuffix`), else "". */
+function renderModel(m: XrayModel, mapping: string): HTMLElement {
+    const head = `${m.modelFile}${mapping}${m.architecture ? ` · ${m.architecture}` : ""}${m.layerCount ? ` · ${m.layerCount} layers` : ""}${m.siModel ? ` · SI model ${m.siModel}` : ""}${m.unmapped ? " · unmapped" : ""}`;
+    const el = h("section", { class: "xray-model", "aria-label": `X-ray ${m.modelFile}${mapping}` }, h("h3", { class: "xray-sub", text: head, title: mapping === "" ? undefined : XRAY_MAPPING_TITLE }));
     el.append(bar(m.residentRatio, `resident ${fmtBytes(m.residentBytes)} of ${fmtBytes(m.totalBytes)} (${pct(m.residentRatio)})`));
     const extra: string[] = [`large pages ${fmtBytes(m.largePageBytes)}`, `locked ${fmtBytes(m.lockedBytes)}`, `shared ${fmtBytes(m.sharedBytes)}`];
     if (m.numa.length > 1) extra.push(`NUMA ${m.numa.map((n) => `node ${n.node}: ${fmtBytes(n.bytes)}`).join(", ")}`);

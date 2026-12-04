@@ -20,12 +20,14 @@ export interface XrayLayerSample {
 }
 
 export interface XrayModel {
-    /** Key: producer instance + model file. */
+    /** Key: producer instance + mapping id, or + model file for an event without one (`xrayModelKey`). */
     key: string;
     instance: string;
     node: string;
     model: string;
     modelFile: string;
+    /** X-ray's id of this mapping (`mapping`, unique within one X-ray run); null when the events carry none (X-ray 0.1.0). */
+    mapping: number | null;
     siModel: string | null;
     modelInstanceId: string | null;
     architecture: string | null;
@@ -126,14 +128,64 @@ function instanceOf(e: ObservatoryEvent): string {
     return e.producer.instance_id ?? `${e.producer.name}@${e.producer.node_id}`;
 }
 
+/**
+ * The mapping id of an X-ray model event's attributes: `mapping` when it is
+ * an integer from 1, which is what X-ray sends. Anything else (0, a negative
+ * number, a fraction, a string, nothing) is no id: null.
+ */
+export function xrayMapping(a: Record<string, unknown>): number | null {
+    const m = a.mapping;
+    return typeof m === "number" && Number.isInteger(m) && m >= 1 ? m : null;
+}
+
+/**
+ * Key of the model an X-ray model event is about: the producer instance and
+ * the event's mapping id (`xrayMapping`: an integer from 1 that X-ray gives
+ * each mapping, never reused within one run) when it has one, else the
+ * instance and the model file, as before `mapping` existed. Two mappings of
+ * one file name are therefore two models; a re-map is a new model.
+ */
+export function xrayModelKey(e: ObservatoryEvent, a: Record<string, unknown>): string {
+    const mapping = xrayMapping(a);
+    if (mapping !== null) return `${instanceOf(e)}#${mapping}`;
+    return `${instanceOf(e)}|${str(a.model_file) ?? str(a.model) ?? "model"}`;
+}
+
+/** What names a listed model; `XrayModel` and the 3D view's model both have these. */
+export type XrayModelName = Pick<XrayModel, "key" | "instance" | "model" | "modelFile" | "mapping">;
+
+/** True when two models are of one producer instance and carry the same `model` and `model_file`. */
+export function xraySameName(x: XrayModelName, y: XrayModelName): boolean {
+    return x.instance === y.instance && x.model === y.model && x.modelFile === y.modelFile;
+}
+
+/**
+ * " · mapping N" for a model that shares its name with another model of the
+ * list from the same producer instance, so the two can be told apart; ""
+ * for every other model (a single model never gets a suffix).
+ */
+export function xrayMappingSuffix(m: XrayModelName, all: readonly XrayModelName[]): string {
+    if (m.mapping === null) return "";
+    return all.some((o) => o.key !== m.key && xraySameName(o, m)) ? ` · mapping ${m.mapping}` : "";
+}
+
+/** The `title` of a name shown with " · mapping N": what the number is and why it is there. */
+export const XRAY_MAPPING_TITLE = "X-ray's number for this mapping; the process has mapped more than one file with this name.";
+
+/** XRAY_MAPPING_TITLE for a model whose name carries " · mapping N" (`xrayMappingSuffix`), undefined (no `title`) for every other. */
+export function xrayMappingTitle(m: XrayModelName, all: readonly XrayModelName[]): string | undefined {
+    return xrayMappingSuffix(m, all) === "" ? undefined : XRAY_MAPPING_TITLE;
+}
+
 function emptyModel(e: ObservatoryEvent, a: Record<string, unknown>): XrayModel {
     const file = str(a.model_file) ?? str(a.model) ?? "model";
     return {
-        key: `${instanceOf(e)}|${file}`,
+        key: xrayModelKey(e, a),
         instance: instanceOf(e),
         node: e.producer.node_id,
         model: str(a.model) ?? file,
         modelFile: file,
+        mapping: xrayMapping(a),
         siModel: null,
         modelInstanceId: null,
         architecture: null,
@@ -249,13 +301,23 @@ export function buildXrayView(events: readonly ObservatoryEvent[]): XrayView {
             }
             case "xray.model.mapped":
             case "xray.model.linked": {
-                const m = model(e, a);
-                m.unmapped = false;
-                m.architecture = str(a.architecture) ?? m.architecture;
-                m.layerCount = num(a.layer_count) ?? m.layerCount;
-                m.fileBytes = num(a.file_bytes) ?? m.fileBytes;
-                m.siModel = str(a.si_model) ?? m.siModel;
-                m.modelInstanceId = e.model_instance_id ?? m.modelInstanceId;
+                // A link without `mapping` names a file, not one mapping: it is read for every model of that name
+                // which has a mapping id (unmapped ones too), so it never adds a second model keyed by the name.
+                const named = emptyModel(e, a);
+                const linked = e.event_type === "xray.model.linked" && named.mapping === null ? [...models.values()].filter((o) => o.mapping !== null && xraySameName(o, named)) : [];
+                for (const m of linked.length > 0 ? linked : [model(e, a)]) {
+                    m.latestEventId = e.event_id;
+                    // A mapping id is never reused: only its own xray.model.mapped makes a mapping live.
+                    if (e.event_type === "xray.model.mapped" || m.mapping === null) m.unmapped = false;
+                    m.architecture = str(a.architecture) ?? m.architecture;
+                    m.layerCount = num(a.layer_count) ?? m.layerCount;
+                    m.fileBytes = num(a.file_bytes) ?? m.fileBytes;
+                    m.siModel = str(a.si_model) ?? m.siModel;
+                    m.modelInstanceId = e.model_instance_id ?? m.modelInstanceId;
+                    if (e.event_type !== "xray.model.mapped") continue;
+                    // A re-map has a new mapping id: the unmapped model of the same name it replaces leaves the list.
+                    for (const [key, o] of models) if (o !== m && o.unmapped && xraySameName(o, m)) models.delete(key);
+                }
                 break;
             }
             case "xray.model.unmapped":
@@ -263,7 +325,8 @@ export function buildXrayView(events: readonly ObservatoryEvent[]): XrayView {
                 break;
             case "xray.residency.sample": {
                 const m = model(e, a);
-                m.unmapped = false;
+                // A sample of an unmapped mapping (the two streams are replayed independently) does not bring it back.
+                if (m.mapping === null) m.unmapped = false;
                 m.totalBytes = num(a.total_bytes) ?? 0;
                 m.residentBytes = num(a.resident_bytes) ?? 0;
                 m.residentRatio = num(a.resident_ratio) ?? 0;
