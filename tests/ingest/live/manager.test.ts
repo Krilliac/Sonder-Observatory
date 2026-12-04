@@ -754,10 +754,11 @@ describe("producer URL classification and presets", () => {
         expect(classifyProducerUrl("ftp://127.0.0.1").ok).toBe(false);
     });
 
-    it("lists the local Runtime, Inference and fake producers", () => {
+    it("lists the local Runtime, Inference, X-ray and fake producers", () => {
         expect(LOCAL_PRESETS.map((p) => [p.url, p.role])).toEqual([
             ["http://127.0.0.1:11435", "runtime"],
             ["http://127.0.0.1:11437", "inference"],
+            ["http://127.0.0.1:11439", "system"],
             ["http://127.0.0.1:8766/sse", "fixture"],
         ]);
     });

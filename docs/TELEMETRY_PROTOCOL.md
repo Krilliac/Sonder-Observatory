@@ -305,11 +305,14 @@ and correlates their events itself; no producer relays another's telemetry.
 ```
 
 - Required: `schema`, `producer` (all six fields), `event_schema`, `streams`
-  (at least one), `resume`, `auth`, `clock`. `role` is `inference`, `runtime`
-  or `fixture` and `auth.schemes` lists only `bearer`: in v1 both are closed
-  enums, so a document with another role or scheme is refused as a whole, and
-  adding a value needs `sonder.telemetry.producer/2` (an open question for the
-  owners, see docs/DECISIONS.md). Optional: `sampling_level`, `text_capture`, `links`,
+  (at least one), `resume`, `auth`, `clock`. `role` is `inference`, `runtime`,
+  `fixture` or `system` and `auth.schemes` lists only `bearer`: in v1 both are
+  closed enums, so a document with another role or scheme is refused as a
+  whole. `system` (an out-of-process OS and hardware collector such as Sonder
+  X-ray) was added to v1 by the owner on 2026-12-04; an Observatory build from
+  before that refuses its discovery document, and the stream URL can still be
+  entered directly (docs/DECISIONS.md). Any further value needs
+  `sonder.telemetry.producer/2`. Optional: `sampling_level`, `text_capture`, `links`,
   `vocabularies` (event-vocabulary majors, e.g. `{"sonder.runtime.events": 1}`).
 - Stream URLs are absolute or relative to the discovery URL.
 - Unknown keys are allowed everywhere and ignored.
@@ -362,7 +365,7 @@ refuses discovery documents over 64 KiB; producers serve both directly.
   on (instance, stream); request, session, GPU and dropped-report identities
   stay on the producer instance alone. The schema id stays
   `sonder.observatory.event/1` (additive optional field).
-- `producer.role` (`inference`, `runtime`, `fixture`) and `producer.synthetic`
+- `producer.role` (`inference`, `runtime`, `fixture`, `system`) and `producer.synthetic`
   (true only for synthetic data such as a mock backend) are additive optional
   envelope fields; `producer.instance_id` names the producer instance (and
   `producer.stream`, when present, the sequence stream within it). Each of

@@ -65,7 +65,7 @@ export const PRODUCER_OPTIONAL_FIELDS = {
 } as const;
 
 /** Documented producer roles; other role strings are kept, not rejected. */
-export const KNOWN_PRODUCER_ROLES = ["inference", "runtime", "fixture"] as const;
+export const KNOWN_PRODUCER_ROLES = ["inference", "runtime", "fixture", "system"] as const;
 export type ProducerRole = (typeof KNOWN_PRODUCER_ROLES)[number];
 
 export interface Producer {
@@ -74,7 +74,7 @@ export interface Producer {
     node_id: string;
     /** Producer process instance; event ids are `<instance_id>-<sequence>`. */
     instance_id?: string | null;
-    /** "inference" | "runtime" | "fixture" (unknown strings allowed). */
+    /** "inference" | "runtime" | "fixture" | "system" (unknown strings allowed). */
     role?: string | null;
     /** True only for synthetic data (mock backends, fixtures). */
     synthetic?: boolean | null;

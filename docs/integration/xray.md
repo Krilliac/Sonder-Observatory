@@ -1,0 +1,30 @@
+# Sonder X-ray (Memory panel)
+
+Status: implemented in `src/xray/` (`model.ts` read model, `panel.ts`
+overview panel, `xray.css`), registered in `src/renderer/main.ts`, tested in
+`tests/xray/`.
+
+[Sonder X-ray](https://github.com/Krilliac/Sonder-Xray) is a native Windows
+collector that attaches to an inference process from outside and serves the
+Live producer protocol v1 on `http://127.0.0.1:11439` with producer role
+`system` (docs/DECISIONS.md, 2026-12-04). Add it like any producer, or pick
+"Sonder X-ray (local)" from the presets. Run it on the same host as
+Sonder-Inference: both stamp `mono_ns` from the host monotonic clock, so their
+events merge on one timeline. With `sonder-xray attach --si <SI URL>`, X-ray's
+model events carry SI's `model_instance_id`.
+
+The "Memory (X-ray)" panel (Overview, below the cards) reads only `xray.*`
+events at the replay cursor:
+
+| Shows | From |
+|---|---|
+| pid, working set, private bytes, page faults per sample, hard-fault tracing state | `xray.attached`, `xray.process.sample`, `xray.fault_tracing`, `xray.process.exited` |
+| per GPU adapter: process VRAM against the adapter's dedicated memory, shared GPU memory, busy engines | `xray.gpu.sample` |
+| per model: resident bytes of the file view, large-page, locked and shared bytes, NUMA nodes, residency per tensor group | `xray.residency.sample` (`xray.model.mapped` for architecture, layer count, SI model) |
+| a cell per layer (or per `layer_bucket` layers) for the cursor's sample | `xray.residency.sample.layers` |
+| hard faults per layer, cumulative | `xray.faults.sample.layers_total` (only with `--hard-faults`) |
+| time-by-layer residency history of the last 120 samples | `xray.residency.sample` |
+| the latest tensor residency changes, each opening its event | `xray.tensors.changed` |
+
+Without X-ray events the panel shows a one-line hint. It is redrawn only when
+the last visible X-ray event or the visible event count changes.

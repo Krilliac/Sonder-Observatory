@@ -95,7 +95,7 @@ export class Onboarding {
                     { class: "onboarding-card", "aria-labelledby": "onboarding-live" },
                     h("h3", { id: "onboarding-live", text: "Live producers" }),
                     h("p", {
-                        text: `Checks Sonder Runtime, Sonder-Inference and the fake producer on this machine (${LOCAL_PRESETS.map((p) => p.url).join(", ")}), waiting up to 1 s each.`,
+                        text: `Checks Sonder Runtime, Sonder-Inference, Sonder X-ray and the fake producer on this machine (${LOCAL_PRESETS.map((p) => p.url).join(", ")}), waiting up to 1 s each.`,
                     }),
                     this.findBtn,
                     this.status,

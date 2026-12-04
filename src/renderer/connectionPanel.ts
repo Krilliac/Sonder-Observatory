@@ -30,7 +30,7 @@ export const MAX_RECENT_ENDPOINTS = 8;
 export interface EndpointPreset {
     label: string;
     url: string;
-    role: "runtime" | "inference" | "fixture";
+    role: "runtime" | "inference" | "fixture" | "system";
 }
 
 /**

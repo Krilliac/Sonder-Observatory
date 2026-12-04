@@ -47,7 +47,7 @@
         },
         "role": {
           "type": ["string", "null"],
-          "description": "Known values: inference, runtime, fixture. Unknown values are kept. null means not stated."
+          "description": "Known values: inference, runtime, fixture, system. Unknown values are kept. null means not stated."
         },
         "synthetic": {
           "type": ["boolean", "null"],
