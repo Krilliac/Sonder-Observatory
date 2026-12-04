@@ -707,6 +707,32 @@ test.describe("view tabs", () => {
     });
 });
 
+test.describe("Overview and the extra panels below it", () => {
+    // #view-overview and #extra-panels are stacked in .split-main, which scrolls
+    // them as one column. The Overview has to keep its content height there: when
+    // it may shrink, a non-empty #extra-panels takes the room and is drawn over
+    // the Overview's own panels (seen with the Memory (X-ray) panel).
+    // NARROW is the stacked layout (900px and below), where the page scrolls instead.
+    for (const viewport of [WIDE, LAPTOP, { width: 1024, height: 768 }, NARROW]) {
+        test(`${viewport.width}x${viewport.height}: the extra panels start below everything in the Overview`, async ({ page }) => {
+            await page.setViewportSize(viewport);
+            await openFixture(page, "view=overview");
+            await expect(page.locator("#extra-panels > *").first()).toBeVisible();
+            const m = await page.evaluate(() => {
+                const view = document.getElementById("view-overview")!;
+                const extraTop = document.getElementById("extra-panels")!.getBoundingClientRect().top;
+                const bottoms = [...view.children]
+                    .map((el) => el.getBoundingClientRect())
+                    .filter((r) => r.height > 0)
+                    .map((r) => r.bottom);
+                return { extraTop, children: bottoms.length, lowest: Math.max(...bottoms) };
+            });
+            expect(m.children, "the Overview has drawn panels").toBeGreaterThan(0);
+            expect(m.lowest, "bottom of the Overview's lowest panel").toBeLessThanOrEqual(m.extraTop + 0.5);
+        });
+    }
+});
+
 test.describe("shell screenshots", () => {
     for (const viewport of [WIDE, LAPTOP, NARROW]) {
         for (const view of ["overview", "events"] as const) {
