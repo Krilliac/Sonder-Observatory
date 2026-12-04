@@ -103,6 +103,12 @@ function str(v: unknown): string | null {
     return typeof v === "string" ? v : null;
 }
 
+/** The object entries of an attribute array. Anything else in it (null, a number, a string) is skipped. */
+function records(v: unknown): Record<string, unknown>[] {
+    if (!Array.isArray(v)) return [];
+    return v.filter((x): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x));
+}
+
 function ratios(v: unknown): number[] {
     if (!Array.isArray(v)) return [];
     return v.map((x) => {
@@ -224,8 +230,8 @@ export function buildXrayView(events: readonly ObservatoryEvent[]): XrayView {
             }
             case "xray.gpu.sample": {
                 const p = proc(e);
-                const adapters = Array.isArray(a.adapters) ? (a.adapters as Record<string, unknown>[]) : [];
-                const engines = Array.isArray(a.engines) ? (a.engines as Record<string, unknown>[]) : [];
+                const adapters = records(a.adapters);
+                const engines = records(a.engines);
                 p.gpu = adapters.map((ad) => {
                     const luid = str(ad.luid) ?? "";
                     return {
@@ -267,9 +273,7 @@ export function buildXrayView(events: readonly ObservatoryEvent[]): XrayView {
                 m.layerCount = num(a.layer_count) ?? m.layerCount;
                 m.layerBucket = Math.max(1, num(a.layer_bucket) ?? 1);
                 m.modelInstanceId = e.model_instance_id ?? m.modelInstanceId;
-                m.numa = Array.isArray(a.numa)
-                    ? (a.numa as Record<string, unknown>[]).map((n) => ({ node: num(n.node) ?? 0, bytes: num(n.bytes) ?? 0 }))
-                    : [];
+                m.numa = records(a.numa).map((n) => ({ node: num(n.node) ?? 0, bytes: num(n.bytes) ?? 0 }));
                 const g = a.groups && typeof a.groups === "object" ? (a.groups as Record<string, unknown>) : {};
                 m.groups = Object.entries(g)
                     .map(([name, v]) => ({ name, ratio: Math.min(1, Math.max(0, num(v) ?? 0)) }))
@@ -286,8 +290,7 @@ export function buildXrayView(events: readonly ObservatoryEvent[]): XrayView {
                 break;
             }
             case "xray.tensors.changed": {
-                const list = Array.isArray(a.changes) ? (a.changes as Record<string, unknown>[]) : [];
-                for (const c of list) {
+                for (const c of records(a.changes)) {
                     changes.push({
                         eventId: e.event_id,
                         model: str(a.model) ?? "",

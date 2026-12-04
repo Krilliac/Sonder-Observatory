@@ -117,6 +117,24 @@ describe("X-ray read model", () => {
         expect(view.models).toHaveLength(2);
     });
 
+    it("skips non-object entries in event arrays instead of throwing", () => {
+        const events = [
+            residency(0, [0.5], { numa: [null, { node: 1, bytes: 7 }, 3] }),
+            xr(10, "xray.tensors.changed", { model: "qwen", model_file: "qwen.gguf", changes: [null, "x", { tensor: "blk.0.attn_q.weight", from: 0.1, to: 0.9 }, 4] }),
+            xr(20, "xray.gpu.sample", {
+                pid: 1,
+                adapters: [null, { luid: "a", name: "GPU", dedicated_total_bytes: 8, process_dedicated_bytes: 2, process_shared_bytes: 0 }],
+                engines: [null, { luid: "a", engine: "3D", utilization: 0.5 }, "y"],
+            }),
+        ];
+        const view = buildXrayView(events);
+        expect(view.changes.map((c) => c.tensor)).toEqual(["blk.0.attn_q.weight"]);
+        expect(view.models[0]!.numa).toEqual([{ node: 1, bytes: 7 }]);
+        const gpu = view.processes.flatMap((p) => p.gpu);
+        expect(gpu).toHaveLength(1);
+        expect(gpu[0]!.engines).toEqual([{ engine: "3D", utilization: 0.5 }]);
+    });
+
     it("tones and byte formatting", () => {
         expect(residencyTone(0)).toBe("cold");
         expect(residencyTone(0.1)).toBe("low");
