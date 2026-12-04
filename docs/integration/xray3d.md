@@ -7,7 +7,9 @@ Status: implemented 2026-12-04 in `src/xray3d/`, wired in
 The "3D Memory" tab (`?view=xray3d`, right after "3D Inference") draws the
 model file that [Sonder X-ray](xray.md) watches as one block per GGUF tensor,
 coloured by how much of the tensor is resident in RAM at the replay cursor
-(live mode follows the latest event). It is the per-tensor counterpart of the
+(live mode follows the latest event). A "Colour by" switch colours the blocks
+by cumulative hard faults or by the time since the last residency change
+instead (see "Colour by"). It is the per-tensor counterpart of the
 flat "Memory (X-ray)" panel on Overview and reads the same producer.
 
 It displays only what the visible `xray.*` events carry. Nothing is estimated,
@@ -23,9 +25,9 @@ the app already holds, like every other panel.
 | Row (y) | One row per tensor group that occurs inside the layers: `attn`, `ffn`, `ssm`, `norm`, `other`, then any other group in name order. The first row is the highest and the furthest back; each next row is one step lower and in front of it, so every block's top face is in sight from the default view. Tensors outside the layers never add a row (see "The two caps") | `group` of the tensors with `layer` >= 0 |
 | Side by side in a row (z) | The tensors of one layer and group, in file order | file order of the table |
 | Block length, front to back | The tensor's size on a compressed scale: the fourth root, so 16 times the bytes is twice the length. 1 MiB or less is the shortest block and 1 GiB or more the longest (under 6 times the shortest). Width and thickness are fixed | `bytes` |
-| Block colour | Resident share in the flat panel's five tones: cold (not resident), under 25%, 25% to under 50%, 50% to under 90%, 90% or more. The key of the five tones is inside the canvas frame, bottom left, in short form: "cold", "<25%", "25–49%", "50–89%", "90%+" | `resident_ratio` of the newest complete table, then `xray.tensors.changed` after it |
+| Block colour | By default ("Colour by" Resident; the other two modes are in "Colour by" below) the resident share in the flat panel's five tones: cold (not resident), under 25%, 25% to under 50%, 50% to under 90%, 90% or more. The key of the five tones is inside the canvas frame, bottom left, in short form: "cold", "<25%", "25–49%", "50–89%", "90%+" | `resident_ratio` of the newest complete table, then `xray.tensors.changed` after it |
 | Pin above a block, and a flash of the block | Hard page faults since X-ray's latest sample at the cursor (see "The fault pulse"). The pin is in the `--semantic-attention` token (purple), which is not one of the five tones. With `prefers-reduced-motion` the pin stays and nothing flashes | `hard_faults` of `xray.faults.tensors` |
-| Outlined column right of the model | One per GPU adapter: the fill is the process's dedicated VRAM as a share of the adapter's dedicated memory. No fill when the adapter total is not reported | `xray.gpu.sample` |
+| Outlined column right of the model | One per GPU adapter, for the process and not for the model: the fill is the process's dedicated VRAM as a share of the adapter's dedicated memory. No fill when the adapter total is not reported | `xray.gpu.sample` |
 | Outline around a block | The selected block | |
 
 Colour is never the only signal: the key names every tone, the hover label
@@ -75,6 +77,138 @@ lines and "L10" alone has no room between "L9" and "L11". Both sizes are
 checked in `e2e/xray3d.spec.ts` (first and last present, no layer number over
 another label), and canvas sizes from 360x300 to 800x600 in
 `tests/xray3d/scene.test.ts`.
+
+### Colour by
+
+A radio group labelled "Colour by" stands in the toolbar row above the canvas,
+between the model's facts and the camera buttons: "Resident" (the default),
+"Hard faults" and "Last change". It is a group of native radio buttons, so Tab
+reaches it once and the arrow keys move the choice, passing over a disabled
+option. The choice lives as long as the tab; it is not kept across reloads.
+All three modes draw with the same five tones (`TONES`): tone 0 is the
+neutral surface colour, tone 1 the red, tones 2 and 3 the two ambers and tone
+4 the green. No mode adds a colour. In Resident the tab looks as it did
+before the switch: red is a tensor that is nearly all paged out, green one
+that is resident. The other two modes put what the reader should look at on
+the red as well (the tensors with the most hard faults, the newest change)
+and what is settled on the green. Each mode's key lists its tones by value,
+smallest first (`KEY_ORDER` in `tones.ts`), so in Hard faults and Last change
+the green swatch comes before the red one, and every label stands beside the
+swatch of its own tone.
+
+| Mode | Neutral (tone 0) | Red (tone 1) | Amber (tone 2) | Amber (tone 3) | Green (tone 4) | Key heading |
+| --- | --- | --- | --- | --- | --- | --- |
+| Resident | cold | <25% | 25–49% | 50–89% | 90%+ | "Resident" |
+| Hard faults | none (0 faults) | 90%+ of the largest total | 50–89% | 25–49% | <25% | "Hard faults (max N)" |
+| Last change | no change in view | <10 s | 10 s–1 min | 1–10 min | 10 min+ | "Last residency change" |
+
+| Mode | The key, in the order shown |
+| --- | --- |
+| Resident | cold, <25%, 25–49%, 50–89%, 90%+ |
+| Hard faults | none, <25%, 25–49%, 50–89%, 90%+ |
+| Last change | no change in view, 10 min+, 1–10 min, 10 s–1 min, <10 s |
+
+- **Hard faults** colours a block by its cumulative hard faults against the
+  largest total among the model's tensors at the cursor (N in the heading):
+  `faultTone` in `tones.ts`, with the edges of the resident view (25%, 50% and
+  90% belong to the larger share). In layers mode the rows are layer cells
+  and N is the largest total of a cell, so the key's accessible name and the
+  legend's first line say "the model's busiest layer cell" there and "the
+  model's busiest tensor" where there is a tensor list (`scale.perTensor`). 90% or more of the largest total is the
+  red tone and under 25% the green one. Zero is its own tone (tone 0). When
+  every total is 0 every block has that tone, the heading reads "Hard faults
+  (max 0)" and the key adds "no hard faults recorded". A block without a
+  total (a layer cell the per-layer report does not reach, a tensor whose
+  table row carries none) is drawn in tone 0 too, because the ramp has no
+  sixth tone, but it is never called "none". While a row in view has no
+  total, the key reads "none or no total" for that tone (the legend without
+  WebGL "No hard faults, or no total"), the summary counts those rows on
+  their own ("none: 40; no total: 12; ..."), and the row's text still reads
+  "not reported" or "not traced".
+- **Last change** colours a block by the time between its last residency
+  change (`lastChangeNs`, see "Rebuilding per-tensor state") and X-ray's newest
+  sample of the model at the cursor (`lastSampleNs`), or the newest change of
+  the model when that is later (`colourScale` in `readout.ts`): `recencyTone`,
+  with 10 s, 1 min and 10 min each belonging to the older tone. A change
+  under 10 s old is the red tone and one 10 min old or older the green one. Tone
+  0 reads "no change in view", not "never": the tab knows only the events at
+  or before the cursor that are in view. A change is a move of the resident
+  share by 5 points or more (rule 6 of "Rebuilding per-tensor state"), and
+  the legend's first line says so ("Colour: time since the tensor's resident
+  share last changed by 5 points or more, measured from X-ray's latest
+  sample"). The key uses the short forms "10 min+" and "<10 s"
+  (`RECENCY_KEY`); the hover label, the selection readout, the table's
+  tooltip, the summary and the legend without WebGL use "10 min or more" and
+  "under 10 s" (`RECENCY_TEXT`). The oldest tone is named by its edge, not
+  "over 10 min": an age of exactly 10 minutes is in it, and the table prints
+  such an age as "10 min ago".
+
+What follows the mode: the block colours, the key in the canvas frame (its
+accessible name, heading, and the order and text of its entries), the swatch
+of the hover label, the sentence under the tab's title, one more sentence in
+the summary that describes the canvas ("Colour by hard faults (max 12): none:
+93; under 25%: 6; ..."), the legend (in a mode other than Resident its first
+line names the colour and its rule; without WebGL it also lists the five
+tones in the key's order), and the table. Without WebGL the legend lists the
+tones whether or not anything is drawn, as it did before the switch; its
+first line and its note ("No hard faults recorded") are about blocks that
+are coloured and are left out while nothing is drawn. In the table each row's swatch
+stands beside the measure the blocks are coloured by: in the Resident cell,
+in the Hard faults cell, or in a "Last change" column that the tensor table
+has only in that mode (second, after the name; it sorts newest first, and
+tensors without a change in view come last). Its values are ages rounded
+down ("12 s ago", `fmtAge`), so a number never reads as the next tone. When
+the user leaves the mode, a sort by that column goes back to the file's
+order. When the mode only falls back (below), the sort is kept: the table is
+in file order while the column is away and sorted by it again when the mode
+returns.
+
+The hover label and the selection readout state all three facts of a tensor
+as text in every mode: the resident share, the hard faults, and the last
+residency change as its range ("last residency change 10 s–1 min ago", or "no
+residency change in view"). The range is used, not a running number, so the
+readout (a live region) changes a few times per change and not with every
+sample. In Hard faults the fault line also says where the total stands ("hard
+faults 12 (768.0 KiB), 25% to under 50% of the model's maximum of 40"). A
+layer cell has no change line.
+
+A mode whose data is not in view is disabled. What it needs is on the page
+as a muted line under the control, one line per disabled option ("Hard
+faults: needs X-ray started with --hard-faults."), so it can be read without
+a pointer. The line is not a live region; the disabled radio button names it
+as its description (`aria-describedby`). The option and its radio button also
+carry the reason as their `title`. The reasons (`colourUnavailable` in
+`readout.ts`):
+
+| Mode | Disabled when | Reason |
+| --- | --- | --- |
+| Hard faults | No row has a fault total, and nothing says that X-ray traces hard faults (no `hard_fault_tracing` value and no per-layer fault report in view) | "Needs X-ray started with --hard-faults" |
+| Hard faults | No row has a fault total, and X-ray reported `hard_fault_tracing` as `unavailable: <reason>` | "Hard-fault tracing is unavailable (<reason>)" |
+| Hard faults | No row has a fault total although tracing is on (`hard_fault_tracing` is `on`, or a per-layer report reaches no cell) | "No hard-fault totals in view" |
+| Last change | Layers mode: there is no tensor list | "Needs the per-tensor list (X-ray 0.2.0 or newer)" |
+
+The Hard faults reason follows the `hard_fault_tracing` value that is shown
+beside the model's name, so the two never disagree: a user who started X-ray
+with `--hard-faults` is not told to start it with `--hard-faults`. X-ray's
+reason stands in brackets and its colon is not kept, because the line under
+the control and the status line each put the reason after a colon of their
+own ("Hard faults: hard-fault tracing is unavailable (access denied)."). A
+reason that has brackets itself follows a comma instead ("Hard-fault tracing
+is unavailable, access denied (run X-ray elevated)").
+
+In layers mode Resident and Hard faults work from the per-layer data. When a
+chosen mode's data goes away (a scrub, another model), the tab shows Resident
+and a status line under the control says so once ("Last change is not
+available at the replay cursor: needs the per-tensor list (X-ray 0.2.0 or
+newer). Showing Resident until the data returns."). While that line is
+showing it gives the chosen mode's reason, so the chosen mode has no line of
+its own under the control and its disabled radio button names the status
+line as its description (`colourReasonId` in `readout.ts`); the reason is
+on the page once. Another disabled option keeps its own line. The choice is
+kept and shown again when its data is back. A click on Resident while it stands in
+makes Resident the choice. Where nothing is drawn at all (no model, an
+unmapped model) no mode is judged: the choice stands and nothing is said. The
+test hook's `colourBy()` gives the mode that is shown.
 
 ### The two caps
 
@@ -126,7 +260,7 @@ builds on `src/xray/model.ts`:
 | Event | Stream | Used for |
 | --- | --- | --- |
 | `xray.model.tensors` | main | The tensor table (a keyframe), in parts of at most 24 rows. A row is `{tensor, layer, group, type, bytes, resident_ratio}` plus, only while hard-fault tracing is on, `hard_faults_total` and `hard_fault_bytes_total` (zeros included). Every part also carries `architecture`, `layer_count`, `file_bytes` and, for a linked model, `si_model`; the tab takes architecture, layer count and SI model from there when no `xray.model.mapped` is in view |
-| `xray.tensors.changed` | main | Residency changes after the table in use. None is sent for a model in a tick that sends its table |
+| `xray.tensors.changed` | main | Residency changes after the table in use, and when each tensor last changed ("Last change"). None is sent for a model in a tick that sends its table |
 | `xray.faults.tensors` | main | Change-only entries `{tensor, hard_faults, hard_faults_total, hard_fault_bytes_total}`: totals after the table in use, and (through `hard_faults`) which tensors pulse. In a keyframe's tick they come before the table parts. Only with `--hard-faults` |
 | `xray.model.mapped`, `xray.model.unmapped` | main | Architecture, layer count, SI model name; whether the file is still mapped. Both reset the model's per-tensor state |
 | `xray.model.linked` | main | SI model name |
@@ -230,6 +364,28 @@ only, in main-stream order. Per model (one key of the section above):
 5. Without a base there are no tensors: the tab falls back to layers mode
    and says why there is no table (`tableState`, next section). A partial
    table is never used.
+6. Last change (`Xray3dTensor.lastChangeNs`): the `mono_ns` of the tensor's
+   newest residency change in view. One rule dates it from two sources. Each
+   tensor has a baseline: the ratio at its last dated change, or the ratio of
+   its first table row since the last reset when it has none. An
+   `xray.tensors.changed` entry for the tensor with a finite `to` always
+   dates it (with or without a base table) and makes `to` the baseline. A
+   complete table dates it only when its `resident_ratio` for the tensor is 5
+   points (0.05, `XRAY3D_CHANGE_MIN`) or more away from the baseline; the
+   time is then that of the table part with the row, and the row's ratio
+   becomes the baseline. 5 points is the move from which X-ray sends a change
+   entry, so both sources mean the same by "change": a drift of 1 point per
+   table is dated at the table where it has added up to 5 points, a wobble
+   under 5 points is never dated, and a table that repeats what a change
+   entry said dates nothing. The comparison allows for binary rounding, so a
+   move of exactly 5 points counts. X-ray sends no change entries for a model
+   in the tick that sends its table, so without the second source a change in
+   that tick would have no time. Unlike rules 3 and 4 this is kept across
+   complete tables: X-ray repeats the table every 60 s by default, and a
+   tensor that changed two minutes ago still says so. Only the resets of rule
+   1 clear the time and the baseline (a new mapping, an unmap, a main-stream
+   gap), and nothing is compared across one. Null means no change in view
+   since then, which is not "never changed".
 
 `evidenceId` of a tensor is the newest of its table part, a later change and
 a later fault entry: always a main-stream event.
@@ -333,8 +489,10 @@ synthetic banner).
   "Drag to rotate · right-drag to pan · Ctrl+wheel to zoom" (the tab does not
   detect the platform, so the hint names Ctrl only).
 - Hover names the tensor: type, size, layer and group, resident share (number
-  and tone in words), cumulative hard faults and fault bytes. Hovering a GPU
-  column gives the adapter's numbers.
+  and tone in words), cumulative hard faults and fault bytes, and the range of
+  its last residency change. The swatch beside the name is the block's colour
+  in the mode shown. Hovering a GPU column gives the adapter's numbers for the
+  process.
 - Click selects a block, outlines it, scrolls its row into view inside the
   table and opens the tensor's newest evidence event (`evidenceId`) in the
   Inspector. Like 3D Inference, this does not move the replay cursor: seeking
@@ -353,7 +511,8 @@ synthetic banner).
   Space selects the row and opens its evidence. Column headers sort; "File
   order" restores the model file's order.
 - The columns are, in this order: Tensor, Resident, Hard faults, Size, Layer,
-  Group, Type. What the tab is for comes first. The table is at least 40rem
+  Group, Type (in "Colour by" Last change, "Last change" is second, and the
+  table is at least 47rem wide). What the tab is for comes first. The table is at least 40rem
   wide so its seven columns do not crush the name column; in a narrower
   column (1024x768) it scrolls sideways inside its own box, and Tensor,
   Resident and Hard faults are in sight without scrolling it (checked in
@@ -371,11 +530,18 @@ synthetic banner).
 - The canvas has `role="img"`, a name with the model file and a description
   (`#x3d-summary`) stating the model, the tensor count, the resident share
   X-ray last sampled and how many tensors are in each tone.
-- The table (name, resident share, hard faults, size, layer, group, type) is
+- The table (name, resident share, hard faults, size, layer, group, type, and
+  the last change while the blocks are coloured by it) is
   always present and carries every number the scene shows. "Hard faults" reads
   "not traced" when the events carry no total for the row, never 0 or a dash;
   the summary that describes the canvas says "Hard faults are not traced.",
   and the legend entry before it says how to turn tracing on.
+- "Colour by" needs neither colour vision nor motion: the key names the five
+  tones of the mode, every row states the measure as text beside its swatch,
+  the hover label and the readout state all three measures in words, and a
+  disabled mode has its reason as a line of text under the control (its radio
+  button's description) as well as in its `title`. Nothing about the switch
+  moves.
 - A flash is an opacity change of an overlay at 1.1 Hz (under the three
   flashes per second of WCAG 2.3.1) and is off with reduced motion.
 - All colours come from the design tokens of the current theme
@@ -389,9 +555,9 @@ synthetic banner).
 
 | File | Role |
 | --- | --- |
-| `model.ts` | Read model (pure): the per-tensor rule above (tables, changes, fault totals, pulses, resets), evidence ids |
+| `model.ts` | Read model (pure): the per-tensor rule above (tables, changes, fault totals, pulses, last change, resets), evidence ids |
 | `layout.ts` | Pure layout: positions and sizes of blocks, GPU columns and labels, the layout key, the camera fit and ray picking. No three.js |
-| `tones.ts`, `readout.ts` | Pure: tone colours from tokens; table rows, sorting, model choice, summary and hover text, label culling |
+| `tones.ts`, `readout.ts` | Pure: tone colours from tokens, the tones of the three "Colour by" modes (`toneIndex`, `faultTone`, `recencyTone`); table rows, sorting, model choice, which modes are available and what is shown (`colourUnavailable`, `resolveColourBy`, `colourScale`, `colourKey`, `KEY_ORDER`), summary and hover text, label culling |
 | `scene.ts` | three.js scene. The only module that imports three |
 | `tensorTable.ts` | The sortable, keyboard-operable table |
 | `xray3dPanel.ts`, `xray3d.css` | The panel's DOM around the scene; the lazy chunk's entry |
@@ -404,7 +570,8 @@ synthetic banner).
   whichever 3D tab is opened first; the main `index-*.js` contains no three
   code.
 - All blocks are one `InstancedMesh` (a second one draws their outlines). An
-  update writes only the instance colours that changed. Instance matrices are
+  update writes only the instance colours that changed, and so does a change
+  of "Colour by": the scene is given tone indices and does not know the mode. Instance matrices are
   rewritten only when the layout key changes: the model, the mode, the tensor
   count, any tensor's name, layer, group or bytes, or the GPU adapters. The
   key is a hash of the table's content, not `table_seq`, so the keyframe X-ray
@@ -427,6 +594,22 @@ synthetic banner).
   by side.
 - Layers mode has no sizes and no per-tensor detail: X-ray's layer samples
   carry neither.
+- "Last change" knows only the changes in view since the model's per-tensor
+  state was last reset. A change reported only by a table (the second source
+  of rule 6) is dated by that table, so it can read up to one table interval
+  (60 s by default) newer than it was. A move under 5 points is not a
+  change, so a slow drift is dated only at the table where it has added up
+  to 5 points since the tensor's last dated change. With no sample in view
+  the ages are measured from the model's newest change.
+- The three modes share one ramp, so the same red means "nearly all paged
+  out" in Resident, "the most hard faults" in Hard faults and "changed under
+  10 s ago" in Last change. The key, the legend and the texts say which.
+- In "Hard faults" a tensor without a total and a tensor with 0 faults are
+  drawn in the same neutral tone. The key ("none or no total"), the summary
+  ("no total: N") and the row's text tell them apart; the block's colour
+  does not.
+- While the tensor table has its "Last change" column and scrolls sideways,
+  the count line's cue still names only layer, group and type.
 - The GPU columns show process VRAM per adapter. X-ray does not report which
   tensors are offloaded to a GPU, so no block is linked to a column.
 - The block depth scale is fixed (1 MiB floor, 1 GiB cap), not fitted to the
@@ -486,6 +669,31 @@ npx playwright test e2e/xray3d.spec.ts
   model's predecessor, samples and links after an unmap, a link without
   `mapping`), and
   `xray3dStamp` against the events the view reads.
+- `tests/xray3d/model.test.ts` also has the last change: two changes to one
+  tensor and none to another, the cursor between them, a table repeat with
+  the same ratio (the time is kept), two tables whose ratio differs with no
+  change entry between them (the second table's time), a table in several
+  parts, a re-map with and without `mapping`, a main-stream gap, entries
+  without a finite `to`, a change before the first table, a drift of 1 point
+  per table (dated at the table where it reaches 5 points, and again 5
+  points later), a move of exactly 5 points, a wobble under 5 points (never
+  dated), a change entry followed by repeat tables within 5 points of its
+  `to`, and a change entry between the parts of a pending table.
+- `tests/xray3d/colour-by.test.ts`: the edges of `faultTone` (0, 1 of 4, 25%,
+  50%, 90%, the maximum, a maximum of 0, no total) and `recencyTone` (none,
+  9.9 s, 10 s, 60 s, 600 s, older) with the red at the largest share and the
+  newest change, `fmtAge` against its tone, the order of each key, the words
+  of both scales by tone, which modes a model can be coloured by, the three
+  Hard faults reasons (nothing said about tracing, tracing on without
+  totals, tracing unavailable with one colon per line), the line under the
+  control and the fallback line, which of the two describes a disabled
+  option, the scale with its count of rows without a total, the tone of a row
+  in each mode, every tensor at zero faults and one tensor holding them all,
+  the key and the legend with each label beside its tone, "busiest tensor"
+  against "busiest layer cell", an age of 10 min in the "10 min or more"
+  tone, "none or no total", the hover and readout lines, the summary sentence with "no total"
+  counted on its own, sorting by the last change, and a sweep over the
+  cursors of four fixture recordings with each mode chosen.
 - `tests/xray3d/layout.test.ts`: the size scale, group order, axes, terrace,
   the caps rule, 100 to 2,051 tensors, layers and empty modes, GPU columns,
   the frame of a scene without blocks, labels, the layout key, the camera fit
@@ -498,8 +706,10 @@ npx playwright test e2e/xray3d.spec.ts
 - `tests/xray3d/scene.test.ts`: the three.js scene against a stand-in canvas
   and renderer (no WebGL): one instanced mesh, no allocation on updates,
   buffer reuse, the flash loop and reduced motion, context loss, dispose,
-  picking, the camera, and the labels at five canvas sizes (row labels
-  against the embeddings block, the first and the last layer number kept).
+  picking, the camera, the labels at five canvas sizes (row labels against
+  the embeddings block, the first and the last layer number kept), and
+  `blockTones` (the tone each block was last drawn in) against the instance
+  colours.
 - `e2e/xray3d.spec.ts` (real Chromium and WebGL): the tab and its lazy chunk,
   one block per tensor of the fixture, hover, click to Inspector, the keyboard
   path, sorting, the replay cursor, cold layers, faults and reduced motion,
@@ -518,6 +728,20 @@ npx playwright test e2e/xray3d.spec.ts
   against mapped, the layers-mode scene in the middle of the canvas at both
   sizes, theme colours, and axe in
   both themes. It writes screenshots of these states to `test-results/shots/`.
+
+The tests of `test.describe("3D Memory: Colour by")` in `e2e/xray3d.spec.ts`
+cover the default, Hard faults and Last change with each key label beside
+its swatch and every drawn block in its row's tone (the hook's
+`blockTones()`), the "Last change" column, a session without fault totals
+and its reason line, the keyboard, a scrub with a selection, the fallback
+and the return with the sort by "Last change", a recording with fault totals
+on some tensors only ("none or no total", and the fallback that says no
+totals are in view), a scrub across a re-map with each mode chosen, layers
+mode, all totals at zero, no WebGL, both window sizes in every mode,
+1024x768 with a reason line and the status line showing, and both themes
+with axe. The no-WebGL legend with no model at the cursor (the five resident
+tones) is a test of the first group. All of `e2e/xray3d.spec.ts` ran on Windows Chromium on 2026-12-04;
+Linux fonts are checked by CI.
 
 To look at it by hand, write the synthetic X-ray session to a file and open
 it with "Open recording..." (the data is SYNTHETIC and is labelled so; pass

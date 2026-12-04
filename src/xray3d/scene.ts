@@ -379,6 +379,11 @@ export class MemoryScene {
         this.gpuFillMaterial.color.set(palette.gpuFill);
     }
 
+    /** The tone index last written to each block's instance colour, in block order (-1: none yet). For tests. */
+    get blockTones(): number[] {
+        return Array.from(this.toneOf);
+    }
+
     /** New theme colours: materials are recoloured in place and every block's colour is written again. */
     setPalette(palette: MemoryPalette): void {
         if (this.disposed) {

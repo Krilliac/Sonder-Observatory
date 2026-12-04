@@ -5,6 +5,7 @@ import { expect, test, type Page, type TestInfo } from "@playwright/test";
 import { xrayFixtureEvents } from "../scripts/xray-fixture-events.mjs";
 import type { ObservatoryEvent } from "../src/protocol/events";
 import { buildXray3dView } from "../src/xray3d/model";
+import { buildRows, changeText, chooseModel, colourScale, colourUnavailable, resolveColourBy, rowTone } from "../src/xray3d/readout";
 import type { MemoryPalette } from "../src/xray3d/scene";
 import { inspectorEventId, openFixture, scrubTo, shot } from "./helpers";
 
@@ -38,6 +39,8 @@ interface Hook {
     frameStats(): { calls: number; triangles: number; frames: number } | null;
     sceneStats(): { allocations: number; layouts: number; colorWrites: number } | null;
     palette(): MemoryPalette | null;
+    colourBy(): "resident" | "faults" | "recency";
+    blockTones(): number[];
 }
 
 declare global {
@@ -864,6 +867,38 @@ test.describe("3D Memory", () => {
         await expect(row.locator(".x3d-resident")).toContainText(/^\d+%$/);
     });
 
+    test("without WebGL 2 and with no model at the cursor the legend still lists the five resident tones", async ({ page }) => {
+        await page.addInitScript(() => {
+            const original = HTMLCanvasElement.prototype.getContext;
+            HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, ...args: unknown[]) {
+                if (type === "webgl2" || type === "webgl") {
+                    return null;
+                }
+                return (original as (...a: unknown[]) => RenderingContext | null).call(this, type, ...args);
+            } as typeof HTMLCanvasElement.prototype.getContext;
+        });
+        await openRecording(page, EVENTS);
+        expect(await hook(page, (h) => h.webgl)).toBe(false);
+        // At the very first event X-ray has attached but mapped no model yet: there is nothing to lay out.
+        await scrubTo(page, 0);
+        await expect(page.locator('[data-notice="no-model"]')).toBeVisible();
+        expect(await hook(page, (h) => [h.mode(), h.rowCount(), h.colourBy()])).toEqual(["empty", 0, "resident"]);
+        await expect(page.locator('[data-notice="webgl"]')).toContainText("WebGL 2 is unavailable");
+        // The legend is shown and is the five tones, coldest first, each beside its swatch; nothing else is in it.
+        const legend = page.getByRole("list", { name: "3D Memory legend" });
+        await expect(legend).toBeVisible();
+        expect(await legend.locator("li").allTextContents()).toEqual([
+            "Cold, not resident",
+            "Under 25% resident",
+            "25% to under 50% resident",
+            "50% to under 90% resident",
+            "90% or more resident",
+        ]);
+        expect(await legend.locator("li .swatch").evaluateAll((els) => els.map((el) => /\bxray-(\w+)\b/.exec(el.className)?.[1] ?? ""))).toEqual(["cold", "low", "mid", "high", "full"]);
+        await expect(legend.locator('li[data-legend="colour"]')).toHaveCount(0);
+        await expect(legend.locator('li[data-legend="colour-note"]')).toHaveCount(0);
+    });
+
     for (const viewport of [
         { width: 1440, height: 1000 },
         { width: 1024, height: 768 },
@@ -1172,6 +1207,858 @@ test.describe("3D Memory", () => {
         await page.setViewportSize({ width: 1024, height: 768 });
         await expect(count).toHaveText(`${TENSORS} tensors${SCROLL_CUE}`);
     });
+});
+
+/** The "Colour by" radio group of the tab's toolbar row, and one of its three options. */
+function colourGroup(page: Page) {
+    return page.getByRole("radiogroup", { name: "Colour by" });
+}
+
+function colourRadio(page: Page, name: "Resident" | "Hard faults" | "Last change") {
+    return colourGroup(page).getByRole("radio", { name, exact: true });
+}
+
+async function colourBy(page: Page, name: "Resident" | "Hard faults" | "Last change"): Promise<void> {
+    await colourRadio(page, name).check();
+    await expect.poll(() => hook(page, (h) => h.colourBy())).toBe(name === "Resident" ? "resident" : name === "Hard faults" ? "faults" : "recency");
+}
+
+/** The tone classes of the flat Memory panel, coldest first (TONES, src/xray3d/tones.ts). */
+const TONE_CLASS = ["cold", "low", "mid", "high", "full"] as const;
+
+const NEEDS_FAULTS = "Needs X-ray started with --hard-faults";
+const NEEDS_LIST = "Needs the per-tensor list (X-ray 0.2.0 or newer)";
+/** The entries of each mode's key in the order shown: by value, smallest first. */
+const RESIDENT_KEY = ["cold", "<25%", "25–49%", "50–89%", "90%+"];
+const FAULT_KEY = ["none", "<25%", "25–49%", "50–89%", "90%+"];
+const RECENCY_KEY = ["no change in view", "10 min+", "1–10 min", "10 s–1 min", "<10 s"];
+/**
+ * The tones of a key's swatches in the order shown. Resident lists the ramp as it is (red is "nearly all paged
+ * out", green "resident"). Hard faults and Last change list its green before its red: red is the most faults and
+ * the newest change, green the fewest and the oldest.
+ */
+const RAMP_TONES = ["cold", "low", "mid", "high", "full"];
+const TURNED_TONES = ["cold", "full", "high", "mid", "low"];
+const NO_TOTALS = "No hard-fault totals in view";
+const RECENCY_LEAD = "Colour: time since the tensor's resident share last changed by 5 points or more, measured from X-ray's latest sample";
+const SEVEN_COLUMNS = ["Tensor", "Resident", "Hard faults", "Size", "Layer", "Group", "Type"];
+
+/** Per table row in display order: its id and the class of the swatch in the cell `cell` ("" when the swatch is not there). */
+function swatches(page: Page, cell: "resident" | "faults" | "change"): Promise<[string, string][]> {
+    return page
+        .locator("#view-xray3d .x3d-table tbody tr")
+        .evaluateAll((trs, c) => trs.map((tr) => [(tr as HTMLElement).dataset.row ?? "", tr.querySelector(`td.x3d-${c} > .x3d-tone`)?.className ?? ""] as [string, string]), cell);
+}
+
+/** Per entry of the key inside the canvas frame, in the order shown: its `data-tone` and the class of its swatch. */
+function keyTones(page: Page): Promise<[string, string][]> {
+    return page.locator("#view-xray3d .x3d-key li").evaluateAll((lis) => lis.map((li) => [(li as HTMLElement).dataset.tone ?? "", li.querySelector(".x3d-tone")?.className ?? ""] as [string, string]));
+}
+
+/** The tone index (a position in TONE_CLASS) the scene last drew each block in, in block order. */
+function drawnTones(page: Page): Promise<number[]> {
+    return hook(page, (h) => h.blockTones());
+}
+
+/**
+ * `events` without the main stream up to the end of the first tensor list (every sample is kept): layers until the
+ * second list, tensors after it. `early` is a scrubber value halfway to the second list, where the mode is layers.
+ */
+function afterFirstList(events: readonly ObservatoryEvent[]): { late: ObservatoryEvent[]; early: number } {
+    const firstListEnd = events.findIndex((e, i) => e.event_type === "xray.model.tensors" && events[i + 1]?.event_type !== "xray.model.tensors");
+    const lastPart = events.map((e) => e.event_type).lastIndexOf("xray.model.tensors");
+    expect(firstListEnd).toBeGreaterThan(0);
+    expect(firstListEnd).toBeLessThan(lastPart);
+    const late = events.filter((e, i) => !isMain(e) || i > firstListEnd);
+    expectContiguous(late);
+    expect(buildXray3dView(late).models[0]!.mode).toBe("tensors");
+    const first = late[0]!.mono_ns;
+    const last = late[late.length - 1]!.mono_ns;
+    const early = Math.floor((((events[lastPart]!.mono_ns - first) / (last - first)) * 1000) / 2);
+    expect(early).toBeGreaterThan(50);
+    expect(buildXray3dView(late.filter((e) => e.mono_ns <= first + ((last - first) * early) / 1000)).models[0]!.mode).toBe("layers");
+    return { late, early };
+}
+
+/**
+ * "Colour by" (Resident, Hard faults, Last change). All of this file ran on Windows Chromium on 2026-12-04; Linux
+ * fonts are checked by CI.
+ */
+test.describe("3D Memory: Colour by", () => {
+    test("Resident is the default, and the default view is the one the tab had before the switch", async ({ page }) => {
+        await openRecording(page, EVENTS);
+        const group = colourGroup(page);
+        await expect(group).toBeVisible();
+        expect(await group.locator("label").allTextContents()).toEqual(["Resident", "Hard faults", "Last change"]);
+        await expect(colourRadio(page, "Resident")).toBeChecked();
+        for (const name of ["Resident", "Hard faults", "Last change"] as const) {
+            await expect(colourRadio(page, name)).toBeEnabled();
+            await expect(colourRadio(page, name)).not.toHaveAttribute("title", /.+/);
+        }
+        expect(await hook(page, (h) => h.colourBy())).toBe("resident");
+        // In the toolbar row above the canvas, between the model's facts and the camera buttons.
+        expect(await group.evaluate((el) => [el.closest(".x3d-bar") !== null, el.parentElement?.previousElementSibling?.className, el.parentElement?.nextElementSibling?.className])).toEqual([
+            true,
+            "x3d-model",
+            "x3d-camera",
+        ]);
+        await expect(page.locator("#view-xray3d .x3d-colour-status")).toHaveText("");
+        // No option is disabled, so no reason is shown and no radio button has a description.
+        await expect(page.locator("#view-xray3d .x3d-colour-reasons")).toHaveText("");
+        await expect(page.locator("#view-xray3d .x3d-colour-reasons span")).toHaveCount(0);
+        for (const name of ["Resident", "Hard faults", "Last change"] as const) {
+            await expect(colourRadio(page, name)).not.toHaveAttribute("aria-describedby", /.+/);
+        }
+        // The key, the sentence under the title and the table are what they were.
+        const key = page.getByRole("group", { name: "Block colour: resident share" });
+        await expect(key.locator(".x3d-key-title")).toHaveText("Resident");
+        expect(await key.locator("li").allTextContents()).toEqual(RESIDENT_KEY);
+        expect(await keyTones(page)).toEqual(RAMP_TONES.map((t) => [t, `x3d-tone xray-${t}`]));
+        await expect(page.getByRole("list", { name: "3D Memory legend" }).locator('li[data-legend="colour"]')).toHaveCount(0);
+        await expect(key.locator(".x3d-key-note")).toBeHidden();
+        await expect(page.locator("#view-xray3d .x3d-lede")).toHaveText(
+            "One block per tensor of the model file, coloured by how much of it is resident in RAM at the replay cursor (Sonder X-ray).",
+        );
+        expect(await page.locator(".x3d-table thead th").allTextContents()).toEqual(SEVEN_COLUMNS);
+        const model = buildXray3dView(EVENTS).models[0]!;
+        const rows = buildRows(model);
+        const scale = colourScale("resident", model, rows);
+        expect(await swatches(page, "resident")).toEqual(rows.map((r) => [r.id, `x3d-tone xray-${TONE_CLASS[rowTone(r, scale)]}`]));
+        expect((await swatches(page, "faults")).every(([, cls]) => cls === "")).toBe(true);
+        // Each block is drawn in its row's tone.
+        expect(await drawnTones(page)).toEqual(rows.map((r) => rowTone(r, scale)));
+        await expect(page.locator("#x3d-summary")).not.toContainText("Colour by");
+    });
+
+    test("Hard faults: the key's heading, the table's swatches, the hover label, the readout and the hook follow; the scene is recoloured in place", async ({ page }, testInfo) => {
+        await openRecording(page, EVENTS);
+        const model = buildXray3dView(EVENTS).models[0]!;
+        const rows = buildRows(model);
+        const scale = colourScale("faults", model, rows);
+        expect(scale.faultMax).toBeGreaterThan(0);
+        const busiest = rows.find((r) => r.faults === scale.faultMax)!;
+        const quiet = rows.find((r) => r.faults === 0)!;
+        const before = (await hook(page, (h) => h.sceneStats()))!;
+
+        await colourBy(page, "Hard faults");
+        await expect(colourRadio(page, "Hard faults")).toBeChecked();
+        const key = page.getByRole("group", { name: "Block colour: hard faults against the model's busiest tensor" });
+        await expect(key).toBeVisible();
+        await expect(key.locator(".x3d-key-title")).toHaveText(`Hard faults (max ${scale.faultMax})`);
+        // In value order, each label beside the swatch of its tone: the green beside "<25%", the red beside "90%+".
+        expect(await key.locator("li").allTextContents()).toEqual(FAULT_KEY);
+        expect(await keyTones(page)).toEqual(TURNED_TONES.map((t) => [t, `x3d-tone xray-${t}`]));
+        await expect(key.locator(".x3d-key-note")).toBeHidden();
+        await expect(page.getByRole("group", { name: "Block colour: resident share" })).toHaveCount(0);
+        await expect(page.getByRole("list", { name: "3D Memory legend" }).locator('li[data-legend="colour"]')).toHaveText(
+            `Colour: hard faults against the model's busiest tensor (max ${scale.faultMax})`,
+        );
+
+        // The table: the same seven columns, each row's swatch beside its hard faults, in the tone of its total.
+        expect(await page.locator(".x3d-table thead th").allTextContents()).toEqual(SEVEN_COLUMNS);
+        expect(await swatches(page, "faults")).toEqual(rows.map((r) => [r.id, `x3d-tone xray-${TONE_CLASS[rowTone(r, scale)]}`]));
+        expect((await swatches(page, "resident")).every(([, cls]) => cls === "")).toBe(true);
+        // The busiest tensor is the ramp's red, as "under 25% resident" is: the end the reader should look at.
+        expect(rowTone(busiest, scale)).toBe(1);
+        expect(rowTone(quiet, scale)).toBe(0);
+        // Every row has a total in this recording, so tone 0 is "none" without "or no total".
+        expect(scale.faultsUnknown).toBe(0);
+        // Each block is drawn in its row's tone of this mode.
+        await expect.poll(() => drawnTones(page)).toEqual(rows.map((r) => rowTone(r, scale)));
+        const busiestRow = page.locator(`.x3d-table tr[data-row="${busiest.id}"]`);
+        await expect(busiestRow.locator("td.x3d-faults > .x3d-tone")).toHaveClass(/\bxray-low\b/);
+        await expect(page.locator(`.x3d-table tr[data-row="${quiet.id}"] td.x3d-faults > .x3d-tone`)).toHaveClass(/\bxray-cold\b/);
+        // The resident share is still a number in its own column.
+        await expect(busiestRow.locator("td.x3d-resident")).toHaveText(/^(<1|\d+)%$/);
+
+        // The scene: every block written again where its tone changed, no new layout and no new buffers.
+        const after = (await hook(page, (h) => h.sceneStats()))!;
+        expect(after.colorWrites).toBeGreaterThan(before.colorWrites);
+        expect([after.layouts, after.allocations]).toEqual([before.layouts, before.allocations]);
+        expect(await hook(page, (h) => h.blockCount())).toBe(TENSORS);
+
+        await expect(page.locator("#x3d-summary")).toContainText(` Colour by hard faults (max ${scale.faultMax}): none: `);
+        await expect(page.locator("#view-xray3d .x3d-lede")).toContainText("coloured by its cumulative hard faults");
+
+        // Hover: the swatch is the block's colour in this mode.
+        await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
+        const point = await hook(page, (h) => h.screenPoint(h.blockIds()[0]!));
+        expect(point).not.toBeNull();
+        const first = rows[0]!;
+        await page.mouse.move(point!.x, point!.y);
+        const label = page.locator(".x3d-hover");
+        await expect(label).toContainText(first.name);
+        await expect(label.locator(".x3d-tone")).toHaveClass(new RegExp(`\\bxray-${TONE_CLASS[rowTone(first, scale)]}\\b`));
+        // The readout states all three facts as text, whatever the mode.
+        await page.locator(`[data-row-button="${busiest.id}"]`).click();
+        const readout = page.locator(".x3d-selection");
+        await expect(readout).toContainText(`Selected ${busiest.name}`);
+        await expect(readout).toContainText(/resident (<1|\d+)% \(/);
+        await expect(readout).toContainText(`, 90% or more of the model's maximum of ${scale.faultMax}`);
+        await expect(readout).toContainText(/last residency change .+ ago|no residency change in view/);
+        await page.mouse.move(2, 2);
+        await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
+        await shot(page, testInfo, "xray3d-colour-faults-dark");
+
+        // Back to Resident: the key and the swatches are the old ones.
+        await colourBy(page, "Resident");
+        await expect(page.getByRole("group", { name: "Block colour: resident share" }).locator(".x3d-key-title")).toHaveText("Resident");
+        expect((await swatches(page, "faults")).every(([, cls]) => cls === "")).toBe(true);
+        await expect(readout).toContainText(`hard faults ${busiest.faults}`);
+        await expect(readout).not.toContainText("of the model's maximum");
+    });
+
+    test("Last change: an eighth table column with the age, sortable, and the key of the five time ranges", async ({ page }, testInfo) => {
+        await openRecording(page, EVENTS);
+        const model = buildXray3dView(EVENTS).models[0]!;
+        const rows = buildRows(model);
+        const scale = colourScale("recency", model, rows);
+        const changed = rows.filter((r) => r.lastChangeNs !== null);
+        expect(changed.length).toBeGreaterThan(0);
+        expect(changed.length).toBeLessThan(rows.length);
+
+        await colourBy(page, "Last change");
+        const key = page.getByRole("group", { name: "Block colour: time since the last residency change" });
+        await expect(key.locator(".x3d-key-title")).toHaveText("Last residency change");
+        // From the oldest (green) to the newest (red), after "no change in view".
+        expect(await key.locator("li").allTextContents()).toEqual(RECENCY_KEY);
+        expect(await keyTones(page)).toEqual(TURNED_TONES.map((t) => [t, `x3d-tone xray-${t}`]));
+        // The rule that dates a change is said in the legend (the key takes no pointer, so it has no tooltip).
+        await expect(page.getByRole("list", { name: "3D Memory legend" }).locator('li[data-legend="colour"]')).toHaveText(RECENCY_LEAD);
+        await expect.poll(() => drawnTones(page)).toEqual(rows.map((r) => rowTone(r, scale)));
+        // The newest change in view is under 10 s old at the end of the recording: the red tone.
+        const newestTone = Math.min(...changed.map((r) => rowTone(r, scale)));
+        expect(newestTone).toBe(1);
+        expect(await page.locator(".x3d-table thead th").allTextContents()).toEqual(["Tensor", "Last change", "Resident", "Hard faults", "Size", "Layer", "Group", "Type"]);
+        expect(await hook(page, (h) => h.rowCount())).toBe(TENSORS);
+        expect(await swatches(page, "change")).toEqual(rows.map((r) => [r.id, `x3d-tone xray-${TONE_CLASS[rowTone(r, scale)]}`]));
+        const cells = page.locator(".x3d-table tbody td.x3d-change > span:last-child");
+        await expect(cells).toHaveCount(TENSORS);
+        expect(await cells.allTextContents()).toEqual(rows.map((r) => changeText(r, scale)));
+        expect(new Set(rows.map((r) => changeText(r, scale))).has("no change in view")).toBe(true);
+        await expect(page.locator("#view-xray3d")).not.toContainText(/never|no change seen/i);
+        await expect(page.locator("#x3d-summary")).toContainText(" Colour by last residency change: no change in view: ");
+
+        // Newest first on the first click; a tensor without a change in view comes last either way.
+        const header = page.locator('.x3d-table th[data-column="change"]');
+        await header.getByRole("button").click();
+        await expect(header).toHaveAttribute("aria-sort", "descending");
+        const newest = [...changed].sort((a, b) => b.lastChangeNs! - a.lastChangeNs! || a.index - b.index)[0]!;
+        await expect(page.locator(".x3d-table tbody tr").first()).toHaveAttribute("data-row", newest.id);
+        await expect(page.locator(".x3d-table tbody tr").last().locator("td.x3d-change > span:last-child")).toHaveText("no change in view");
+        await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
+        await shot(page, testInfo, "xray3d-colour-last-change-dark");
+
+        // Leaving the mode takes the column away, and the sort that was by it goes back to the file's order.
+        await colourBy(page, "Resident");
+        expect(await page.locator(".x3d-table thead th").allTextContents()).toEqual(SEVEN_COLUMNS);
+        await expect(page.locator(".x3d-table tbody tr").first()).toHaveAttribute("data-row", TENSOR_NAMES[0]!);
+        await expect(page.getByRole("button", { name: "File order", exact: true })).toBeHidden();
+    });
+
+    test("a session without fault totals: Hard faults is disabled and its title says what it needs", async ({ page }) => {
+        const untraced = xrayFixtureEvents({ hardFaultTracing: false });
+        await openRecording(page, untraced, "", "xray-untraced.ndjson");
+        const faults = colourRadio(page, "Hard faults");
+        await expect(faults).toBeDisabled();
+        await expect(faults).toHaveAttribute("title", NEEDS_FAULTS);
+        await expect(colourGroup(page).locator('label[data-colour="faults"]')).toHaveAttribute("title", NEEDS_FAULTS);
+        // The reason is on the page for everyone, not only in a tooltip: one muted line under the control, which the
+        // disabled radio button names as its description. It is not a live region.
+        const reasons = page.locator("#view-xray3d .x3d-colour-reasons");
+        await expect(reasons.locator("span")).toHaveText(["Hard faults: needs X-ray started with --hard-faults."]);
+        await expect(page.locator("#x3d-colour-reason-faults")).toBeVisible();
+        await expect(faults).toHaveAttribute("aria-describedby", "x3d-colour-reason-faults");
+        await expect(faults).toHaveAccessibleDescription("Hard faults: needs X-ray started with --hard-faults.");
+        expect(await reasons.evaluate((el) => [el.getAttribute("role"), el.getAttribute("aria-live"), el.closest("[aria-live], [role=status], [role=alert]") === null])).toEqual([null, null, true]);
+        expect(await reasons.evaluate((el) => [el.parentElement?.className, el.previousElementSibling?.className, el.nextElementSibling?.className])).toEqual([
+            "x3d-colour",
+            "x3d-colour-by",
+            "muted small x3d-colour-status",
+        ]);
+        await expect(colourRadio(page, "Last change")).not.toHaveAttribute("aria-describedby", /.+/);
+        await expect(colourRadio(page, "Resident")).toBeChecked();
+        await expect(colourRadio(page, "Last change")).toBeEnabled();
+        // Nothing was chosen, so nothing fell back and nothing is said.
+        await expect(page.locator("#view-xray3d .x3d-colour-status")).toHaveText("");
+        await colourGroup(page).locator('label[data-colour="faults"]').click({ force: true });
+        expect(await hook(page, (h) => h.colourBy())).toBe("resident");
+        // The arrow keys pass over it.
+        await colourRadio(page, "Resident").focus();
+        await page.keyboard.press("ArrowRight");
+        await expect(colourRadio(page, "Last change")).toBeChecked();
+        await expect.poll(() => hook(page, (h) => h.colourBy())).toBe("recency");
+        await expect(faults).toBeDisabled();
+    });
+
+    test("keyboard: the group is one Tab stop and the arrow keys move the choice", async ({ page }) => {
+        await openRecording(page, EVENTS);
+        await colourRadio(page, "Resident").focus();
+        await page.keyboard.press("ArrowRight");
+        await expect(colourRadio(page, "Hard faults")).toBeChecked();
+        await expect(colourRadio(page, "Hard faults")).toBeFocused();
+        await expect.poll(() => hook(page, (h) => h.colourBy())).toBe("faults");
+        // The keyboard ring is the app's focus outline; the glow of a focused text field is not drawn round a radio button.
+        expect(
+            await colourRadio(page, "Hard faults").evaluate((el) => {
+                const css = getComputedStyle(el);
+                return [el.matches(":focus-visible"), css.outlineStyle, css.outlineWidth, css.boxShadow];
+            }),
+        ).toEqual([true, "solid", "2px", "none"]);
+        await page.keyboard.press("ArrowDown");
+        await expect(colourRadio(page, "Last change")).toBeFocused();
+        await expect.poll(() => hook(page, (h) => h.colourBy())).toBe("recency");
+        // Past the last option it starts over, and back again.
+        await page.keyboard.press("ArrowRight");
+        await expect(colourRadio(page, "Resident")).toBeChecked();
+        await expect.poll(() => hook(page, (h) => h.colourBy())).toBe("resident");
+        await page.keyboard.press("ArrowLeft");
+        await expect(colourRadio(page, "Last change")).toBeChecked();
+        await expect.poll(() => hook(page, (h) => h.colourBy())).toBe("recency");
+        // One Tab stop: Tab leaves the group, Shift+Tab comes back to the checked option.
+        await page.keyboard.press("Tab");
+        expect(await page.evaluate(() => document.activeElement?.closest(".x3d-colour-by") ?? null)).toBeNull();
+        await page.keyboard.press("Shift+Tab");
+        await expect(colourRadio(page, "Last change")).toBeFocused();
+    });
+
+    test("the choice survives a scrub, with a selection: away from the model and back", async ({ page }) => {
+        await openRecording(page, EVENTS);
+        const model = buildXray3dView(EVENTS).models[0]!;
+        const max = colourScale("faults", model, buildRows(model)).faultMax;
+        await colourBy(page, "Hard faults");
+        await page.locator('[data-row-button="blk.2.attn_q.weight"]').click();
+        await expect(page.locator(".x3d-selection")).toContainText("Selected blk.2.attn_q.weight");
+        const title = page.locator("#view-xray3d .x3d-key-title");
+        await expect(title).toHaveText(`Hard faults (max ${max})`);
+
+        // No model at the very first event: nothing is coloured, the choice stands and nothing is said.
+        await scrubTo(page, 0);
+        await expect(page.locator('[data-notice="no-model"]')).toBeVisible();
+        expect(await hook(page, (h) => [h.mode(), h.colourBy()])).toEqual(["empty", "faults"]);
+        await expect(colourRadio(page, "Hard faults")).toBeChecked();
+        await expect(page.locator("#view-xray3d .x3d-colour-status")).toHaveText("");
+
+        // Mid-session, before and after the first fault report: still Hard faults, with the maximum of that cursor.
+        const faultEvent = EVENTS.find((e) => e.event_type === "xray.faults.tensors")!;
+        await scrubTo(page, Math.max(1, scrubValueAfter(faultEvent) - 40));
+        await expect.poll(() => hook(page, (h) => [h.mode(), h.colourBy()])).toEqual(["tensors", "faults"]);
+        await expect(title).toHaveText(/^Hard faults \(max \d+\)$/);
+        await scrubTo(page, scrubValueAfter(faultEvent));
+        await expect.poll(() => hook(page, (h) => h.faulted().length)).toBeGreaterThan(0);
+        expect(await hook(page, (h) => h.colourBy())).toBe("faults");
+        await expect(title).toHaveText(/^Hard faults \(max [1-9]\d*\)$/);
+        await expect(page.locator(".x3d-selection")).toContainText("Selected blk.2.attn_q.weight");
+
+        // And back at the end: the mode, the maximum and the selection are the ones from before.
+        await scrubTo(page, 1000);
+        await expect(title).toHaveText(`Hard faults (max ${max})`);
+        expect(await hook(page, (h) => [h.colourBy(), h.selected()])).toEqual(["faults", "blk.2.attn_q.weight"]);
+        await expect(colourRadio(page, "Hard faults")).toBeChecked();
+    });
+
+    test("a chosen mode whose data goes away falls back to Resident, says so once, and returns with the data", async ({ page }) => {
+        // The main stream from just after the first tensor list, every sample: layers until the second list, tensors after it.
+        const { late, early } = afterFirstList(EVENTS);
+
+        await openRecording(page, late, "", "xray-late-list.ndjson");
+        expect(await hook(page, (h) => h.mode())).toBe("tensors");
+        await colourBy(page, "Last change");
+        const changeHeader = page.locator('.x3d-table th[data-column="change"]');
+        await changeHeader.getByRole("button").click();
+        await expect(changeHeader).toHaveAttribute("aria-sort", "descending");
+        const fileOrder = page.getByRole("button", { name: "File order", exact: true });
+        await expect(fileOrder).toBeVisible();
+        const sortedFirst = await page.locator(".x3d-table tbody tr").first().getAttribute("data-row");
+        expect(sortedFirst).not.toBe(TENSOR_NAMES[0]);
+        const status = page.locator("#view-xray3d .x3d-colour-status");
+        await expect(status).toHaveAttribute("role", "status");
+        await expect(status).toHaveText("");
+
+        await scrubTo(page, early);
+        await expect.poll(() => hook(page, (h) => [h.mode(), h.colourBy()])).toEqual(["layers", "resident"]);
+        await expect(status).toHaveText("Last change is not available at the replay cursor: needs the per-tensor list (X-ray 0.2.0 or newer). Showing Resident until the data returns.");
+        await expect(colourRadio(page, "Last change")).toBeDisabled();
+        await expect(colourRadio(page, "Last change")).toHaveAttribute("title", NEEDS_LIST);
+        // The status line gives the reason, so the option has no line of its own under the control (the reason is on
+        // the page once) and the disabled radio button names the status line as its description.
+        await expect(page.locator("#x3d-colour-reason-recency")).toHaveCount(0);
+        expect(((await page.locator("#view-xray3d .x3d-colour").textContent()) ?? "").split("needs the per-tensor list").length - 1).toBe(1);
+        await expect(status).toHaveAttribute("id", "x3d-colour-status");
+        await expect(colourRadio(page, "Last change")).toHaveAttribute("aria-describedby", "x3d-colour-status");
+        await expect(colourRadio(page, "Last change")).toHaveAccessibleDescription(
+            "Last change is not available at the replay cursor: needs the per-tensor list (X-ray 0.2.0 or newer). Showing Resident until the data returns.",
+        );
+        await expect(colourRadio(page, "Resident")).toBeChecked();
+        await expect(page.locator("#view-xray3d .x3d-key-title")).toHaveText("Resident");
+        expect(await page.locator(".x3d-table thead th").allTextContents()).toEqual(["Layers", "Resident", "Hard faults"]);
+        // The column the table was sorted by is away with its mode: the layers are in their own order meanwhile.
+        await expect(fileOrder).toBeHidden();
+        // Said once: the line is not written again while the cursor moves inside the stretch without the list.
+        await status.evaluate((el) => {
+            const w = window as unknown as { __statusWrites: number };
+            w.__statusWrites = 0;
+            new MutationObserver((records) => {
+                w.__statusWrites += records.length;
+            }).observe(el, { childList: true, characterData: true, subtree: true });
+        });
+        await scrubTo(page, early + 20);
+        await scrubTo(page, early - 20);
+        await expect.poll(() => hook(page, (h) => h.colourBy())).toBe("resident");
+        expect(await page.evaluate(() => (window as unknown as { __statusWrites: number }).__statusWrites)).toBe(0);
+
+        // The list is back: so are the mode and the sort by its column, without a click; the two lines are gone.
+        await scrubTo(page, 1000);
+        await expect.poll(() => hook(page, (h) => [h.mode(), h.colourBy()])).toEqual(["tensors", "recency"]);
+        await expect(status).toHaveText("");
+        await expect(page.locator("#view-xray3d .x3d-colour-reasons")).toHaveText("");
+        await expect(colourRadio(page, "Last change")).toBeChecked();
+        await expect(colourRadio(page, "Last change")).toBeEnabled();
+        await expect(colourRadio(page, "Last change")).not.toHaveAttribute("aria-describedby", /.+/);
+        await expect(page.locator("#view-xray3d .x3d-key-title")).toHaveText("Last residency change");
+        await expect(changeHeader).toHaveAttribute("aria-sort", "descending");
+        await expect(fileOrder).toBeVisible();
+        await expect(page.locator(".x3d-table tbody tr").first()).toHaveAttribute("data-row", sortedFirst!);
+
+        // In the stretch without the list a click on Resident makes Resident the choice: it stays when the list returns,
+        // and the sort by the column of the mode the user left is not kept.
+        await scrubTo(page, early);
+        await expect.poll(() => hook(page, (h) => h.colourBy())).toBe("resident");
+        await colourRadio(page, "Resident").click();
+        await expect(status).toHaveText("");
+        // Nothing has fallen back now, so the disabled option has its own line again, and that line is its description.
+        await expect(page.locator("#x3d-colour-reason-recency")).toHaveText("Last change: needs the per-tensor list (X-ray 0.2.0 or newer).");
+        await expect(page.locator("#x3d-colour-reason-recency")).toBeVisible();
+        await expect(colourRadio(page, "Last change")).toHaveAttribute("aria-describedby", "x3d-colour-reason-recency");
+        await scrubTo(page, 1000);
+        await expect.poll(() => hook(page, (h) => h.mode())).toBe("tensors");
+        expect(await hook(page, (h) => h.colourBy())).toBe("resident");
+        await expect(fileOrder).toBeHidden();
+        await expect(page.locator(".x3d-table tbody tr").first()).toHaveAttribute("data-row", TENSOR_NAMES[0]!);
+    });
+
+    test("tracing on, totals on some tensors only and on none before the second list: 'none or no total', a count of its own, and a fallback that says no totals are in view", async ({ page }, testInfo) => {
+        // A hand-modified copy of the fixture: the rows of the first tensor list carry no fault totals, and those of
+        // the second carry them for every other tensor only. No event is left out, so the sequence has no hole.
+        const strip = (t: Record<string, unknown>): Record<string, unknown> => {
+            const copy = { ...t };
+            delete copy.hard_faults_total;
+            delete copy.hard_fault_bytes_total;
+            return copy;
+        };
+        const firstSeq = (EVENTS.find((e) => e.event_type === "xray.model.tensors")!.attributes as { table_seq: number }).table_seq;
+        const partial = EVENTS.map((e) => {
+            if (e.event_type !== "xray.model.tensors") {
+                return e;
+            }
+            const a = e.attributes as { table_seq: number; tensors: Record<string, unknown>[] };
+            const tensors = a.tensors.map((t) => (a.table_seq === firstSeq || TENSOR_NAMES.indexOf(t.tensor as string) % 2 === 1 ? strip(t) : t));
+            return { ...e, attributes: { ...e.attributes, tensors } } as ObservatoryEvent;
+        });
+        expectContiguous(partial);
+        const model = buildXray3dView(partial).models[0]!;
+        expect(model.hardFaultTracing).toBe("on");
+        const rows = buildRows(model);
+        const scale = colourScale("faults", model, rows);
+        expect(scale.faultMax).toBeGreaterThan(0);
+        expect(scale.faultsUnknown).toBeGreaterThan(0);
+        expect(scale.faultsUnknown).toBeLessThan(rows.length);
+        // A quarter of the way in: the first list only, so no row has a total although X-ray said tracing is on.
+        const first = partial[0]!.mono_ns;
+        const last = partial[partial.length - 1]!.mono_ns;
+        const earlyModel = buildXray3dView(partial.filter((e) => e.mono_ns <= first + ((last - first) * 250) / 1000)).models[0]!;
+        expect([earlyModel.mode, earlyModel.hardFaultTracing]).toEqual(["tensors", "on"]);
+        expect(colourUnavailable("faults", earlyModel, buildRows(earlyModel))).toBe(NO_TOTALS);
+
+        await openRecording(page, partial, "", "xray-partial-totals.ndjson");
+        await expect(colourRadio(page, "Hard faults")).toBeEnabled();
+        await colourBy(page, "Hard faults");
+        const key = page.locator("#view-xray3d .x3d-key");
+        await expect(key.locator(".x3d-key-title")).toHaveText(`Hard faults (max ${scale.faultMax})`);
+        // Tone 0 is not called "none" while a tensor in view has no total.
+        expect(await key.locator("li").allTextContents()).toEqual(["none or no total", ...FAULT_KEY.slice(1)]);
+        expect(await keyTones(page)).toEqual(TURNED_TONES.map((t) => [t, `x3d-tone xray-${t}`]));
+        const known = rows.filter((r) => r.faults === 0).length;
+        await expect(page.locator("#x3d-summary")).toContainText(` Colour by hard faults (max ${scale.faultMax}): none: ${known}; no total: ${scale.faultsUnknown}; under 25%: `);
+        expect(await swatches(page, "faults")).toEqual(rows.map((r) => [r.id, `x3d-tone xray-${TONE_CLASS[rowTone(r, scale)]}`]));
+        await expect.poll(() => drawnTones(page)).toEqual(rows.map((r) => rowTone(r, scale)));
+        // A tensor without a total: the neutral swatch beside words, never beside a 0.
+        const unknown = rows.find((r) => r.faults === null)!;
+        const unknownCell = page.locator(`.x3d-table tr[data-row="${unknown.id}"] td.x3d-faults`);
+        await expect(unknownCell.locator(".x3d-tone")).toHaveClass(/\bxray-cold\b/);
+        await expect(unknownCell).not.toHaveText(/\d/);
+        await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
+        await viewportShot(page, testInfo, "xray3d-colour-faults-no-total-dark");
+
+        // Back where no row has a total: Resident is shown, and the status line says that no totals are in view. It
+        // does not ask for --hard-faults, which X-ray was given.
+        await scrubTo(page, 250);
+        await expect.poll(() => hook(page, (h) => [h.mode(), h.colourBy()])).toEqual(["tensors", "resident"]);
+        const status = page.locator("#view-xray3d .x3d-colour-status");
+        await expect(status).toHaveText("Hard faults is not available at the replay cursor: no hard-fault totals in view. Showing Resident until the data returns.");
+        const faults = colourRadio(page, "Hard faults");
+        await expect(faults).toBeDisabled();
+        await expect(faults).toHaveAttribute("title", NO_TOTALS);
+        // The status line is the disabled radio button's description; no line under the control says it a second time.
+        await expect(faults).toHaveAttribute("aria-describedby", "x3d-colour-status");
+        await expect(faults).toHaveAccessibleDescription("Hard faults is not available at the replay cursor: no hard-fault totals in view. Showing Resident until the data returns.");
+        await expect(page.locator("#x3d-colour-reason-faults")).toHaveCount(0);
+        await expect(page.locator("#view-xray3d .x3d-colour-reasons")).toHaveText("");
+        await expect(page.locator("#view-xray3d .x3d-colour")).not.toContainText("--hard-faults");
+        await expect(colourRadio(page, "Resident")).toBeChecked();
+        await expect(page.locator("#view-xray3d .x3d-key-title")).toHaveText("Resident");
+        await expect.poll(() => drawnTones(page)).toEqual(buildRows(earlyModel).map((r) => rowTone(r, colourScale("resident", earlyModel, buildRows(earlyModel)))));
+        await page.locator("#view-xray3d .x3d-bar").scrollIntoViewIfNeeded();
+        await viewportShot(page, testInfo, "xray3d-colour-faults-fallback-dark");
+
+        // The totals are back: so is the mode, and both lines are gone.
+        await scrubTo(page, 1000);
+        await expect.poll(() => hook(page, (h) => h.colourBy())).toBe("faults");
+        await expect(status).toHaveText("");
+        await expect(page.locator("#view-xray3d .x3d-colour-reasons")).toHaveText("");
+        await expect(faults).toBeChecked();
+        await expect(faults).not.toHaveAttribute("aria-describedby", /.+/);
+    });
+
+    test("a scrub across a re-map with a mode chosen: the mode stays, the new mapping starts with no change in view and no faults, and every block is drawn in its row's tone", async ({ page }) => {
+        // The fixture with its file mapped again at tick 20: a new mapping id; fault totals, list numbers and change times start over.
+        const remap = xrayFixtureEvents({ remapTick: 20 });
+        const first = remap[0]!.mono_ns;
+        const last = remap[remap.length - 1]!.mono_ns;
+        const valueAt = (ns: number): number => Math.round(((ns - first) / (last - first)) * 1000);
+        const at = (value: number) => {
+            const model = chooseModel(buildXray3dView(remap.filter((e) => e.mono_ns <= first + ((last - first) * value) / 1000)).models, null)!;
+            return { model, rows: buildRows(model) };
+        };
+        const mappedAgain = remap.filter((e) => e.event_type === "xray.model.mapped")[1]!;
+        // Half a second before the re-map, half a second after it (the new mapping's first list is in view), and the end.
+        const before = valueAt(mappedAgain.mono_ns - 500_000_000);
+        const after = valueAt(mappedAgain.mono_ns + 500_000_000);
+        expect(at(before).model.mapping).not.toBe(at(after).model.mapping);
+        expect(at(after).model.mapping).toBe(at(1000).model.mapping);
+        expect([at(before).model.mode, at(after).model.mode, at(1000).model.mode]).toEqual(["tensors", "tensors", "tensors"]);
+        // What the re-map does to the two measures, in the read model: the change times and the fault totals start over.
+        expect(at(before).rows.some((r) => r.lastChangeNs !== null)).toBe(true);
+        expect(at(after).rows.every((r) => r.lastChangeNs === null)).toBe(true);
+        expect(at(1000).rows.some((r) => r.lastChangeNs !== null)).toBe(true);
+        expect(colourScale("faults", at(after).model, at(after).rows).faultMax).toBe(0);
+        expect(colourScale("faults", at(1000).model, at(1000).rows).faultMax).toBeGreaterThan(0);
+
+        await openRecording(page, remap, "", "xray-remap.ndjson");
+        const status = page.locator("#view-xray3d .x3d-colour-status");
+        for (const [name, by] of [
+            ["Last change", "recency"],
+            ["Hard faults", "faults"],
+        ] as const) {
+            await scrubTo(page, 1000);
+            await colourBy(page, name);
+            for (const value of [before, after, 1000, after, before]) {
+                const { model, rows } = at(value);
+                expect(resolveColourBy(by, model, rows)).toEqual({ by, fallback: "" });
+                const scale = colourScale(by, model, rows);
+                const tones = rows.map((r) => rowTone(r, scale));
+                await scrubTo(page, value);
+                await expect.poll(() => hook(page, (h) => [h.modelKey(), h.mode(), h.colourBy(), h.rowCount()]), `${name} at ${value}`).toEqual([model.key, "tensors", by, rows.length]);
+                await expect(colourRadio(page, name)).toBeChecked();
+                await expect(status).toHaveText("");
+                await expect.poll(() => drawnTones(page), `${name} at ${value}: the blocks`).toEqual(tones);
+                expect(await swatches(page, by === "faults" ? "faults" : "change"), `${name} at ${value}: the table`).toEqual(rows.map((r, i) => [r.id, `x3d-tone xray-${TONE_CLASS[tones[i]!]}`]));
+                if (by === "recency") {
+                    expect(await page.locator(".x3d-table tbody td.x3d-change > span:last-child").allTextContents()).toEqual(rows.map((r) => changeText(r, scale)));
+                } else {
+                    await expect(page.locator("#view-xray3d .x3d-key-title")).toHaveText(`Hard faults (max ${scale.faultMax})`);
+                    await expect(page.locator("#view-xray3d .x3d-key-note")).toHaveText(scale.faultMax === 0 ? "no hard faults recorded" : "");
+                }
+            }
+        }
+    });
+
+    test("1024x768 with a reason line and the status line showing: the control stays above the canvas and over nothing", async ({ page }, testInfo) => {
+        await page.setViewportSize({ width: 1024, height: 768 });
+        // No fault totals at all, and layers until the second list: with Last change chosen, both other options are
+        // disabled and the choice has fallen back. Hard faults has its line under the control; the reason of Last
+        // change is in the status line and is not printed a second time.
+        const { late, early } = afterFirstList(xrayFixtureEvents({ hardFaultTracing: false }));
+        await openRecording(page, late, "", "xray-untraced-late-list.ndjson");
+        await colourBy(page, "Last change");
+        await scrubTo(page, early);
+        await expect.poll(() => hook(page, (h) => [h.mode(), h.colourBy()])).toEqual(["layers", "resident"]);
+        await expect(page.locator("#view-xray3d .x3d-colour-reasons span")).toHaveText(["Hard faults: needs X-ray started with --hard-faults."]);
+        await expect(page.locator("#view-xray3d .x3d-colour-status")).toHaveText(
+            "Last change is not available at the replay cursor: needs the per-tensor list (X-ray 0.2.0 or newer). Showing Resident until the data returns.",
+        );
+        await expect(colourRadio(page, "Hard faults")).toHaveAttribute("aria-describedby", "x3d-colour-reason-faults");
+        await expect(colourRadio(page, "Last change")).toHaveAttribute("aria-describedby", "x3d-colour-status");
+        await expect.poll(() => hook(page, (h) => h.frameStats()?.frames ?? 0)).toBeGreaterThan(0);
+        const m = await page.evaluate(() => {
+            const rect = (el: Element) => {
+                const r = el.getBoundingClientRect();
+                return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+            };
+            const q = (selector: string): Element => document.querySelector(`#view-xray3d ${selector}`)!;
+            return {
+                page: { scrollWidth: document.documentElement.scrollWidth, innerWidth: window.innerWidth },
+                root: rect(q(".x3d")),
+                colour: rect(q(".x3d-colour")),
+                control: rect(q(".x3d-colour-by")),
+                reasons: [...document.querySelectorAll("#view-xray3d .x3d-colour-reasons span")].map((el) => rect(el)),
+                status: rect(q(".x3d-colour-status")),
+                model: rect(q(".x3d-model")),
+                camera: rect(q(".x3d-camera")),
+                wrap: rect(q(".x3d-canvas-wrap")),
+                key: rect(q(".x3d-key")),
+            };
+        });
+        expect(m.page.scrollWidth, "the page does not scroll sideways").toBeLessThanOrEqual(m.page.innerWidth);
+        expect(m.colour.left).toBeGreaterThanOrEqual(m.root.left - 0.5);
+        expect(m.colour.right).toBeLessThanOrEqual(m.root.right + 0.5);
+        expect(m.colour.bottom, "the control and its lines end above the canvas").toBeLessThanOrEqual(m.wrap.top + 0.5);
+        expect(intersects(m.colour, m.model), "over the model's facts").toBe(false);
+        expect(intersects(m.colour, m.camera), "over the camera buttons").toBe(false);
+        expect(m.reasons).toHaveLength(1);
+        const lines = [m.control, ...m.reasons, m.status];
+        for (let i = 0; i < lines.length; i += 1) {
+            // Each line is shown (it has a size), inside the control's box, and over no other line.
+            expect(lines[i]!.height, `line ${i} has a height`).toBeGreaterThan(8);
+            expect(lines[i]!.width, `line ${i} has a width`).toBeGreaterThan(100);
+            expect(lines[i]!.left, `line ${i}`).toBeGreaterThanOrEqual(m.colour.left - 0.5);
+            expect(lines[i]!.right, `line ${i}`).toBeLessThanOrEqual(m.colour.right + 0.5);
+            for (let j = i + 1; j < lines.length; j += 1) {
+                expect(intersects(lines[i]!, lines[j]!), `lines ${i} and ${j}`).toBe(false);
+            }
+        }
+        // The key is still inside the canvas frame.
+        expect(m.key.top).toBeGreaterThanOrEqual(m.wrap.top);
+        expect(m.key.bottom).toBeLessThanOrEqual(m.wrap.bottom);
+        await page.locator("#view-xray3d .x3d-bar").scrollIntoViewIfNeeded();
+        await viewportShot(page, testInfo, "xray3d-colour-status-reasons-1024x768");
+    });
+
+    test("layers mode (X-ray 0.1.0): Resident and Hard faults from the per-layer data; Last change is disabled with its reason", async ({ page }) => {
+        const older = olderRecording();
+        const model = buildXray3dView(older).models[0]!;
+        const rows = buildRows(model);
+        const scale = colourScale("faults", model, rows);
+        expect(model.faultLayers).not.toBeNull();
+        await openRecording(page, older, "", "xray-older.ndjson");
+        expect(await hook(page, (h) => [h.mode(), h.colourBy()])).toEqual(["layers", "resident"]);
+        await expect(colourRadio(page, "Last change")).toBeDisabled();
+        await expect(colourRadio(page, "Last change")).toHaveAttribute("title", NEEDS_LIST);
+        await expect(page.locator("#view-xray3d .x3d-colour-reasons span")).toHaveText(["Last change: needs the per-tensor list (X-ray 0.2.0 or newer)."]);
+        await expect(colourRadio(page, "Hard faults")).toBeEnabled();
+        await colourBy(page, "Hard faults");
+        await expect(page.locator("#view-xray3d .x3d-key-title")).toHaveText(`Hard faults (max ${scale.faultMax})`);
+        // The rows are layer cells, so the maximum is a layer cell's: the key's name and the legend do not say "tensor".
+        expect(scale.perTensor).toBe(false);
+        await expect(page.locator("#view-xray3d .x3d-key")).toHaveAttribute("aria-label", "Block colour: hard faults against the model's busiest layer cell");
+        await expect(page.getByRole("list", { name: "3D Memory legend" }).locator('li[data-legend="colour"]')).toHaveText(
+            `Colour: hard faults against the model's busiest layer cell (max ${scale.faultMax})`,
+        );
+        expect(await page.locator(".x3d-table thead th").allTextContents()).toEqual(["Layers", "Resident", "Hard faults"]);
+        expect(await swatches(page, "faults")).toEqual(rows.map((r) => [r.id, `x3d-tone xray-${TONE_CLASS[rowTone(r, scale)]}`]));
+        await expect.poll(() => drawnTones(page)).toEqual(rows.map((r) => rowTone(r, scale)));
+        // Tone 0 says "or no total" exactly when a cell in view has no total.
+        await expect(page.locator("#view-xray3d .x3d-key li").first()).toHaveText(scale.faultsUnknown > 0 ? "none or no total" : "none");
+        // A layer cell has no change time: its readout states two facts, as before.
+        await page.locator('[data-row-button="layer-slot:3"]').click();
+        await expect(page.locator(".x3d-selection")).toContainText("Selected layer 3");
+        await expect(page.locator(".x3d-selection")).not.toContainText("residency change");
+    });
+
+    test("tracing on and nothing faulted: every block is 'none' and the key says that no hard faults were recorded", async ({ page }) => {
+        // A hand-modified copy of the fixture: no per-tensor fault report, and every total of the lists is 0.
+        const quiet = renumbered(
+            EVENTS.filter((e) => e.event_type !== "xray.faults.tensors").map((e) =>
+                e.event_type === "xray.model.tensors"
+                    ? ({
+                          ...e,
+                          attributes: {
+                              ...e.attributes,
+                              tensors: (e.attributes as { tensors: Record<string, unknown>[] }).tensors.map((t) => ({ ...t, hard_faults_total: 0, hard_fault_bytes_total: 0 })),
+                          },
+                      } as ObservatoryEvent)
+                    : e,
+            ),
+        );
+        expectContiguous(quiet);
+        const model = buildXray3dView(quiet).models[0]!;
+        expect(model.tensors.every((t) => t.faultsTotal === 0)).toBe(true);
+        await openRecording(page, quiet, "", "xray-no-faults.ndjson");
+        await expect(colourRadio(page, "Hard faults")).toBeEnabled();
+        await colourBy(page, "Hard faults");
+        const key = page.locator("#view-xray3d .x3d-key");
+        await expect(key.locator(".x3d-key-title")).toHaveText("Hard faults (max 0)");
+        await expect(key.locator(".x3d-key-note")).toHaveText("no hard faults recorded");
+        await expect(key.locator(".x3d-key-note")).toBeVisible();
+        expect(new Set((await swatches(page, "faults")).map(([, cls]) => cls))).toEqual(new Set(["x3d-tone xray-cold"]));
+        await expect(page.locator("#x3d-summary")).toContainText(" Colour by hard faults: no hard faults recorded. ");
+    });
+
+    test("without WebGL 2 the legend and the table carry the mode", async ({ page }) => {
+        await page.addInitScript(() => {
+            const original = HTMLCanvasElement.prototype.getContext;
+            HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, ...args: unknown[]) {
+                if (type === "webgl2" || type === "webgl") {
+                    return null;
+                }
+                return (original as (...a: unknown[]) => RenderingContext | null).call(this, type, ...args);
+            } as typeof HTMLCanvasElement.prototype.getContext;
+        });
+        await openRecording(page, EVENTS);
+        expect(await hook(page, (h) => [h.webgl, h.colourBy()])).toEqual([false, "resident"]);
+        const model = buildXray3dView(EVENTS).models[0]!;
+        const rows = buildRows(model);
+        const legend = page.getByRole("list", { name: "3D Memory legend" });
+        await expect(legend).toContainText("Cold, not resident");
+        await expect(legend.locator('li[data-legend="colour"]')).toHaveCount(0);
+        // The control is there although the canvas and the camera buttons are not.
+        await expect(page.locator("#view-xray3d .x3d-camera")).toBeHidden();
+        await expect(colourGroup(page)).toBeVisible();
+
+        await colourBy(page, "Hard faults");
+        const faults = colourScale("faults", model, rows);
+        await expect(legend.locator('li[data-legend="colour"]')).toHaveText(`Colour: hard faults against the model's busiest tensor (max ${faults.faultMax})`);
+        expect(await legend.locator("li:has(.swatch)").allTextContents()).toEqual([
+            "No hard faults",
+            "Under 25% of the model's maximum",
+            "25% to under 50% of the model's maximum",
+            "50% to under 90% of the model's maximum",
+            "90% or more of the model's maximum",
+        ]);
+        // Each line beside the swatch of its tone: the green beside "under 25%", the red beside "90% or more".
+        const legendTones = (): Promise<string[]> => legend.locator("li .swatch").evaluateAll((els) => els.map((el) => /\bxray-(\w+)\b/.exec(el.className)?.[1] ?? ""));
+        expect(await legendTones()).toEqual(TURNED_TONES);
+        await expect(legend).not.toContainText("Cold, not resident");
+        expect(await swatches(page, "faults")).toEqual(rows.map((r) => [r.id, `x3d-tone xray-${TONE_CLASS[rowTone(r, faults)]}`]));
+
+        await colourBy(page, "Last change");
+        const recency = colourScale("recency", model, rows);
+        await expect(legend.locator('li[data-legend="colour"]')).toHaveText(RECENCY_LEAD);
+        expect(await legend.locator("li:has(.swatch)").allTextContents()).toEqual(["No change in view", "10 min or more", "1–10 min", "10 s–1 min", "Under 10 s"]);
+        expect(await legendTones()).toEqual(TURNED_TONES);
+        expect(await page.locator(".x3d-table tbody td.x3d-change > span:last-child").allTextContents()).toEqual(rows.map((r) => changeText(r, recency)));
+        expect(await swatches(page, "change")).toEqual(rows.map((r) => [r.id, `x3d-tone xray-${TONE_CLASS[rowTone(r, recency)]}`]));
+
+        await colourBy(page, "Resident");
+        await expect(legend).toContainText("Cold, not resident");
+        expect(await legendTones()).toEqual(RAMP_TONES);
+        await expect(legend.locator('li[data-legend="colour"]')).toHaveCount(0);
+    });
+
+    for (const viewport of [
+        { width: 1440, height: 1000 },
+        { width: 1024, height: 768 },
+    ]) {
+        test(`${viewport.width}x${viewport.height}: the Colour by control, the key and the scene labels do not overlap in any mode`, async ({ page }, testInfo) => {
+            await page.setViewportSize(viewport);
+            await openRecording(page, EVENTS);
+            await expect.poll(() => hook(page, (h) => h.frameStats()?.frames ?? 0)).toBeGreaterThan(0);
+            for (const name of ["Resident", "Hard faults", "Last change"] as const) {
+                await colourBy(page, name);
+                const m = await page.evaluate(() => {
+                    const rect = (el: Element) => {
+                        const r = el.getBoundingClientRect();
+                        return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+                    };
+                    const q = (selector: string): Element => document.querySelector(`#view-xray3d ${selector}`)!;
+                    const h = window.__observatoryXray3d!;
+                    return {
+                        page: { scrollWidth: document.documentElement.scrollWidth, innerWidth: window.innerWidth },
+                        root: rect(q(".x3d")),
+                        control: rect(q(".x3d-colour-by")),
+                        options: [...document.querySelectorAll("#view-xray3d .x3d-colour-option")].map((el) => rect(el)),
+                        model: rect(q(".x3d-model")),
+                        camera: rect(q(".x3d-camera")),
+                        wrap: rect(q(".x3d-canvas-wrap")),
+                        key: rect(q(".x3d-key")),
+                        keyParts: [q(".x3d-key-title"), ...document.querySelectorAll("#view-xray3d .x3d-key li")].map((el) => rect(el)),
+                        labels: [...document.querySelectorAll("#view-xray3d .x3d-label")].map((el) => ({ id: (el as HTMLElement).dataset.label ?? "", ...rect(el) })),
+                        blocks: h.blockIds().map((id) => h.screenBox(id)),
+                    };
+                });
+                expect(m.page.scrollWidth, `${name}: the page does not scroll sideways`).toBeLessThanOrEqual(m.page.innerWidth);
+                // The control: inside the view, wholly above the canvas, and not over its two neighbours in the toolbar row.
+                expect(m.control.width, name).toBeGreaterThan(100);
+                expect(m.control.left, name).toBeGreaterThanOrEqual(m.root.left - 0.5);
+                expect(m.control.right, name).toBeLessThanOrEqual(m.root.right + 0.5);
+                expect(m.control.bottom, `${name}: the control ends above the canvas`).toBeLessThanOrEqual(m.wrap.top + 0.5);
+                expect(intersects(m.control, m.model), `${name}: the control over the model's facts`).toBe(false);
+                expect(intersects(m.control, m.camera), `${name}: the control over the camera buttons`).toBe(false);
+                expect(m.options).toHaveLength(3);
+                for (let i = 0; i < m.options.length; i += 1) {
+                    // An option's text is on one line, and no option is over another.
+                    expect(m.options[i]!.height, `${name}: option ${i} is one line high`).toBeLessThan(2 * m.options[0]!.height - 2);
+                    for (let j = i + 1; j < m.options.length; j += 1) {
+                        expect(intersects(m.options[i]!, m.options[j]!), `${name}: options ${i} and ${j}`).toBe(false);
+                    }
+                }
+                // The key: inside the canvas frame, over no block and no label; its parts do not overlap.
+                expect(m.key.left, name).toBeGreaterThanOrEqual(m.wrap.left);
+                expect(m.key.right, name).toBeLessThanOrEqual(m.wrap.right);
+                expect(m.key.top, name).toBeGreaterThanOrEqual(m.wrap.top);
+                expect(m.key.bottom, name).toBeLessThanOrEqual(m.wrap.bottom);
+                expect(m.keyParts).toHaveLength(6);
+                for (let i = 0; i < m.keyParts.length; i += 1) {
+                    for (let j = i + 1; j < m.keyParts.length; j += 1) {
+                        expect(intersects(m.keyParts[i]!, m.keyParts[j]!), `${name}: key parts ${i} and ${j}`).toBe(false);
+                    }
+                }
+                expect(m.blocks).toHaveLength(TENSORS);
+                expect(m.blocks.filter((b) => b === null || intersects(m.key, b)).length, `${name}: blocks under the colour key`).toBe(0);
+                expect(m.labels.length).toBeGreaterThan(0);
+                expect(m.labels.filter((l) => intersects(m.key, l)).map((l) => l.id), `${name}: labels under the colour key`).toEqual([]);
+                await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
+                await shot(page, testInfo, `xray3d-colour-${name.toLowerCase().replace(" ", "-")}-${viewport.width}x${viewport.height}`);
+            }
+        });
+    }
+
+    for (const theme of ["dark", "light"] as const) {
+        test(`${theme} theme: the key and the control read in the theme's text colour in every mode, the scene keeps its five tones, and axe is clean`, async ({ page }, testInfo) => {
+            await openRecording(page, EVENTS, `theme=${theme}`);
+            await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+            const tones = (await hook(page, (h) => h.palette()))!.tones;
+            for (const name of ["Hard faults", "Last change"] as const) {
+                await colourBy(page, name);
+                const colors = await page.locator("#view-xray3d .x3d-key").evaluate((el) => {
+                    const css = getComputedStyle(el);
+                    const root = getComputedStyle(document.documentElement);
+                    const probe = document.createElement("span");
+                    document.body.append(probe);
+                    const resolve = (token: string): string => {
+                        probe.style.color = root.getPropertyValue(token).trim();
+                        return getComputedStyle(probe).color;
+                    };
+                    const out = {
+                        color: css.color,
+                        background: css.backgroundColor,
+                        text: resolve("--color-text"),
+                        surface: resolve("--color-surface"),
+                        checked: getComputedStyle(document.querySelector("#view-xray3d .x3d-colour-option:has(input:checked)")!).color,
+                    };
+                    probe.remove();
+                    return out;
+                });
+                expect(colors.color).toBe(colors.text);
+                expect(colors.background).toBe(colors.surface);
+                expect(colors.checked).toBe(colors.text);
+                // No new colours: the scene still has the theme's five tones, whatever they are used for.
+                expect((await hook(page, (h) => h.palette()))!.tones).toEqual(tones);
+                const results = await new AxeBuilder({ page }).withTags(TAGS).analyze();
+                expect(results.violations.map((v) => ({ id: v.id, targets: v.nodes.map((n) => n.target.join(" ")) })), name).toEqual([]);
+                await expect.poll(() => hook(page, (h) => h.frameStats()?.frames ?? 0)).toBeGreaterThan(0);
+                await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
+                await viewportShot(page, testInfo, `xray3d-colour-theme-${theme}-${name === "Hard faults" ? "faults" : "last-change"}`);
+                await page.locator("#x3d-tensors-title").scrollIntoViewIfNeeded();
+                await viewportShot(page, testInfo, `xray3d-colour-theme-${theme}-${name === "Hard faults" ? "faults" : "last-change"}-table`);
+            }
+            // The mode is kept across the theme toggle.
+            await page.locator("#theme-toggle").click();
+            await expect(page.locator("html")).toHaveAttribute("data-theme", theme === "dark" ? "light" : "dark");
+            expect(await hook(page, (h) => h.colourBy())).toBe("recency");
+            await expect(page.locator("#view-xray3d .x3d-key-title")).toHaveText("Last residency change");
+        });
+    }
 });
 
 /** The theme's own values of the tokens the scene uses, read from the page. */

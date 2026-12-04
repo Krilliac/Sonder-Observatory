@@ -12,7 +12,7 @@ export const GIB = 1024 * 1024 * 1024;
 
 /** A tensor row of a table sent without fault totals (tracing off); `index` is filled in by `tensorModel`. */
 export function tensor(name: string, layer: number, group: string, bytes: number, extra: Partial<Xray3dTensor> = {}): Xray3dTensor {
-    return { index: 0, name, layer, group, type: "Q4_K", bytes, ratio: 1, faultsTotal: null, faultBytesTotal: null, faultedNow: false, evidenceId: `ev:${name}`, ...extra };
+    return { index: 0, name, layer, group, type: "Q4_K", bytes, ratio: 1, faultsTotal: null, faultBytesTotal: null, faultedNow: false, lastChangeNs: null, evidenceId: `ev:${name}`, ...extra };
 }
 
 /** A model in "tensors" mode with a complete table. */

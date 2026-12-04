@@ -7,7 +7,26 @@
 import { fmtBytes, residencyTone, xrayMappingSuffix } from "../xray/model";
 import { slotLayers } from "./layout";
 import type { Xray3dModel } from "./model";
-import { fmtPercent, fmtResident, TONE_TEXT, toneIndex, TONES } from "./tones";
+import {
+    FAULT_KEY,
+    FAULT_KEY_UNKNOWN,
+    FAULT_TEXT,
+    FAULT_TEXT_UNKNOWN,
+    faultTone,
+    fmtAge,
+    fmtPercent,
+    fmtResident,
+    KEY_ORDER,
+    RECENCY_KEY,
+    RECENCY_TEXT,
+    recencyTone,
+    TONE_KEY,
+    TONE_TEXT,
+    toneIndex,
+    TONES,
+    type ToneIndex,
+    type Xray3dColourBy,
+} from "./tones";
 
 /**
  * The flat "Memory (X-ray)" panel's hint, word for word (src/xray/panel.ts
@@ -47,6 +66,11 @@ export interface MemoryRow {
     faultBytes: number | null;
     /** True when the tensor took a hard fault since X-ray's latest residency sample at the cursor (`Xray3dTensor.faultedNow`). */
     faultedNow: boolean;
+    /**
+     * `mono_ns` of the tensor's newest residency change in view (`Xray3dTensor.lastChangeNs`); null when none is in
+     * view, and always null for a layer cell (X-ray's layer samples carry no per-tensor changes).
+     */
+    lastChangeNs: number | null;
     /** Event to open for this row; "" when there is none. */
     evidenceId: string;
 }
@@ -79,6 +103,7 @@ export function buildRows(model: Xray3dModel | null): MemoryRow[] {
             faults: t.faultsTotal,
             faultBytes: t.faultBytesTotal,
             faultedNow: t.faultedNow,
+            lastChangeNs: t.lastChangeNs,
             evidenceId: t.evidenceId,
         }));
     }
@@ -101,6 +126,7 @@ export function buildRows(model: Xray3dModel | null): MemoryRow[] {
                 faults,
                 faultBytes: null,
                 faultedNow: false,
+                lastChangeNs: null,
                 evidenceId: model.latestEventId,
             };
             if (faults === null && model.faultLayers) {
@@ -112,7 +138,7 @@ export function buildRows(model: Xray3dModel | null): MemoryRow[] {
     return [];
 }
 
-export type SortKey = "file" | "name" | "layer" | "group" | "type" | "bytes" | "ratio" | "faults";
+export type SortKey = "file" | "name" | "layer" | "group" | "type" | "bytes" | "ratio" | "faults" | "change";
 
 export interface SortState {
     key: SortKey;
@@ -121,7 +147,7 @@ export interface SortState {
 
 export const FILE_ORDER: SortState = { key: "file", dir: "asc" };
 
-/** Direction of the first click on a column: text ascending, sizes and faults largest first, residency coldest first. */
+/** Direction of the first click on a column: text ascending, sizes and faults largest first, residency coldest first, changes newest first. */
 const FIRST_DIR: Record<SortKey, SortState["dir"]> = {
     file: "asc",
     name: "asc",
@@ -131,6 +157,7 @@ const FIRST_DIR: Record<SortKey, SortState["dir"]> = {
     bytes: "desc",
     ratio: "asc",
     faults: "desc",
+    change: "desc",
 };
 
 /** The sort after a click on a column header: its first direction, or the other one when it is already the sort key. */
@@ -167,7 +194,7 @@ export function naturalCompare(a: string, b: string): number {
 
 /**
  * A sorted copy. Ties keep file order in both directions; rows without a value (bytes of a layer cell, hard
- * faults that are not traced) sort last in both, in file order among themselves.
+ * faults that are not traced, no residency change in view) sort last in both, in file order among themselves.
  */
 export function sortRows(rows: readonly MemoryRow[], sort: SortState): MemoryRow[] {
     const out = [...rows];
@@ -191,6 +218,7 @@ export function sortRows(rows: readonly MemoryRow[], sort: SortState): MemoryRow
         bytes: (a, b) => numeric(a.bytes, b.bytes),
         ratio: (a, b) => sign * (a.ratio - b.ratio),
         faults: (a, b) => numeric(a.faults, b.faults),
+        change: (a, b) => numeric(a.lastChangeNs, b.lastChangeNs),
     };
     const compare = by[sort.key];
     out.sort((a, b) => compare(a, b) || a.index - b.index);
@@ -275,9 +303,11 @@ export function modelFacts(model: Xray3dModel): string[] {
 /**
  * The scene in one paragraph, for the canvas's text alternative: the model,
  * how many tensors, the resident share X-ray last sampled, and how the
- * tensors spread over the five tones.
+ * tensors spread over the five tones. With a `scale` of another mode than
+ * Resident, one more sentence says what the blocks are coloured by and how
+ * they spread over that mode's tones.
  */
-export function summaryText(model: Xray3dModel, rows: readonly MemoryRow[], synthetic: boolean, mapping = ""): string {
+export function summaryText(model: Xray3dModel, rows: readonly MemoryRow[], synthetic: boolean, mapping = "", scale?: ColourScale): string {
     const who = `${model.modelFile}${mapping} on ${model.node}${synthetic ? " (synthetic data)" : ""}`;
     if (model.unmapped) {
         return `${who}: unmapped at the replay cursor, so no tensors are drawn.`;
@@ -289,13 +319,15 @@ export function summaryText(model: Xray3dModel, rows: readonly MemoryRow[], synt
     }
     const counts = toneCounts(rows);
     const spread = TONES.map((tone, i) => `${counts[i]!} ${SUMMARY_TONE[tone]}`).join(", ");
+    // In Resident the sentence above is what the colours show; in another mode one more sentence says what they show.
+    const colour = scale && scale.by !== "resident" ? `${colourSummary(rows, scale)} ` : "";
     if (model.mode === "layers") {
-        return `${who}: per-layer residency only, ${plural(rows.length, "layer cell", "layer cells")}. ${share} Resident share by cell: ${spread}. The table below lists every cell.`;
+        return `${who}: per-layer residency only, ${plural(rows.length, "layer cell", "layer cells")}. ${share} Resident share by cell: ${spread}. ${colour}The table below lists every cell.`;
     }
     const layers = model.layerCount > 0 ? ` in ${plural(model.layerCount, "layer", "layers")}` : "";
     const faulted = rows.filter((r) => r.faultedNow).length;
     const faults = faultsTraced(model) ? `${plural(faulted, "tensor", "tensors")} faulted since X-ray's latest sample.` : UNTRACED_SUMMARY;
-    return `${who}: ${plural(rows.length, "tensor", "tensors")}${layers}. ${share} Resident share by tensor: ${spread}. ${faults} The table below lists every tensor.`;
+    return `${who}: ${plural(rows.length, "tensor", "tensors")}${layers}. ${share} Resident share by tensor: ${spread}. ${faults} ${colour}The table below lists every tensor.`;
 }
 
 /**
@@ -364,8 +396,14 @@ export function faultsText(row: Pick<MemoryRow, "faults" | "faultBytes" | "fault
     return row.faultBytes !== null && row.faultBytes > 0 ? `${row.faults} (${fmtBytes(row.faultBytes)})` : String(row.faults);
 }
 
-/** The lines under a row's name in the hover label and the selection readout. */
-export function rowFacts(row: MemoryRow): string[] {
+/**
+ * The lines under a row's name in the hover label and the selection readout. With a `scale` (the panel always gives
+ * one) a tensor's lines state all three measures in every mode: the resident share, the hard faults and the last
+ * residency change, the last as its range of `RECENCY_TEXT` and not as a running number, so the readout (a live
+ * region) changes a few times per change and not with every sample. In Hard faults the fault line also says where
+ * the total stands against the model's maximum. A layer cell has no change line.
+ */
+export function rowFacts(row: MemoryRow, scale?: ColourScale): string[] {
     const what: string[] = [];
     if (row.type) {
         what.push(row.type);
@@ -382,8 +420,265 @@ export function rowFacts(row: MemoryRow): string[] {
     }
     // The percentage is the tone's own (fmtResident), so the number and the words in the brackets never disagree.
     lines.push(`resident ${fmtResident(row.ratio)} (${TONE_TEXT[residencyTone(row.ratio)]})`);
-    lines.push(`hard faults ${faultsText(row)}${row.faultedNow ? ` · ${FAULTING_NOW}` : ""}`);
+    const against = scale && scale.by === "faults" && row.faults !== null && row.faults > 0 ? `, ${FAULT_TEXT[faultTone(row.faults, scale.faultMax)]} of ${scale.faultMax}` : "";
+    lines.push(`hard faults ${faultsText(row)}${against}${row.faultedNow ? ` · ${FAULTING_NOW}` : ""}`);
+    if (scale && scale.perTensor) {
+        const tone = recencyTone(row.lastChangeNs, scale.nowNs);
+        lines.push(tone === 0 ? "no residency change in view" : `last residency change ${RECENCY_TEXT[tone]} ago`);
+    }
     return lines;
+}
+
+// ------------------------------------------------------------------ colour by
+
+/** The options of the "Colour by" control, as the control names them. */
+export const COLOUR_LABEL: Record<Xray3dColourBy, string> = { resident: "Resident", faults: "Hard faults", recency: "Last change" };
+
+/** The sentence under the tab's title: what a block is and what its colour shows in each mode. Resident is the sentence the tab always had. */
+export const COLOUR_LEDE: Record<Xray3dColourBy, string> = {
+    resident: "One block per tensor of the model file, coloured by how much of it is resident in RAM at the replay cursor (Sonder X-ray).",
+    faults: "One block per tensor of the model file, coloured by its cumulative hard faults at the replay cursor (Sonder X-ray).",
+    recency: "One block per tensor of the model file, coloured by the time since its resident share last changed by 5 points or more, at the replay cursor (Sonder X-ray).",
+};
+
+/** Why Hard faults is disabled when nothing says that X-ray traces hard faults. */
+export const NEEDS_HARD_FAULTS = "Needs X-ray started with --hard-faults";
+
+/** Why Last change is disabled in layers mode. */
+export const NEEDS_TENSOR_LIST = "Needs the per-tensor list (X-ray 0.2.0 or newer)";
+
+/** Why Hard faults is disabled although tracing is on: no row in view has a total (none was sampled yet, or the per-layer report reaches no cell). */
+export const NO_FAULT_TOTALS = "No hard-fault totals in view";
+
+/**
+ * What the block colours mean for one model at the cursor: the mode, and the numbers its tones are fitted to.
+ * Plain data, made new by `colourScale` for every render.
+ */
+export interface ColourScale {
+    by: Xray3dColourBy;
+    /** The largest cumulative hard-fault total among the rows; 0 when none has one or all are 0. */
+    faultMax: number;
+    /** How many rows have no fault total (`faults` null): they are drawn in tone 0, which then reads "none or no total". */
+    faultsUnknown: number;
+    /**
+     * The time ages are measured from: `mono_ns` of X-ray's newest sample of the model at the cursor
+     * (`Xray3dModel.lastSampleNs`), or of the newest change among the rows when that is later (a change that
+     * follows its sample, or no sample in view).
+     */
+    nowNs: number;
+    /** True when the rows are tensors, which have change times; false for layer cells and for no model. */
+    perTensor: boolean;
+}
+
+/** The scale of `rows` (the rows of `model`) in mode `by`. One pass over the rows. */
+export function colourScale(by: Xray3dColourBy, model: Xray3dModel | null, rows: readonly MemoryRow[]): ColourScale {
+    let faultMax = 0;
+    let faultsUnknown = 0;
+    let nowNs = model ? model.lastSampleNs : 0;
+    for (const r of rows) {
+        if (r.faults === null) {
+            faultsUnknown += 1;
+        } else if (r.faults > faultMax) {
+            faultMax = r.faults;
+        }
+        if (r.lastChangeNs !== null && r.lastChangeNs > nowNs) {
+            nowNs = r.lastChangeNs;
+        }
+    }
+    return { by, faultMax, faultsUnknown, nowNs, perTensor: model !== null && model.mode === "tensors" };
+}
+
+/**
+ * Why `rows` cannot be coloured by `by` (the reason shown for the disabled option), or null when they can.
+ * Resident always can. With no rows nothing is coloured at all, so no mode is judged: the choice stands until rows
+ * return.
+ *
+ * Hard faults needs a total on some row. Without one the reason follows what X-ray said about tracing
+ * (`hardFaultTracing`, the fact shown beside the model's name), so the two never disagree: "on" means the totals
+ * are only not in view; any other value ("unavailable: <reason>") is repeated (`tracingReason`); and only when
+ * nothing was said and nothing else shows tracing is the reader told to start X-ray with --hard-faults.
+ */
+export function colourUnavailable(by: Xray3dColourBy, model: Xray3dModel | null, rows: readonly MemoryRow[]): string | null {
+    if (by === "resident" || !model || rows.length === 0) {
+        return null;
+    }
+    if (by === "faults") {
+        if (rows.some((r) => r.faults !== null)) {
+            return null;
+        }
+        const tracing = model.hardFaultTracing;
+        if (tracing !== null && tracing !== "" && tracing !== "on") {
+            return tracingReason(tracing);
+        }
+        return tracing === "on" || faultsTraced(model) ? NO_FAULT_TOTALS : NEEDS_HARD_FAULTS;
+    }
+    return model.mode === "tensors" ? null : NEEDS_TENSOR_LIST;
+}
+
+/**
+ * X-ray's `hard_fault_tracing` value as a reason: "unavailable: access denied." reads "Hard-fault tracing is
+ * unavailable (access denied)". X-ray's colon is not kept, because both lines that carry the reason put it after a
+ * colon of their own ("Hard faults: ..."), and X-ray's full stop is dropped for the sentence's own. A reason that
+ * has brackets itself follows a comma instead, so no bracket stands inside another. A value without a colon is
+ * repeated as it is.
+ */
+function tracingReason(tracing: string): string {
+    const said = tracing.trim().replace(/[.:\s]+$/, "");
+    const m = /^([^:]+?)\s*:\s*(\S.*)$/.exec(said);
+    if (!m) {
+        return `Hard-fault tracing is ${said}`;
+    }
+    const state = m[1]!;
+    const why = m[2]!;
+    return /[()]/.test(why) ? `Hard-fault tracing is ${state}, ${why}` : `Hard-fault tracing is ${state} (${why})`;
+}
+
+function lowerFirst(text: string): string {
+    return text === "" ? text : `${text[0]!.toLowerCase()}${text.slice(1)}`;
+}
+
+/** The line under the control for a disabled option: "Hard faults: needs X-ray started with --hard-faults." */
+export function colourReasonText(by: Xray3dColourBy, reason: string): string {
+    return `${COLOUR_LABEL[by]}: ${lowerFirst(reason)}.`;
+}
+
+/** The id of the status line under the control (`role="status"`): the line that says a chosen mode fell back. */
+export const COLOUR_STATUS_ID = "x3d-colour-status";
+
+/**
+ * The id of the element that says why the disabled option `mode` is disabled, for its `aria-describedby`. It is
+ * the option's own line under the control, except while the status line is showing for it: `chosen` is the user's
+ * choice and `fallback` the status line's text ("" when it is not showing), and that text gives the reason of the
+ * chosen mode already. The option's own line is then left out, so the reason is on the page once.
+ */
+export function colourReasonId(mode: Xray3dColourBy, chosen: Xray3dColourBy, fallback: string): string {
+    return fallback !== "" && mode === chosen ? COLOUR_STATUS_ID : `x3d-colour-reason-${mode}`;
+}
+
+/**
+ * The mode to show for the user's choice: the choice itself where its data is, else Resident with the line that
+ * says so (`fallback`, "" when the choice is shown). The choice is not changed by this: it is shown again as soon
+ * as its data is back.
+ */
+export function resolveColourBy(chosen: Xray3dColourBy, model: Xray3dModel | null, rows: readonly MemoryRow[]): { by: Xray3dColourBy; fallback: string } {
+    const reason = colourUnavailable(chosen, model, rows);
+    if (reason === null) {
+        return { by: chosen, fallback: "" };
+    }
+    return { by: "resident", fallback: `${COLOUR_LABEL[chosen]} is not available at the replay cursor: ${lowerFirst(reason)}. Showing ${COLOUR_LABEL.resident} until the data returns.` };
+}
+
+/** The tone of a row in the scale's mode, as an index into TONES. */
+export function rowTone(row: MemoryRow, scale: ColourScale): ToneIndex {
+    if (scale.by === "faults") {
+        return faultTone(row.faults, scale.faultMax);
+    }
+    if (scale.by === "recency") {
+        return recencyTone(row.lastChangeNs, scale.nowNs);
+    }
+    return toneIndex(row.ratio) as ToneIndex;
+}
+
+/** One entry of a key or legend: the tone whose swatch it stands beside, and what that tone means in the mode. */
+export interface ToneEntry {
+    tone: ToneIndex;
+    text: string;
+}
+
+/**
+ * The key inside the canvas frame: its accessible name, its heading, the five tones in the order of the mode's
+ * values (`KEY_ORDER`: smallest first, so Hard faults and Last change list the ramp's green before its red), and a
+ * note ("" for none).
+ */
+export interface ColourKey {
+    label: string;
+    title: string;
+    entries: ToneEntry[];
+    note: string;
+}
+
+/**
+ * What the row with the model's largest fault total is called: a tensor, or a layer cell where the rows are layer
+ * cells (layers mode: no per-tensor table, so the maximum is the largest per-cell total).
+ */
+function busiestRow(scale: ColourScale): string {
+    return scale.perTensor ? "busiest tensor" : "busiest layer cell";
+}
+
+export function colourKey(scale: ColourScale): ColourKey {
+    const order = KEY_ORDER[scale.by];
+    if (scale.by === "faults") {
+        return {
+            label: `Block colour: hard faults against the model's ${busiestRow(scale)}`,
+            title: `Hard faults (max ${scale.faultMax})`,
+            // Unknown is not zero: while a row has no total, the tone it shares with zero says so.
+            entries: order.map((tone) => ({ tone, text: tone === 0 && scale.faultsUnknown > 0 ? FAULT_KEY_UNKNOWN : FAULT_KEY[tone] })),
+            note: scale.faultMax === 0 ? "no hard faults recorded" : "",
+        };
+    }
+    if (scale.by === "recency") {
+        return { label: "Block colour: time since the last residency change", title: "Last residency change", entries: order.map((tone) => ({ tone, text: RECENCY_KEY[tone] })), note: "" };
+    }
+    return { label: "Block colour: resident share", title: "Resident", entries: order.map((tone) => ({ tone, text: TONE_KEY[TONES[tone]!] })), note: "" };
+}
+
+function capital(text: string): string {
+    return text === "" ? text : `${text[0]!.toUpperCase()}${text.slice(1)}`;
+}
+
+/**
+ * The legend's words about the colour: `lead` says what the colour is and by which rule ("" in Resident, where the
+ * tones name it themselves); `tones` are the five tones in words, in the key's order, for the legend without WebGL
+ * (there is no canvas, so no key in its frame); `note` is an extra line ("" for none).
+ */
+export function colourLegend(scale: ColourScale): { lead: string; tones: ToneEntry[]; note: string } {
+    const order = KEY_ORDER[scale.by];
+    if (scale.by === "faults") {
+        return {
+            lead: `Colour: hard faults against the model's ${busiestRow(scale)} (max ${scale.faultMax})`,
+            tones: order.map((tone) => ({ tone, text: capital(tone === 0 && scale.faultsUnknown > 0 ? FAULT_TEXT_UNKNOWN : FAULT_TEXT[tone]) })),
+            note: scale.faultMax === 0 ? "No hard faults recorded" : "",
+        };
+    }
+    if (scale.by === "recency") {
+        return {
+            lead: "Colour: time since the tensor's resident share last changed by 5 points or more, measured from X-ray's latest sample",
+            tones: order.map((tone) => ({ tone, text: capital(RECENCY_TEXT[tone]) })),
+            note: "",
+        };
+    }
+    return { lead: "", tones: order.map((tone) => ({ tone, text: capital(TONE_TEXT[TONES[tone]!]) })), note: "" };
+}
+
+/** The value of the table's "Last change" column: "12 s ago" (rounded down, `fmtAge`), or that no change is in view. */
+export function changeText(row: Pick<MemoryRow, "lastChangeNs">, scale: ColourScale): string {
+    return row.lastChangeNs === null ? RECENCY_TEXT[0] : `${fmtAge(scale.nowNs - row.lastChangeNs)} ago`;
+}
+
+/** The tones of Hard faults as they read before a count in the summary, by tone index. */
+const SUMMARY_FAULTS: readonly string[] = ["none", "90% or more", "50% to under 90%", "25% to under 50%", "under 25%"];
+
+/**
+ * One sentence for the canvas's description in a mode other than Resident: what the colours show and how many rows
+ * are in each tone, in the key's order. Rows without a fault total are counted on their own ("no total: 2"), never
+ * with the zeros.
+ */
+function colourSummary(rows: readonly MemoryRow[], scale: ColourScale): string {
+    const counts = [0, 0, 0, 0, 0];
+    for (const r of rows) {
+        counts[rowTone(r, scale)]! += 1;
+    }
+    if (scale.by === "faults") {
+        const unknown = scale.faultsUnknown;
+        if (scale.faultMax === 0) {
+            return `Colour by hard faults: no hard faults recorded${unknown > 0 ? `; no total: ${unknown}` : ""}.`;
+        }
+        const parts = KEY_ORDER.faults.flatMap((tone) =>
+            tone === 0 ? [`none: ${counts[0]! - unknown}`, ...(unknown > 0 ? [`no total: ${unknown}`] : [])] : [`${SUMMARY_FAULTS[tone]!}: ${counts[tone]!}`],
+        );
+        return `Colour by hard faults (max ${scale.faultMax}): ${parts.join("; ")}.`;
+    }
+    return `Colour by last residency change: ${KEY_ORDER.recency.map((tone) => `${RECENCY_TEXT[tone]}${tone === 0 ? "" : " ago"}: ${counts[tone]!}`).join("; ")}.`;
 }
 
 /** A line above the scene: what is missing or different at the replay cursor. `strong` is the lead sentence. */

@@ -46,7 +46,9 @@ Implemented (src/renderer/, see src/renderer/README.md):
   (metric cards and timeline), **Events** (table), **3D Inference** (three.js
   pipeline, layer/operator, KV and token-probability views in
   `src/inference3d/`), **3D Memory** (three.js map of the model file's
-  tensors by resident share, from Sonder X-ray, in `src/xray3d/`),
+  tensors by resident share, or by hard faults or the time since the last
+  residency change through its "Colour by" switch, from Sonder X-ray, in
+  `src/xray3d/`),
   **Diagnostics**, **Agents**, **Compare** (two sessions,
   A = baseline and B = candidate, each
   a recording or the current session, aligned by run, request or turn; a
