@@ -1066,6 +1066,14 @@ kbd {
     flex: 1;
 }
 
+/* The Overview does not scroll itself: .split-main scrolls it together with
+   #extra-panels below it. It must keep its content height. Left shrinkable
+   (min-height: 0 from .view), it gives its room to a non-empty #extra-panels,
+   which is then drawn over the Overview's own panels. */
+.view-overview {
+    flex-shrink: 0;
+}
+
 .card,
 .panel {
     background: linear-gradient(
