@@ -18,7 +18,7 @@ import { h } from "../renderer/dom";
 import { fmtBytes, residencyTone, xrayMappingSuffix, type XrayGpuAdapter } from "../xray/model";
 // The tone classes (.xray-cold ... .xray-full) of the flat Memory panel colour the legend and the table here too.
 import "../xray/xray.css";
-import { layoutKey, layoutModel, type MemoryLayout } from "./layout";
+import { layoutKey, layoutModel, type Bounds, type MemoryLayout } from "./layout";
 import { buildXray3dView, xray3dStamp, type Xray3dModel, type Xray3dView } from "./model";
 import {
     buildRows,
@@ -81,6 +81,8 @@ export interface Xray3dTestHook {
     screenPoint(id: string): { x: number; y: number } | null;
     /** Client rectangle around a block as drawn (the bounds of its projected corners). */
     screenBox(id: string): { left: number; top: number; right: number; bottom: number } | null;
+    /** Client rectangle around the GPU column at `index` as drawn (null when there is none). */
+    gpuBox(index: number): { left: number; top: number; right: number; bottom: number } | null;
     selected(): string | null;
     /** Ids of the blocks marked as faulting since X-ray's latest sample at the cursor. */
     faulted(): string[];
@@ -131,6 +133,9 @@ function cameraControls(onAction: (action: CameraAction) => void): HTMLElement {
     });
     return group;
 }
+
+/** Models whose last drawn extent is remembered (a re-map is a new model, so a long live session sees many). */
+const EXTENTS_KEPT = 32;
 
 function isSynthetic(view: Xray3dView, model: Xray3dModel): boolean {
     return view.events.get(model.latestEventId)?.producer.synthetic === true;
@@ -200,6 +205,11 @@ export class Xray3dPanel {
     private rows: MemoryRow[] = [];
     private readonly rowsById = new Map<string, MemoryRow>();
     private layout: MemoryLayout = layoutModel(null, []);
+    /**
+     * Per model key, the bounds its blocks had when they were last drawn: an unmapped model's scene is framed by
+     * them, so the GPU columns stay where and as large as they were. At most `EXTENTS_KEPT` entries, oldest out.
+     */
+    private readonly extents = new Map<string, Bounds>();
     private sort: SortState = FILE_ORDER;
     private selectedId: string | null = null;
     /** How the selection reads when its row is no longer shown: the row's display name, never its id. */
@@ -351,6 +361,7 @@ export class Xray3dPanel {
                 const row = this.rowsById.get(id);
                 return row ? (this.scene?.screenBox(row.index) ?? null) : null;
             },
+            gpuBox: (index) => this.scene?.gpuBox(index) ?? null,
             selected: () => this.selectedId,
             faulted: () => this.rows.filter((r) => r.faultedNow).map((r) => r.id),
             animating: () => this.scene?.animating ?? false,
@@ -442,7 +453,14 @@ export class Xray3dPanel {
         }
         const gpu = view.present ? view.gpu : [];
         if (layoutKey(model, gpu) !== this.layout.key) {
-            this.layout = layoutModel(model, gpu);
+            this.layout = layoutModel(model, gpu, model ? (this.extents.get(model.key) ?? null) : null);
+            if (model && this.layout.blockBounds) {
+                this.extents.delete(model.key);
+                this.extents.set(model.key, this.layout.blockBounds);
+                if (this.extents.size > EXTENTS_KEPT) {
+                    this.extents.delete(this.extents.keys().next().value!);
+                }
+            }
         }
         if (this.scene) {
             const tones = new Uint8Array(this.rows.length);

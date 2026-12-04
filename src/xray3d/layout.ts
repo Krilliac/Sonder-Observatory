@@ -154,7 +154,20 @@ export interface MemoryLayout {
     blockBounds: Bounds | null;
     /** Bounds of everything drawn; a unit box around the origin when nothing is. */
     bounds: Bounds;
+    /**
+     * A box the camera keeps in view besides what is drawn, so GPU columns that stand alone are not blown up to
+     * fill the picture: the extent the model's blocks had when they were last drawn, or `EMPTY_EXTENT` when that
+     * is not known. Null when blocks are drawn, and when nothing is.
+     */
+    frame: Bounds | null;
 }
+
+/**
+ * The room a scene without blocks is framed with when the model's own extent is not known: about the extent of
+ * the blocks of a 12-layer model with three rows. An unmapped model's GPU columns stand beside it, as they
+ * would beside the blocks; with no model at all the columns stand in its middle.
+ */
+export const EMPTY_EXTENT: Bounds = { min: [-8, -BLOCK_THICKNESS / 2, -3], max: [8, -BLOCK_THICKNESS / 2 + 2 * ROW_STEP + BLOCK_THICKNESS, 3] };
 
 /**
  * Block depth (z) for a tensor size: the fourth root of the bytes, so a
@@ -548,8 +561,15 @@ function placeLayers(model: Xray3dModel): Placed {
  * block per tensor, "layers" mode a slab per layer slot, and an unmapped
  * model, a model without samples or no model gives no blocks (only the GPU
  * columns, when there are adapters).
+ *
+ * `extent` is used only when no block is drawn: the `blockBounds` this model
+ * had when its blocks were last drawn. The GPU columns then stand where they
+ * stood beside those blocks and the camera keeps that extent in view
+ * (`MemoryLayout.frame`), so unmapping a model does not move or enlarge them.
+ * An unmapped model without a known extent is given `EMPTY_EXTENT` in its
+ * place.
  */
-export function layoutModel(model: Xray3dModel | null, gpu: readonly XrayGpuAdapter[]): MemoryLayout {
+export function layoutModel(model: Xray3dModel | null, gpu: readonly XrayGpuAdapter[], extent: Bounds | null = null): MemoryLayout {
     let placed: Placed = { blocks: [], columns: [], rows: [] };
     let mode: LayoutMode = "empty";
     if (model && !model.unmapped) {
@@ -562,10 +582,13 @@ export function layoutModel(model: Xray3dModel | null, gpu: readonly XrayGpuAdap
         }
     }
     const blockBounds = boundsOf(placed.blocks);
-    const base = blockBounds ? blockBounds.min[1] : -BLOCK_THICKNESS / 2;
-    const height = Math.max(GPU_MIN_HEIGHT, blockBounds ? blockBounds.max[1] - blockBounds.min[1] + 1 : 0);
-    const startX = blockBounds ? blockBounds.max[0] + GPU_GAP + GPU_SIZE / 2 : -((gpu.length - 1) * GPU_PITCH) / 2;
-    const centerZ = blockBounds ? (blockBounds.min[2] + blockBounds.max[2]) / 2 : 0;
+    // What the columns stand beside: the blocks, or where the blocks last were.
+    const beside = blockBounds ?? (gpu.length > 0 ? (extent ?? (model?.unmapped ? EMPTY_EXTENT : null)) : null);
+    const base = beside ? beside.min[1] : -BLOCK_THICKNESS / 2;
+    const height = Math.max(GPU_MIN_HEIGHT, beside ? beside.max[1] - beside.min[1] + 1 : 0);
+    const startX = beside ? beside.max[0] + GPU_GAP + GPU_SIZE / 2 : -((gpu.length - 1) * GPU_PITCH) / 2;
+    const centerZ = beside ? (beside.min[2] + beside.max[2]) / 2 : 0;
+    const frame = blockBounds || gpu.length === 0 ? null : (beside ?? EMPTY_EXTENT);
     const gpuSlots: GpuSlot[] = gpu.map((g, i) => ({
         luid: g.luid,
         name: g.name,
@@ -588,6 +611,7 @@ export function layoutModel(model: Xray3dModel | null, gpu: readonly XrayGpuAdap
         labels: placeLabels(placed, gpuSlots),
         blockBounds,
         bounds,
+        frame,
     };
 }
 
@@ -613,12 +637,23 @@ export interface CameraFit {
 
 /**
  * The points a camera has to keep in view to show a whole layout: the corners
- * of every block and GPU column and every anchor of every label. Fitting these
- * instead of the bounding box frames the terrace tightly (its bounding box is
- * mostly air above the front rows and below the back ones).
+ * of every block and GPU column, every anchor of every label, and the corners
+ * of `frame` when the layout has one. Fitting these instead of the bounding
+ * box frames the terrace tightly (its bounding box is mostly air above the
+ * front rows and below the back ones).
  */
-export function framePoints(layout: Pick<MemoryLayout, "blocks" | "gpu" | "labels">): Vec3[] {
+export function framePoints(layout: Pick<MemoryLayout, "blocks" | "gpu" | "labels"> & { frame?: Bounds | null }): Vec3[] {
     const points: Vec3[] = [];
+    if (layout.frame) {
+        const { min, max } = layout.frame;
+        for (const x of [min[0], max[0]]) {
+            for (const y of [min[1], max[1]]) {
+                for (const z of [min[2], max[2]]) {
+                    points.push([x, y, z]);
+                }
+            }
+        }
+    }
     for (const b of [...layout.blocks, ...layout.gpu]) {
         for (const dx of [-0.5, 0.5]) {
             for (const dy of [-0.5, 0.5]) {

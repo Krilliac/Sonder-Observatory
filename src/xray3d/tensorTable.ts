@@ -29,13 +29,14 @@ interface Column {
 
 const COLUMNS: Record<TableMode, readonly Column[]> = {
     tensors: [
+        // What the tab is for comes first: in a narrow column the table scrolls sideways, and these three stay in sight.
         { key: "name", title: "Tensor", numeric: false },
+        { key: "ratio", title: "Resident", numeric: true },
+        { key: "faults", title: "Hard faults", numeric: true },
+        { key: "bytes", title: "Size", numeric: true },
         { key: "layer", title: "Layer", numeric: true },
         { key: "group", title: "Group", numeric: false },
         { key: "type", title: "Type", numeric: false },
-        { key: "bytes", title: "Size", numeric: true },
-        { key: "ratio", title: "Resident", numeric: true },
-        { key: "faults", title: "Hard faults", numeric: true },
     ],
     layers: [
         { key: "layer", title: "Layers", numeric: false },
@@ -176,7 +177,7 @@ export class TensorTable {
         const faults = h("span", {});
         const now = h("span", { class: "tag x3d-now", hidden: true, text: FAULTING_NOW });
         const residentCell = h("td", { class: "x3d-num x3d-resident" }, swatch, percent);
-        const faultsCell = h("td", { class: "x3d-num" }, faults, now);
+        const faultsCell = h("td", { class: "x3d-num x3d-faults" }, faults, now);
         const name = h("th", { scope: "row", class: "x3d-name" }, button);
         const tr =
             mode === "tensors"
@@ -184,12 +185,12 @@ export class TensorTable {
                       "tr",
                       { "data-row": row.id },
                       name,
+                      residentCell,
+                      faultsCell,
+                      h("td", { class: "x3d-num", text: row.bytes === null ? "—" : fmtBytes(row.bytes) }),
                       h("td", { class: "x3d-num", text: row.layerText }),
                       h("td", { text: row.group }),
                       h("td", { text: row.type }),
-                      h("td", { class: "x3d-num", text: row.bytes === null ? "—" : fmtBytes(row.bytes) }),
-                      residentCell,
-                      faultsCell,
                   )
                 : h("tr", { "data-row": row.id }, name, residentCell, faultsCell);
         return { tr, button, swatch, percent, faults, now, shown: { tone: "", percent: "", faults: "", now: false, selected: false } };

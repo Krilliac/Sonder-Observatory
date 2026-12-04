@@ -10,6 +10,7 @@ import {
     DEPTH_CAP_BYTES,
     DEPTH_FLOOR_BYTES,
     fitCamera,
+    EMPTY_EXTENT,
     framePoints,
     GPU_GAP,
     GPU_MIN_HEIGHT,
@@ -456,8 +457,51 @@ describe("layoutModel: layers mode, unmapped and empty", () => {
         expect(layout.blockBounds).toBeNull();
         // The GPU column stays: it is the process's VRAM, not the file's pages.
         expect(layout.gpu).toHaveLength(1);
-        expect(layout.gpu[0]!.x).toBe(0);
         expect(layout.labels.map((l) => l.id)).toEqual(["gpu:0"]);
+        // Where its blocks were is not known: the camera is given the fixed room, so the column is not fitted to the
+        // whole picture, and the column stands beside that room as it would beside the blocks.
+        expect(layout.frame).toEqual(EMPTY_EXTENT);
+        expect(layout.gpu[0]!.x).toBeCloseTo(EMPTY_EXTENT.max[0] + GPU_GAP + GPU_SIZE / 2, 9);
+        expect(layout.gpu[0]!.y - layout.gpu[0]!.sy / 2).toBeCloseTo(EMPTY_EXTENT.min[1], 9);
+        expect(layout.gpu[0]!.z).toBe(0);
+        // The room is as high as three rows of blocks, so the column is as high as beside a three-row model.
+        const threeRows = layoutModel(tensorModel(transformer(12, 9)), [adapter("a")]);
+        expect(threeRows.rows).toHaveLength(3);
+        expect(layout.gpu[0]!.sy).toBeCloseTo(threeRows.gpu[0]!.sy, 9);
+        // No model at all: the columns stand in the middle of the room.
+        const none = layoutModel(null, [adapter("a")]);
+        expect([none.gpu[0]!.x, none.frame]).toEqual([0, EMPTY_EXTENT]);
+    });
+
+    it("an unmapped model framed by the extent its blocks last had: the GPU column stands where it stood, at nearly the same size", () => {
+        const model = tensorModel(transformer(12, 9));
+        const gpu = [adapter("a")];
+        const mapped = layoutModel(model, gpu);
+        expect(mapped.frame).toBeNull();
+        const gone = layoutModel({ ...model, unmapped: true }, gpu, mapped.blockBounds);
+        expect([gone.mode, gone.blocks.length]).toEqual(["empty", 0]);
+        expect(gone.gpu).toEqual(mapped.gpu);
+        expect(gone.frame).toEqual(mapped.blockBounds);
+        const corners = framePoints(gone);
+        expect(corners).toContainEqual(mapped.blockBounds!.min);
+        expect(corners).toContainEqual(mapped.blockBounds!.max);
+        expect(corners).toHaveLength(8 + 8 + gone.labels.length);
+
+        // The camera distance says how large the column is drawn. Scene values: 32 degrees, a 3:2 canvas, margin 1.2.
+        const distance = (layout: Parameters<typeof framePoints>[0]): number => fitCamera(framePoints(layout), VIEW_DIRECTION, 32, 1.5, 1.2).distance;
+        const ratio = distance(mapped) / distance(gone);
+        expect(ratio).toBeGreaterThan(0.75);
+        expect(ratio).toBeLessThan(1.25);
+        // Without the extent the fixed room is used: still far from fitting the column alone to the picture.
+        const alone = layoutModel({ ...model, unmapped: true }, gpu);
+        expect(alone.frame).toEqual(EMPTY_EXTENT);
+        const columnOnly = distance({ blocks: [], gpu: alone.gpu, labels: alone.labels });
+        expect(distance(alone)).toBeGreaterThan(2 * columnOnly);
+        expect(distance(mapped) / distance(alone)).toBeLessThan(1.5);
+        expect(distance(mapped) / distance(alone)).toBeGreaterThan(0.6);
+        // The extent is for a scene without blocks only, and frames nothing when nothing is drawn.
+        expect(layoutModel(model, gpu, EMPTY_EXTENT)).toEqual(mapped);
+        expect(layoutModel({ ...model, unmapped: true }, [], mapped.blockBounds).frame).toBeNull();
     });
 
     it("no model, a model without samples and an empty table give an empty layout with usable bounds", () => {
@@ -467,6 +511,7 @@ describe("layoutModel: layers mode, unmapped and empty", () => {
             expect(layout.blocks).toEqual([]);
             expect(layout.labels).toEqual([]);
             expect(layout.bounds).toEqual({ min: [-1, -1, -1], max: [1, 1, 1] });
+            expect(layout.frame).toBeNull();
         }
         expect(layoutModel(null, []).modelKey).toBe("");
     });

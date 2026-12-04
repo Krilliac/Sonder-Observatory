@@ -80,6 +80,24 @@ else, so `embd` and `output` do not each get a nearly empty row. The rule
 A table with no layer tensor at all has no layer axis; its groups are then
 the rows.
 
+### Framing a scene without blocks
+
+The camera frames what is drawn (`framePoints`, `fitCamera` in `layout.ts`),
+with what is drawn in the middle of the canvas. GPU columns that stand alone
+(an unmapped model, a model without a sample yet, no model) would fill the
+whole picture that way, so a layout without blocks carries a box the camera
+keeps in view as well (`MemoryLayout.frame`):
+
+- the bounds the model's blocks had when the panel last drew them (it keeps
+  them per model key, the 32 most recent). The GPU columns are then placed
+  where they stood beside those blocks, so unmapping a model neither moves
+  nor enlarges them;
+- else `EMPTY_EXTENT`, a fixed room of about the extent of a 12-layer model
+  with three rows. An unmapped model's columns stand beside it, as they
+  would beside the blocks; with no model at all they stand in its middle.
+
+A layout with blocks, or with nothing drawn at all, has no such box.
+
 ## Events it reads
 
 All through the read model `src/xray3d/model.ts` (`buildXray3dView`), which
@@ -257,7 +275,7 @@ There is no time window.
 | X-ray older than 0.2.0, which sends no tensor table (`tableState` `unsupported`) | "layers": one slab per layer cell from `xray.residency.sample.layers`, all the same size (the samples carry no sizes), a table row per cell, and the line "Per-tensor detail needs Sonder X-ray 0.2.0 or newer." |
 | X-ray 0.2.0 or newer, no tensor table in view yet (`awaited`) | "layers" as above, and the line "Waiting for X-ray's tensor list." |
 | A table is expected but none is complete: parts missing, rows that do not add up to `tensor_count`, or a reset (a new mapping after table parts were seen, a main-stream gap) not yet followed by a complete table (`interrupted`) | The line "Waiting for a complete tensor list from X-ray." No tensor is drawn; per-layer slabs are shown when layer samples exist. A partial table is never drawn as a complete one |
-| The model is unmapped (`xray.model.unmapped`) | An "unmapped" tag and the line "The model file is no longer mapped. There are no tensors to show at the replay cursor; they return when the process maps the file again." No blocks, no table rows and no key of the tones. The GPU columns stay: they are the process's VRAM, not the file's pages |
+| The model is unmapped (`xray.model.unmapped`) | An "unmapped" tag and the line "The model file is no longer mapped. There are no tensors to show at the replay cursor; they return when the process maps the file again." No blocks, no table rows and no key of the tones; the summary reads "... unmapped at the replay cursor, so no tensors are drawn." The GPU columns stay where and as large as they were beside the model (see "Framing a scene without blocks"): they are the process's VRAM, not the file's pages |
 | A model without a residency sample yet | A note that nothing is drawn until X-ray reports one |
 | More than one model | A "Model" picker. The default is the first model of the read model (most recently sampled); the user's choice is kept while that model exists, and returns when the cursor comes back to it. Two mappings of one producer with the same file name are two entries, "... · mapping 1" and "... · mapping 2". A re-map is a new model (a new key), so a choice made for the old mapping does not carry over to the new one |
 | No WebGL 2, or the context is lost | The table, the legend, the summary and the GPU list are the whole view; a note says so |
@@ -292,19 +310,22 @@ synthetic banner).
   scroll region (focusable so the arrow keys scroll it, like the table region
   of 3D Inference), each column header's sort button, then the rows as one
   stop. Within the rows Up/Down, Page Up/Down, Home and End move, and Enter or
-  Space selects the row and opens its evidence. Column headers sort (name,
-  layer, group, type, size, resident share, hard faults); "File order"
-  restores the model file's order.
-- The table is at least 40rem wide so its seven columns do not crush the name
-  column. In a narrower column (1024x768) it scrolls sideways inside its own
-  box, and "Resident" and "Hard faults" are then reached by scrolling it.
+  Space selects the row and opens its evidence. Column headers sort; "File
+  order" restores the model file's order.
+- The columns are, in this order: Tensor, Resident, Hard faults, Size, Layer,
+  Group, Type. What the tab is for comes first. The table is at least 40rem
+  wide so its seven columns do not crush the name column; in a narrower
+  column (1024x768) it scrolls sideways inside its own box, and Tensor,
+  Resident and Hard faults are in sight without scrolling it (checked in
+  `e2e/xray3d.spec.ts`), while Size, Layer, Group and Type are reached by
+  scrolling. Layers mode has three columns: Layers, Resident, Hard faults.
 
 ## Accessibility and fallback
 
 - The canvas has `role="img"`, a name with the model file and a description
   (`#x3d-summary`) stating the model, the tensor count, the resident share
   X-ray last sampled and how many tensors are in each tone.
-- The table (name, layer, group, type, size, resident share, hard faults) is
+- The table (name, resident share, hard faults, size, layer, group, type) is
   always present and carries every number the scene shows. "Hard faults" reads
   "not traced" when the events carry no total for the row, never 0 or a dash;
   the summary that describes the canvas says "Hard faults: not traced." and
@@ -331,7 +352,7 @@ synthetic banner).
 
 - three.js stays out of the main bundle. `viewTabs.ts` imports the panel with
   a dynamic `import()` through `LazyPanel` when the tab is first opened.
-  Build of 2026-12-04: `xray3dPanel-*.js` 60.90 kB (20.64 kB gzip) plus
+  Build of 2026-12-04: `xray3dPanel-*.js` 61.50 kB (20.87 kB gzip) plus
   7.84 kB CSS; three.js and OrbitControls are one chunk shared with 3D
   Inference (`OrbitControls-*.js`, 563.18 kB, 139.05 kB gzip), loaded by
   whichever 3D tab is opened first; the main `index-*.js` contains no three
@@ -381,9 +402,11 @@ synthetic banner).
 - Whether a producer sends tables is read from `producer.version` until a
   table part is in view. An X-ray build that reports no version, or one that
   does not start with numbers, is treated as older than 0.2.0 until then.
-- With an unmapped model the GPU column is the only thing in the scene, and
-  the camera fits it to the canvas, so it is drawn much larger than beside a
-  model.
+- A scene without blocks whose model was never drawn in this view (a
+  recording opened at a cursor where the model is already unmapped) is framed
+  by a fixed room, not by that model's own extent, so its GPU column is about
+  as large, and about where it is, beside a 12-layer model, whatever the
+  model's size.
 - A re-mapped model's predecessor is removed by its `xray.model.unmapped` and
   the `xray.model.mapped` that follows. When the visible events hold samples
   of the old mapping but not its `xray.model.unmapped` (the samples stream
@@ -412,7 +435,8 @@ npx playwright test e2e/xray3d.spec.ts
   `xray3dStamp` against the events the view reads.
 - `tests/xray3d/layout.test.ts`: the size scale, group order, axes, terrace,
   the caps rule, 100 to 2,051 tensors, layers and empty modes, GPU columns,
-  labels, the layout key, the camera fit and picking.
+  the frame of a scene without blocks, labels, the layout key, the camera fit
+  and picking.
 - `tests/xray3d/readout.test.ts`, `tones.test.ts`: rows, sorting, model
   choice, the texts and the notices word for word, label culling, the hint
   against the flat panel's, the percentage against its tone, tone colours
@@ -432,7 +456,10 @@ npx playwright test e2e/xray3d.spec.ts
   under test differs), two models and the picker, an unmapped model, the
   no-WebGL fallback, layout at 1440x1000 and 1024x768 (row labels against the
   embeddings block, the key against blocks and labels), the selection readout
-  on screen at 1440x1000, the table at 1024x768, theme colours, and axe in
+  on screen at 1440x1000, the table at 1024x768 (Tensor, Resident and Hard
+  faults in sight without scrolling it), the GPU column's size unmapped
+  against mapped, the layers-mode scene in the middle of the canvas at both
+  sizes, theme colours, and axe in
   both themes. It writes screenshots of these states to `test-results/shots/`.
 
 To look at it by hand, write the synthetic X-ray session to a file and open

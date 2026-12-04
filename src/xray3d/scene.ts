@@ -700,7 +700,15 @@ export class MemoryScene {
      * rect, so not for per-frame use). Null when the block does not exist or a corner is outside the depth range.
      */
     screenBox(index: number): { left: number; top: number; right: number; bottom: number } | null {
-        const b = this.layout?.blocks[index];
+        return this.projectedBox(this.layout?.blocks[index]);
+    }
+
+    /** As `screenBox`, for the GPU column at `index` of the layout. */
+    gpuBox(index: number): { left: number; top: number; right: number; bottom: number } | null {
+        return this.projectedBox(this.layout?.gpu[index]);
+    }
+
+    private projectedBox(b: Box | undefined): { left: number; top: number; right: number; bottom: number } | null {
         if (!b) {
             return null;
         }

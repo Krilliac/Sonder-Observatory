@@ -496,7 +496,7 @@ Inference"), in `src/xray3d/` (docs/integration/xray3d.md).
 - **Bundle:** both tabs are loaded with `import()`. The build puts three.js and
   OrbitControls in one chunk that the two tabs share (`OrbitControls-*.js`,
   563.18 kB, 139.05 kB gzip), loaded by whichever 3D tab is opened first.
-  `xray3dPanel-*.js` is 60.90 kB (20.64 kB gzip) plus 7.84 kB CSS. The main
+  `xray3dPanel-*.js` is 61.50 kB (20.64 kB gzip) plus 7.84 kB CSS. The main
   chunk has no three code.
 - **CSP:** unchanged, for the reasons of the 3D Inference entry (bundled
   locally, no `eval`, labels use inline `style` attributes).

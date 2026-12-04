@@ -405,7 +405,9 @@ describe("the words of the view", () => {
     it("summary: an unmapped model is not described as resident, and an empty one says there is nothing to draw", () => {
         const unmapped = layersModel([1, 1], { unmapped: true });
         const text = summaryText(unmapped, buildRows(unmapped), false);
-        expect(text).toContain("unmapped at the replay cursor");
+        // Nothing is drawn for it at all, so the sentence does not speak of what is "drawn as resident".
+        expect(text).toBe("m.gguf on host: unmapped at the replay cursor, so no tensors are drawn.");
+        expect(summaryText(unmapped, buildRows(unmapped), true, " · mapping 2")).toBe("m.gguf · mapping 2 on host (synthetic data): unmapped at the replay cursor, so no tensors are drawn.");
         expect(text).not.toMatch(/\d+%/);
         const empty = tensorModel([], { mode: "none", totalBytes: 0 });
         expect(summaryText(empty, buildRows(empty), false)).toBe("m.gguf on host: nothing to draw at the replay cursor. No residency sample at the replay cursor yet.");

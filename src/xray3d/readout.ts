@@ -280,7 +280,7 @@ export function modelFacts(model: Xray3dModel): string[] {
 export function summaryText(model: Xray3dModel, rows: readonly MemoryRow[], synthetic: boolean, mapping = ""): string {
     const who = `${model.modelFile}${mapping} on ${model.node}${synthetic ? " (synthetic data)" : ""}`;
     if (model.unmapped) {
-        return `${who}: unmapped at the replay cursor. The process no longer maps this file, so nothing is drawn as resident.`;
+        return `${who}: unmapped at the replay cursor, so no tensors are drawn.`;
     }
     const resident = residentText(model);
     const share = resident ? `X-ray's last sample: ${resident}.` : "No residency sample at the replay cursor yet.";
