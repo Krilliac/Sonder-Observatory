@@ -34,7 +34,14 @@ import {
     type StageId,
     type StageSummary,
     type TokenCandidates,
+    type TokenRidgeEntry,
+    type TokenRidgeFacts,
+    type TokenRidgeRow,
+    type TokenRidgeSource,
+    MAX_RIDGE_REQUESTS,
+    TOKEN_RIDGE_ROWS,
 } from "./model";
+import { tokenRidgeRows } from "./tokenRidge";
 
 export const RATE_WINDOW_MS = 5000;
 /** Most recent output events kept as chunk particles / live output rows. */
@@ -150,6 +157,18 @@ export function stageOfEvent(e: ObservatoryEvent, runtime: boolean): { stage: St
     }
 }
 
+/** Candidate-bearing tokens of one request (or of one stream's requestless session), in arrival order. */
+interface RidgeGroup {
+    /** The events' request_id; "" when they carry none. */
+    requestId: string;
+    /**
+     * By generated-token index within a request (else the candidates event id), so a repeated candidates event
+     * replaces its row in place. A requestless group is keyed by the candidates event id only: an index is an
+     * identity only within a request, and a second generation in the same session starts again at 0.
+     */
+    entries: Map<string, TokenRidgeEntry>;
+}
+
 interface RequestWork {
     entity: RequestEntity;
     routeModel: string | null;
@@ -251,6 +270,64 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             }
         }
         return token;
+    };
+
+    /**
+     * Token ridge rows per request key (a session key for requestless events), most recently updated last.
+     * Kept apart from `tokens`, which is bounded across all requests: interleaved requests would otherwise push
+     * each other's tokens out before a request has TOKEN_RIDGE_ROWS of its own.
+     */
+    const ridgeGroups = new Map<string, RidgeGroup>();
+    /** Key of the group that got the newest candidates event. (Cast: it is assigned in `ridgeAdd`, which flow analysis does not see.) */
+    let newestRidgeKey = null as string | null;
+    /** Ridge group of an event: its request, else its stream and session (requestless events of two streams never mix). */
+    const ridgeKeyOf = (e: ObservatoryEvent, stream: string, reqKey: string | null): string =>
+        reqKey ?? tupleKey("token-ridge-requestless", stream, e.session_id);
+    /**
+     * Counts per ridge group, read off its events. Never evicted and never trimmed (unlike `ridgeGroups` and a
+     * group's entries), so the text can give the real number of candidates events of a request past the row cap
+     * and of a request whose rows are no longer kept. One small object per request or requestless session that
+     * has output or candidates events.
+     */
+    const ridgeFacts = new Map<string, TokenRidgeFacts>();
+    const ridgeFactsFor = (key: string): TokenRidgeFacts => {
+        let known = ridgeFacts.get(key);
+        if (!known) {
+            known = { events: 0, readable: 0, newestOutputIndex: null, outputEventsAfter: 0 };
+            ridgeFacts.set(key, known);
+        }
+        return known;
+    };
+    const ridgeAdd = (key: string, requestId: string, e: ObservatoryEvent, token: TokenCandidates, capturePolicy: string | null): void => {
+        const group: RidgeGroup = ridgeGroups.get(key) ?? { requestId, entries: new Map() };
+        // Re-inserted so the map's order is "least recently updated first".
+        ridgeGroups.delete(key);
+        ridgeGroups.set(key, group);
+        if (requestId === "") {
+            // No request id: one entry per candidates event, with its own copy of the token as it is now. The
+            // token panel's requestless tokens are keyed by session and index, so a later generation that starts
+            // again at index 0 writes into the same token object; the copy keeps this event's row as it was.
+            group.entries.set(e.event_id, { token: { ...token }, capturePolicy });
+        } else {
+            group.entries.set(String(int(e.attributes.index) ?? e.event_id), { token, capturePolicy });
+        }
+        if (group.entries.size > TOKEN_RIDGE_ROWS * 2) {
+            let extra = group.entries.size - TOKEN_RIDGE_ROWS;
+            for (const old of group.entries.keys()) {
+                if (extra <= 0) {
+                    break;
+                }
+                group.entries.delete(old);
+                extra -= 1;
+            }
+        }
+        if (ridgeGroups.size > MAX_RIDGE_REQUESTS) {
+            for (const old of ridgeGroups.keys()) {
+                ridgeGroups.delete(old);
+                break;
+            }
+        }
+        newestRidgeKey = key;
     };
 
     for (const s of STAGES) {
@@ -654,6 +731,14 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             if (chunks.length > MAX_CHUNKS * 2) {
                 chunks.splice(0, chunks.length - MAX_CHUNKS);
             }
+            // Ridge facts of the event's group: one more output event since its newest candidates event (arrival
+            // order only, no index comparison), and, within a request, the highest index the output has reached.
+            const outputFacts = ridgeFactsFor(ridgeKeyOf(e, stream, reqKey));
+            outputFacts.outputEventsAfter += 1;
+            const outputIndex = reqKey !== null ? int(e.attributes.index) : null;
+            if (outputIndex !== null && (outputFacts.newestOutputIndex === null || outputIndex > outputFacts.newestOutputIndex)) {
+                outputFacts.newestOutputIndex = outputIndex;
+            }
             if (probability !== null) {
                 f.probabilityEvents += 1;
                 if (req) {
@@ -677,7 +762,13 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         } else if (t === "inference.sampling.candidates") {
             const policy = streamPolicy.get(scopedSessionKey(stream, e.session_id)) ?? f.textCapture;
             const alternatives = readAlternatives(e.attributes.candidates, captureAllowsText(policy));
+            // Ridge facts count every candidates event of the group, readable or not (the lookup has no side effect).
+            const candidatesReqKey = rid ? (latestRequestByBase.get(scopedRequestKey(stream, rid!))?.id ?? scopedRequestKey(stream, rid!)) : null;
+            const candidatesFacts = ridgeFactsFor(ridgeKeyOf(e, stream, candidatesReqKey));
+            candidatesFacts.events += 1;
+            candidatesFacts.outputEventsAfter = 0;
             if (alternatives !== null) {
+                candidatesFacts.readable += 1;
                 f.alternativeEvents += 1;
                 const reqKey = rid ? (latestRequestByBase.get(scopedRequestKey(stream, rid!))?.id ?? scopedRequestKey(stream, rid!)) : null;
                 const req = reqKey ? requests.get(reqKey) : undefined;
@@ -694,6 +785,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 if (basis !== null) {
                     token.probabilityBasis = basis;
                 }
+                ridgeAdd(ridgeKeyOf(e, stream, reqKey), rid ?? "", e, token, policy ?? null);
             }
         }
     }
@@ -851,6 +943,30 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         }
     }
 
+    // ----- token alternatives ridge: one source per request, and the default request.
+    // Default: of the requests in flight at the cursor that have candidates, the one that started first (ties by
+    // request id, then key), so two live requests do not take turns. With none in flight, the owner of the newest
+    // candidates event. Rows are built only for the default here; the others are built when they are shown.
+    const tokenRidgeSources = new Map<string, TokenRidgeSource>();
+    let defaultRidge: { key: string; startNs: number; requestId: string } | null = null;
+    for (const [key, group] of ridgeGroups) {
+        const entity = requests.get(key)?.entity ?? null;
+        tokenRidgeSources.set(key, { requestId: group.requestId, requestEntityId: entity ? entity.id : null, entries: group.entries });
+        if (entity && entity.state === "active") {
+            const earlier =
+                defaultRidge === null ||
+                entity.startNs < defaultRidge.startNs ||
+                (entity.startNs === defaultRidge.startNs &&
+                    (entity.requestId < defaultRidge.requestId || (entity.requestId === defaultRidge.requestId && key < defaultRidge.key)));
+            if (earlier) {
+                defaultRidge = { key, startNs: entity.startNs, requestId: entity.requestId };
+            }
+        }
+    }
+    const defaultKey = defaultRidge?.key ?? newestRidgeKey;
+    const defaultSource = defaultKey !== null ? tokenRidgeSources.get(defaultKey) : undefined;
+    const tokenRidge: TokenRidgeRow[] = defaultSource ? tokenRidgeRows(defaultSource) : [];
+
     const capabilities = [...facts.values()]
         .sort((a, b) => a.nodeId.localeCompare(b.nodeId) || a.producer.localeCompare(b.producer) || a.stream.localeCompare(b.stream))
         .map((f) => {
@@ -873,6 +989,10 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             (a, b) => a.stream.localeCompare(b.stream) || (a.layer ?? -1) - (b.layer ?? -1) || a.operator.localeCompare(b.operator),
         ),
         tokens: tokens.slice(-MAX_TOKENS),
+        tokenRidge,
+        tokenRidgeKey: defaultSource ? defaultKey : null,
+        tokenRidgeSources,
+        tokenRidgeFacts: ridgeFacts,
         links,
         capabilities,
         synthetic,

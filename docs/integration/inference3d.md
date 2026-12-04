@@ -22,7 +22,9 @@ probabilities appear only when a producer sends them.
 | Box | Logical KV pool per producer instance; fill = blocks in use (`kv.allocated` − `kv.freed`) / `scheduler.configured.kv_num_blocks` (or `kv.pressure` `total_blocks`); amber/red for `kv.pressure.level` high/critical | `kv.*`, `scheduler.configured` |
 | Thin planes L0…Ln | Only with `backend.layer.*`; brightness = `activation_rms` when reported | reserved events |
 | Cube above a layer | Only with `backend.operator.*` (purple attention, cyan MLP, grey other) | reserved events |
-| Amber bars beside Output | Only with `inference.sampling.candidates`: the latest token's alternatives, length = probability | reserved event |
+| Amber bars beside Output | Only with `inference.sampling.candidates`: the alternatives of the newest token that has a candidates event; most probable at the top, length = probability | `inference.sampling.candidates` |
+| Rows of standing bars ("Token alternatives" view only) | The newest tokens of one request that have a candidates event, up to 32: one row per token, newest in front, bar height = probability (see "Token alternatives") | `inference.sampling.candidates` |
+| Bar with a cap and an outline ("Token alternatives" view only) | The candidate that was sampled. Drawn only when the events carry token ids and the candidate is among the five drawn | `sampled_token_id`, candidate `token_id` |
 | Outline cube | The selected entity | |
 
 Stage rules (`stageOfEvent`, src/inference3d/derive.ts): Runtime
@@ -83,6 +85,173 @@ The live client fetches the health document named by discovery
 redirects, 64 KiB cap; `src/ingest/live/health.ts`) and keeps it on
 `ProducerConnection.health`.
 
+## Token alternatives
+
+The pipeline view (the default) is the view it was before the token
+alternatives ridge, and it reads nothing of the ridge. Everything the ridge
+adds is in the "Token alternatives" section below the scene, behind the
+"Token alternatives" button of the camera row, or in the view that button
+opens. The section and the button exist only when there are candidates
+events at the cursor.
+
+- Pipeline view (the default, and after "Reset view"): beside Output, the
+  bars of the newest token that has a candidates event among the last 40
+  token entries of all requests (`MAX_TOKENS`): five horizontal bars, most
+  probable at the top, length = probability, in the place, of the size and
+  material they had before. This is the pipeline's own rule (`scene.ts`,
+  "Output distribution"). It follows no selection and no request. With two
+  requests emitting, the bars are those of the request that sent the newest
+  candidates event. Once 40 newer token entries exist without a candidates
+  event (a producer's per-request cap, or a wide stride), there are no bars
+  and no legend entry for them. The legend, the canvas summary and "Scene
+  entities" are the pipeline's own too.
+- How that is kept: `PipelineCore` (`model.ts`) is the model without the
+  ridge fields. The scene's `update`, `layoutScene`, `renderLegend` and
+  `renderPipelineSummary` are typed on it, so a read of ridge state on that
+  path does not compile. `buildEntityRows` is the code it was.
+  `tests/inference3d/pipeline-parity.test.ts` compares the bars, the
+  legend, the summary and the entity rows with the rule as it stood before
+  the ridge, on models whose ridge fields throw when read.
+- Two things in the default layout differ from before, and only these. The
+  legend entry for the bars reads "top alternatives of the newest token that
+  has a candidates event"; it read "of the latest token", which was not what
+  was drawn. And the selection readout of a token that is a row of the shown
+  ridge also names its candidates and the rank of the sampled token.
+- Token alternatives view: the "Token alternatives" button in the camera row
+  cuts to a close framing of the block (no camera animation) and draws every
+  row of one request, up to 32. Candidates run across a row, most probable
+  on the left. The bar height is the probability. Rows recede by token: the
+  newest is in front, each older token is one step behind it. Rows are
+  opaque. An older row's colour is mixed toward the surface colour, by up to
+  60 percent for the 32nd row (`ridgeRowTone`), so no depth sorting is
+  involved. Position carries the order and the tone only supports it. One
+  canvas label names the block: "Token alternatives · request <id>". It lies
+  on the floor in front of the newest row. The camera stands at the front
+  right, raised, so the pipeline is not between the camera and the block and
+  the stage labels stay off it. This view draws no bars beside Output.
+- Which view: one rule, `ridgeView` (`tokenRidge.ts`). Without a canvas (no
+  WebGL 2, or a lost context) there is no view of the scene. Else the Token
+  alternatives view is shown when the user asked for it and the shown ridge
+  has more than one row. Else the pipeline view. The panel asks once per
+  change (`ridgeFor`) and the legend, the note, the button and the scene
+  follow the answer. The scene decides no view: it draws the rows it is
+  handed, or the pipeline's bars when it is handed none.
+- The button is there only when the shown ridge has more than one row and
+  the canvas is live. It is a toggle (`aria-pressed`), reachable by
+  keyboard, and "Reset view" also leaves the view. The wish is kept while
+  scrubbing: when the ridge at the cursor has one row or none the pipeline
+  view is drawn, and the Token alternatives view returns with the rows. When
+  the button hides while it has the keyboard focus, the focus moves to
+  "Reset view".
+- Words: every sentence the ridge adds to the page comes from one pure
+  function, `ridgeWords` (`tokenRidge.ts`): the note above the table, the
+  table's caption, the legend entries of the Token alternatives view, the
+  clause of the canvas summary, the canvas label and the button's state. The
+  section, the legend, the summary and the scene receive finished strings.
+  Without a canvas no sentence mentions a scene, a bar or a button. No
+  sentence mentions the bars beside Output, because they may be another
+  request's token. `tests/inference3d/ridge-words.test.ts` checks this over
+  a grid of states.
+- Which request (the section and the Token alternatives view): the selected
+  request when it has candidates at the cursor. A selected ridge row keeps
+  its own request. Otherwise, among the requests in flight at the cursor
+  that have candidates, the one that started first (ties by request id), so
+  two live requests do not take turns. When no request in flight has
+  candidates it is the request that owns the newest candidates event. One
+  request is shown at a time. The note, the legend entry of the Token
+  alternatives view and the canvas label name it. Rows of different requests
+  are never mixed, also when two requests emit interleaved and when a
+  request id is used again.
+- A selected request whose rows are not the ones shown: the note and the
+  legend entry of the Token alternatives view say why. Either it has no
+  candidates events at the cursor, or it has some and none has a readable
+  candidate, or its candidates are no longer kept.
+- Rows: that request's last 32 tokens that have a candidates event
+  (`TOKEN_RIDGE_ROWS`), in the order the candidates events arrived. A
+  repeated candidates event for a token replaces that token's row in place.
+  A token without a candidates event (stride, or the per-request cap) is
+  left out. It is not drawn as an empty row.
+- Candidates without a request id are grouped by producer stream and
+  session, one row per candidates event. They are keyed by the event, not by
+  token index: an index names a token only within a request, and a second
+  generation in the same session starts again at 0. The words then say
+  "events without a request id" and "candidates event" where they would say
+  "request" and "token".
+- Counts: the note gives the number of candidates events of the request at
+  the cursor, how many of them had no readable candidate, and the rows shown
+  ("at most 32"). The counts are read off the events and kept for every
+  request (`tokenRidgeFacts`), so they stay right past 32 rows.
+- Output newer than the front row: the front row is the newest token that
+  has a candidates event, which may not be the newest output. With token
+  indexes the note and the legend entry of the Token alternatives view say
+  "The request's output has reached #300; the newest token shown is #255."
+  when the highest `index` on the request's `inference.token.generated`
+  events is above the front row's. It says "output" because a producer's
+  `index` counts every output event, also `unit: "chunk"` ones. Without an
+  index on either side, and for events without a request id, only the order
+  of arrival is claimed: "3 output events of this request arrived after its
+  newest candidates event." Every candidates event resets that count.
+- Columns: the candidates in the order given, most probable first. The read
+  model keeps at most 16 per token (`MAX_ALTERNATIVES`). The scene draws
+  the 5 most probable (`TOKEN_RIDGE_COLUMNS`). The readout gives all of
+  them, and in the Token alternatives view the note says when the scene
+  draws fewer than were reported.
+- Sampled token: `sampledRank` is the position of the sampled token among
+  the candidates, matched by token id only. In the Token alternatives view its
+  bar gets a cap and an outline (a shape, not a colour). A rank beyond the
+  fifth candidate has no bar to mark. The rank is never worked out from equal
+  probabilities. The pipeline view marks no bar, as before.
+- Selected token: in the Token alternatives view the selected row gets a frame
+  around that row only, with a solid block at each end, outside the bars. The
+  mark differs from the sampled mark in shape and place. In the pipeline view
+  only the token the pipeline's rule picks has bars, so any other selected
+  token is shown by the table and the readout alone.
+- Token identities: Sonder Inference sends `sampled_token_id` and the
+  candidates' `token_id` and `text` only when the text capture policy is `on`
+  or `full`. Without ids no bar is marked, candidates are labelled by rank
+  (`#1` is the most probable), and the readout and the table say "token
+  identities are not captured (text capture is off)", with the declared
+  policy's own name in place of "off" when it is another one. When no policy
+  was declared, when ids are missing although the declared policy allows
+  text, or when only some ids are present, the text says "token ids are not
+  reported, so the rank is unknown". "Sampled token outside the top K" is
+  used only when the sampled id and every candidate id are present and none
+  of the candidates is the sampled token. With ids but no text, candidates
+  are labelled `token <id>`. With text allowed they are labelled by their
+  text.
+- Text equivalent: the "Token alternatives" section lists the rows the Token
+  alternatives view draws, newest first, with the token index, the sampled
+  token, the top probability and the rank of the sampled token. A row's
+  button selects that token and keeps the keyboard focus when the rows are
+  replaced. The section is the path without WebGL 2 and while the context is
+  lost. It does not describe the bars beside Output of the pipeline view,
+  which may be another request's token. Its heading, note and scrolling
+  region are created once; an update replaces the table body, the caption
+  and the note text, so the scroll position is kept. It is hidden when there
+  are no candidates events at the cursor. The reason is then in the "Top
+  alternatives" part of the token panel and in "Capabilities", as before.
+- Picking: every row drawn in the Token alternatives view is a token entity
+  (`tok:<event_id>`). Clicking its bars or its button in "Token
+  alternatives" selects it and opens its candidates event in the Inspector.
+  The selection readout names its candidates. "Scene entities" lists the
+  ridge's rows only while the Token alternatives view draws them; in the
+  pipeline view it lists what it did before (at most two token entities).
+  Ridge bars have the pick priority of output points, so of a bar and a
+  point under the pointer the nearer one is picked.
+- Read model: `derivePipeline` keeps the candidates per request
+  (`tokenRidgeSources`) and the counts per request (`tokenRidgeFacts`), and
+  builds rows only for the request shown (`tokenRidgeRows`, built on first
+  use and then reused). Nothing the pipeline's own fields are computed from
+  changed.
+- Open points, not built here. Token ids are shown whatever the declared
+  text capture policy, as in the token panel; withholding them is a privacy
+  decision for [SECURITY_PRIVACY.md](../SECURITY_PRIVACY.md). The wish for
+  the Token alternatives view outlives a recording, like the selection: the
+  panel's input carries no recording identity, so a reset needs a session
+  key from the integrator. Two producer streams that use the same request
+  id read the same in the labels. A producer that sends more than 16
+  candidates has its ranks counted over the 16 kept.
+
 ## Evidence
 
 Every drawn entity (stages, layers, operators, requests, KV pools, output
@@ -100,7 +269,9 @@ cursor again, like the Agents topology (docs/integration/topology.md).
 - The canvas is `role="img"` with a text summary; the "Scene entities" table
   lists every entity with kind, place, state, measures and evidence count,
   and is the keyboard path (buttons). Camera buttons rotate, tilt, zoom and
-  reset; the mouse wheel scrolls the page (Ctrl/Cmd + wheel zooms).
+  reset; "Token alternatives" switches to the close view of the candidates
+  (a cut, not a camera move) when there is more than one row of them. The
+  mouse wheel scrolls the page (Ctrl/Cmd + wheel zooms).
 - `prefers-reduced-motion: reduce` stops the animation loop (frames render
   only on change; pulses become static brightness) and says so.
 - Without WebGL 2 (three.js r163+ needs it) the tab shows a 2D table of
@@ -112,7 +283,14 @@ cursor again, like the Agents topology (docs/integration/topology.md).
 At most 160 recent output events, 40 recent token-candidate entries, every
 active request plus the 120 most recent finished requests are drawn
 (`omittedFinished` is reported in the summary); stage counts use every
-request. The model is re-derived from the events at the cursor when the
+request. The token alternatives keep the last 32 tokens with candidates per
+request, for the 128 requests with the most recent candidates events
+(`MAX_RIDGE_REQUESTS`). They are kept apart from the 40 token-candidate
+entries, so interleaved requests do not shorten each other's ridge. The
+counts of candidates events and output events are kept for every request
+(`tokenRidgeFacts`, one small object each), also for a request whose rows
+are trimmed or no longer kept. The model
+is re-derived from the events at the cursor when the
 cursor or the session changes (O(events)).
 
 ## Build and CSP
@@ -146,14 +324,78 @@ change, and WebGL needs none.
   collides with those; a later stream's labels that intersect ones already
   kept are left out. Sizes are measured once per text; the decision uses the
   unrounded projected positions, so a slow pan does not change the set.
+- `tests/inference3d/pipeline-parity.test.ts`: the pipeline view against
+  the rule it had before the ridge (copied into the test with its ref): the
+  bar meshes, the legend, the summary and the token rows of "Scene
+  entities", for recordings with no candidates, one request under the cap,
+  a stride gap over 40 token entries, a request past the candidates cap,
+  interleaved requests, a request with no terminal event, no request id,
+  repeated candidates events, no token indexes, token and chunk units mixed,
+  and the three fixtures, each at several cursors, with every request, every
+  pipeline token and every ridge row selected, in a scene that never showed
+  the Token alternatives view and in one that showed it and was reset. The
+  model's ridge fields throw when read. Also the readout of a selected ridge
+  row.
+- `tests/inference3d/ridge-words.test.ts`: `ridgeWords` over a grid of
+  states (view, row count, with or without a request id, event counts,
+  indexes, arrival count, tint, selection, unnamed candidates, wide rows)
+  against its invariants, and the exact wording of each sentence.
+- `tests/inference3d/token-ridge.test.ts`: the rows (cap at 32, the last 32
+  of 100 tokens, order, tokens without candidates left out, a repeated
+  candidates event, cursor), 130 requests against `MAX_RIDGE_REQUESTS`, the
+  counts (past 32 rows, an unreadable candidates event, a request whose rows
+  are no longer kept), output newer than the front row (both forms, a chunk
+  event, a repeated candidates event, candidates first), the view rule,
+  which request is shown (earliest request in flight, no change while two
+  requests emit, ties, the fallback, selected, interleaved, a reused request
+  id, no request id, a requestless stream whose indexes start again), the
+  rank of the sampled token (present, outside the candidates, one candidate,
+  more than five candidates, ids absent, some ids, ids without text, ids
+  with text, no declared policy, another policy), the row tones, the "Token
+  alternatives" section (created once, focus kept on a row's button), the
+  ridge's entity rows apart from the pipeline's, the readout of a ridge row
+  and the legend of each view.
+- `tests/inference3d/token-ridge-scene.test.ts`: the block's geometry, the
+  pipeline view drawing the pipeline's own token and no ridge row, the Token
+  alternatives view (32 rows for 40 tokens, opaque and toned, the sampled
+  mark only where a rank is known and drawn, the jump cut and "Reset view",
+  the label as handed in, the selected row's frame and end blocks, object
+  reuse, the close framing), and picking: the pipeline's token, the newest
+  row, and a nearer output point against a bar behind it.
+- `e2e/inference3d.spec.ts` "token alternatives": the default layout (one
+  row of bars counted through the hook, the legend entry, no summary clause,
+  at most two token entities); the button, by keyboard; in the view every
+  row is higher on screen than the one in front of it and at least 4 px from
+  it, and no stage label or the block's own label lies on the block; picking
+  in both views; a table row, whose button keeps the focus also when the
+  cursor moves; selecting a request in the pipeline view leaves the bars and
+  their place as they were; a request without token ids; scrubbing to
+  mid-recording cursors and back, with a selected row and with a selected
+  request that is not the default; the button hiding while focused; no
+  candidates; one token; the table without WebGL 2; a context lost in the
+  pipeline view and in the Token alternatives view, and restored; 1024x768;
+  axe and the rows' own colours in both themes.
 
 Fixtures (`src/inference3d/fixtures.ts`, used by tests only):
 `ollamaPoolFixture()` (Runtime + Inference on `workstation` serving
 qwen3:14b and deepseek-r1:14b, Inference on `node1` serving qwen3:14b;
-hand-built, marked synthetic when displayed) and `deepSyntheticFixture()`
-(a synthetic producer emitting the reserved events in the proposed shapes).
+hand-built, marked synthetic when displayed), `deepSyntheticFixture()`
+(a synthetic producer emitting the reserved events in the proposed shapes)
+and `tokenRidgeFixture()` (a synthetic producer for the ridge: a finished
+request whose candidates carry no token ids, and a request in flight with 40
+tokens that have ids and text).
 
 `window.__observatory3d` is a read-only test hook: `webgl`, `animating()`,
 `reducedMotion()`, `entities()`, `screenPoint(id)`, `selected()`,
 `frameStats()`. `palette()` returns a copy of the theme colours the scene
-holds (null without WebGL).
+holds (null without WebGL). `entities()` lists the rows of "Scene entities":
+the pipeline's entities, and in the "Token alternatives" view also the ridge's
+rows. `tokenRidge()` returns the ridge the "Token alternatives" section
+shows: `rows`, `newestIndex` (the newest row's token index) and `requestId`
+(both null when there is no ridge). `ridgeScene()` returns what the scene
+drew of the token alternatives at its last update: `view` (`pipeline` or
+`ridge`), the counts of `rows`, `bars` and marked `sampled` bars, the rows'
+`tones`, and `box`, the client rectangle around the bars with `front`, a
+point on the first bar of the newest row (null without WebGL). In the
+pipeline view these describe the pipeline's own bars beside Output, which
+need not be a token of the ridge shown.

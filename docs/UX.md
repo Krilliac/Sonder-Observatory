@@ -272,6 +272,17 @@ Every mapping needs a visible legend.
 The 3D Inference tab applies these to the reported request pipeline (depth =
 stages, rows = model × node, size = backend tokens, pulse = stage event rate,
 opacity = age); see [3D Inference notes](integration/inference3d.md).
+Beside Output it draws the probability bars of the newest token that has a
+candidates event, as before. The "Token alternatives" button in the camera
+row cuts to a close view of the last 32 such tokens of one request: one row
+of standing bars per token, the newest in front, candidates across, bar
+height = probability. Position carries the order, a cap with an outline marks
+the sampled candidate, and a frame with a block at each end marks the
+selected token, so none of them needs colour. "Reset view" returns to the
+pipeline. The legend names what the current view draws, and the "Token
+alternatives" table gives the rows of that view as text, also without WebGL.
+The switch is a cut: the camera does not travel and the rows appear in
+place. The pipeline view itself is unchanged by all of this.
 
 ## Visual system
 

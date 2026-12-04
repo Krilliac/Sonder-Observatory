@@ -14,6 +14,10 @@
  *   events and `inference.sampling.candidates` in the *proposed* shapes of
  *   docs/TELEMETRY_PROTOCOL.md ("3D Inference: reserved and proposed
  *   events"). No Sonder Inference backend emits these yet.
+ * - `tokenRidgeFixture()` is a synthetic producer for the token alternatives
+ *   ridge: one finished request whose candidates carry no token ids (text
+ *   capture off) and one request in flight with ids and text and more tokens
+ *   than the ridge has rows.
  *
  * Deterministic: no randomness, fixed clocks.
  */
@@ -636,6 +640,151 @@ export function deepSyntheticFixture(layerCount = 8, stepsPerRequest = 6): Obser
                 }),
             );
             events.push(make(s, { ...base, type: "kv.freed", ns: ms(t + 1), attributes: { scheduler_request_id: 1, blocks: 2, reason: "completed" } }));
+        }
+    }
+    return byTime(events);
+}
+
+/**
+ * SYNTHETIC producer for the token alternatives ridge. Two sessions on one
+ * stream, in the shapes of `inference.token.generated` and
+ * `inference.sampling.candidates`:
+ * - `req-ridge-noids` (text capture off, finished): `noIdTokens` tokens whose
+ *   events carry probabilities only, no token ids and no text;
+ * - `req-ridge-ids` (text capture on, still decoding): `tokens` tokens with
+ *   ids and synthetic filler text, five candidates each. The token 8 before
+ *   the end was sampled outside its candidates, and the token 5 before the
+ *   end has a single candidate.
+ */
+export function tokenRidgeFixture(tokens = 40, noIdTokens = 6): ObservatoryEvent[] {
+    const s = stream({
+        name: "sonder-observatory-ridge-fixture",
+        version: "0.1.0",
+        node_id: "fixture",
+        instance_id: "syn-ridge",
+        role: "inference",
+        synthetic: true,
+    });
+    const engine = "engine-syn-ridge";
+    const model = "model-synthetic-ridge";
+    const backend = "synthetic-logprobs";
+    const events: ObservatoryEvent[] = [
+        make(s, {
+            type: "engine.started",
+            ns: ms(0),
+            session: engine,
+            run: engine,
+            attributes: { version: "0.1.0", commit: "synthetic", platform: "fixture", device_count: 1, text_capture: "off", synthetic: true },
+        }),
+        make(s, {
+            type: "backend.registered",
+            ns: ms(1),
+            session: engine,
+            run: engine,
+            attributes: {
+                backend,
+                description: "SYNTHETIC backend for the token alternatives ridge; performs no inference",
+                capabilities: ["streaming", "logprobs"],
+            },
+        }),
+    ];
+    const plans = [
+        { request: "req-ridge-noids", session: "sess-ridge-off", capture: "off", count: noIdTokens, identities: false, finish: true, startMs: 10 },
+        { request: "req-ridge-ids", session: "sess-ridge-on", capture: "on", count: tokens, identities: true, finish: false, startMs: 200 },
+    ];
+    // Events are pushed in time order, so sequence numbers and clocks agree.
+    plans.forEach((plan, planIndex) => {
+        events.push(
+            make(s, {
+                type: "session.created",
+                ns: ms(2 + planIndex),
+                session: plan.session,
+                run: engine,
+                attributes: { model: "synthetic-ridge", backend, text_capture: plan.capture, synthetic: true },
+            }),
+        );
+    });
+    for (const plan of plans) {
+        const base = { session: plan.session, run: engine, request: plan.request, model, device: "gpu:0" };
+        let t = plan.startMs;
+        events.push(
+            make(s, { ...base, type: "request.queued", ns: ms(t), attributes: { kind: "generate", priority: 0, workload: "interactive_user", prompt_bytes: 64 } }),
+        );
+        events.push(make(s, { ...base, type: "request.started", ns: ms((t += 1)), attributes: { kind: "generate", scheduled: false, sampler: "backend" } }));
+        events.push(make(s, { ...base, type: "inference.decode.started", ns: ms((t += 2)), attributes: { ttft_ms: 3 } }));
+        for (let i = 0; i < plan.count; i++) {
+            const single = plan.identities && i === plan.count - 5;
+            const outside = plan.identities && i === plan.count - 8;
+            const top = 0.4 + ((i * 7) % 30) / 100;
+            const probabilities = single ? [top] : [top, ...[0.4, 0.25, 0.15, 0.1].map((share) => Number(((1 - top) * share).toFixed(4)))];
+            const words = probabilities.map((_, c) => WORDS[(i + c * 3) % WORDS.length]!);
+            const tokenIds = words.map((w) => 100 + WORDS.indexOf(w));
+            const rank = single ? 0 : i % 3;
+            const sampledId = outside ? 999 : tokenIds[rank]!;
+            const sampledWord = outside ? "elsewhere" : words[rank]!;
+            const sampledProbability = outside ? 0.01 : probabilities[rank]!;
+            events.push(
+                make(s, {
+                    ...base,
+                    type: "inference.token.generated",
+                    ns: ms((t += 2)),
+                    level: "standard",
+                    attributes: {
+                        index: i,
+                        bytes: sampledWord.length + 1,
+                        elapsed_ms: t - plan.startMs,
+                        unit: "token",
+                        count: 1,
+                        probability: sampledProbability,
+                        probability_basis: "post_sampling",
+                        ...(plan.identities ? { token_id: sampledId, text: ` ${sampledWord}` } : {}),
+                    },
+                }),
+            );
+            events.push(
+                make(s, {
+                    ...base,
+                    type: "inference.sampling.candidates",
+                    ns: ms((t += 1)),
+                    level: "standard",
+                    attributes: {
+                        index: i,
+                        probability_basis: "post_sampling",
+                        ...(plan.identities ? { sampled_token_id: sampledId } : {}),
+                        candidates: probabilities.map((probability, c) => ({
+                            probability,
+                            ...(plan.identities ? { token_id: tokenIds[c]!, text: words[c]! } : {}),
+                        })),
+                    },
+                }),
+            );
+        }
+        if (plan.finish) {
+            events.push(
+                make(s, {
+                    ...base,
+                    type: "inference.decode.completed",
+                    ns: ms((t += 1)),
+                    attributes: { completion_tokens: plan.count, chunks: plan.count, decode_wall_ms: t - plan.startMs, backend_eval_ms: t - plan.startMs },
+                }),
+            );
+            events.push(
+                make(s, {
+                    ...base,
+                    type: "request.completed",
+                    ns: ms((t += 1)),
+                    attributes: {
+                        outcome: "completed",
+                        stop_reason: "length",
+                        prompt_tokens: 16,
+                        completion_tokens: plan.count,
+                        chunks: plan.count,
+                        token_counts_from_backend: true,
+                        ttft_ms: 3,
+                        total_ms: t - plan.startMs,
+                    },
+                }),
+            );
         }
     }
     return byTime(events);
