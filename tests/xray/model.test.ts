@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { ObservatoryEvent } from "../../src/protocol/events";
 import { validateEvent } from "../../src/protocol/validate";
-import { buildXrayView, fmtBytes, residencyTone, XRAY_HISTORY } from "../../src/xray/model";
+import { buildXrayView, fmtBytes, residencyTone, XRAY_HISTORY, xrayMappingSuffix, xrayModelKey } from "../../src/xray/model";
+import { xrayFixtureSession } from "../../scripts/xray-fixture-events.mjs";
 import { at } from "../helpers";
 
 const producer = { name: "sonder-xray", version: "0.1.0", node_id: "host", instance_id: "xr-0123456789ab", role: "system", synthetic: false };
@@ -144,5 +145,99 @@ describe("X-ray read model", () => {
         expect(fmtBytes(512)).toBe("512 B");
         expect(fmtBytes(1536)).toBe("1.5 KiB");
         expect(fmtBytes(6 * 1024 ** 3)).toBe("6.0 GiB");
+    });
+});
+
+describe("X-ray read model: mappings (`mapping`)", () => {
+    const INSTANCE = producer.instance_id;
+    const QWEN = { model: "qwen", model_file: "qwen.gguf" };
+    const keys = (events: ObservatoryEvent[]): string[] => buildXrayView(events).models.map((m) => m.key);
+
+    it("the key is the instance and the mapping id when the event has a numeric one, else the instance and the model file", () => {
+        const e = xr(1, "xray.model.mapped", { ...QWEN, mapping: 3 });
+        expect(xrayModelKey(e, e.attributes as Record<string, unknown>)).toBe(`${INSTANCE}#3`);
+        expect(xrayModelKey(e, { ...QWEN })).toBe(`${INSTANCE}|qwen.gguf`);
+        expect(xrayModelKey(e, { model: "qwen" })).toBe(`${INSTANCE}|qwen`);
+        for (const mapping of ["3", null, NaN, Infinity, true, {}]) expect(xrayModelKey(e, { ...QWEN, mapping }), String(mapping)).toBe(`${INSTANCE}|qwen.gguf`);
+        // Events without `mapping` (X-ray 0.1.0, older recordings): one model per file, as before.
+        const legacy = buildXrayView([xr(1, "xray.model.mapped", QWEN), residency(2, [1, 0]), residency(3, [1, 1])]);
+        expect(legacy.models.map((m) => [m.key, m.mapping, m.history.length])).toEqual([[`${INSTANCE}|qwen.gguf`, null, 2]]);
+    });
+
+    it("two mappings with the same model and model_file are two models with separate samples, history and fault totals", () => {
+        const view = buildXrayView([
+            xr(1, "xray.model.mapped", { ...QWEN, mapping: 1, layer_count: 3 }),
+            xr(2, "xray.model.mapped", { ...QWEN, mapping: 2, layer_count: 2 }),
+            residency(3, [1, 0.5, 0], { mapping: 1, resident_bytes: 100, resident_ratio: 0.5 }),
+            residency(4, [0.25, 0.75], { mapping: 2, resident_bytes: 7, resident_ratio: 0.1 }),
+            residency(5, [1, 1, 1], { mapping: 1, resident_bytes: 200, resident_ratio: 1 }),
+            xr(6, "xray.faults.sample", { ...QWEN, mapping: 1, layers_total: [3, 0, 1], hard_faults_total: 4, hard_fault_bytes_total: 16384 }),
+            xr(7, "xray.faults.sample", { ...QWEN, mapping: 2, layers_total: [0, 9], hard_faults_total: 9, hard_fault_bytes_total: 36864 }),
+        ]);
+        expect(view.models.map((m) => [m.key, m.model, m.modelFile, m.mapping])).toEqual([
+            [`${INSTANCE}#1`, "qwen", "qwen.gguf", 1],
+            [`${INSTANCE}#2`, "qwen", "qwen.gguf", 2],
+        ]);
+        const [one, two] = view.models as [(typeof view.models)[0], (typeof view.models)[0]];
+        expect(one.history.map((s) => s.layers)).toEqual([
+            [1, 0.5, 0],
+            [1, 1, 1],
+        ]);
+        expect(two.history.map((s) => s.layers)).toEqual([[0.25, 0.75]]);
+        expect([one.residentBytes, one.residentRatio, one.layerCount]).toEqual([200, 1, 3]);
+        expect([two.residentBytes, two.residentRatio, two.layerCount]).toEqual([7, 0.1, 2]);
+        expect([one.faultLayers, one.faultsTotal, one.faultBytesTotal]).toEqual([[3, 0, 1], 4, 16384]);
+        expect([two.faultLayers, two.faultsTotal, two.faultBytesTotal]).toEqual([[0, 9], 9, 36864]);
+    });
+
+    it("the fixture's two same-named mappings keep separate histories", () => {
+        const session = xrayFixtureSession({ layers: 6, ticks: 5, models: 2, sameName: true });
+        const view = buildXrayView(session.events);
+        expect(view.models.map((m) => [m.modelFile, m.mapping, m.history.length, m.history[0]!.layers.length])).toEqual([
+            ["synthetic-xray-12l.gguf", 1, 5, 6],
+            ["synthetic-xray-12l.gguf", 2, 5, 3],
+        ]);
+        expect(view.models[0]!.totalBytes).toBeGreaterThan(view.models[1]!.totalBytes);
+        expect(view.models[0]!.residentRatio).toBeGreaterThan(view.models[1]!.residentRatio + 0.1);
+    });
+
+    it("an unmapped model leaves the list when the same name is mapped again from the same instance, and only then", () => {
+        const gone = [xr(1, "xray.model.mapped", { ...QWEN, mapping: 1 }), residency(2, [1], { mapping: 1 }), xr(3, "xray.model.unmapped", { ...QWEN, mapping: 1 })];
+        expect(buildXrayView(gone).models.map((m) => [m.key, m.unmapped])).toEqual([[`${INSTANCE}#1`, true]]);
+        // No successor: another file, or the same file name on another instance.
+        expect(keys([...gone, xr(4, "xray.model.mapped", { model: "aux", model_file: "aux.gguf", mapping: 2 })])).toEqual([`${INSTANCE}#1`, `${INSTANCE}#2`]);
+        const other = { ...producer, instance_id: "xr-ffffffffffff" };
+        expect(keys([...gone, xr(4, "xray.model.mapped", { ...QWEN, mapping: 2 }, { producer: other })])).toEqual([`${INSTANCE}#1`, "xr-ffffffffffff#2"]);
+        // The re-map: the same model and model_file under a new id.
+        const remapped = buildXrayView([...gone, xr(4, "xray.model.mapped", { ...QWEN, mapping: 2 }), residency(5, [0.5], { mapping: 2 })]);
+        expect(remapped.models.map((m) => [m.key, m.unmapped, m.history.map((s) => s.layers)])).toEqual([[`${INSTANCE}#2`, false, [[0.5]]]]);
+        // A live model of the same name is not removed by a new mapping beside it.
+        expect(keys([xr(1, "xray.model.mapped", { ...QWEN, mapping: 1 }), xr(2, "xray.model.mapped", { ...QWEN, mapping: 2 })])).toEqual([`${INSTANCE}#1`, `${INSTANCE}#2`]);
+        // Events without `mapping`: unmapped then mapped is the same model again, as before.
+        const legacy = buildXrayView([xr(1, "xray.model.mapped", QWEN), residency(2, [1]), xr(3, "xray.model.unmapped", QWEN), xr(4, "xray.model.mapped", QWEN)]);
+        expect(legacy.models.map((m) => [m.key, m.unmapped, m.history.length])).toEqual([[`${INSTANCE}|qwen.gguf`, false, 1]]);
+    });
+
+    it("a link without `mapping` is read for the mapped model of that name and adds no model", () => {
+        const view = buildXrayView([xr(1, "xray.model.mapped", { ...QWEN, mapping: 1 }), xr(2, "xray.model.linked", { ...QWEN, si_model: "qwen-coder" })]);
+        expect(view.models.map((m) => [m.key, m.siModel])).toEqual([[`${INSTANCE}#1`, "qwen-coder"]]);
+        const legacy = buildXrayView([xr(1, "xray.model.mapped", QWEN), xr(2, "xray.model.linked", { ...QWEN, si_model: "qwen-coder" })]);
+        expect(legacy.models.map((m) => [m.key, m.siModel])).toEqual([[`${INSTANCE}|qwen.gguf`, "qwen-coder"]]);
+    });
+
+    it("names: ' · mapping N' only where two listed models of one producer share model and model_file", () => {
+        const model = (key: string, extra: Partial<{ instance: string; model: string; modelFile: string; mapping: number | null }> = {}) => ({ key, instance: INSTANCE, model: "qwen", modelFile: "qwen.gguf", mapping: 1 as number | null, ...extra });
+        const one = model("a");
+        const two = model("b", { mapping: 2 });
+        expect(xrayMappingSuffix(one, [one])).toBe("");
+        expect([xrayMappingSuffix(one, [one, two]), xrayMappingSuffix(two, [one, two])]).toEqual([" · mapping 1", " · mapping 2"]);
+        // Another file, another model name or another producer instance is told apart without it.
+        for (const other of [model("c", { modelFile: "aux.gguf" }), model("c", { model: "aux" }), model("c", { instance: "xr-ffffffffffff" })]) {
+            expect(xrayMappingSuffix(one, [one, other])).toBe("");
+        }
+        // A model without a mapping id has no number to show.
+        const legacy = model("d", { mapping: null });
+        expect(xrayMappingSuffix(legacy, [legacy, one])).toBe("");
+        expect(xrayMappingSuffix(one, [legacy, one])).toBe(" · mapping 1");
     });
 });

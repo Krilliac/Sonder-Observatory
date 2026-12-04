@@ -8,14 +8,16 @@
  * in place afterwards: an update that only moves residency rewrites the cells
  * that changed, so focus and scroll position survive live data.
  *
- * Keyboard: the table is one Tab stop (roving tabindex on the row buttons);
- * Up, Down, Page Up, Page Down, Home and End move between rows, Enter or
- * Space opens the row's evidence event.
+ * Keyboard, in Tab order: the scroll region itself (focusable so the arrow
+ * keys scroll it, as the 3D Inference tab's table region is), each column
+ * header's sort button, then the rows as one stop (roving tabindex on the row
+ * buttons): Up, Down, Page Up, Page Down, Home and End move between rows,
+ * Enter or Space opens the row's evidence event.
  */
 import { fmtBytes, residencyTone } from "../xray/model";
 import { h } from "../renderer/dom";
-import { faultsText, type MemoryRow, type SortKey, type SortState } from "./readout";
-import { fmtPercent, TONE_TEXT } from "./tones";
+import { FAULTING_NOW, faultsText, type MemoryRow, type SortKey, type SortState } from "./readout";
+import { fmtResident, TONE_TEXT } from "./tones";
 
 export type TableMode = "tensors" | "layers";
 
@@ -31,7 +33,7 @@ const COLUMNS: Record<TableMode, readonly Column[]> = {
         { key: "layer", title: "Layer", numeric: true },
         { key: "group", title: "Group", numeric: false },
         { key: "type", title: "Type", numeric: false },
-        { key: "bytes", title: "Bytes", numeric: true },
+        { key: "bytes", title: "Size", numeric: true },
         { key: "ratio", title: "Resident", numeric: true },
         { key: "faults", title: "Hard faults", numeric: true },
     ],
@@ -172,7 +174,7 @@ export class TensorTable {
         const swatch = h("span", { class: "x3d-tone", "aria-hidden": "true" });
         const percent = h("span", {});
         const faults = h("span", {});
-        const now = h("span", { class: "tag x3d-now", hidden: true, text: "this tick" });
+        const now = h("span", { class: "tag x3d-now", hidden: true, text: FAULTING_NOW });
         const residentCell = h("td", { class: "x3d-num x3d-resident" }, swatch, percent);
         const faultsCell = h("td", { class: "x3d-num" }, faults, now);
         const name = h("th", { scope: "row", class: "x3d-name" }, button);
@@ -202,16 +204,22 @@ export class TensorTable {
             els.percent.title = TONE_TEXT[tone];
             shown.tone = tone;
         }
-        const percent = fmtPercent(row.ratio);
+        // The tone's own percentage, so the number never contradicts the swatch beside it.
+        const percent = fmtResident(row.ratio);
         if (percent !== shown.percent) {
             els.percent.textContent = percent;
             shown.percent = percent;
         }
-        // "not traced" for a total the events do not carry: unknown is never shown as 0 or as a dash.
+        // "not traced" (or "not reported") for a total the events do not carry: unknown is never shown as 0 or as a dash.
         const faults = faultsText(row);
         if (faults !== shown.faults) {
             els.faults.textContent = faults;
-            els.faults.title = row.faults === null ? "Hard-fault tracing is off: X-ray reports no total for this row" : "Cumulative hard faults";
+            els.faults.title =
+                row.faults !== null
+                    ? "Cumulative hard faults"
+                    : row.faultsUnreported
+                      ? "X-ray's per-layer fault totals have no entry for this cell"
+                      : "Hard-fault tracing is off: X-ray reports no total for this row";
             shown.faults = faults;
         }
         if (row.faultedNow !== shown.now) {

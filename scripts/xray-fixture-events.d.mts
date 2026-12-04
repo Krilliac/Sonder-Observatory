@@ -38,6 +38,13 @@ export interface XrayFixtureOptions {
     remapTick?: number | null;
     /** 1 or 2. With 2 the same producer also maps `synthetic-xray-aux.gguf` (half the layers). Default 1. */
     models?: number;
+    /**
+     * With `models: 2`: the second model carries the SAME `model` and
+     * `model_file` as the first (half the layers, so fewer tensors, and about
+     * 60% resident where the first is above 90%). Only `mapping` tells the two
+     * apart. Default false.
+     */
+    sameName?: boolean;
 }
 
 export type XrayFixtureEvent = ObservatoryEvent;
@@ -55,6 +62,8 @@ export interface XrayFixtureTensorTruth {
 export interface XrayFixtureModelTruth {
     model: string;
     modelFile: string;
+    /** `mapping` of the model's events at the end of the tick (a re-map gives a new one). */
+    mapping: number;
     /** `table_seq` of the model's newest table. */
     tableSeq: number;
     /** File order. */
@@ -80,8 +89,8 @@ export declare const DEFAULT_START_MONO_NS: number;
 export declare const DEFAULT_SEED: number;
 /**
  * Tensors per xray.model.tensors event (24, as X-ray 0.2.0). Every part also
- * carries `architecture`, `layer_count`, `file_bytes` and, for the first model
- * (the one linked to an SI model), `si_model`.
+ * carries `mapping`, `architecture`, `layer_count`, `file_bytes` and, for the
+ * first model (the one linked to an SI model), `si_model`.
  */
 export declare const TABLE_CHUNK: number;
 export declare function xrayFixtureSession(options?: XrayFixtureOptions): XrayFixtureSession;

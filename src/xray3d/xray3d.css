@@ -111,6 +111,11 @@
     justify-content: center;
 }
 
+.x3d-cam-hint {
+    align-self: center;
+    margin-left: var(--space-3);
+}
+
 /* ------------------------------------------------------------ notices */
 
 .x3d-notices {
@@ -199,6 +204,47 @@
     color: var(--color-text);
 }
 
+/* The five residency tones, inside the canvas frame (bottom left). Opaque surface and text-role colours, so it
+   reads the same in both themes whatever is drawn behind it; the pointer goes through it to the canvas. */
+.x3d-key {
+    position: absolute;
+    left: var(--space-4);
+    bottom: var(--space-4);
+    max-width: calc(100% - 2 * var(--space-4));
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1) var(--space-4);
+    padding: var(--space-2) var(--space-4);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+    background: var(--color-surface);
+    color: var(--color-text);
+    font-size: var(--font-size-xs);
+    line-height: 1.4;
+    pointer-events: none;
+}
+
+.x3d-key-title {
+    color: var(--color-muted);
+}
+
+.x3d-key-tones {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-1) var(--space-4);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.x3d-key-tones li {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    white-space: nowrap;
+}
+
 .x3d-canvas-note {
     position: absolute;
     inset: 0;
@@ -281,11 +327,17 @@
     background: linear-gradient(180deg, var(--color-muted) 0 3px, transparent 3px 5px, var(--color-muted) 5px 8px, transparent 8px 10px, var(--color-muted) 10px 12px);
 }
 
+/* The pin's colour (FAULT_TOKEN in tones.ts): not a residency tone, and not the error red. */
 .x3d-sw-fault {
     width: 6px;
     margin: 0 3px;
     border: none;
-    background: var(--semantic-error);
+    background: var(--semantic-attention);
+}
+
+/* A legend entry that is a sentence only (nothing is drawn for it, so it has no swatch). */
+.x3d-legend-text {
+    flex-basis: 100%;
 }
 
 .x3d-sw-gpu {
@@ -399,6 +451,8 @@
 
 .x3d-table {
     width: 100%;
+    /* Seven columns keep a readable name column; narrower than this the table scrolls sideways inside its own box. */
+    min-width: 40rem;
     border-collapse: collapse;
     font-size: var(--font-size-sm);
 }
@@ -445,10 +499,11 @@
     vertical-align: -1px;
 }
 
+/* "faulting now": the pin's colour on the border; the text keeps the text role (a fault is not an error). */
 .x3d-now {
     margin-left: var(--space-3);
-    color: var(--color-textError);
-    border-color: color-mix(in srgb, var(--color-error) 70%, var(--color-border));
+    color: var(--color-text);
+    border-color: color-mix(in srgb, var(--semantic-attention) 70%, var(--color-border));
 }
 
 /* A column header is a plain-looking button: the whole label sorts. */

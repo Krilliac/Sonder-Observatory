@@ -22,21 +22,39 @@ the app already holds, like every other panel.
 | Left to right (x) | The embeddings cap, layer 0 to N-1, the output cap. A tensor with `layer` -1 goes to the embeddings cap when its group is `embd`, otherwise to the output cap | `layer`, `group` |
 | Row (y) | One row per tensor group that occurs inside the layers: `attn`, `ffn`, `ssm`, `norm`, `other`, then any other group in name order. The first row is the highest and the furthest back; each next row is one step lower and in front of it, so every block's top face is in sight from the default view. Tensors outside the layers never add a row (see "The two caps") | `group` of the tensors with `layer` >= 0 |
 | Side by side in a row (z) | The tensors of one layer and group, in file order | file order of the table |
-| Block depth | The tensor's bytes on a compressed scale: the fourth root, so 16 times the bytes is twice the depth. 1 MiB or less is the smallest block and 1 GiB or more the largest (under 6 times the smallest). Width and thickness are fixed | `bytes` |
-| Block colour | Resident share in the flat panel's five tones: cold (not resident), under 25%, 25% to under 50%, 50% to under 90%, 90% or more | `resident_ratio` of the newest complete table, then `xray.tensors.changed` after it |
-| Red marker above a block, and a flash of the block | The tensor hard-faulted in the cursor's tick (see "The fault pulse"). With `prefers-reduced-motion` the marker stays and nothing flashes | `hard_faults` of `xray.faults.tensors` |
+| Block length, front to back | The tensor's size on a compressed scale: the fourth root, so 16 times the bytes is twice the length. 1 MiB or less is the shortest block and 1 GiB or more the longest (under 6 times the shortest). Width and thickness are fixed | `bytes` |
+| Block colour | Resident share in the flat panel's five tones: cold (not resident), under 25%, 25% to under 50%, 50% to under 90%, 90% or more. The key of the five tones is inside the canvas frame, bottom left | `resident_ratio` of the newest complete table, then `xray.tensors.changed` after it |
+| Pin above a block, and a flash of the block | Hard page faults since X-ray's latest sample at the cursor (see "The fault pulse"). The pin is in the `--semantic-attention` token (purple), which is not one of the five tones. With `prefers-reduced-motion` the pin stays and nothing flashes | `hard_faults` of `xray.faults.tensors` |
 | Outlined column right of the model | One per GPU adapter: the fill is the process's dedicated VRAM as a share of the adapter's dedicated memory. No fill when the adapter total is not reported | `xray.gpu.sample` |
 | Outline around a block | The selected block | |
 
-Colour is never the only signal: the legend names every tone, the hover label
+Colour is never the only signal: the key names every tone, the hover label
 and the table state the resident share as a number and in words, and each
-table row carries the tone's swatch next to the percentage.
+table row carries the tone's swatch next to the percentage. The percentage is
+rounded down and kept inside its tone's range (`fmtResident` in `tones.ts`),
+so the number and the words never disagree: a ratio of 0.896 reads "89%
+(50% to under 90% resident)", and a share above 0 and under 1% reads "<1%".
 
-Labels in the scene (group names left of the rows, "embeddings" and "output"
-at the caps, the adapter name above its column, layer numbers in front of the
+The key ("Resident" and the five tones) is an overlay in the bottom left
+corner of the canvas frame, in the text colour on the opaque surface colour
+of the current theme. The camera fit leaves it clear: at 1440x1000 and
+1024x768 it covers no block and no scene label of the default view (checked
+in `e2e/xray3d.spec.ts`). The legend under the canvas keeps the longer
+sentences: the two axes, the block length, the pin, the GPU column and the
+selection outline. Without WebGL there is no canvas, and the legend lists the
+five tones instead.
+
+Labels in the scene ("embeddings" and "output" at the caps, group names left
+of the rows, the adapter name above its column, layer numbers in front of the
 layers) are DOM text over the canvas. At most 12 layer numbers are shown
 (every 2nd, 4th, 8th... layer on deeper models), and a label that would
-overlap a more important one or leave the canvas is dropped.
+overlap a more important one or leave the canvas is dropped. The order of
+importance is caps, rows, adapters, layer numbers, so a cap never loses its
+label to a row. A row label is anchored left of the leftmost block of the
+whole layout (left of the embeddings cap when there is one), so its text is
+not drawn over a cap block; when that place is taken it moves towards the
+back or the front of its own row before it is dropped (`placeLabels` in
+`layout.ts`, `cullLabels` in `readout.ts`).
 
 ### The two caps
 
@@ -67,8 +85,6 @@ the rows.
 All through the read model `src/xray3d/model.ts` (`buildXray3dView`), which
 builds on `src/xray/model.ts`:
 
-| Event | Used for |
-| --- | --- |
 | Event | Stream | Used for |
 | --- | --- | --- |
 | `xray.model.tensors` | main | The tensor table (a keyframe), in parts of at most 24 rows. A row is `{tensor, layer, group, type, bytes, resident_ratio}` plus, only while hard-fault tracing is on, `hard_faults_total` and `hard_fault_bytes_total` (zeros included). Every part also carries `architecture`, `layer_count`, `file_bytes` and, for a linked model, `si_model`; the tab takes architecture, layer count and SI model from there when no `xray.model.mapped` is in view |
@@ -77,22 +93,61 @@ builds on `src/xray/model.ts`:
 | `xray.model.mapped`, `xray.model.unmapped` | main | Architecture, layer count, SI model name; whether the file is still mapped. Both reset the model's per-tensor state |
 | `xray.model.linked` | main | SI model name |
 | `xray.fault_tracing` | main | The "hard-fault tracing" fact beside the model name |
-| `xray.residency.sample` | samples | The model's resident bytes and ratio (header and summary), the per-layer ratios of layers mode, and the start of the cursor's tick for the fault pulse |
+| `xray.residency.sample` | samples | The model's resident bytes and ratio (header and summary), the per-layer ratios of layers mode, and the time X-ray's latest sample was taken, which the fault pulse is measured from |
 | `xray.faults.sample` | samples | Per-layer cumulative hard faults in layers mode |
 | `xray.gpu.sample` | samples | The GPU columns and the "GPU memory of the process" list |
 
 `xray.model.tensors` and `xray.faults.tensors` are new in Sonder X-ray 0.2.0
 (Sonder-Xray `docs/EVENTS.md`, the contract this section follows; 0.2.0 is the
-first version with them, so no older shape is read).
+first version with them, so no older shape is read). X-ray repeats the full
+table at least every 60 s by default (`--table-interval`; 0 turns the timed
+repeats off).
 docs/TELEMETRY_PROTOCOL.md and docs/telemetry-schema.md do not list X-ray
 event names, so nothing was added there.
+
+### Which model an event belongs to (`mapping`)
+
+Every X-ray model event (`xray.model.mapped`, `xray.model.unmapped`,
+`xray.model.tensors`, `xray.tensors.changed`, `xray.faults.tensors`,
+`xray.residency.sample`, `xray.faults.sample`) carries `mapping`: an integer
+from 1 that X-ray gives each mapping, unique within one X-ray run (one
+producer instance) and never reused. A re-map (`xray.model.unmapped` then
+`xray.model.mapped`) gets a new id. Without it, two mappings with the same
+file name (one file at two offsets, or a main and a draft model with the same
+basename) could not be told apart and their tensors were mixed.
+
+The rule, the same in both read models (`xrayModelKey` in
+`src/xray/model.ts`):
+
+- A model's key is the producer instance and `mapping` when the event has a
+  numeric `mapping`; else the producer instance and the model file
+  (`model_file`, or `model` when the event has no `model_file`), which is how
+  X-ray 0.1.0 and older recordings are read. The rule is applied per event.
+- The reset rules below are per key. A gap in the main-stream sequence still
+  resets every model of that producer instance.
+- An unmapped model leaves the list when a later `xray.model.mapped` of the
+  same instance carries the same `model` and `model_file`, so re-maps do not
+  pile up. An unmapped model with no such successor stays listed as unmapped.
+  The successor inherits one thing: that table parts of this name were seen,
+  so until its own table arrives the tab says "Waiting for a complete tensor
+  list" (a re-map), not "Waiting for X-ray's tensor list".
+- `xray.model.linked` is not in the list above. When it has no `mapping` it
+  is read for every mapped model of that instance with the same `model` and
+  `model_file` that has a mapping id, and adds no model of its own; when no
+  such model exists it is read by name, as before.
+
+Where two listed models of one producer instance share `model` and
+`model_file`, " · mapping N" follows the file name wherever the model is
+named or picked: the picker ("m.gguf · mapping 2 · host"), the text summary,
+the canvas's name and the table's caption here, and the model heading of the
+flat Memory panel (`xrayMappingSuffix`). A single model never shows it.
 
 ### Rebuilding per-tensor state
 
 X-ray replays its main and its samples ring to a new subscriber as two
 independent suffixes, and across streams only `mono_ns` orders events (ties
 are arbitrary). So ratios and fault totals are built from main-stream events
-only, in main-stream order. Per model (producer instance + model file):
+only, in main-stream order. Per model (one key of the section above):
 
 1. `xray.model.mapped`, `xray.model.unmapped` and a gap in the `sequence` of
    that producer's main stream (keyed by `sequenceStreamKey`; any step other
@@ -100,20 +155,53 @@ only, in main-stream order. Per model (producer instance + model file):
    main-stream gap resets every model of the producer. A gap in the samples
    stream resets nothing.
 2. A table is complete when parts 0 to `parts` - 1 of one `table_seq` are
-   present and their rows add up to `tensor_count`. It becomes the base, and
-   changes and fault totals from before it are dropped. `table_seq` restarts
-   at 1 for a new mapping and is never compared between tables: the table
-   completed last is the base.
+   present and their rows add up to `tensor_count`. A row counts only when it
+   has a name, a finite `bytes` and a finite `resident_ratio`: a row without
+   one of them is left out, so its table does not complete and nothing about
+   that tensor is shown as known (a missing ratio is never drawn as cold, a
+   missing size never as 0 bytes). A finite value out of range is clamped
+   (a ratio into 0 to 1, bytes to 0 or more). The complete table becomes the
+   base, and changes and fault totals from before it are dropped. `table_seq`
+   restarts at 1 for a new mapping and is never compared between tables: the
+   table completed last is the base. (With `mapping` a new mapping is a new
+   model anyway; the reset by `xray.model.mapped` matters for events without
+   it.)
 3. Ratio: the row's `resident_ratio`, then `to` of every
-   `xray.tensors.changed` entry positioned after the table's last part.
+   `xray.tensors.changed` entry positioned after the table's last part. An
+   entry whose `to` is not a finite number is ignored (the ratio stays what
+   it was); a finite `to` out of range is clamped into 0 to 1.
 4. Fault totals: the row's two fields, then the larger of that and every
    `xray.faults.tensors` entry positioned after the last part. Entries before
    the table never count.
-5. Without a base there are no tensors: the tab falls back to layers mode or
-   says the table is incomplete. A partial table is never used.
+5. Without a base there are no tensors: the tab falls back to layers mode
+   and says why there is no table (`tableState`, next section). A partial
+   table is never used.
 
 `evidenceId` of a tensor is the newest of its table part, a later change and
 a later fault entry: always a main-stream event.
+
+### Why there is no tensor table (`tableState`)
+
+`Xray3dModel.tableState` separates the three reasons, because each needs a
+different action from the reader:
+
+| `tableState` | When | Line shown (lead sentence in bold) |
+| --- | --- | --- |
+| `complete` | A complete table is the base | none |
+| `unsupported` | No table part for the model in view, no reset, and `producer.version` of the model's newest event is older than 0.2.0 or cannot be read as a version | "Per-tensor detail needs Sonder X-ray 0.2.0 or newer. This session carries per-layer residency only: one slab per layer." |
+| `awaited` | The same, with a producer of 0.2.0 or newer: the table was sent before the visible events start (a resume window, a recording that starts late) or has not been sent yet | "Waiting for X-ray's tensor list. Per-layer residency is shown until it arrives (X-ray repeats the list every 60 s by default)." |
+| `interrupted` | A table is expected and something is in the way: table parts of the model are in view but no complete table is the base (parts missing, rows that do not add up, or a re-map after them), or a main-stream gap has not been followed by a complete table yet | "Waiting for a complete tensor list from X-ray. The model was re-mapped or events were dropped, so per-tensor blocks are hidden until X-ray sends the full list again (every 60 s by default; in a recording, move the cursor forward)." |
+
+`xraySendsTables` reads the version (`0.2.0`, `v0.3`, `0.2.0-dev+abc`; a
+missing, empty or unparseable version counts as older). What the events show
+wins over the version string: once a table part of the model is in view the
+producer sends tables, whatever it calls itself. A main-stream gap with no
+part in view yet is `interrupted` only for a producer that sends tables; for
+an older one nothing per-tensor was lost and the state stays `unsupported`.
+`tableComplete` is false exactly when `tableState` is `interrupted`.
+
+The lines are built in one place, `memoryNotices` in `readout.ts`, and at
+most one of them is shown besides the WebGL note.
 
 ### What "unknown" looks like
 
@@ -124,10 +212,17 @@ every text says so instead of showing a number:
 
 | Place | Tracing on | Totals unknown |
 | --- | --- | --- |
-| Table, "Hard faults" | `0`, or `12 (768.0 KiB)` | `not traced` |
-| Hover label and selection readout | `hard faults 0` | `hard faults not traced` |
-| Summary (the canvas's description) | `N tensors faulted in the cursor's tick.` | `Hard faults are not traced.` |
-| Legend | the fault marker's entry | `Hard faults: not traced in this session ...`, and no marker entry |
+| Table, "Hard faults" | `0`, or `12 (768.0 KiB)`, and the tag `faulting now` on a pulsing row | `not traced` |
+| Hover label and selection readout | `hard faults 0`, and `· faulting now` on a pulsing block | `hard faults not traced` |
+| Summary (the canvas's description) | `N tensors faulted since X-ray's latest sample.` (`1 tensor faulted ...`) | `Hard faults: not traced. Start sonder-xray elevated with --hard-faults to mark faulting blocks.` |
+| Legend | `Pin above a block: hard page faults since X-ray's latest sample at the cursor; the block also flashes` (without the last clause under reduced motion) | The same sentence as the summary, as text without a swatch (nothing is drawn for it), and no pin entry |
+
+Hard-fault tracing needs `sonder-xray` started elevated with `--hard-faults`,
+which is what the sentence tells the reader.
+
+In layers mode the per-layer totals come from `xray.faults.sample`
+(`layers_total`). A layer cell that array has no entry for reads
+`not reported`, not 0, and sorts with the unknown rows.
 
 Sorting by hard faults puts unknown rows last in both directions, in file
 order among themselves. "Tracing on" for the summary and the legend is
@@ -137,16 +232,17 @@ panel has no wording for this case (it leaves the fact out), so "not traced"
 is this tab's own.
 
 After a reset (rule 1) and before the next complete table nothing per-tensor
-is shown at all: no blocks, no rows, and the "incomplete" line of the table
-below when table parts were seen before.
+is shown at all: no blocks, no rows, and the "Waiting for a complete tensor
+list" line of the section above.
 
 ### The fault pulse
 
 A tensor pulses (`faultedNow`) when an `xray.faults.tensors` event of its
 model lists it with `hard_faults` above 0 and that event's `mono_ns` is at or
 after the `mono_ns` of the model's newest `xray.residency.sample`: the
-residency sample is the first thing X-ray emits for a model in a tick, so
-this is "faulted in the cursor's tick". The comparison is by value with `>=`
+residency sample is the first thing X-ray emits for a model each time it
+samples, so this is "faulted since X-ray's latest sample", which is how every
+text of the tab says it. The comparison is by value with `>=`
 (a tie pulses, whatever the list order), every fault event of the tick counts
 (X-ray sends up to 16 per model per tick), and table parts that follow in the
 same tick do not end it. Without a visible residency sample nothing pulses.
@@ -158,11 +254,12 @@ There is no time window.
 | --- | --- |
 | No `xray.*` event | The flat panel's one-line hint, word for word, and nothing else |
 | X-ray events, a complete tensor table | "tensors": the scene above and a table row per tensor |
-| X-ray events, no `xray.model.tensors` seen for the model (X-ray older than 0.2.0) | "layers": one slab per layer cell from `xray.residency.sample.layers`, all the same size (the samples carry no sizes), a table row per cell, and the line "Per-tensor detail needs Sonder X-ray 0.2.0 or newer." |
-| Table parts were seen but no complete table is in use: parts missing, rows that do not add up to `tensor_count`, or a reset (new mapping, main-stream gap) not yet followed by a complete table | The line "The tensor table is incomplete at the replay cursor." No tensor is drawn; per-layer slabs are shown when layer samples exist. A partial table is never drawn as a complete one |
-| The model is unmapped (`xray.model.unmapped`) | An "unmapped" tag and note, no blocks and no table rows. The GPU columns stay: they are the process's VRAM, not the file's pages |
+| X-ray older than 0.2.0, which sends no tensor table (`tableState` `unsupported`) | "layers": one slab per layer cell from `xray.residency.sample.layers`, all the same size (the samples carry no sizes), a table row per cell, and the line "Per-tensor detail needs Sonder X-ray 0.2.0 or newer." |
+| X-ray 0.2.0 or newer, no tensor table in view yet (`awaited`) | "layers" as above, and the line "Waiting for X-ray's tensor list." |
+| A table is expected but none is complete: parts missing, rows that do not add up to `tensor_count`, or a reset (a new mapping after table parts were seen, a main-stream gap) not yet followed by a complete table (`interrupted`) | The line "Waiting for a complete tensor list from X-ray." No tensor is drawn; per-layer slabs are shown when layer samples exist. A partial table is never drawn as a complete one |
+| The model is unmapped (`xray.model.unmapped`) | An "unmapped" tag and the line "The model file is no longer mapped. There are no tensors to show at the replay cursor; they return when the process maps the file again." No blocks, no table rows and no key of the tones. The GPU columns stay: they are the process's VRAM, not the file's pages |
 | A model without a residency sample yet | A note that nothing is drawn until X-ray reports one |
-| More than one model | A "Model" picker. The default is the first model of the read model (most recently sampled); the user's choice is kept while that model exists, and returns when the cursor comes back to it |
+| More than one model | A "Model" picker. The default is the first model of the read model (most recently sampled); the user's choice is kept while that model exists, and returns when the cursor comes back to it. Two mappings of one producer with the same file name are two entries, "... · mapping 1" and "... · mapping 2". A re-map is a new model (a new key), so a choice made for the old mapping does not carry over to the new one |
 | No WebGL 2, or the context is lost | The table, the legend, the summary and the GPU list are the whole view; a note says so |
 
 Synthetic data is labelled as everywhere else: a "synthetic" tag beside the
@@ -174,36 +271,52 @@ synthetic banner).
 
 - Drag orbits, right-drag pans, Ctrl/Cmd + wheel zooms. A plain wheel scrolls
   the page, so the canvas never traps scrolling. Buttons above the canvas
-  rotate, tilt, zoom and reset the view.
-- Hover names the tensor: type, bytes, layer and group, resident share (number
+  rotate, tilt, zoom and reset the view, and the hint after "Reset view" says
+  "Drag to rotate · right-drag to pan · Ctrl+wheel to zoom" (the tab does not
+  detect the platform, so the hint names Ctrl only).
+- Hover names the tensor: type, size, layer and group, resident share (number
   and tone in words), cumulative hard faults and fault bytes. Hovering a GPU
   column gives the adapter's numbers.
 - Click selects a block, outlines it, scrolls its row into view inside the
   table and opens the tensor's newest evidence event (`evidenceId`) in the
   Inspector. Like 3D Inference, this does not move the replay cursor: seeking
   to an old keyframe would rewind the scene the user is looking at. "Move
-  cursor here" in the Inspector does that on request. Escape or "Clear
-  selection" clears it.
-- The table is the keyboard path to the same: it is one Tab stop, Up/Down,
-  Page Up/Down, Home and End move between rows, and Enter or Space on a row
-  selects it and opens its evidence. Column headers sort (name, layer, group,
-  type, bytes, resident share, hard faults); "File order" restores the model
-  file's order.
+  cursor here" in the Inspector does that on request.
+- The selection readout is directly under the canvas, above the legend, so a
+  click in the scene shows what was selected without scrolling (checked at
+  1440x1000). It carries a "Clear selection" button; Escape does the same.
+  When the cursor moves to where the selected block is not shown, the readout
+  names it as the table did ("The selected layer cell (layer 3) is not in the
+  model shown at the replay cursor.") and keeps the button.
+- The table is the keyboard path to the same. Its Tab order is: the table's
+  scroll region (focusable so the arrow keys scroll it, like the table region
+  of 3D Inference), each column header's sort button, then the rows as one
+  stop. Within the rows Up/Down, Page Up/Down, Home and End move, and Enter or
+  Space selects the row and opens its evidence. Column headers sort (name,
+  layer, group, type, size, resident share, hard faults); "File order"
+  restores the model file's order.
+- The table is at least 40rem wide so its seven columns do not crush the name
+  column. In a narrower column (1024x768) it scrolls sideways inside its own
+  box, and "Resident" and "Hard faults" are then reached by scrolling it.
 
 ## Accessibility and fallback
 
 - The canvas has `role="img"`, a name with the model file and a description
   (`#x3d-summary`) stating the model, the tensor count, the resident share
   X-ray last sampled and how many tensors are in each tone.
-- The table (name, layer, group, type, bytes, resident share, hard faults) is
+- The table (name, layer, group, type, size, resident share, hard faults) is
   always present and carries every number the scene shows. "Hard faults" reads
   "not traced" when the events carry no total for the row, never 0 or a dash;
-  the summary that describes the canvas says "Hard faults are not traced."
+  the summary that describes the canvas says "Hard faults: not traced." and
+  how to turn tracing on.
 - A flash is an opacity change of an overlay at 1.1 Hz (under the three
   flashes per second of WCAG 2.3.1) and is off with reduced motion.
 - All colours come from the design tokens of the current theme
   (`tests/xray3d/tones.test.ts` checks the scene's tones against the flat
-  panel's CSS classes); the theme toggle recolours the scene in place.
+  panel's CSS classes); the theme toggle recolours the scene in place. The
+  fault pin's token is checked there against every tone, the canvas
+  background, the selection outline and the error red in both themes (CIE76
+  colour difference above 40).
 
 ## Implementation notes
 
@@ -218,8 +331,8 @@ synthetic banner).
 
 - three.js stays out of the main bundle. `viewTabs.ts` imports the panel with
   a dynamic `import()` through `LazyPanel` when the tab is first opened.
-  Build of 2026-12-04: `xray3dPanel-*.js` 57.22 kB (19.36 kB gzip) plus
-  7.06 kB CSS; three.js and OrbitControls are one chunk shared with 3D
+  Build of 2026-12-04: `xray3dPanel-*.js` 60.90 kB (20.64 kB gzip) plus
+  7.84 kB CSS; three.js and OrbitControls are one chunk shared with 3D
   Inference (`OrbitControls-*.js`, 563.18 kB, 139.05 kB gzip), loaded by
   whichever 3D tab is opened first; the main `index-*.js` contains no three
   code.
@@ -230,8 +343,12 @@ synthetic banner).
   key is a hash of the table's content, not `table_seq`, so the keyframe X-ray
   repeats every 60 s with the same table rebuilds nothing. The instance
   buffers are replaced only when a table has more tensors than they hold.
-- Nothing is derived or drawn again while `xray3dStamp` (last visible X-ray
-  event and their count) is unchanged. The scene renders single frames on
+- Nothing is derived or drawn again while `xray3dStamp` is unchanged. The
+  stamp is the id of the last event the read model reads and how many it
+  reads, through the same filter as `buildXray3dView` (`readFilter` in
+  `model.ts`): every `xray.*` event, plus any other main-stream event of a
+  producer that has sent an `xray.*` event on its main stream, because such
+  an event takes part in the sequence-gap check. The scene renders single frames on
   demand; a render loop runs only while a faulting block flashes, and nothing
   renders while the tab or the page is hidden.
 - `dispose` releases the instanced meshes, geometries, materials, listeners
@@ -254,13 +371,25 @@ synthetic banner).
 - Scene labels are dropped by an estimate of their width (characters, not
   measured text), so a long group name can be dropped slightly early or late.
   The table and legend always name every group.
-- A hard-fault flash is shown for tensors the read model marks as faulting in
-  the cursor's tick (`faultedNow`, "The fault pulse" above); the tab adds no
-  rule of its own. X-ray reports at most 512 tensors per model per tick, so
-  in a tick with more faulting tensors the rest pulse one tick late.
+- A hard-fault flash is shown for tensors the read model marks as faulting
+  since X-ray's latest sample (`faultedNow`, "The fault pulse" above); the tab
+  adds no rule of its own. X-ray reports at most 512 tensors per model per
+  sample, so when more tensors fault the rest pulse one sample late.
 - A main-stream gap cannot be told from a deliberate filter: any list of
   events that leaves out some of a producer's main-stream events reads as a
   gap, and the per-tensor view is empty until the next complete table.
+- Whether a producer sends tables is read from `producer.version` until a
+  table part is in view. An X-ray build that reports no version, or one that
+  does not start with numbers, is treated as older than 0.2.0 until then.
+- With an unmapped model the GPU column is the only thing in the scene, and
+  the camera fits it to the canvas, so it is drawn much larger than beside a
+  model.
+- A re-mapped model's predecessor is removed by its `xray.model.unmapped` and
+  the `xray.model.mapped` that follows. When the visible events hold samples
+  of the old mapping but not its `xray.model.unmapped` (the samples stream
+  reaches further back than the main stream), the old mapping stays listed
+  with its last sample beside the new one, told apart by " · mapping N",
+  until its samples leave the visible events.
 
 ## How to test
 
@@ -272,32 +401,45 @@ npx playwright test e2e/xray3d.spec.ts
 - `tests/xray3d/model.test.ts`: the synthetic fixture against the producer's
   contract (stream of each event, 24-row parts and their node counts, fault
   entries before a keyframe's table, tracing off, a re-map, two models), and
-  the per-tensor rule: totals from rows, unknown against 0, entries before
-  and after a table, re-map, main-stream and samples-stream gaps, partial
-  tables, the pulse, metadata from the table, every pair of independent
-  stream suffixes and every main-stream suffix of one fixture history.
+  the per-tensor rule: totals from rows, unknown against 0, rows and
+  change entries without finite numbers, entries before and after a table,
+  re-map, main-stream and samples-stream gaps, partial tables, `tableState`
+  (older producer, awaited, interrupted), the pulse, metadata from the table,
+  every pair of independent stream suffixes and every main-stream suffix of
+  one fixture history (also with two mappings of the same file name), the
+  `mapping` key rule (two same-named mappings, events without `mapping`, the
+  removal of a re-mapped model's predecessor, a link without `mapping`), and
+  `xray3dStamp` against the events the view reads.
 - `tests/xray3d/layout.test.ts`: the size scale, group order, axes, terrace,
   the caps rule, 100 to 2,051 tensors, layers and empty modes, GPU columns,
   labels, the layout key, the camera fit and picking.
 - `tests/xray3d/readout.test.ts`, `tones.test.ts`: rows, sorting, model
-  choice, the texts, label culling, the hint against the flat panel's, tone
-  colours against the flat panel's CSS, no colour literals in `xray3d.css`.
+  choice, the texts and the notices word for word, label culling, the hint
+  against the flat panel's, the percentage against its tone, tone colours
+  against the flat panel's CSS, the fault pin's colour against the tones, no
+  colour literals in `xray3d.css`.
 - `tests/xray3d/scene.test.ts`: the three.js scene against a stand-in canvas
   and renderer (no WebGL): one instanced mesh, no allocation on updates,
   buffer reuse, the flash loop and reduced motion, context loss, dispose,
-  picking and the camera.
+  picking, the camera, and the row labels against the embeddings block at
+  three canvas sizes.
 - `e2e/xray3d.spec.ts` (real Chromium and WebGL): the tab and its lazy chunk,
   one block per tensor of the fixture, hover, click to Inspector, the keyboard
   path, sorting, the replay cursor, cold layers, faults and reduced motion,
-  a session without fault tracing ("not traced", never 0), layers mode, an
-  incomplete table, two models and the picker, an unmapped
-  model, the no-WebGL fallback, layout at 1440x1000 and 1024x768, theme
-  colours, and axe in both themes.
+  a session without fault tracing ("not traced", never 0), an older producer,
+  a 0.2.0 producer with no table in view, one after dropped events and one
+  with a table part missing (each recording numbered again, so only the state
+  under test differs), two models and the picker, an unmapped model, the
+  no-WebGL fallback, layout at 1440x1000 and 1024x768 (row labels against the
+  embeddings block, the key against blocks and labels), the selection readout
+  on screen at 1440x1000, the table at 1024x768, theme colours, and axe in
+  both themes. It writes screenshots of these states to `test-results/shots/`.
 
 To look at it by hand, write the synthetic X-ray session to a file and open
 it with "Open recording..." (the data is SYNTHETIC and is labelled so; pass
 `{ hardFaultTracing: false }` to `xrayFixtureEvents` for a session without
-fault totals):
+fault totals, or `{ models: 2, sameName: true }` for two mappings with the
+same `model` and `model_file`):
 
 ```sh
 node -e "import('./scripts/xray-fixture-events.mjs').then((m) => process.stdout.write(m.xrayFixtureEvents().map((e) => JSON.stringify(e)).join('\n') + '\n'))" > xray-synthetic.ndjson

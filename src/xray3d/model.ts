@@ -15,9 +15,40 @@
  */
 import type { ObservatoryEvent } from "../protocol/events";
 import { sequenceStreamKey } from "../query/identity";
-import { buildXrayView, isXrayEvent, type XrayGpuAdapter, type XrayModel } from "../xray/model";
+import { buildXrayView, isXrayEvent, xrayModelKey, xraySameName, type XrayGpuAdapter, type XrayModel } from "../xray/model";
 
 export type Xray3dMode = "tensors" | "layers" | "none";
+
+/**
+ * Where the model's tensor table stands at the cursor:
+ * - "complete": a complete table is in use (mode "tensors").
+ * - "unsupported": no table part is in view and the producer's version is below 0.2.0 (the first version that
+ *   sends tables) or cannot be read as a version.
+ * - "awaited": the producer sends tables (version 0.2.0 or newer, or a table part was seen whatever the version
+ *   says), no part of one is in view yet and nothing reset the model's per-tensor state. X-ray repeats the table.
+ * - "interrupted": the producer sends tables, and either a table is partly in view (parts missing, or rows that
+ *   do not add up to `tensor_count`), or the per-tensor state was reset (a new mapping or an unmap after table
+ *   parts were seen, or a gap in the producer's main-stream sequence) and no complete table has followed.
+ */
+export type Xray3dTableState = "complete" | "unsupported" | "awaited" | "interrupted";
+
+/** The first Sonder X-ray version that sends xray.model.tensors (Sonder-Xray docs/EVENTS.md). */
+export const XRAY_TABLE_MIN_VERSION: readonly [number, number, number] = [0, 2, 0];
+
+/**
+ * True when `version` reads as `major.minor[.patch]` (an optional leading "v", anything after the numbers
+ * ignored, so "0.2.0-dev" counts as 0.2.0) and is at least XRAY_TABLE_MIN_VERSION. False for anything else.
+ */
+export function xraySendsTables(version: unknown): boolean {
+    if (typeof version !== "string") return false;
+    const m = /^v?(\d+)\.(\d+)(?:\.(\d+))?/.exec(version.trim());
+    if (!m) return false;
+    const got = [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)];
+    for (let i = 0; i < 3; i += 1) {
+        if (got[i]! !== XRAY_TABLE_MIN_VERSION[i]!) return got[i]! > XRAY_TABLE_MIN_VERSION[i]!;
+    }
+    return true;
+}
 
 export interface Xray3dTensor {
     /** Position in the GGUF file order (0-based), stable across updates. */
@@ -53,12 +84,14 @@ export interface Xray3dTensor {
 }
 
 export interface Xray3dModel {
-    /** Same key as XrayModel.key in src/xray/model.ts (producer instance + model file). */
+    /** Same key as XrayModel.key in src/xray/model.ts: producer instance + mapping id, or + model file for events without one. */
     key: string;
     instance: string;
     node: string;
     model: string;
     modelFile: string;
+    /** X-ray's id of this mapping (`mapping`); null when the events carry none (X-ray 0.1.0, older recordings). */
+    mapping: number | null;
     siModel: string | null;
     architecture: string | null;
     layerCount: number;
@@ -66,11 +99,9 @@ export interface Xray3dModel {
     mode: Xray3dMode;
     /** table_seq of the keyframe in use, null in "layers"/"none" mode. Restarts at 1 for a new mapping. */
     tableSeq: number | null;
-    /**
-     * False when table parts of this model were seen but no complete table is in use: parts are missing, the
-     * rows do not add up to `tensor_count`, or the per-tensor state was reset since (a new mapping, an unmap,
-     * or a gap in the producer's main-stream sequence) and no complete table has followed.
-     */
+    /** Why there is or is not a tensor table in use; see Xray3dTableState. */
+    tableState: Xray3dTableState;
+    /** False exactly when `tableState` is "interrupted". */
     tableComplete: boolean;
     tensorCount: number;
     /** File order. Empty unless mode is "tensors". */
@@ -159,12 +190,17 @@ interface ModelState {
     node: string;
     model: string;
     modelFile: string;
+    mapping: number | null;
+    /** As `XrayModel.unmapped`, by the same events: an unmapped state leaves when the same name is mapped again. */
+    unmapped: boolean;
     /** The table being assembled: the parts of the `table_seq` seen last. */
     pending: TableRec | null;
     /** The complete table in use (the base). */
     best: TableRec | null;
     /** True once any table part of this model was seen; a reset does not clear it. */
     partsSeen: boolean;
+    /** True from a main-stream gap of the producer until the model's next complete table. */
+    gapped: boolean;
     /** Per tensor, the newest change after the base table. Empty while there is no base. */
     changes: Map<string, ChangeRec>;
     /** Per tensor, the largest totals of the fault entries after the base table. Empty while there is no base. */
@@ -226,17 +262,19 @@ function parseRows(v: unknown): RawTensor[] {
         if (item === null || typeof item !== "object") continue;
         const t = item as Record<string, unknown>;
         const name = str(t.tensor);
-        if (name === null) continue;
-        const layer = num(t.layer);
         const bytes = num(t.bytes);
         const ratio = num(t.resident_ratio);
+        // A row without a name, a size or a resident ratio cannot be shown as it is: it is not counted, so its
+        // table never adds up to `tensor_count`. Unknown is never drawn as 0 B or 0%.
+        if (name === null || bytes === null || ratio === null) continue;
+        const layer = num(t.layer);
         rows.push({
             name,
             layer: layer === null ? -1 : Math.trunc(layer),
             group: str(t.group) ?? "other",
             type: str(t.type) ?? "?",
-            bytes: bytes === null ? 0 : Math.max(0, bytes),
-            ratio: ratio === null ? 0 : clamp01(ratio),
+            bytes: Math.max(0, bytes),
+            ratio: clamp01(ratio),
             faults: nonNegative(t.hard_faults_total),
             faultBytes: nonNegative(t.hard_fault_bytes_total),
         });
@@ -245,15 +283,42 @@ function parseRows(v: unknown): RawTensor[] {
 }
 
 /**
- * Builds the view from events in replay order. Only X-ray events are read; a
- * session without any gives `present: false`.
+ * The events `buildXray3dView` reads, as a predicate to call once per event in
+ * list order (it keeps state): every xray.* event, and every other main-stream
+ * event of a producer name that has already sent an xray.* event on its main
+ * stream (such an event uses the same `sequence` counter, so its absence is a
+ * gap). `buildXray3dView` and `xray3dStamp` both go through it, so the stamp
+ * covers exactly what the view is built from.
+ */
+function readFilter(): (e: ObservatoryEvent) => boolean {
+    /** Producer names that sent an X-ray event on their main stream. */
+    const xrayProducers = new Set<string>();
+    return (e) => {
+        if (isXrayEvent(e)) {
+            if (onMainStream(e)) xrayProducers.add(e.producer.name);
+            return true;
+        }
+        return xrayProducers.has(e.producer.name) && onMainStream(e);
+    };
+}
+
+/**
+ * Builds the view from events in replay order. Only the events `readFilter`
+ * passes are read; a session without any X-ray event gives `present: false`.
  *
- * The per-tensor rule, per model (key: producer instance + model file):
+ * A model is one mapping: its key is the producer instance and the event's
+ * `mapping`, or the instance and the model file for events without one
+ * (`xrayModelKey`). An unmapped model leaves the list when a later
+ * `xray.model.mapped` of the same instance carries the same `model` and
+ * `model_file`, so re-maps do not pile up.
+ *
+ * The per-tensor rule, per model:
  * 1. `xray.model.mapped`, `xray.model.unmapped` and a gap in the `sequence`
  *    of the producer's main stream reset the model's tables, changes, fault
  *    totals and pulses. A gap in the samples stream resets nothing.
  * 2. A table is complete when parts 0..parts-1 of one `table_seq` are present
- *    and their rows add up to `tensor_count`. It then becomes the base, and
+ *    and their rows add up to `tensor_count`. A row counts only with a name, a
+ *    finite `bytes` and a finite `resident_ratio`. It then becomes the base, and
  *    changes and fault totals from before it are dropped. `table_seq` is never
  *    compared across tables: the table completed last is the base.
  * 3. Ratio: the row's value, then `to` of every change after the base.
@@ -277,8 +342,7 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
     const byInstance = new Map<string, ModelState[]>();
     /** Last `sequence` seen per main sequence stream (`sequenceStreamKey`). */
     const lastMainSeq = new Map<string, number>();
-    /** Producer names that sent an X-ray event: their other main-stream events use the same counter. */
-    const xrayProducers = new Set<string>();
+    const reads = readFilter();
     // The key of the previous main-stream event, reused while the producer's name, node and instance are the same.
     let memo: { name: string; node: string; instance: string; key: string } | null = null;
     const mainKey = (e: ObservatoryEvent): string => {
@@ -296,7 +360,7 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
     const stateFor = (e: ObservatoryEvent, a: Record<string, unknown>): ModelState => {
         const file = str(a.model_file) ?? str(a.model) ?? "model";
         const instance = instanceOf(e);
-        const key = `${instance}|${file}`;
+        const key = xrayModelKey(e, a);
         let s = states.get(key);
         if (!s) {
             s = {
@@ -305,9 +369,12 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
                 node: e.producer.node_id,
                 model: str(a.model) ?? file,
                 modelFile: file,
+                mapping: num(a.mapping),
+                unmapped: false,
                 pending: null,
                 best: null,
                 partsSeen: false,
+                gapped: false,
                 changes: new Map(),
                 faults: new Map(),
                 pulses: [],
@@ -327,32 +394,64 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
 
     for (let pos = 0; pos < events.length; pos += 1) {
         const e = events[pos]!;
-        const xray = isXrayEvent(e);
-        if (!xray && !xrayProducers.has(e.producer.name)) continue;
+        if (!reads(e)) continue;
         if (onMainStream(e)) {
-            if (xray) xrayProducers.add(e.producer.name);
             const key = mainKey(e);
             const last = lastMainSeq.get(key);
             if (last !== undefined && e.sequence !== last + 1) {
                 // Main-stream events are missing (or out of order): what was built from the ones before cannot be continued.
-                for (const s of byInstance.get(instanceOf(e)) ?? []) resetPerTensor(s);
+                for (const s of byInstance.get(instanceOf(e)) ?? []) {
+                    resetPerTensor(s);
+                    s.gapped = true;
+                }
             }
             lastMainSeq.set(key, e.sequence);
         }
-        if (!xray) continue;
+        if (!isXrayEvent(e)) continue;
         const a = e.attributes as Record<string, unknown>;
         switch (e.event_type) {
-            case "xray.model.mapped":
-                resetPerTensor(stateFor(e, a));
+            case "xray.model.mapped": {
+                const s = stateFor(e, a);
+                resetPerTensor(s);
+                s.unmapped = false;
+                // A re-map has a new mapping id: the unmapped model of the same name it replaces leaves the list.
+                const list = byInstance.get(s.instance)!;
+                for (let i = list.length - 1; i >= 0; i -= 1) {
+                    const o = list[i]!;
+                    if (o === s || !o.unmapped || !xraySameName(o, s)) continue;
+                    // Its table parts showed that this producer sends tables: the new mapping's table is awaited as a re-map's.
+                    s.partsSeen = s.partsSeen || o.partsSeen;
+                    states.delete(o.key);
+                    list.splice(i, 1);
+                }
                 break;
-            case "xray.model.linked":
-                stateFor(e, a);
+            }
+            case "xray.model.linked": {
+                // As in src/xray/model.ts: a link without `mapping` is read for the mapped models of that name
+                // which have a mapping id, and adds no model keyed by the name beside them.
+                const linked =
+                    num(a.mapping) === null
+                        ? (byInstance.get(instanceOf(e)) ?? []).filter((o) => {
+                              const file = str(a.model_file) ?? str(a.model) ?? "model";
+                              return o.mapping !== null && !o.unmapped && o.modelFile === file && o.model === (str(a.model) ?? file);
+                          })
+                        : [];
+                if (linked.length > 0) {
+                    for (const s of linked) s.latest = e;
+                } else {
+                    stateFor(e, a).unmapped = false;
+                }
                 break;
-            case "xray.model.unmapped":
-                resetPerTensor(stateFor(e, a));
+            }
+            case "xray.model.unmapped": {
+                const s = stateFor(e, a);
+                resetPerTensor(s);
+                s.unmapped = true;
                 break;
+            }
             case "xray.residency.sample": {
                 const s = stateFor(e, a);
+                s.unmapped = false;
                 const ns = e.mono_ns;
                 if (s.residencyNs === null || ns > s.residencyNs) {
                     s.residencyNs = ns;
@@ -395,6 +494,7 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
                         // Complete: this part is the table's last. Everything recorded so far is before it.
                         s.best = t;
                         s.pending = null;
+                        s.gapped = false;
                         s.changes.clear();
                         s.faults.clear();
                     }
@@ -532,19 +632,24 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
         evidence.set(s.latest.event_id, s.latest);
         // The table parts repeat what xray.model.mapped says; they fill in when that event is not in view.
         const meta = s.meta;
+        // A table part in view shows that the producer sends tables, whatever its version string says.
+        const sendsTables = s.partsSeen || xraySendsTables(s.latest.producer.version);
+        const tableState: Xray3dTableState = table !== null ? "complete" : !sendsTables ? "unsupported" : s.partsSeen || s.gapped ? "interrupted" : "awaited";
         return {
             key: s.key,
             instance: s.instance,
             node: s.node,
             model: s.model,
             modelFile: s.modelFile,
+            mapping: s.mapping,
             siModel: b?.siModel ?? meta?.siModel ?? null,
             architecture: b?.architecture ?? meta?.architecture ?? null,
             layerCount: b && b.layerCount > 0 ? b.layerCount : (meta?.layerCount ?? 0),
             layerBucket: b?.layerBucket ?? 1,
             mode,
             tableSeq,
-            tableComplete: table !== null || !s.partsSeen,
+            tableState,
+            tableComplete: tableState !== "interrupted",
             tensorCount: tensors.length,
             tensors,
             layers: layers.slice(),
@@ -581,12 +686,20 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
     return { present: base.present, models: out, gpu: [...gpu.values()], events: evidence };
 }
 
-/** Signature that changes exactly when the view would draw differently: last visible xray event id + visible xray event count. */
+/**
+ * Signature of the events `buildXray3dView` reads from `events` (the same
+ * `readFilter`): the id of the last one and how many there are. For the
+ * prefixes of one event list (the replay cursor) and for a list that only
+ * grows (live), two lists with the same stamp read the same events, so the
+ * view is the same; an event that is not read never changes it. One pass, no
+ * allocation besides the filter's set.
+ */
 export function xray3dStamp(events: readonly ObservatoryEvent[]): string {
+    const reads = readFilter();
     let count = 0;
     let lastId = "";
     for (const e of events) {
-        if (!isXrayEvent(e)) continue;
+        if (!reads(e)) continue;
         count += 1;
         lastId = e.event_id;
     }

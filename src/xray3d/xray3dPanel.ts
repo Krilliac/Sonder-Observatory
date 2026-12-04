@@ -5,16 +5,17 @@
  * layer and tensor group, sized by bytes and coloured by how much of it is
  * resident in RAM at the replay cursor. The scene is drawn by scene.ts from
  * the layout of layout.ts; this module owns the DOM around it: the model
- * picker, the camera buttons, the legend, the hover label, the selection
- * readout, the GPU list and the tensor table (the text alternative of the
- * canvas and the whole view without WebGL).
+ * picker, the camera buttons, the colour key inside the canvas frame, the
+ * hover label, the selection readout under the canvas, the legend, the GPU
+ * list and the tensor table (the text alternative of the canvas and the whole
+ * view without WebGL).
  *
  * It displays only what the visible X-ray events carry (model.ts) and never
  * talks to X-ray itself.
  */
 import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
-import { fmtBytes, residencyTone, type XrayGpuAdapter } from "../xray/model";
+import { fmtBytes, residencyTone, xrayMappingSuffix, type XrayGpuAdapter } from "../xray/model";
 // The tone classes (.xray-cold ... .xray-full) of the flat Memory panel colour the legend and the table here too.
 import "../xray/xray.css";
 import { layoutKey, layoutModel, type MemoryLayout } from "./layout";
@@ -23,15 +24,17 @@ import {
     buildRows,
     chooseModel,
     cullLabels,
+    faultLegendText,
     faultsTraced,
     FILE_ORDER,
+    memoryNotices,
     modelFacts,
     modelOptionLabels,
     nextSort,
-    NOT_TRACED,
     rowFacts,
     sortRows,
     summaryText,
+    UNTRACED_TEXT,
     XRAY3D_HINT,
     type MemoryRow,
     type ProjectedLabel,
@@ -48,7 +51,7 @@ import {
     type SceneHit,
 } from "./scene";
 import { TensorTable } from "./tensorTable";
-import { fmtPercent, TONE_TEXT, toneIndex, TONES } from "./tones";
+import { fmtPercent, TONE_KEY, TONE_TEXT, toneIndex, TONES } from "./tones";
 import "./xray3d.css";
 
 export interface Xray3dCallbacks {
@@ -76,8 +79,10 @@ export interface Xray3dTestHook {
     blockIds(): string[];
     /** Client coordinates of the middle of a block's top face. */
     screenPoint(id: string): { x: number; y: number } | null;
+    /** Client rectangle around a block as drawn (the bounds of its projected corners). */
+    screenBox(id: string): { left: number; top: number; right: number; bottom: number } | null;
     selected(): string | null;
-    /** Ids of the blocks marked as faulting in the cursor's tick. */
+    /** Ids of the blocks marked as faulting since X-ray's latest sample at the cursor. */
     faulted(): string[];
     animating(): boolean;
     reducedMotion(): boolean;
@@ -115,6 +120,8 @@ function cameraControls(onAction: (action: CameraAction) => void): HTMLElement {
             h("button", { type: "button", class: "small x3d-cam-btn", "data-camera": action, "aria-label": label, title: label, text: glyph }),
         ),
         h("button", { type: "button", class: "small", "data-camera": "reset", text: "Reset view" }),
+        // The scene also takes Cmd + wheel; this tab does not detect the platform, so the hint names Ctrl only.
+        h("span", { class: "muted small x3d-cam-hint", text: "Drag to rotate · right-drag to pan · Ctrl+wheel to zoom" }),
     );
     group.addEventListener("click", (ev) => {
         const action = (ev.target as HTMLElement).closest<HTMLElement>("[data-camera]")?.dataset.camera as CameraAction | undefined;
@@ -162,6 +169,7 @@ export class Xray3dPanel {
     private readonly canvasWrap: HTMLElement;
     private readonly canvas: HTMLCanvasElement;
     private readonly labels: HTMLElement;
+    private readonly key: HTMLElement;
     private readonly hoverLabel: HTMLElement;
     private readonly canvasNote: HTMLElement;
     private readonly legend: HTMLElement;
@@ -194,6 +202,8 @@ export class Xray3dPanel {
     private layout: MemoryLayout = layoutModel(null, []);
     private sort: SortState = FILE_ORDER;
     private selectedId: string | null = null;
+    /** How the selection reads when its row is no longer shown: the row's display name, never its id. */
+    private selectedLabel: { name: string; what: "tensor" | "layer cell" } | null = null;
     private hover: SceneHit | null = null;
     private hoverStamp = "";
     private labelStamp = "";
@@ -233,7 +243,15 @@ export class Xray3dPanel {
         this.labels = h("div", { class: "x3d-labels", "aria-hidden": "true" });
         this.hoverLabel = h("div", { class: "x3d-hover", "aria-hidden": "true", hidden: true });
         this.canvasNote = h("p", { class: "muted x3d-canvas-note", hidden: true });
-        this.canvasWrap = h("div", { class: "x3d-canvas-wrap" }, this.canvas, this.labels, this.canvasNote, this.hoverLabel);
+        // The five tones, inside the canvas frame so the colours are explained without scrolling. Text, not a picture:
+        // it is the legend of the block colours for everyone. Pointer events pass through it to the canvas.
+        this.key = h(
+            "div",
+            { class: "x3d-key", role: "group", "aria-label": "Block colour: resident share", hidden: true },
+            h("span", { class: "x3d-key-title", text: "Resident" }),
+            h("ul", { class: "x3d-key-tones" }, ...TONES.map((tone) => h("li", { "data-tone": tone }, h("span", { class: `x3d-tone xray-${tone}`, "aria-hidden": "true" }), TONE_KEY[tone]))),
+        );
+        this.canvasWrap = h("div", { class: "x3d-canvas-wrap" }, this.canvas, this.labels, this.key, this.canvasNote, this.hoverLabel);
         this.legend = h("ul", { class: "legend x3d-legend", "aria-label": "3D Memory legend" });
         this.summary = h("p", { id: "x3d-summary", class: "muted small x3d-summary" });
         this.selection = h("div", { class: "x3d-selection", "aria-live": "polite" });
@@ -265,9 +283,10 @@ export class Xray3dPanel {
             ),
             this.notices,
             this.canvasWrap,
+            // Directly under the canvas: a click in the scene shows its result without scrolling.
+            this.selection,
             this.legend,
             this.summary,
-            this.selection,
             this.gpuSection,
             h(
                 "section",
@@ -327,6 +346,10 @@ export class Xray3dPanel {
             screenPoint: (id) => {
                 const row = this.rowsById.get(id);
                 return row ? (this.scene?.screenPoint(row.index) ?? null) : null;
+            },
+            screenBox: (id) => {
+                const row = this.rowsById.get(id);
+                return row ? (this.scene?.screenBox(row.index) ?? null) : null;
             },
             selected: () => this.selectedId,
             faulted: () => this.rows.filter((r) => r.faultedNow).map((r) => r.id),
@@ -483,34 +506,7 @@ export class Xray3dPanel {
     }
 
     private renderNotices(): void {
-        const model = this.model;
-        const items: { id: string; strong: string; text: string }[] = [];
-        if (!this.webgl) {
-            items.push({
-                id: "webgl",
-                strong: "WebGL 2 is unavailable in this browser. ",
-                text: "The table below is the whole view: it lists every tensor with the numbers the 3D scene would show.",
-            });
-        }
-        if (!model) {
-            items.push({ id: "no-model", strong: "No model file is mapped at the replay cursor. ", text: "X-ray is connected; a model appears here once the process maps one." });
-        } else if (model.unmapped) {
-            items.push({ id: "unmapped", strong: "Unmapped. ", text: "The process no longer maps this file at the replay cursor, so nothing is drawn as resident." });
-        } else if (!model.tableComplete) {
-            items.push({
-                id: "incomplete",
-                strong: "The tensor table is incomplete at the replay cursor. ",
-                text: `Parts of it are missing, so no tensors are drawn.${model.mode === "layers" ? " Per-layer residency is shown instead." : ""}`,
-            });
-        } else if (model.mode === "layers") {
-            items.push({
-                id: "layers",
-                strong: "Per-tensor detail needs Sonder X-ray 0.2.0 or newer. ",
-                text: `This session carries per-layer residency only: one slab per layer${model.layerBucket > 1 ? ` cell (${model.layerBucket} layers each)` : ""}.`,
-            });
-        } else if (model.mode === "none") {
-            items.push({ id: "waiting", strong: "No residency sample for this model at the replay cursor yet. ", text: "Nothing is drawn until X-ray reports one." });
-        }
+        const items = memoryNotices(this.model, this.webgl);
         const stamp = items.map((i) => `${i.id}|${i.text}`).join("\u0001");
         if (stamp === this.noticeStamp) {
             return;
@@ -536,45 +532,56 @@ export class Xray3dPanel {
         const reduced = this.reducedMotion();
         const rows = layout.rows.map((r) => r.group).join(", ");
         const traced = this.model !== null && faultsTraced(this.model);
+        // The key of the five tones is in the canvas frame while something is drawn in them.
+        this.key.hidden = layout.mode === "empty";
         const stamp = `${this.webgl}|${layout.mode}|${rows}|${layout.gpu.length}|${reduced}|${this.model?.layerBucket ?? 1}|${traced}`;
         if (stamp === this.legendStamp) {
             return;
         }
         this.legendStamp = stamp;
         const item = (swatch: string, text: string): HTMLElement => h("li", {}, h("span", { class: `swatch x3d-sw ${swatch}`, "aria-hidden": "true" }), text);
-        const items: HTMLElement[] = TONES.map((tone) => item(`xray-${tone}`, `${TONE_TEXT[tone][0]!.toUpperCase()}${TONE_TEXT[tone].slice(1)}`));
+        const items: HTMLElement[] = [];
+        if (!this.webgl) {
+            // Without the canvas there is no key in its frame: the tones (the table uses them) are listed here.
+            items.push(...TONES.map((tone) => item(`xray-${tone}`, `${TONE_TEXT[tone][0]!.toUpperCase()}${TONE_TEXT[tone].slice(1)}`)));
+        }
         if (this.webgl && layout.mode === "tensors") {
             items.push(
-                item("x3d-sw-size", "Block depth: tensor bytes on a compressed scale (fourth root). 1 MiB or less is the smallest block, 1 GiB or more the largest"),
+                item("x3d-sw-size", "Block length, front to back: tensor size (16× the bytes = 2× the length); 1 MiB or less is the shortest, 1 GiB or more the longest"),
                 item("x3d-sw-axis", "Left to right: embeddings, then the layers in order, then output"),
-                item("x3d-sw-rows", `Rows, back and highest first: ${rows}`),
+                item("x3d-sw-rows", `Rows, back to front: ${rows}`),
             );
             if (traced) {
-                items.push(item("x3d-sw-fault", `Marker above a block: it hard-faulted in the cursor's tick${reduced ? " (no flash: reduced motion)" : "; the block also flashes"}`));
+                items.push(item("x3d-sw-fault", faultLegendText(reduced)));
             }
         } else if (this.webgl && layout.mode === "layers") {
             const bucket = this.model?.layerBucket ?? 1;
             items.push(item("x3d-sw-axis", `Left to right: one slab per layer${bucket > 1 ? ` cell (${bucket} layers each)` : ""}, in order`));
         }
         if (layout.mode !== "empty" && !traced) {
-            // Said with or without WebGL: the table's hard-faults column reads the same words.
-            items.push(item("x3d-sw-untraced", `Hard faults: ${NOT_TRACED} in this session (X-ray reports no fault totals), so no block is marked`));
+            // Said with or without WebGL (the table's hard-faults column reads "not traced" too). No swatch: nothing is drawn for it.
+            items.push(h("li", { class: "x3d-legend-text", "data-legend": "untraced", text: UNTRACED_TEXT }));
         }
         if (this.webgl && layout.gpu.length > 0) {
-            items.push(item("x3d-sw-gpu", "Column beside the model: the process's VRAM (fill) against the adapter's dedicated memory (outline)"));
+            // With no block drawn (an unmapped model) the column stands alone.
+            const where = layout.blocks.length > 0 ? "Column beside the model" : "Column";
+            items.push(item("x3d-sw-gpu", `${where}: the process's VRAM (fill) against the adapter's dedicated memory (outline)`));
         }
         if (this.webgl && layout.blocks.length > 0) {
             items.push(item("x3d-sw-selected", "Outline: the selected block"));
         }
+        this.legend.hidden = items.length === 0;
         this.legend.replaceChildren(...items);
     }
 
     private renderSummary(): void {
         const model = this.model;
-        const text = model ? summaryText(model, this.rows, isSynthetic(this.view, model)) : "No model file is mapped at the replay cursor.";
+        // " · mapping N" where another listed model has the same name, as in the picker.
+        const mapping = model ? xrayMappingSuffix(model, this.view.models) : "";
+        const text = model ? summaryText(model, this.rows, isSynthetic(this.view, model), mapping) : "No model file is mapped at the replay cursor.";
         if (this.summary.textContent !== text) {
             this.summary.textContent = text;
-            this.canvas.setAttribute("aria-label", model ? `3D memory map of ${model.modelFile}` : "3D memory map");
+            this.canvas.setAttribute("aria-label", model ? `3D memory map of ${model.modelFile}${mapping}` : "3D memory map");
         }
     }
 
@@ -614,7 +621,7 @@ export class Xray3dPanel {
             rows: sortRows(this.rows, this.sort),
             sort: this.sort,
             selectedId: this.selectedId,
-            caption: `${layers ? "Layers" : "Tensors"} of ${model ? model.modelFile : "the model"} at the replay cursor. Activate a row to open its evidence event in the Inspector; Up and Down move between rows.`,
+            caption: `${layers ? "Layers" : "Tensors"} of ${model ? `${model.modelFile}${xrayMappingSuffix(model, this.view.models)}` : "the model"} at the replay cursor. Activate a row to open its evidence event in the Inspector; Up and Down move between rows.`,
             emptyText: !model
                 ? "No model file is mapped at the replay cursor."
                 : model.unmapped
@@ -640,8 +647,13 @@ export class Xray3dPanel {
             this.selection.replaceChildren(h("p", { class: "muted small", text: "Select a block in the scene or a row of the table to open its evidence event in the Inspector." }));
             return;
         }
+        const clear = h("button", { type: "button", class: "small", text: "Clear selection", title: "Clear the selection (Escape)" });
+        clear.addEventListener("click", () => this.select(null, "table"));
         if (!row) {
-            this.selection.replaceChildren(h("p", { class: "muted small", text: `The selected tensor (${this.selectedId}) is not in the model shown at the replay cursor.` }));
+            // By the name the row had when it was selected ("layer 3"), never by its internal id ("layer-slot:3").
+            const was = this.selectedLabel;
+            const text = was ? `The selected ${was.what} (${was.name}) is not in the model shown at the replay cursor.` : "The selected block is not in the model shown at the replay cursor.";
+            this.selection.replaceChildren(h("p", { class: "x3d-selection-actions" }, h("span", { class: "muted small x3d-selection-gone", text }), clear));
             return;
         }
         const open = h("button", { type: "button", class: "link", text: event ? `${event.event_type} · ${event.event_id}` : "no evidence event at the cursor" });
@@ -650,8 +662,6 @@ export class Xray3dPanel {
         } else {
             open.disabled = true;
         }
-        const clear = h("button", { type: "button", class: "small", text: "Clear selection", title: "Clear the selection (Escape)" });
-        clear.addEventListener("click", () => this.select(null, "table"));
         this.selection.replaceChildren(
             h("p", {}, h("strong", { class: "x3d-selected-name", text: `Selected ${row.name}` }), ` · ${rowFacts(row).join(" · ")}`),
             h("p", { class: "x3d-selection-actions" }, h("span", { class: "muted small", text: "Evidence: " }), open, clear),
@@ -662,6 +672,7 @@ export class Xray3dPanel {
     select(id: string | null, from: "scene" | "table"): void {
         this.selectedId = id;
         const row = this.selectedRow();
+        this.selectedLabel = row ? { name: row.name, what: this.layout.mode === "layers" ? "layer cell" : "tensor" } : null;
         this.scene?.setSelected(row ? row.index : null);
         this.renderTable();
         this.renderSelection();
@@ -742,7 +753,7 @@ export class Xray3dPanel {
         }
         this.labelStamp = stamp;
         this.labels.replaceChildren(
-            ...kept.map((l) => h("span", { class: `x3d-label x3d-label-${l.kind}`, style: `transform: translate(${Math.round(l.x)}px, ${Math.round(l.y)}px)`, text: l.text })),
+            ...kept.map((l) => h("span", { class: `x3d-label x3d-label-${l.kind}`, "data-label": l.id, style: `transform: translate(${Math.round(l.x)}px, ${Math.round(l.y)}px)`, text: l.text })),
         );
     }
 

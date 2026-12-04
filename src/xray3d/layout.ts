@@ -124,11 +124,16 @@ export interface Bounds {
 export interface LabelAnchor {
     id: string;
     text: string;
-    /** "row": a tensor group, left of its row. "cap" and "layer": in front of a column. "gpu": above a GPU column. */
+    /** "row": a tensor group, left of every block, at its row's height. "cap" and "layer": in front of a column. "gpu": above a GPU column. */
     kind: "row" | "cap" | "layer" | "gpu";
     x: number;
     y: number;
     z: number;
+    /**
+     * Row labels only: other points the label may be anchored to, in order of preference, when a more important
+     * label (a cap's) is in the way at the first one.
+     */
+    alt?: Vec3[];
 }
 
 export type LayoutMode = "tensors" | "layers" | "empty";
@@ -186,30 +191,40 @@ export function layerLabelStep(layers: number, max = 12): number {
 
 /** Distance between a label's anchor and the block it belongs to. */
 const LABEL_GAP = 0.28;
+/** Distance between the end of a row label and the leftmost block: wider, so the text stays clear of a cap block's projected box. */
+export const ROW_LABEL_GAP = 0.5;
+/** How far inside its band's back or front edge a row label's other anchors are (a quarter of the band for a shallow one). */
+export const ROW_LABEL_INSET = 0.3;
 
 function shortName(name: string): string {
     return name.length > 28 ? `${name.slice(0, 27)}…` : name;
 }
 
 /**
- * Label anchors, most important first: the group of each row (left of its
- * first layer block), the two caps (in front of their column), the GPU
- * adapters (above their column), then every `layerLabelStep`-th layer (in
- * front of the layers). Cap blocks never move a row label: the caps have
- * their own.
+ * Label anchors, most important first: the two caps (in front of their
+ * column), the group of each row, the GPU adapters (above their column), then
+ * every `layerLabelStep`-th layer (in front of the layers).
+ *
+ * A row label is anchored at its row's height, left of the leftmost block of
+ * the whole layout: left of the front cap column when there is one, so its
+ * text (which ends at the anchor) is never drawn over a cap block. The caps
+ * come first, so where a cap label and a row label would touch, the cap keeps
+ * its label: a cap block is then never read under a row's name. The row label
+ * then has two more places to go (`alt`): towards the back of its row's band,
+ * beside the cap block the cap label hangs in front of, and towards the front.
  */
 function placeLabels(placed: Placed, gpu: readonly GpuSlot[]): LabelAnchor[] {
     const { blocks, columns, rows } = placed;
-    // Without any layer column (every tensor is outside the blocks) the rows are labelled at the caps instead.
-    const hasLayers = columns.some((c) => c.kind === "layer");
-    const rowLeft = rows.map(() => Infinity);
+    let left = Infinity;
+    const rowUsed = rows.map(() => false);
     const capFront = new Map<ColumnSlot["kind"], { x: number; y: number; z: number }>();
     let layerFront: { y: number; z: number } | null = null;
     for (const b of blocks) {
         const column = columns[b.column]!;
         const front = b.z + b.sz / 2;
-        if (b.row < rowLeft.length && (column.kind === "layer" || !hasLayers)) {
-            rowLeft[b.row] = Math.min(rowLeft[b.row]!, b.x - b.sx / 2);
+        left = Math.min(left, b.x - b.sx / 2);
+        if (b.row < rowUsed.length) {
+            rowUsed[b.row] = true;
         }
         if (column.kind === "layer") {
             if (!layerFront || front > layerFront.z) {
@@ -224,14 +239,17 @@ function placeLabels(placed: Placed, gpu: readonly GpuSlot[]): LabelAnchor[] {
         }
     }
     const labels: LabelAnchor[] = [];
-    rows.forEach((r, i) => {
-        if (Number.isFinite(rowLeft[i]!)) {
-            labels.push({ id: `row:${r.group}`, text: r.group, kind: "row", x: rowLeft[i]! - LABEL_GAP, y: r.y, z: r.z });
-        }
-    });
     for (const [kind, at] of capFront) {
         labels.push({ id: `cap:${kind}`, text: kind === "embd" ? "embeddings" : "output", kind: "cap", x: at.x, y: at.y, z: at.z + LABEL_GAP });
     }
+    rows.forEach((r, i) => {
+        if (rowUsed[i]) {
+            const x = left - ROW_LABEL_GAP;
+            // From the middle of the band to near its back edge, then near its front edge.
+            const reach = r.depth / 2 - Math.min(r.depth / 4, ROW_LABEL_INSET);
+            labels.push({ id: `row:${r.group}`, text: r.group, kind: "row", x, y: r.y, z: r.z, alt: [[x, r.y, r.z - reach], [x, r.y, r.z + reach]] });
+        }
+    });
     gpu.forEach((g, i) => {
         labels.push({ id: `gpu:${i}`, text: shortName(g.name), kind: "gpu", x: g.x, y: g.y + g.sy / 2 + LABEL_GAP / 2, z: g.z });
     });
@@ -595,7 +613,7 @@ export interface CameraFit {
 
 /**
  * The points a camera has to keep in view to show a whole layout: the corners
- * of every block and GPU column and the anchor of every label. Fitting these
+ * of every block and GPU column and every anchor of every label. Fitting these
  * instead of the bounding box frames the terrace tightly (its bounding box is
  * mostly air above the front rows and below the back ones).
  */
@@ -612,6 +630,9 @@ export function framePoints(layout: Pick<MemoryLayout, "blocks" | "gpu" | "label
     }
     for (const l of layout.labels) {
         points.push([l.x, l.y, l.z]);
+        if (l.alt) {
+            points.push(...l.alt);
+        }
     }
     return points;
 }

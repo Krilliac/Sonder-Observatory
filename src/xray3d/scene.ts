@@ -36,7 +36,7 @@ import {
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { fitCamera, framePoints, pickBox, VIEW_DIRECTION, type Box, type MemoryLayout, type Vec3 } from "./layout";
 import type { ProjectedLabel } from "./readout";
-import { TONES, toneColors, type ResidencyTone } from "./tones";
+import { FAULT_TOKEN, TONES, toneColors, type ResidencyTone } from "./tones";
 
 // ------------------------------------------------------------------ palette
 
@@ -47,7 +47,7 @@ export interface MemoryPalette {
     outline: string;
     /** Plate under the model. */
     ground: string;
-    /** Marker above a block that faulted in the cursor's tick. */
+    /** Pin above a block that took a hard fault since X-ray's latest sample at the cursor. Not a tone colour and not the error red. */
     fault: string;
     /** Colour a faulting block flashes towards. */
     flash: string;
@@ -75,7 +75,7 @@ export function readMemoryPalette(el: Element): MemoryPalette {
         }),
         outline: v("--color-borderStrong", "#3A4D6B"),
         ground: v("--color-border", "#24334A"),
-        fault: v("--semantic-error", "#EF4444"),
+        fault: v(FAULT_TOKEN, "#A855F7"),
         flash: v("--color-text", "#E6EDF7"),
         selected: v("--color-markSelected", "#FFFFFF"),
         hover: v("--color-text", "#E6EDF7"),
@@ -89,7 +89,7 @@ export function readMemoryPalette(el: Element): MemoryPalette {
 export interface MemoryState {
     /** Tone per block, as an index into TONES. */
     tones: ArrayLike<number>;
-    /** Indices of the blocks that faulted in the cursor's tick. */
+    /** Indices of the blocks that took a hard fault since X-ray's latest sample at the cursor. */
     faulted: readonly number[];
     /** Per GPU column: the share of the adapter's dedicated memory the process holds (0..1); null when the total is not reported. */
     gpuFill: readonly (number | null)[];
@@ -239,7 +239,7 @@ export class MemoryScene {
     private state: MemoryState = { tones: [], faulted: [], gpuFill: [] };
     private faultKey = "";
     private faultCount = 0;
-    private labels: { id: string; text: string; kind: ProjectedLabel["kind"]; at: Vector3 }[] = [];
+    private labels: { id: string; text: string; kind: ProjectedLabel["kind"]; at: Vector3; alt: Vector3[] }[] = [];
     private labelsDirty = true;
     private selected: number | null = null;
     private hover: SceneHit | null = null;
@@ -508,7 +508,7 @@ export class MemoryScene {
         });
 
         this.framed = framePoints(layout);
-        this.labels = layout.labels.map((l) => ({ id: l.id, text: l.text, kind: l.kind, at: new Vector3(l.x, l.y, l.z) }));
+        this.labels = layout.labels.map((l) => ({ id: l.id, text: l.text, kind: l.kind, at: new Vector3(l.x, l.y, l.z), alt: (l.alt ?? []).map((p) => new Vector3(p[0], p[1], p[2])) }));
         this.labelsDirty = true;
 
         // The indices of the old layout mean nothing in the new one; the panel selects again after `show`.
@@ -570,7 +570,7 @@ export class MemoryScene {
         }
     }
 
-    /** A marker above each faulting block (always), and a shell around it whose opacity is the flash (hidden with reduced motion). */
+    /** A pin above each faulting block (always), and a shell around it whose opacity is the flash (hidden with reduced motion). */
     private placeFaults(faulted: readonly number[]): void {
         const layout = this.layout;
         const boxes = layout ? faulted.map((i) => layout.blocks[i]).filter((b): b is NonNullable<typeof b> => b !== undefined) : [];
@@ -693,6 +693,36 @@ export class MemoryScene {
         }
         const rect = this.canvas.getBoundingClientRect();
         return { x: rect.left + ((tmp.x + 1) / 2) * rect.width, y: rect.top + ((1 - tmp.y) / 2) * rect.height };
+    }
+
+    /**
+     * Client rectangle around a block as drawn: the bounds of its eight projected corners (tests; reads the canvas
+     * rect, so not for per-frame use). Null when the block does not exist or a corner is outside the depth range.
+     */
+    screenBox(index: number): { left: number; top: number; right: number; bottom: number } | null {
+        const b = this.layout?.blocks[index];
+        if (!b) {
+            return null;
+        }
+        this.camera.updateMatrixWorld();
+        const rect = this.canvas.getBoundingClientRect();
+        let left = Infinity;
+        let top = Infinity;
+        let right = -Infinity;
+        let bottom = -Infinity;
+        for (let corner = 0; corner < 8; corner += 1) {
+            tmp.set(b.x + (corner & 1 ? 0.5 : -0.5) * b.sx, b.y + (corner & 2 ? 0.5 : -0.5) * b.sy, b.z + (corner & 4 ? 0.5 : -0.5) * b.sz).project(this.camera);
+            if (tmp.z > 1 || tmp.z < -1) {
+                return null;
+            }
+            const x = rect.left + ((tmp.x + 1) / 2) * rect.width;
+            const y = rect.top + ((1 - tmp.y) / 2) * rect.height;
+            left = Math.min(left, x);
+            right = Math.max(right, x);
+            top = Math.min(top, y);
+            bottom = Math.max(bottom, y);
+        }
+        return { left, top, right, bottom };
     }
 
     // -------------------------------------------------------------- camera
@@ -859,11 +889,18 @@ export class MemoryScene {
             this.labelsDirty = false;
             const w = this.clientW;
             const h = this.clientH;
+            const project = (at: Vector3): { x: number; y: number; visible: boolean } => {
+                tmp.copy(at).project(this.camera);
+                const inFront = tmp.z >= -1 && tmp.z <= 1;
+                return { x: inFront ? ((tmp.x + 1) / 2) * w : 0, y: inFront ? ((1 - tmp.y) / 2) * h : 0, visible: inFront };
+            };
             this.options.onLabels(
                 this.labels.map((l) => {
-                    tmp.copy(l.at).project(this.camera);
-                    const inFront = tmp.z >= -1 && tmp.z <= 1;
-                    return { id: l.id, text: l.text, kind: l.kind, x: inFront ? ((tmp.x + 1) / 2) * w : 0, y: inFront ? ((1 - tmp.y) / 2) * h : 0, visible: inFront };
+                    const label: ProjectedLabel = { id: l.id, text: l.text, kind: l.kind, ...project(l.at) };
+                    if (l.alt.length > 0) {
+                        label.alt = l.alt.map(project);
+                    }
+                    return label;
                 }),
                 w,
                 h,

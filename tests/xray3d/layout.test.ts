@@ -24,6 +24,8 @@ import {
     orderGroups,
     pickBox,
     ROW_GAP,
+    ROW_LABEL_GAP,
+    ROW_LABEL_INSET,
     ROW_STEP,
     SLAB_DEPTH,
     slotLayers,
@@ -508,14 +510,15 @@ describe("layoutModel: GPU columns", () => {
 });
 
 describe("layoutModel: scene labels", () => {
-    it("the fixture: group rows, both caps, the GPU, then every layer, most important first", () => {
+    it("the fixture: both caps, the group rows, the GPU, then every layer, most important first", () => {
         const { layout } = fixture();
+        // The caps come before the rows: where the two would touch, the cap keeps its label.
         expect(layout.labels.map((l) => l.id)).toEqual([
+            "cap:embd",
+            "cap:output",
             "row:attn",
             "row:ffn",
             "row:norm",
-            "cap:embd",
-            "cap:output",
             "gpu:0",
             ...Array.from({ length: 12 }, (_, i) => `layer:${i}`),
         ]);
@@ -523,20 +526,58 @@ describe("layoutModel: scene labels", () => {
         expect(layout.labels.filter((l) => l.kind === "cap").map((l) => l.text)).toEqual(["embeddings", "output"]);
     });
 
-    it("a row label sits at the row's height, just left of the row's first layer block", () => {
-        const { layout } = fixture();
+    it("a row label sits at the row's height, left of every block: clear of the embeddings cap", () => {
+        const { model, layout } = fixture();
+        const embd = layout.blocks[model.tensors.findIndex((t) => t.name === "token_embd.weight")]!;
         const firstLayerX = layout.columns.find((c) => c.kind === "layer")!.x;
+        // The embeddings cap is left of the first layer; a label that ended at the first layer block would lie over it.
+        expect(embd.x + embd.sx / 2).toBeLessThan(firstLayerX - BLOCK_WIDTH / 2);
+        const leftmost = Math.min(...layout.blocks.map((b) => b.x - b.sx / 2));
+        expect(leftmost).toBe(embd.x - embd.sx / 2);
         for (const group of ["attn", "ffn", "norm"]) {
             const label = layout.labels.find((l) => l.id === `row:${group}`)!;
             const row = layout.rows.find((r) => r.group === group)!;
             expect(label.text).toBe(group);
             expect(label.y).toBe(row.y);
             expect(label.z).toBe(row.z);
-            expect(label.x).toBeLessThan(firstLayerX - BLOCK_WIDTH / 2);
-            expect(label.x).toBeGreaterThan(firstLayerX - BLOCK_WIDTH / 2 - 0.5);
+            // The text ends at the anchor, so everything of it is left of the leftmost block, with a gap.
+            expect(label.x).toBeCloseTo(leftmost - ROW_LABEL_GAP, 10);
+            expect(label.x).toBeLessThan(embd.x - embd.sx / 2);
         }
         // The caps are named by their own labels, never as rows.
         expect(layout.labels.some((l) => l.id === "row:embd" || l.id === "row:output")).toBe(false);
+    });
+
+    it("a row label has two more anchors: near the back and near the front of its band, at the same x and height", () => {
+        const { layout } = fixture();
+        for (const row of layout.rows) {
+            const label = layout.labels.find((l) => l.id === `row:${row.group}`)!;
+            expect(label.alt).toHaveLength(2);
+            const [backward, forward] = label.alt!;
+            const inset = Math.min(row.depth / 4, ROW_LABEL_INSET);
+            expect(backward).toEqual([label.x, row.y, expect.closeTo(row.z - row.depth / 2 + inset, 10)]);
+            expect(forward).toEqual([label.x, row.y, expect.closeTo(row.z + row.depth / 2 - inset, 10)]);
+            // Both are inside the band, on either side of its middle.
+            expect(backward![2]).toBeLessThan(row.z);
+            expect(forward![2]).toBeGreaterThan(row.z);
+        }
+        // Only row labels move.
+        expect(layout.labels.filter((l) => l.kind !== "row").some((l) => l.alt !== undefined)).toBe(false);
+    });
+
+    it("row labels stay left of a front cap that wrapped into several columns", () => {
+        // Six embedding tensors of 1 GiB: deeper than one cap cell, so the front cap has more than one column.
+        const model = tensorModel([...Array.from({ length: 6 }, (_, i) => tensor(`embd.${i}`, -1, "embd", GIB)), ...transformer(3, 9).slice(1)]);
+        const layout = layoutModel(model, []);
+        expect(layout.columns.filter((c) => c.kind === "embd").length).toBeGreaterThan(1);
+        const leftmost = Math.min(...layout.blocks.map((b) => b.x - b.sx / 2));
+        const rows = layout.labels.filter((l) => l.kind === "row");
+        expect(rows.map((l) => l.id)).toEqual(["row:attn", "row:ffn", "row:norm"]);
+        for (const l of rows) expect(l.x).toBeCloseTo(leftmost - ROW_LABEL_GAP, 10);
+    });
+
+    it("layers mode has no rows and so no row labels", () => {
+        expect(layoutModel(layersModel([1, 0.5, 0]), []).labels.some((l) => l.kind === "row")).toBe(false);
     });
 
     it("cap and layer labels sit in front of their column's foremost block", () => {
@@ -570,7 +611,7 @@ describe("layoutModel: scene labels", () => {
         const layout = layoutModel(model, []);
         expect(layout.rows.map((r) => r.group)).toEqual(["embd", "output"]);
         expect(layout.columns.map((c) => c.kind)).toEqual(["embd", "output"]);
-        expect(layout.labels.map((l) => l.id)).toEqual(["row:embd", "row:output", "cap:embd", "cap:output"]);
+        expect(layout.labels.map((l) => l.id)).toEqual(["cap:embd", "cap:output", "row:embd", "row:output"]);
     });
 });
 
@@ -659,7 +700,11 @@ describe("fitCamera and framePoints", () => {
     it("framePoints: the eight corners of every block and GPU column and every label anchor", () => {
         const { layout } = fixture();
         const points = framePoints(layout);
-        expect(points).toHaveLength(8 * (layout.blocks.length + layout.gpu.length) + layout.labels.length);
+        // Every anchor of every label: a row label has its own and two more it may move to.
+        const anchors = layout.labels.reduce((sum, l) => sum + 1 + (l.alt?.length ?? 0), 0);
+        expect(anchors).toBe(layout.labels.length + 2 * layout.rows.length);
+        expect(points).toHaveLength(8 * (layout.blocks.length + layout.gpu.length) + anchors);
+        for (const l of layout.labels) for (const p of l.alt ?? []) expect(points).toContainEqual(p);
         const b = layout.blocks[0]!;
         expect(points.slice(0, 8)).toContainEqual([b.x - b.sx / 2, b.y + b.sy / 2, b.z + b.sz / 2]);
         const last = layout.labels[layout.labels.length - 1]!;

@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BufferGeometry, InstancedMesh, Material, Vector2, type Mesh, type Object3D, type PerspectiveCamera, type WebGLRenderer } from "three";
 import { layoutModel, type MemoryLayout } from "../../src/xray3d/layout";
-import type { ProjectedLabel } from "../../src/xray3d/readout";
+import { buildXray3dView } from "../../src/xray3d/model";
+import { cullLabels, labelBox, type ProjectedLabel } from "../../src/xray3d/readout";
+import { xrayFixtureEvents } from "../../scripts/xray-fixture-events.mjs";
 import { MemoryScene, type MemoryPalette, type MemoryState, type SceneHit } from "../../src/xray3d/scene";
 import { adapter, tensorModel, transformer } from "./support";
 
@@ -492,6 +494,45 @@ describe("3D Memory scene: activity, context loss and teardown", () => {
         vi.advanceTimersByTime(100);
         expect(h.labels).toHaveLength(2);
         expect(h.labels[1]!.labels[0]!.x).not.toBeCloseTo(h.labels[0]!.labels[0]!.x, 0);
+    });
+
+    it("default view at the canvas sizes of 1024x768 and 1440x1000: the embeddings label is kept and no row label lies on the embeddings block", () => {
+        // The fixture's own model (as the e2e test opens it), with its GPU column.
+        const model = buildXray3dView(xrayFixtureEvents()).models[0]!;
+        const layout = layoutModel(model, [adapter("gpu-0", "Synthetic GPU")]);
+        const embd = model.tensors.findIndex((t) => t.name === "token_embd.weight");
+        expect(embd).toBeGreaterThanOrEqual(0);
+        for (const [width, height] of [
+            [440, 353],
+            [705, 458],
+            [800, 600],
+        ] as const) {
+            const h = makeScene({ reducedMotion: true });
+            h.canvas.clientWidth = width;
+            h.canvas.clientHeight = height;
+            h.scene.setActive(true);
+            h.scene.show(layout, stateOf(layout));
+            vi.advanceTimersByTime(50);
+            const projected = h.labels.at(-1)!;
+            expect([projected.width, projected.height]).toEqual([width, height]);
+            const kept = cullLabels(projected.labels, width, height);
+            const ids = kept.map((l) => l.id);
+            const size = `${width}x${height}`;
+            expect(ids, size).toContain("cap:embd");
+            for (const row of ["row:attn", "row:ffn", "row:norm"]) expect(ids, size).toContain(row);
+            const block = h.scene.screenBox(embd)!;
+            expect(block, size).not.toBeNull();
+            expect(block.right - block.left, size).toBeGreaterThan(4);
+            for (const l of kept.filter((x) => x.kind === "row")) {
+                const box = labelBox(l);
+                const apart = box.left + box.width <= block.left || block.right <= box.left || box.top + box.height <= block.top || block.bottom <= box.top;
+                expect(apart, `${size} ${l.id}`).toBe(true);
+                // The whole label is left of the block, not merely above or below it.
+                expect(box.left + box.width, `${size} ${l.id}`).toBeLessThanOrEqual(block.left);
+            }
+            h.scene.dispose();
+        }
+        expect(makeScene().scene.screenBox(0)).toBeNull();
     });
 
     it("a lost WebGL context stops drawing until it is restored", () => {

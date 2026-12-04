@@ -27,12 +27,14 @@ export function tensorModel(tensors: Xray3dTensor[], extra: Partial<Xray3dModel>
         node: "host",
         model: "m",
         modelFile: "m.gguf",
+        mapping: null,
         siModel: null,
         architecture: "llama",
         layerCount,
         layerBucket: 1,
         mode: "tensors",
         tableSeq: 1,
+        tableState: "complete",
         tableComplete: true,
         tensorCount: rows.length,
         tensors: rows,
@@ -49,9 +51,9 @@ export function tensorModel(tensors: Xray3dTensor[], extra: Partial<Xray3dModel>
     };
 }
 
-/** A model in "layers" mode (an X-ray that sends no tensor table): one resident ratio per layer slot. */
+/** A model in "layers" mode of an X-ray older than 0.2.0 (it sends no tensor table): one resident ratio per layer slot. */
 export function layersModel(layers: number[], extra: Partial<Xray3dModel> = {}): Xray3dModel {
-    return tensorModel([], { mode: "layers", tableSeq: null, layers, layerCount: layers.length, totalBytes: 4 * GIB, residentBytes: 2 * GIB, residentRatio: 0.5, ...extra });
+    return tensorModel([], { mode: "layers", tableSeq: null, tableState: "unsupported", layers, layerCount: layers.length, totalBytes: 4 * GIB, residentBytes: 2 * GIB, residentRatio: 0.5, ...extra });
 }
 
 /**

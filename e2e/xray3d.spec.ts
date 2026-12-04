@@ -1,5 +1,7 @@
+import { mkdirSync } from "node:fs";
+import path from "node:path";
 import AxeBuilder from "@axe-core/playwright";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type TestInfo } from "@playwright/test";
 import { xrayFixtureEvents } from "../scripts/xray-fixture-events.mjs";
 import type { ObservatoryEvent } from "../src/protocol/events";
 import { buildXray3dView } from "../src/xray3d/model";
@@ -12,8 +14,11 @@ import { inspectorEventId, openFixture, scrubTo, shot } from "./helpers";
  * fault totals, tensor changes and per-tensor hard faults on the main stream,
  * as Sonder X-ray 0.2.0 sends them), uploaded as a file like any recording.
  * `window.__observatoryXray3d` (read-only) gives the block count, the block
- * ids and their projected screen positions, so picking goes through the real
- * pointer path of the scene.
+ * ids and their projected screen positions and boxes, so picking goes through
+ * the real pointer path of the scene.
+ *
+ * Recordings derived from it by leaving events out are numbered again
+ * (`renumbered`) unless the hole in the sequence is what the test is about.
  */
 
 interface Hook {
@@ -24,6 +29,7 @@ interface Hook {
     rowCount(): number;
     blockIds(): string[];
     screenPoint(id: string): { x: number; y: number } | null;
+    screenBox(id: string): { left: number; top: number; right: number; bottom: number } | null;
     selected(): string | null;
     faulted(): string[];
     animating(): boolean;
@@ -77,6 +83,56 @@ function hook<T>(page: Page, read: (h: Hook) => T): Promise<T> {
     return page.evaluate(`(${read.toString()})(window.__observatoryXray3d)`) as Promise<T>;
 }
 
+const isMain = (e: ObservatoryEvent): boolean => e.producer.stream !== "samples";
+
+/**
+ * A copy of `events` numbered again as one producer would have sent exactly these: `sequence` contiguous from 0
+ * per stream, and ids that follow it (`<instance>-<n>`, `<instance>-s<n>`), so every id stays unique. Leaving
+ * events out of a recording otherwise also leaves a hole in the sequence, and the tab reads a hole as lost events.
+ */
+function renumbered(events: readonly ObservatoryEvent[]): ObservatoryEvent[] {
+    const next = { main: 0, samples: 0 };
+    return events.map((e) => {
+        const stream = isMain(e) ? "main" : "samples";
+        const n = next[stream];
+        next[stream] += 1;
+        return { ...e, sequence: n, event_id: `${e.producer.instance_id}-${stream === "samples" ? "s" : ""}${n}` };
+    });
+}
+
+/** Asserts that neither stream of a one-producer recording has a hole in its sequence, and that its ids are unique. */
+function expectContiguous(events: readonly ObservatoryEvent[]): void {
+    for (const main of [true, false]) {
+        const seqs = events.filter((e) => isMain(e) === main).map((e) => e.sequence);
+        expect(seqs.length).toBeGreaterThan(0);
+        expect(seqs).toEqual(seqs.map((_, i) => seqs[0]! + i));
+    }
+    expect(new Set(events.map((e) => e.event_id)).size).toBe(events.length);
+}
+
+/** Index of the last tensor table part of the fixture. */
+const LAST_TABLE_PART = EVENTS.map((e) => e.event_type).lastIndexOf("xray.model.tensors");
+
+/** A screenshot of the viewport only (what is on screen without scrolling), next to the full-page ones of `shot`. */
+async function viewportShot(page: Page, testInfo: TestInfo, name: string): Promise<void> {
+    const dir = process.env.E2E_SHOTS_DIR ?? path.join(process.cwd(), "test-results", "shots");
+    mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${name}.png`);
+    await page.screenshot({ path: file, fullPage: false, animations: "disabled" });
+    await testInfo.attach(name, { path: file, contentType: "image/png" });
+}
+
+interface Rect {
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+}
+
+function intersects(a: Rect, b: Rect): boolean {
+    return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+}
+
 test.describe("3D Memory", () => {
     test("the fixture has a real tensor table", () => {
         // 12 layers of 9 tensors, the token embedding, the output norm and the output head.
@@ -114,7 +170,9 @@ test.describe("3D Memory", () => {
         await expect(page.locator("#view-xray3d .x3d-model .tag-synthetic")).toBeVisible();
         // One model: its name is shown and there is nothing to pick.
         await expect(page.locator("#x3d-model")).toBeHidden();
+        // A single model: its name, and no mapping number anywhere.
         await expect(page.locator(".x3d-model-name")).toHaveText(`${MODEL_FILE} · synthetic-host`);
+        await expect(page.locator("#view-xray3d")).not.toContainText("mapping 1");
         const canvas = page.locator("#view-xray3d canvas.x3d-canvas");
         await expect(canvas).toBeVisible();
         expect(await hook(page, (h) => [h.webgl, h.mode()])).toEqual([true, "tensors"]);
@@ -126,12 +184,33 @@ test.describe("3D Memory", () => {
         // Blocks, outlines, the ground plate and the GPU column: a handful of draw calls, not one per tensor.
         expect((await hook(page, (h) => h.frameStats()))!.calls).toBeLessThan(12);
 
+        // The five tones are named inside the canvas frame, on screen with the scene.
+        const key = page.getByRole("group", { name: "Block colour: resident share" });
+        await expect(key).toBeVisible();
+        expect(await key.locator("li").allTextContents()).toEqual(["cold", "under 25%", "25% to under 50%", "50% to under 90%", "90% or more"]);
+        await expect(key).toBeInViewport({ ratio: 1 });
+        expect(await key.evaluate((el) => el.closest(".x3d-canvas-wrap") !== null)).toBe(true);
+        // The longer sentences about the axes stay below the canvas.
         const legend = page.getByRole("list", { name: "3D Memory legend" });
-        for (const text of ["Cold, not resident", "Under 25% resident", "90% or more resident", "Block depth: tensor bytes", "Marker above a block"]) {
-            await expect(legend).toContainText(text);
-        }
+        await expect(legend.locator("li").filter({ hasText: "Block length" })).toHaveText(
+            "Block length, front to back: tensor size (16× the bytes = 2× the length); 1 MiB or less is the shortest, 1 GiB or more the longest",
+        );
+        await expect(legend.locator("li").filter({ hasText: "Pin above a block" })).toHaveText(
+            "Pin above a block: hard page faults since X-ray's latest sample at the cursor; the block also flashes",
+        );
+        await expect(legend).not.toContainText("Cold, not resident");
         // The rows are the groups inside the layers; the embeddings and output tensors are in the caps, not rows.
-        await expect(legend.locator("li").filter({ hasText: "Rows, back and highest first" })).toHaveText("Rows, back and highest first: attn, ffn, norm");
+        await expect(legend.locator("li").filter({ hasText: "Rows, back to front" })).toHaveText("Rows, back to front: attn, ffn, norm");
+        // The pin is not drawn in the error red, nor in a tone's colour.
+        const pin = await page.evaluate(() => {
+            const css = getComputedStyle(document.documentElement);
+            const v = (name: string): string => css.getPropertyValue(name).trim().toLowerCase();
+            return { attention: v("--semantic-attention"), error: v("--semantic-error"), warning: v("--semantic-warning"), healthy: v("--semantic-healthy") };
+        });
+        const palette = (await hook(page, (h) => h.palette()))!;
+        expect(palette.fault.toLowerCase()).toBe(pin.attention);
+        expect([pin.error, pin.warning, pin.healthy, ...Object.values(palette.tones).map((c) => c.toLowerCase())]).not.toContain(palette.fault.toLowerCase());
+        await expect(page.locator(".x3d-cam-hint")).toHaveText("Drag to rotate · right-drag to pan · Ctrl+wheel to zoom");
         // Tracing is on in this recording: totals are numbers, 0 included, and nothing reads "not traced".
         await expect(legend).not.toContainText("not traced");
         const faultCell = (name: string) => page.locator(`.x3d-table tr[data-row="${name}"] td:last-child > span:first-child`);
@@ -171,6 +250,11 @@ test.describe("3D Memory", () => {
         await expect.poll(() => hook(page, (h) => h.selected())).toBe(id);
         await expect(inspectorEventId(page)).toHaveText(evidence);
         await expect(page.locator(".x3d-selection")).toContainText(`Selected ${id}`);
+        // The readout is the next thing under the canvas, before the legend.
+        expect(await page.locator(".x3d-selection").evaluate((el) => [el.previousElementSibling?.className, el.nextElementSibling?.className])).toEqual([
+            "x3d-canvas-wrap",
+            "legend x3d-legend",
+        ]);
         const row = page.locator(`.x3d-table tr[data-row="${id}"]`);
         await expect(row).toHaveClass(/selected/);
         await expect(row.getByRole("button")).toHaveAttribute("aria-pressed", "true");
@@ -189,13 +273,26 @@ test.describe("3D Memory", () => {
         await expect(row).not.toHaveClass(/selected/);
     });
 
-    test("the table is the keyboard path: one Tab stop, arrows between rows, Enter opens the evidence; columns sort", async ({ page }) => {
+    test("the table is the keyboard path: the rows are one Tab stop, arrows between rows, Enter opens the evidence; columns sort", async ({ page }) => {
         await openRecording(page, EVENTS);
         const model = buildXray3dView(EVENTS).models[0]!;
         const buttons = page.locator(".x3d-table tbody [data-row-button]");
         await expect(buttons).toHaveCount(TENSORS);
         // Roving tabindex: 111 rows are one Tab stop.
         await expect(page.locator('.x3d-table tbody [data-row-button][tabindex="0"]')).toHaveCount(1);
+        // The real Tab order: the scroll region (so the arrow keys scroll it), the seven column headers, the rows, out.
+        const region = page.getByRole("region", { name: "Tensors (text alternative of the 3D scene)" });
+        await expect(region).toHaveAttribute("tabindex", "0");
+        await region.focus();
+        for (const column of ["name", "layer", "group", "type", "bytes", "ratio", "faults"]) {
+            await page.keyboard.press("Tab");
+            await expect(page.locator(`.x3d-table th[data-column="${column}"] button`)).toBeFocused();
+        }
+        await expect(page.locator('.x3d-table th[data-column="bytes"] button')).toHaveText("Size");
+        await page.keyboard.press("Tab");
+        await expect(buttons.first()).toBeFocused();
+        await page.keyboard.press("Tab");
+        expect(await page.evaluate(() => document.activeElement?.closest(".x3d-table-wrap") ?? null)).toBeNull();
         await buttons.first().focus();
         await page.keyboard.press("ArrowDown");
         await page.keyboard.press("ArrowDown");
@@ -210,7 +307,7 @@ test.describe("3D Memory", () => {
         await expect(page.locator(`[data-row-button="${model.tensors[TENSORS - 1]!.name}"]`)).toBeFocused();
         await expect(page.locator('.x3d-table tbody [data-row-button][tabindex="0"]')).toHaveCount(1);
 
-        // Bytes: largest first on the first click, then smallest first.
+        // Size: largest first on the first click, then smallest first.
         const bytesHeader = page.locator('.x3d-table th[data-column="bytes"]');
         await bytesHeader.getByRole("button").click();
         await expect(bytesHeader).toHaveAttribute("aria-sort", "descending");
@@ -250,8 +347,22 @@ test.describe("3D Memory", () => {
         await expect.poll(() => hook(page, (h) => h.animating())).toBe(true);
         const faultRow = page.locator(`.x3d-table tr[data-row="${faultedNames[0]!}"]`);
         await expect(faultRow.locator(".x3d-now")).toBeVisible();
-        await expect(page.locator("#x3d-summary")).toContainText(`${faultedNames.length} tensors faulted in the cursor's tick`);
-        await expect(page.getByRole("list", { name: "3D Memory legend" })).toContainText("the block also flashes");
+        await expect(faultRow.locator(".x3d-now")).toHaveText("faulting now");
+        await expect(page.locator("#x3d-summary")).toContainText(`${faultedNames.length} tensors faulted since X-ray's latest sample.`);
+        await expect(page.locator("#view-xray3d")).not.toContainText("tick");
+        await expect(page.getByRole("list", { name: "3D Memory legend" })).toContainText("Pin above a block: hard page faults since X-ray's latest sample at the cursor; the block also flashes");
+        // The hover label and the selection readout use the same two words.
+        await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
+        const faultPoint = await hook(page, (h) => h.screenPoint(h.faulted()[0]!));
+        expect(faultPoint).not.toBeNull();
+        await page.mouse.move(faultPoint!.x, faultPoint!.y);
+        await expect(page.locator(".x3d-hover")).toContainText("· faulting now");
+        await page.mouse.click(faultPoint!.x, faultPoint!.y);
+        await expect(page.locator(".x3d-selection")).toContainText("· faulting now");
+        await page.locator(".x3d-selection").getByRole("button", { name: "Clear selection", exact: true }).click();
+        await expect.poll(() => hook(page, (h) => h.selected())).toBeNull();
+        await page.mouse.move(2, 2);
+        await expect(page.locator(".x3d-hover")).toBeHidden();
         await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
         await shot(page, testInfo, "xray3d-faulting-dark");
 
@@ -259,7 +370,10 @@ test.describe("3D Memory", () => {
         await page.emulateMedia({ reducedMotion: "reduce" });
         await expect.poll(() => hook(page, (h) => [h.reducedMotion(), h.animating()])).toEqual([true, false]);
         await expect(page.locator(".x3d-motion")).toContainText("Reduced motion");
-        await expect(page.getByRole("list", { name: "3D Memory legend" })).toContainText("no flash: reduced motion");
+        // The legend names the flash only while there is one.
+        await expect(page.getByRole("list", { name: "3D Memory legend" }).locator("li").filter({ hasText: "Pin above a block" })).toHaveText(
+            "Pin above a block: hard page faults since X-ray's latest sample at the cursor",
+        );
         await expect(faultRow.locator(".x3d-now")).toBeVisible();
         await page.emulateMedia({ reducedMotion: "no-preference" });
         await expect.poll(() => hook(page, (h) => h.animating())).toBe(true);
@@ -280,7 +394,7 @@ test.describe("3D Memory", () => {
         expect(stats.layouts).toBeGreaterThan(layoutsAtEnd);
     });
 
-    test("without hard-fault tracing the hard-faults column, the hover label, the legend and the summary read not traced, never 0", async ({ page }) => {
+    test("without hard-fault tracing the hard-faults column, the hover label, the legend and the summary read not traced, never 0", async ({ page }, testInfo) => {
         const untraced = xrayFixtureEvents({ hardFaultTracing: false });
         expect(untraced.some((e) => e.event_type === "xray.faults.tensors" || e.event_type === "xray.faults.sample" || e.event_type === "xray.fault_tracing")).toBe(false);
         await openRecording(page, untraced, "", "xray-untraced.ndjson");
@@ -290,11 +404,25 @@ test.describe("3D Memory", () => {
         await expect(cells).toHaveCount(TENSORS);
         expect(new Set(await cells.allTextContents())).toEqual(new Set(["not traced"]));
         await expect(page.locator(".x3d-table tbody .x3d-now:visible")).toHaveCount(0);
-        await expect(page.locator("#x3d-summary")).toContainText("Hard faults are not traced.");
-        await expect(page.locator("#x3d-summary")).not.toContainText("faulted in the cursor's tick");
+        const untracedText = "Hard faults: not traced. Start sonder-xray elevated with --hard-faults to mark faulting blocks.";
+        await expect(page.locator("#x3d-summary")).toContainText(untracedText);
+        await expect(page.locator("#x3d-summary")).not.toContainText("faulted since");
         const legend = page.getByRole("list", { name: "3D Memory legend" });
-        await expect(legend).toContainText("Hard faults: not traced");
-        await expect(legend).not.toContainText("Marker above a block");
+        const untracedEntry = legend.locator('li[data-legend="untraced"]');
+        await expect(untracedEntry).toHaveText(untracedText);
+        // A sentence only: nothing is drawn for it, so it has no swatch (an unstyled one would be an empty square).
+        await expect(untracedEntry.locator(".swatch")).toHaveCount(0);
+        await expect(legend).not.toContainText("Pin above a block");
+        // Every swatch the legend does show is drawn: it has a size and a background or a border.
+        const blank = await legend.locator(".swatch").evaluateAll((els) =>
+            els.filter((el) => {
+                const css = getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                const painted = css.backgroundImage !== "none" || css.backgroundColor !== "rgba(0, 0, 0, 0)" || parseFloat(css.borderTopWidth) > 0;
+                return r.width === 0 || r.height === 0 || !painted;
+            }).length,
+        );
+        expect(blank).toBe(0);
         await expect(page.locator(".x3d-facts")).not.toContainText("hard-fault tracing");
         // Sorting by hard faults keeps the file order: there is nothing to order by.
         await page.locator('.x3d-table th[data-column="faults"]').getByRole("button").click();
@@ -307,6 +435,8 @@ test.describe("3D Memory", () => {
         await expect(page.locator(".x3d-hover")).toContainText("hard faults not traced");
         await page.mouse.click(point!.x, point!.y);
         await expect(page.locator(".x3d-selection")).toContainText("hard faults not traced");
+        await page.mouse.move(2, 2);
+        await shot(page, testInfo, "xray3d-tracing-off-dark");
     });
 
     test("mid-session two layers are cold: the table and the summary say so", async ({ page }, testInfo) => {
@@ -327,38 +457,116 @@ test.describe("3D Memory", () => {
     });
 
     test("an X-ray older than 0.2.0 (no tensor table): one slab per layer and a line saying what is missing", async ({ page }, testInfo) => {
-        const older = EVENTS.filter((e) => e.event_type !== "xray.model.tensors" && e.event_type !== "xray.faults.tensors");
+        // What X-ray 0.1.0 sends: its version, no per-tensor events, and (numbered again) no hole where they would be.
+        const older = renumbered(
+            EVENTS.filter((e) => e.event_type !== "xray.model.tensors" && e.event_type !== "xray.faults.tensors").map((e) => ({ ...e, producer: { ...e.producer, version: "0.1.0" } })),
+        );
+        expectContiguous(older);
+        expect(older.length).toBeLessThan(EVENTS.length);
+        const olderModel = buildXray3dView(older).models[0]!;
+        expect([olderModel.tableState, olderModel.mode]).toEqual(["unsupported", "layers"]);
         await openRecording(page, older, "", "xray-older.ndjson");
         expect(await hook(page, (h) => [h.mode(), h.blockCount(), h.rowCount()])).toEqual(["layers", 12, 12]);
         const notice = page.locator('[data-notice="layers"]');
-        await expect(notice).toContainText("Per-tensor detail needs Sonder X-ray 0.2.0 or newer");
+        await expect(notice).toHaveText("Per-tensor detail needs Sonder X-ray 0.2.0 or newer. This session carries per-layer residency only: one slab per layer.");
+        await expect(notice.locator("strong")).toHaveText("Per-tensor detail needs Sonder X-ray 0.2.0 or newer.");
+        await expect(page.locator(".x3d-notice")).toHaveCount(1);
         await expect(page.locator(".x3d-tensors h3")).toHaveText("Layers");
         await expect(page.locator(".x3d-table thead th")).toHaveCount(3);
         await expect(page.locator(".x3d-table tbody tr")).toHaveCount(12);
         await expect(page.locator("#x3d-summary")).toContainText("per-layer residency only, 12 layer cells");
+        await expect(notice).toBeInViewport({ ratio: 1 });
+        await shot(page, testInfo, "xray3d-older-producer-dark");
         // A slab opens the model's newest event.
         await page.locator('[data-row-button="layer-slot:3"]').click();
         await expect.poll(() => hook(page, (h) => h.selected())).toBe("layer-slot:3");
-        await expect(inspectorEventId(page)).toHaveText(buildXray3dView(older).models[0]!.latestEventId);
+        await expect(inspectorEventId(page)).toHaveText(olderModel.latestEventId);
+        await expect(page.locator(".x3d-selection")).toContainText("Selected layer 3");
+
+        // The cursor moves to where that cell is not shown: the readout names it as the table did, and offers a way out.
+        await scrubTo(page, 0);
+        await expect(page.locator('[data-notice="no-model"]')).toBeVisible();
+        const readout = page.locator(".x3d-selection");
+        await expect(readout).toContainText("The selected layer cell (layer 3) is not in the model shown at the replay cursor.");
+        await expect(readout).not.toContainText("layer-slot");
+        await readout.getByRole("button", { name: "Clear selection", exact: true }).click();
+        await expect.poll(() => hook(page, (h) => h.selected())).toBeNull();
+        await expect(readout).toContainText("Select a block in the scene or a row of the table");
+        // A tensor that goes out of view reads by its name too.
+        await scrubTo(page, 1000);
+        await page.locator('[data-row-button="layer-slot:5"]').click();
+        await expect(readout).toContainText("Selected layer 5");
+        await page.keyboard.press("Escape");
+        await expect.poll(() => hook(page, (h) => h.selected())).toBeNull();
+    });
+
+    test("X-ray 0.2.0 with no tensor table in view yet: layers, and a line that the list is awaited, not that X-ray is too old", async ({ page }, testInfo) => {
+        // The main stream from just after the last table part (a contiguous suffix, as a resume window gives it), every sample.
+        const suffix = EVENTS.filter((e, i) => !isMain(e) || i > LAST_TABLE_PART);
+        expectContiguous(suffix);
+        expect(new Set(suffix.map((e) => e.producer.version))).toEqual(new Set(["0.2.0"]));
+        expect(suffix.some((e) => e.event_type === "xray.model.tensors")).toBe(false);
+        const model = buildXray3dView(suffix).models[0]!;
+        expect([model.tableState, model.mode]).toEqual(["awaited", "layers"]);
+        await openRecording(page, suffix, "", "xray-no-table-yet.ndjson");
+
+        expect(await hook(page, (h) => [h.mode(), h.blockCount(), h.rowCount()])).toEqual(["layers", 12, 12]);
+        const notice = page.locator('[data-notice="table-waiting"]');
+        await expect(notice).toHaveText("Waiting for X-ray's tensor list. Per-layer residency is shown until it arrives (X-ray repeats the list every 60 s by default).");
+        await expect(notice.locator("strong")).toHaveText("Waiting for X-ray's tensor list.");
+        await expect(page.locator(".x3d-notice")).toHaveCount(1);
+        await expect(page.locator("#view-xray3d .x3d-notices")).not.toContainText("0.2.0 or newer");
+        await expect(page.locator(".x3d-tensors h3")).toHaveText("Layers");
         await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
-        await shot(page, testInfo, "xray3d-layers-mode-dark");
+        await shot(page, testInfo, "xray3d-waiting-for-list-dark");
+    });
+
+    test("X-ray 0.2.0 after dropped events: per-tensor blocks are hidden until the next complete list, and the line says why", async ({ page }, testInfo) => {
+        // One main-stream event after the last table is missing; nothing is numbered again, so the hole is in the sequence.
+        const dropped = EVENTS.findIndex((e, i) => i > LAST_TABLE_PART && isMain(e));
+        expect(dropped).toBeGreaterThan(LAST_TABLE_PART);
+        const gap = EVENTS.filter((_, i) => i !== dropped);
+        const model = buildXray3dView(gap).models[0]!;
+        expect([model.tableState, model.mode, model.tensors.length]).toEqual(["interrupted", "layers", 0]);
+        await openRecording(page, gap, "", "xray-gap.ndjson");
+
+        expect(await hook(page, (h) => [h.mode(), h.blockCount(), h.rowCount()])).toEqual(["layers", 12, 12]);
+        const notice = page.locator('[data-notice="table-reset"]');
+        await expect(notice).toHaveText(
+            "Waiting for a complete tensor list from X-ray. The model was re-mapped or events were dropped, so per-tensor blocks are hidden until X-ray sends the full list again (every 60 s by default; in a recording, move the cursor forward).",
+        );
+        await expect(notice.locator("strong")).toHaveText("Waiting for a complete tensor list from X-ray.");
+        await expect(page.locator(".x3d-notice")).toHaveCount(1);
+        await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
+        await shot(page, testInfo, "xray3d-waiting-for-complete-list-dark");
+
+        // Before the hole the table is whole: the blocks are there and the line is gone.
+        await scrubTo(page, scrubValueAfter(EVENTS[LAST_TABLE_PART]!));
+        await expect.poll(() => hook(page, (h) => [h.mode(), h.blockCount()])).toEqual(["tensors", TENSORS]);
+        await expect(page.locator(".x3d-notice")).toHaveCount(0);
     });
 
     test("a tensor table with a part missing is never drawn as complete", async ({ page }) => {
-        // Every keyframe loses its second part, so no complete table exists anywhere in the recording.
-        const partial = EVENTS.filter((e) => !(e.event_type === "xray.model.tensors" && (e.attributes as { part: number }).part === 1));
+        // Every keyframe loses its second part, so no complete table exists anywhere in the recording. The events are
+        // numbered again, so the sequence has no hole: only the missing part keeps the table from being used.
+        const withHoles = EVENTS.filter((e) => !(e.event_type === "xray.model.tensors" && (e.attributes as { part: number }).part === 1));
+        const partial = renumbered(withHoles);
         expect(partial.length).toBeLessThan(EVENTS.length);
-        expect(partial.some((e) => e.event_type === "xray.model.tensors")).toBe(true);
+        expect(partial.filter((e) => e.event_type === "xray.model.tensors").length).toBeGreaterThan(4);
+        expectContiguous(partial);
+        // The same events before numbering do have a hole (what the test must not depend on).
+        const holes = withHoles.filter(isMain).map((e) => e.sequence);
+        expect(holes.some((n, i) => i > 0 && n !== holes[i - 1]! + 1)).toBe(true);
         const model = buildXray3dView(partial).models[0]!;
-        expect([model.tableComplete, model.mode, model.tensors.length]).toEqual([false, "layers", 0]);
+        expect([model.tableState, model.tableComplete, model.mode, model.tensors.length]).toEqual(["interrupted", false, "layers", 0]);
         await openRecording(page, partial, "", "xray-partial.ndjson");
 
-        const notice = page.locator('[data-notice="incomplete"]');
-        await expect(notice).toContainText("The tensor table is incomplete at the replay cursor.");
-        await expect(notice).toContainText("no tensors are drawn");
-        await expect(notice).toContainText("Per-layer residency is shown instead.");
+        const notice = page.locator('[data-notice="table-reset"]');
+        await expect(notice).toContainText("Waiting for a complete tensor list from X-ray.");
+        await expect(notice).toContainText("per-tensor blocks are hidden until X-ray sends the full list again");
         // Not the "older X-ray" line: this X-ray does send tables.
         await expect(page.locator('[data-notice="layers"]')).toHaveCount(0);
+        await expect(page.locator(".x3d-notice")).toHaveCount(1);
         expect(await hook(page, (h) => [h.mode(), h.blockCount(), h.rowCount()])).toEqual(["layers", 12, 12]);
         await expect(page.locator(".x3d-table tbody tr")).toHaveCount(12);
         await expect(page.locator('[data-row-button="blk.2.attn_q.weight"]')).toHaveCount(0);
@@ -396,7 +604,51 @@ test.describe("3D Memory", () => {
         }
     });
 
-    test("an unmapped model is shown as unmapped, not as live", async ({ page }) => {
+    test("two mappings with the same file name: told apart by ' · mapping N' in the picker, the summary and the Overview panel", async ({ page }, testInfo) => {
+        // One producer, two mappings with the same model and model_file: 12 layers above 90% resident, 6 layers at about 60%.
+        const twins = xrayFixtureEvents({ models: 2, sameName: true });
+        const models = buildXray3dView(twins).models;
+        expect(models.map((m) => [m.modelFile, m.instance])).toEqual([
+            [MODEL_FILE, models[0]!.instance],
+            [MODEL_FILE, models[0]!.instance],
+        ]);
+        const big = models.find((m) => m.mapping === 1)!;
+        const small = models.find((m) => m.mapping === 2)!;
+        expect([big.tensorCount, small.tensorCount]).toEqual([TENSORS, 6 * 9 + 3]);
+        await openRecording(page, twins, "", "xray-same-name.ndjson");
+
+        const picker = page.locator("#x3d-model");
+        await expect(picker).toBeVisible();
+        expect(await picker.locator("option").allTextContents()).toEqual(models.map((m) => `${MODEL_FILE} · mapping ${m.mapping} · synthetic-host`));
+        // Each choice shows its own tensors, never a mix of the two tables.
+        for (const m of [small, big]) {
+            await picker.selectOption(m.key);
+            await expect.poll(() => hook(page, (h) => [h.modelKey(), h.blockCount(), h.rowCount()])).toEqual([m.key, m.tensorCount, m.tensorCount]);
+            await expect(page.locator("#x3d-summary")).toContainText(`${MODEL_FILE} · mapping ${m.mapping} on synthetic-host`);
+            await expect(page.locator("#x3d-summary")).toContainText(`${m.tensorCount} tensors in ${m.layerCount} layers`);
+            await expect(page.locator("#view-xray3d canvas")).toHaveAttribute("aria-label", `3D memory map of ${MODEL_FILE} · mapping ${m.mapping}`);
+            await expect(page.locator(".x3d-table tbody tr")).toHaveCount(m.tensorCount);
+        }
+        // The smaller mapping is the less resident one: its numbers are its own.
+        await picker.selectOption(small.key);
+        await expect(page.locator(".x3d-facts")).toContainText(`${small.tensorCount} tensors`);
+        const share = Math.round(small.residentRatio * 100);
+        expect(share).toBeLessThan(90);
+        await expect(page.locator(".x3d-facts")).toContainText(`(${share}%)`);
+        await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
+        await shot(page, testInfo, "xray3d-same-name-mappings-dark");
+
+        // The flat Memory panel on Overview names the two the same way.
+        await page.getByRole("tab", { name: "Overview", exact: true }).click();
+        const heads = page.locator(".xray-model h3");
+        await expect(heads).toHaveCount(2);
+        const texts = await heads.allTextContents();
+        expect(texts.map((t) => /^synthetic-xray-12l\.gguf · mapping ([12]) · /.exec(t)?.[1]).sort()).toEqual(["1", "2"]);
+        await heads.first().scrollIntoViewIfNeeded();
+        await shot(page, testInfo, "xray-overview-same-name-mappings-dark");
+    });
+
+    test("an unmapped model is shown as unmapped, not as live", async ({ page }, testInfo) => {
         const last = EVENTS[EVENTS.length - 1]!;
         const lastMain = [...EVENTS].reverse().find((e) => e.producer.stream !== "samples")!;
         // Hand-made for this test (the fixture never unmaps): the next event of the main stream, 1 ms after the last event.
@@ -406,7 +658,8 @@ test.describe("3D Memory", () => {
             sequence: lastMain.sequence + 1,
             event_type: "xray.model.unmapped",
             mono_ns: last.mono_ns + 1_000_000,
-            attributes: { model: "synthetic-xray-12l", model_file: MODEL_FILE },
+            // The fixture's only mapping has id 1; without the id the event would name another model.
+            attributes: { model: "synthetic-xray-12l", model_file: MODEL_FILE, mapping: 1 },
         };
         const events = [...EVENTS, unmapped];
         expect(buildXray3dView(events).models.map((m) => m.unmapped)).toEqual([true]);
@@ -414,7 +667,12 @@ test.describe("3D Memory", () => {
 
         await expect(page.locator(".x3d-unmapped")).toBeVisible();
         await expect(page.locator(".x3d-unmapped")).toHaveText("unmapped");
-        await expect(page.locator('[data-notice="unmapped"]')).toContainText("The process no longer maps this file");
+        const notice = page.locator('[data-notice="unmapped"]');
+        await expect(notice).toHaveText("The model file is no longer mapped. There are no tensors to show at the replay cursor; they return when the process maps the file again.");
+        await expect(notice.locator("strong")).toHaveText("The model file is no longer mapped.");
+        await expect(page.locator(".x3d-notice")).toHaveCount(1);
+        // Nothing is coloured, so the key of the tones is not shown.
+        await expect(page.locator(".x3d-key")).toBeHidden();
         expect(await hook(page, (h) => [h.mode(), h.blockCount(), h.rowCount(), h.faulted().length])).toEqual(["empty", 0, 0, 0]);
         await expect(page.locator("#x3d-summary")).toContainText("unmapped at the replay cursor");
         // No resident share is stated for a file that is not mapped.
@@ -424,6 +682,11 @@ test.describe("3D Memory", () => {
         await expect(page.locator(".x3d-table-empty")).toHaveText("Unmapped at the replay cursor: there are no tensors to list.");
         // The process's VRAM is still reported.
         await expect(page.locator(".x3d-gpu-item")).toHaveCount(1);
+        // Its column stands alone in the scene, and the legend does not place it beside a model that is not drawn.
+        const legend = page.getByRole("list", { name: "3D Memory legend" });
+        await expect(legend.locator("li")).toHaveText(["Column: the process's VRAM (fill) against the adapter's dedicated memory (outline)"]);
+        await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
+        await shot(page, testInfo, "xray3d-unmapped-dark");
 
         // One step back the file is still mapped: the model is live again.
         await scrubTo(page, 999);
@@ -452,7 +715,9 @@ test.describe("3D Memory", () => {
         // The legend keeps the tones (the table uses them) and drops what only the scene has.
         const legend = page.getByRole("list", { name: "3D Memory legend" });
         await expect(legend).toContainText("Cold, not resident");
-        await expect(legend).not.toContainText("Block depth");
+        await expect(legend).toContainText("90% or more resident");
+        await expect(legend).not.toContainText("Block length");
+        await expect(page.locator(".x3d-table th[data-column=\"bytes\"]")).toHaveText("Size");
         // The same evidence, through the table.
         const model = buildXray3dView(EVENTS).models[0]!;
         const target = model.tensors.find((t) => t.name === "blk.7.attn_q.weight")!;
@@ -493,7 +758,10 @@ test.describe("3D Memory", () => {
                     parts: [document.querySelector("#view-xray3d .x3d-head")!, ...body.children]
                         .map((el) => ({ name: el.className, ...rect(el) }))
                         .filter((r) => r.height > 0),
-                    labels: [...document.querySelectorAll("#view-xray3d .x3d-label")].map(rect),
+                    labels: [...document.querySelectorAll("#view-xray3d .x3d-label")].map((el) => ({ id: (el as HTMLElement).dataset.label ?? "", text: el.textContent ?? "", ...rect(el) })),
+                    key: rect(document.querySelector("#view-xray3d .x3d-key")!),
+                    selection: rect(document.querySelector("#view-xray3d .x3d-selection")!),
+                    legend: rect(document.querySelector("#view-xray3d .x3d-legend")!),
                     tableWrap: (() => {
                         const el = document.querySelector("#view-xray3d .x3d-table-wrap")!;
                         return { ...rect(el), scrollWidth: el.scrollWidth, clientWidth: el.clientWidth };
@@ -523,6 +791,50 @@ test.describe("3D Memory", () => {
             expect(m.wrap.width).toBeGreaterThanOrEqual(360);
             // Scene labels are anchored inside the canvas box (their boxes are clipped by it, so only the anchors are checked).
             expect(m.labels.length).toBeGreaterThan(0);
+            // The selection readout is directly under the canvas, above the legend.
+            expect(m.selection.top).toBeGreaterThanOrEqual(m.wrap.bottom - 0.5);
+            expect(m.selection.bottom).toBeLessThanOrEqual(m.legend.top + 0.5);
+
+            // Row labels and the embeddings cap: the cap keeps its own label, and no row label is drawn over its block.
+            await expect(page.locator('#view-xray3d .x3d-label[data-label="cap:embd"]')).toHaveText("embeddings");
+            const boxes = await page.evaluate(() => {
+                const h = window.__observatoryXray3d!;
+                return { embd: h.screenBox("token_embd.weight"), blocks: h.blockIds().map((id) => h.screenBox(id)) };
+            });
+            expect(boxes.embd, "projected box of the embeddings block").not.toBeNull();
+            const embd = boxes.embd!;
+            expect(embd.right - embd.left).toBeGreaterThan(4);
+            expect(embd.left).toBeGreaterThanOrEqual(m.canvas.left);
+            expect(embd.bottom).toBeLessThanOrEqual(m.canvas.bottom);
+            const rowLabels = m.labels.filter((l) => l.id.startsWith("row:"));
+            expect(rowLabels.map((l) => [l.id, l.text])).toEqual([
+                ["row:attn", "attn"],
+                ["row:ffn", "ffn"],
+                ["row:norm", "norm"],
+            ]);
+            for (const label of rowLabels) {
+                expect(intersects(label, embd), `${label.id} over the embeddings block`).toBe(false);
+                // Its whole text is inside the canvas box, not clipped by it.
+                expect(label.left, label.id).toBeGreaterThanOrEqual(m.canvas.left);
+            }
+            const embdLabel = m.labels.find((l) => l.id === "cap:embd")!;
+            expect(embdLabel.text).toBe("embeddings");
+            for (const label of rowLabels) {
+                expect(intersects(label, embdLabel), `${label.id} over the embeddings label`).toBe(false);
+            }
+
+            // The key of the five tones is inside the canvas frame, bottom left, and covers no block and no label of the
+            // default view.
+            expect(m.key.width).toBeGreaterThan(100);
+            expect(m.key.left).toBeGreaterThanOrEqual(m.wrap.left);
+            expect(m.key.right).toBeLessThanOrEqual(m.wrap.right);
+            expect(m.key.top).toBeGreaterThanOrEqual(m.wrap.top);
+            expect(m.key.bottom).toBeLessThanOrEqual(m.wrap.bottom);
+            expect(m.key.left - m.wrap.left).toBeLessThan(24);
+            expect(m.wrap.bottom - m.key.bottom).toBeLessThan(24);
+            expect(boxes.blocks).toHaveLength(TENSORS);
+            expect(boxes.blocks.filter((b) => b === null || intersects(m.key, b)).length, "blocks under the colour key").toBe(0);
+            expect(m.labels.filter((l) => intersects(m.key, l)).map((l) => l.id), "labels under the colour key").toEqual([]);
             // The table scrolls inside its own box, never sideways past the view.
             expect(m.tableWrap.right).toBeLessThanOrEqual(m.root.right + 0.5);
 
@@ -537,13 +849,97 @@ test.describe("3D Memory", () => {
             });
             expect(outside, "blocks outside the canvas").toEqual([]);
             await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
+            // With the canvas on screen, so is the whole key.
+            await expect(page.locator("#view-xray3d .x3d-key")).toBeInViewport({ ratio: 1 });
             await shot(page, testInfo, `xray3d-layout-${viewport.width}x${viewport.height}`);
         });
     }
+
+    test("1440x1000: a click in the scene shows its readout on screen, without scrolling", async ({ page }, testInfo) => {
+        await page.setViewportSize({ width: 1440, height: 1000 });
+        await openRecording(page, EVENTS);
+        await expect.poll(() => hook(page, (h) => h.frameStats()?.frames ?? 0)).toBeGreaterThan(0);
+        const scrollBefore = await page.evaluate(() => [window.scrollY, document.querySelector(".split-main")!.scrollTop]);
+        const id = "blk.5.ffn_up.weight";
+        // The block is on screen as the page loads: nothing is scrolled to reach it.
+        const point = await hook(page, (h) => h.screenPoint("blk.5.ffn_up.weight"));
+        expect(point).not.toBeNull();
+        expect(point!.y).toBeLessThan(1000);
+        await page.mouse.click(point!.x, point!.y);
+        await expect.poll(() => hook(page, (h) => h.selected())).toBe(id);
+        const readout = page.locator(".x3d-selection");
+        await expect(readout).toContainText(`Selected ${id}`);
+        await expect(readout).toBeInViewport({ ratio: 1 });
+        await expect(readout.getByRole("button", { name: "Clear selection", exact: true })).toBeInViewport({ ratio: 1 });
+        await expect(page.locator("#view-xray3d canvas")).toBeInViewport({ ratio: 1 });
+        // The click scrolled nothing (the table scrolls inside its own box).
+        expect(await page.evaluate(() => [window.scrollY, document.querySelector(".split-main")!.scrollTop])).toEqual(scrollBefore);
+        await page.mouse.move(2, 2);
+        await viewportShot(page, testInfo, "xray3d-selection-1440x1000");
+    });
+
+    test("1024x768, light theme: the scene and its colour key", async ({ page }, testInfo) => {
+        await page.setViewportSize({ width: 1024, height: 768 });
+        await openRecording(page, EVENTS, "theme=light");
+        await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+        await expect.poll(() => hook(page, (h) => h.frameStats()?.frames ?? 0)).toBeGreaterThan(0);
+        await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
+        const key = page.getByRole("group", { name: "Block colour: resident share" });
+        await expect(key).toBeVisible();
+        // Text in the text role's colour on the opaque surface colour, whatever the scene draws behind it.
+        const colors = await key.evaluate((el) => {
+            const css = getComputedStyle(el);
+            const root = getComputedStyle(document.documentElement);
+            const probe = document.createElement("span");
+            document.body.append(probe);
+            const resolve = (token: string): string => {
+                probe.style.color = root.getPropertyValue(token).trim();
+                return getComputedStyle(probe).color;
+            };
+            const out = { color: css.color, background: css.backgroundColor, text: resolve("--color-text"), surface: resolve("--color-surface") };
+            probe.remove();
+            return out;
+        });
+        expect(colors.color).toBe(colors.text);
+        expect(colors.background).toBe(colors.surface);
+        await expect(page.locator('#view-xray3d .x3d-label[data-label="cap:embd"]')).toHaveText("embeddings");
+        await shot(page, testInfo, "xray3d-light-1024x768");
+    });
+
+    test("1024x768: the table keeps a readable name column and scrolls sideways inside its own box", async ({ page }, testInfo) => {
+        await page.setViewportSize({ width: 1024, height: 768 });
+        await openRecording(page, EVENTS);
+        await page.locator("#view-xray3d .x3d-tensors").scrollIntoViewIfNeeded();
+        const t = await page.evaluate(() => {
+            const wrap = document.querySelector("#view-xray3d .x3d-table-wrap")!;
+            const root = document.querySelector("#view-xray3d .x3d")!.getBoundingClientRect();
+            const names = [...wrap.querySelectorAll("tbody th.x3d-name")].map((el) => el.getBoundingClientRect());
+            const rows = [...wrap.querySelectorAll("tbody tr")].map((el) => el.getBoundingClientRect().height);
+            return {
+                wrapRight: wrap.getBoundingClientRect().right,
+                rootRight: root.right,
+                scrollWidth: wrap.scrollWidth,
+                clientWidth: wrap.clientWidth,
+                nameWidth: Math.min(...names.map((r) => r.width)),
+                tallestRow: Math.max(...rows),
+                shortestRow: Math.min(...rows),
+                pageScroll: document.documentElement.scrollWidth - window.innerWidth,
+            };
+        });
+        // Seven columns: the name column is wide enough for a tensor name on one line (no name wraps, so every row is one line high).
+        expect(t.nameWidth).toBeGreaterThanOrEqual(150);
+        expect(t.tallestRow).toBeLessThan(t.shortestRow * 1.5);
+        // What does not fit scrolls inside the table's box; the view and the page do not scroll sideways.
+        expect(t.scrollWidth).toBeGreaterThanOrEqual(t.clientWidth);
+        expect(t.wrapRight).toBeLessThanOrEqual(t.rootRight + 0.5);
+        expect(t.pageScroll).toBeLessThanOrEqual(0);
+        await expect(page.locator('.x3d-table th[data-column="bytes"]')).toHaveText("Size");
+        await shot(page, testInfo, "xray3d-table-1024x768");
+    });
 });
 
 /** The theme's own values of the tokens the scene uses, read from the page. */
-function themeColors(page: Page): Promise<{ selected: string; outline: string; ground: string; cold: string; full: string }> {
+function themeColors(page: Page): Promise<{ selected: string; outline: string; ground: string; cold: string; full: string; fault: string }> {
     return page.evaluate(() => {
         const css = getComputedStyle(document.documentElement);
         const v = (name: string): string => css.getPropertyValue(name).trim().toLowerCase();
@@ -553,11 +949,12 @@ function themeColors(page: Page): Promise<{ selected: string; outline: string; g
             ground: v("--color-border"),
             cold: v("--color-elevated"),
             full: v("--semantic-healthy"),
+            fault: v("--semantic-attention"),
         };
     });
 }
 
-async function sceneColors(page: Page): Promise<{ selected: string; outline: string; ground: string; cold: string; full: string }> {
+async function sceneColors(page: Page): Promise<{ selected: string; outline: string; ground: string; cold: string; full: string; fault: string }> {
     const p = await hook(page, (h) => h.palette());
     expect(p, "scene palette").not.toBeNull();
     return {
@@ -566,6 +963,7 @@ async function sceneColors(page: Page): Promise<{ selected: string; outline: str
         ground: p!.ground.toLowerCase(),
         cold: p!.tones.cold.toLowerCase(),
         full: p!.tones.full.toLowerCase(),
+        fault: p!.fault.toLowerCase(),
     };
 }
 

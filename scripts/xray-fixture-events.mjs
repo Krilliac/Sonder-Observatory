@@ -3,6 +3,11 @@
 // xray.tensors.changed, xray.faults.tensors) and the existing ones, in the
 // shapes of Sonder X-ray 0.2.0 (Sonder-Xray docs/EVENTS.md).
 //
+// Every model event carries `mapping`: an integer from 1 that X-ray gives each
+// mapping, unique within one run (one producer instance) and never reused. A
+// re-map gets a new id. Two mappings can carry the same `model` and
+// `model_file` (option `sameName`); `mapping` is what tells them apart.
+//
 // SYNTHETIC DATA: every event is produced by this script, not by Sonder X-ray.
 // The producer carries `synthetic: true` (unless the caller overrides it), so
 // the UI labels the session as synthetic. Values are plausible shapes for tests
@@ -29,9 +34,9 @@ export const DEFAULT_START_MONO_NS = 5_000_000_000;
 export const DEFAULT_SEED = 20261204;
 /**
  * Tensors per keyframe event, as X-ray 0.2.0 sends them. Counting every JSON
- * value of `attributes` (the object itself included), a full part with the two
- * fault totals per row is 227 values, 228 with `si_model`; without the totals
- * 179 and 180. All are inside the consumer's 256-node budget.
+ * value of `attributes` (the object itself included, and `mapping`), a full
+ * part with the two fault totals per row is 228 values, 229 with `si_model`;
+ * without the totals 180 and 181. All are inside the consumer's 256-node budget.
  */
 export const TABLE_CHUNK = 24;
 /** Entries per xray.tensors.changed / xray.faults.tensors event, and events of each per model per tick. */
@@ -116,7 +121,7 @@ function resetFaults(m) {
 }
 
 /** One mapped model file: its tensors, the collector's true state and what the consumer has been sent. */
-function makeModel(model, modelFile, siModel, layers, perLayer, rand) {
+function makeModel(model, modelFile, siModel, layers, perLayer, rand, baseRatio = 0.9) {
     const tensors = buildTensors(layers, perLayer);
     // A few middle layers go cold (offloaded) and come back.
     const coldFrom = Math.max(0, Math.floor(layers / 4));
@@ -132,12 +137,14 @@ function makeModel(model, modelFile, siModel, layers, perLayer, rand) {
         coldFrom,
         coldTo,
         // True state, per tensor, as the collector would measure it.
-        ratio: tensors.map(() => round3(0.9 + rand() * 0.1)),
+        ratio: tensors.map(() => round3(baseRatio + rand() * 0.1)),
         // The ratio the consumer last received (a table row or a change entry).
         reported: tensors.map(() => 0),
         tableSeq: 0,
         mappedTick: 0,
         changeCursor: 0,
+        // X-ray's id of the mapping; given when the mapping is announced.
+        mapping: 0,
     };
     resetFaults(m);
     return m;
@@ -156,6 +163,10 @@ export function xrayFixtureSession(options = {}) {
     const ticks = intOption(options.ticks, 40, 1, 100_000, "ticks");
     const perLayer = intOption(options.tensorsPerLayer, LAYER_TENSORS.length, 1, LAYER_TENSORS.length, "tensorsPerLayer");
     const modelCount = intOption(options.models, 1, 1, 2, "models");
+    const sameName = options.sameName ?? false;
+    if (typeof sameName !== "boolean" || (sameName && modelCount !== 2)) {
+        throw new Error("sameName must be a boolean, and needs models: 2");
+    }
     const remapTick = options.remapTick === undefined || options.remapTick === null ? null : intOption(options.remapTick, 1, 1, ticks - 1, "remapTick");
     const keyframeTicks = options.keyframeTicks ?? [Math.max(1, Math.floor(ticks / 2))];
     if (!Array.isArray(keyframeTicks) || keyframeTicks.some((t) => !Number.isInteger(t) || t < 0)) {
@@ -172,8 +183,20 @@ export function xrayFixtureSession(options = {}) {
     const models = [makeModel("synthetic-xray-12l", "synthetic-xray-12l.gguf", "synthetic-llama", layers, perLayer, rand)];
     if (modelCount === 2) {
         // A second, smaller file mapped by the same process: same producer, same two streams.
-        models.push(makeModel("synthetic-xray-aux", "synthetic-xray-aux.gguf", null, Math.max(1, Math.ceil(layers / 2)), perLayer, rand));
+        const auxLayers = Math.max(1, Math.ceil(layers / 2));
+        if (sameName) {
+            // The same `model` and `model_file` as the first (a draft model with the main model's basename): fewer
+            // tensors and about 60% resident where the first is above 90%. Only `mapping` tells the two apart.
+            models.push(makeModel(models[0].model, models[0].modelFile, null, auxLayers, perLayer, rand, 0.55));
+        } else {
+            models.push(makeModel("synthetic-xray-aux", "synthetic-xray-aux.gguf", null, auxLayers, perLayer, rand));
+        }
     }
+    let nextMapping = 1;
+    const newMapping = (m) => {
+        m.mapping = nextMapping;
+        nextMapping += 1;
+    };
 
     // The envelope's two sequence streams and the emission clock.
     const seq = { main: 0, samples: 0 };
@@ -237,6 +260,7 @@ export function xrayFixtureSession(options = {}) {
         const attrs = {
             model: m.model,
             model_file: m.modelFile,
+            mapping: m.mapping,
             pid: TARGET_PID,
             file_bytes: m.totalBytes + 4096,
             view_bytes: m.totalBytes + 4096,
@@ -292,7 +316,7 @@ export function xrayFixtureSession(options = {}) {
             batches.push(cur);
         }
         for (const entries of batches) {
-            emit("xray.faults.tensors", { model: m.model, model_file: m.modelFile, tensors: entries });
+            emit("xray.faults.tensors", { model: m.model, model_file: m.modelFile, mapping: m.mapping, tensors: entries });
         }
     };
 
@@ -321,6 +345,7 @@ export function xrayFixtureSession(options = {}) {
             const attrs = {
                 model: m.model,
                 model_file: m.modelFile,
+                mapping: m.mapping,
                 table_seq: m.tableSeq,
                 part,
                 parts,
@@ -365,7 +390,7 @@ export function xrayFixtureSession(options = {}) {
             batches.push(cur);
         }
         for (const changes of batches) {
-            emit("xray.tensors.changed", { model: m.model, model_file: m.modelFile, changes });
+            emit("xray.tensors.changed", { model: m.model, model_file: m.modelFile, mapping: m.mapping, changes });
         }
     };
 
@@ -374,6 +399,7 @@ export function xrayFixtureSession(options = {}) {
         emit("xray.fault_tracing", { pid: TARGET_PID, hard_fault_tracing: "on" });
     }
     for (const m of models) {
+        newMapping(m);
         emit("xray.model.mapped", mappedAttrs(m));
     }
 
@@ -384,9 +410,10 @@ export function xrayFixtureSession(options = {}) {
     for (let tick = 0; tick < ticks; tick += 1) {
         clockNs = startNs + (tick + 1) * TICK_NS;
         if (remapTick === tick) {
-            // The first model's file is mapped again: totals and table_seq start over.
+            // The first model's file is mapped again: a new mapping id, and totals and table_seq start over.
             const m = models[0];
             emit("xray.model.unmapped", mappedAttrs(m));
+            newMapping(m);
             emit("xray.model.mapped", mappedAttrs(m));
             resetFaults(m);
             m.tableSeq = 0;
@@ -467,6 +494,7 @@ export function xrayFixtureSession(options = {}) {
                 {
                     model: m.model,
                     model_file: m.modelFile,
+                    mapping: m.mapping,
                     total_bytes: m.totalBytes,
                     resident_bytes: residentBytes,
                     resident_ratio: round3(resident / m.totalBytes),
@@ -487,6 +515,7 @@ export function xrayFixtureSession(options = {}) {
                     {
                         model: m.model,
                         model_file: m.modelFile,
+                        mapping: m.mapping,
                         hard_faults: tickFaults,
                         hard_fault_bytes: tickFaultBytes,
                         hard_faults_total: m.faultsAll,
@@ -549,6 +578,7 @@ export function xrayFixtureSession(options = {}) {
             models: models.map((m) => ({
                 model: m.model,
                 modelFile: m.modelFile,
+                mapping: m.mapping,
                 tableSeq: m.tableSeq,
                 tensors: m.tensors.map((t, i) => ({
                     tensor: t.name,

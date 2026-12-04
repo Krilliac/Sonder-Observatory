@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { themeVariables, THEME_NAMES } from "../../src/design/tokens";
 import { residencyTone } from "../../src/xray/model";
-import { fmtPercent, mixOver, parseHexColor, toneColors, toneIndex, TONES, TONE_TEXT } from "../../src/xray3d/tones";
+import { FAULT_TOKEN, fmtPercent, fmtResident, mixOver, parseHexColor, toneColors, toneIndex, TONE_KEY, TONES, TONE_TEXT, type Rgb } from "../../src/xray3d/tones";
 
 const read = (rel: string): string => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");
 const tokens = JSON.parse(read("../../design/tokens.json"));
@@ -38,6 +38,48 @@ describe("residency tones: the flat Memory panel's five tones", () => {
 
     it("prints a ratio as the flat panel does", () => {
         expect([0, 0.004, 0.005, 0.524, 0.999, 1].map(fmtPercent)).toEqual(["0%", "0%", "1%", "52%", "100%", "100%"]);
+    });
+
+    it("the key's short words are the start of each tone's full text", () => {
+        expect(Object.keys(TONE_KEY).sort()).toEqual([...TONES].sort());
+        for (const tone of TONES) expect(TONE_TEXT[tone].startsWith(TONE_KEY[tone]), tone).toBe(true);
+        expect(TONES.map((t) => TONE_KEY[t])).toEqual(["cold", "under 25%", "25% to under 50%", "50% to under 90%", "90% or more"]);
+    });
+
+    it("fmtResident never prints a percentage outside the ratio's tone", () => {
+        expect([0, 0.001, 0.004, 0.01, 0.2499, 0.25, 0.29, 0.4999, 0.5, 0.896, 0.8999, 0.9, 0.999, 1].map(fmtResident)).toEqual([
+            "0%",
+            "0%",
+            "<1%",
+            "1%",
+            "24%",
+            "25%",
+            "29%",
+            "49%",
+            "50%",
+            "89%",
+            "89%",
+            "90%",
+            "99%",
+            "100%",
+        ]);
+        // Rounding to the nearest would put these in the next tone's range.
+        expect([0.896, 0.4999, 0.2499].map(fmtPercent)).toEqual(["90%", "50%", "25%"]);
+        const range: Record<string, [number, number]> = { cold: [0, 0], low: [0, 24], mid: [25, 49], high: [50, 89], full: [90, 100] };
+        for (let i = 0; i <= 10_000; i += 1) {
+            const ratio = i / 10_000;
+            const text = fmtResident(ratio);
+            const tone = residencyTone(ratio);
+            const [lo, hi] = range[tone]!;
+            if (text === "<1%") {
+                expect(tone, String(ratio)).toBe("low");
+                continue;
+            }
+            const n = Number(text.slice(0, -1));
+            if (n < lo || n > hi) expect.fail(`${ratio} prints ${text} in tone ${tone}`);
+            // And it is the ratio rounded down, never up.
+            if (n > ratio * 100 + 1e-6) expect.fail(`${ratio} prints ${text}`);
+        }
     });
 });
 
@@ -81,6 +123,60 @@ function flatPanelTone(css: string, tone: string): { token: string; share: numbe
     expect(plain, `.xray-${tone} background`).not.toBeNull();
     return { token: plain![1]!, share: 1 };
 }
+
+/** CIE L*a*b* (D65) of an sRGB colour, for a perceptual distance between two colours. */
+function lab(rgb: Rgb): [number, number, number] {
+    const lin = rgb.map((v) => {
+        const c = v / 255;
+        return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    const x = (0.4124564 * lin[0]! + 0.3575761 * lin[1]! + 0.1804375 * lin[2]!) / 0.95047;
+    const y = 0.2126729 * lin[0]! + 0.7151522 * lin[1]! + 0.072175 * lin[2]!;
+    const z = (0.0193339 * lin[0]! + 0.119192 * lin[1]! + 0.9503041 * lin[2]!) / 1.08883;
+    const f = (t: number): number => (t > 216 / 24389 ? Math.cbrt(t) : (24389 / 27 * t + 16) / 116);
+    return [116 * f(y) - 16, 500 * (f(x) - f(y)), 200 * (f(y) - f(z))];
+}
+
+/** CIE76 colour difference: about 2.3 is just noticeable; 25 and more reads as another colour. */
+function deltaE(a: string, b: string): number {
+    const p = lab(parseHexColor(a)!);
+    const q = lab(parseHexColor(b)!);
+    return Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+}
+
+describe("the fault pin's colour", () => {
+    it("is a token outside the residency ramp, and not the error red", () => {
+        expect(FAULT_TOKEN).toBe("--semantic-attention");
+        // The tokens the five tones are made of (ToneSources).
+        expect(["--color-elevated", "--color-surface", "--semantic-error", "--semantic-warning", "--semantic-healthy"]).not.toContain(FAULT_TOKEN);
+        // The scene reads the pin's colour from it.
+        expect(read("../../src/xray3d/scene.ts")).toContain("fault: v(FAULT_TOKEN,");
+    });
+
+    it("is far from every tone, the canvas background and the selection outline in both themes", () => {
+        for (const theme of THEME_NAMES) {
+            const vars = themeVariables(tokens, theme);
+            const pin = vars[FAULT_TOKEN]!;
+            expect(parseHexColor(pin), `${theme} ${FAULT_TOKEN}`).not.toBeNull();
+            const colors = toneColors({
+                elevated: vars["--color-elevated"]!,
+                surface: vars["--color-surface"]!,
+                error: vars["--semantic-error"]!,
+                warning: vars["--semantic-warning"]!,
+                healthy: vars["--semantic-healthy"]!,
+            });
+            const distances = TONES.map((tone) => deltaE(pin, colors[tone]));
+            console.log(`fault pin ${pin} (${theme}): delta E to ${TONES.map((t, i) => `${t} ${distances[i]!.toFixed(0)}`).join(", ")}`);
+            for (const [i, tone] of TONES.entries()) expect(distances[i]!, `${theme} ${tone}`).toBeGreaterThan(40);
+            expect(deltaE(pin, vars["--color-background"]!), `${theme} background`).toBeGreaterThan(40);
+            expect(deltaE(pin, vars["--color-markSelected"]!), `${theme} selection`).toBeGreaterThan(40);
+            // The colour it replaced, the error red, is the source of the "under 25%" tone: far nearer to that tone than the pin is.
+            const red = deltaE(vars["--semantic-error"]!, colors.low);
+            expect(red, `${theme} error red against the low tone`).toBeLessThan(distances[TONES.indexOf("low")]! / 2);
+            expect(deltaE(pin, vars["--semantic-error"]!), `${theme} error red`).toBeGreaterThan(40);
+        }
+    });
+});
 
 describe("toneColors: the scene's colours come from the flat panel's tokens", () => {
     it("uses the token and share of each .xray-<tone> class, painted on the surface colour", () => {

@@ -29,6 +29,33 @@ events at the replay cursor:
 Without X-ray events the panel shows a one-line hint. It is redrawn only when
 the last visible X-ray event or the visible event count changes.
 
+## Which model an event belongs to (`mapping`)
+
+Every X-ray model event (`xray.model.mapped`, `xray.model.unmapped`,
+`xray.model.tensors`, `xray.tensors.changed`, `xray.faults.tensors`,
+`xray.residency.sample`, `xray.faults.sample`) carries `mapping`: an integer
+from 1, unique within one X-ray run (one producer instance) and never reused.
+A re-map gets a new id. The read model (`xrayModelKey` in
+`src/xray/model.ts`) keys a model by it:
+
+- producer instance + `mapping` when the event has a numeric `mapping`;
+- else producer instance + model file (`model_file`, or `model` when there is
+  no `model_file`): X-ray 0.1.0 and older recordings, read as before.
+
+So two mappings with the same file name (one file at two offsets, or a main
+and a draft model with the same basename) are two models, each with its own
+samples, history and fault totals. An unmapped model leaves the list when a
+later `xray.model.mapped` of the same instance carries the same `model` and
+`model_file` (a re-map), so re-maps do not pile up; an unmapped model with no
+such successor stays listed as "unmapped". `xray.model.linked` without a
+`mapping` is read for the mapped models of that name that have one.
+
+When two listed models of one producer instance share `model` and
+`model_file`, the model heading reads "file · mapping N ..."
+(`xrayMappingSuffix`); a single model shows no mapping number. The 3D Memory
+tab uses the same key and the same suffix ([xray3d.md](xray3d.md), "Which
+model an event belongs to").
+
 The "3D Memory" tab draws the same producer per tensor: one block per GGUF
 tensor, coloured by residency, from `xray.model.tensors` (the tensor table,
 X-ray 0.2.0 or newer), `xray.tensors.changed` and `xray.faults.tensors`

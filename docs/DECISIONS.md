@@ -295,7 +295,9 @@ viewer gets a "3D Inference" tab (docs/integration/inference3d.md).
   `@dimforge/rapier3d-compat` (Apache-2.0), none bundled). WebGL 2 only
   (three r163+); without it the tab shows a 2D summary. WebGPU stays a
   proposal.
-- **Bundle:** three is imported only by `src/inference3d/scene.ts` and the
+- **Bundle:** three was imported only by `src/inference3d/scene.ts` when this
+  was written; since 2026-12-04 `src/xray3d/scene.ts` imports it too (see
+  "2026-12-04 - 3D Memory view (`src/xray3d/`)"). The
   tab is loaded with `import()`, so it is its own chunk:
   `inference3dPanel-*.js` 605.99 kB (154.41 kB gzip) plus 10.24 kB CSS.
   The main chunk has no three code; it went from 509.63 kB (74.12 kB gzip) to
@@ -476,3 +478,45 @@ discovery document with the role message; its stream URL
 Not taken: reuse `inference` for X-ray (it would mix X-ray's events into the
 per-producer inference identity and health lookups), or open the enum (v1
 documents that it is closed).
+
+## 2026-12-04 - 3D Memory view (`src/xray3d/`)
+
+Context: the "Memory (X-ray)" overview panel (`src/xray/`) shows residency
+per layer. Sonder X-ray 0.2.0 also sends the model file's tensor table
+(`xray.model.tensors`) and per-tensor hard faults (`xray.faults.tensors`),
+which a flat panel cannot show for a model of hundreds of tensors.
+
+Decision: a second 3D tab, "3D Memory" (`?view=xray3d`, after "3D
+Inference"), in `src/xray3d/` (docs/integration/xray3d.md).
+
+- **three.js:** no new dependency. `three` is now imported by two modules,
+  `src/inference3d/scene.ts` and `src/xray3d/scene.ts`, and by nothing else;
+  the rest of `src/xray3d/` (read model, layout, tones, readout, table) is
+  pure TypeScript and is tested without WebGL.
+- **Bundle:** both tabs are loaded with `import()`. The build puts three.js and
+  OrbitControls in one chunk that the two tabs share (`OrbitControls-*.js`,
+  563.18 kB, 139.05 kB gzip), loaded by whichever 3D tab is opened first.
+  `xray3dPanel-*.js` is 60.90 kB (20.64 kB gzip) plus 7.84 kB CSS. The main
+  chunk has no three code.
+- **CSP:** unchanged, for the reasons of the 3D Inference entry (bundled
+  locally, no `eval`, labels use inline `style` attributes).
+- **Semantics:** one block per row of the newest complete tensor table,
+  coloured by `resident_ratio` in the flat panel's five tones. Nothing is
+  estimated: a partial table is never drawn, a row without a finite size or
+  ratio does not count, and hard faults read "not traced" instead of 0 when
+  the events carry no total.
+- **No table:** the tab falls back to one slab per layer and says which of
+  three reasons applies, using `producer.version`: an X-ray older than 0.2.0,
+  a 0.2.0 or newer X-ray whose table is not in view yet, or a table
+  interrupted by a re-map or dropped events.
+- **Design tokens:** none added. The fault pin uses `--semantic-attention`,
+  which is outside the residency tones and is checked against them in both
+  themes (`tests/xray3d/tones.test.ts`).
+
+Consequence: the first 3D tab opened pays for the shared three.js chunk; the
+second one loads only its own panel chunk.
+
+Not taken: a shared scene module for the two tabs (they share the library,
+not the scene: different geometry, picking and update rules), or reading
+X-ray's HTTP endpoints from the browser (the tab reads only the events the
+app already holds).

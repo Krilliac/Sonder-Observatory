@@ -4,10 +4,10 @@
  * model is shown and which scene labels fit. Pure (no DOM, no three.js) and
  * unit-tested. It only words what the read model (model.ts) carries.
  */
-import { fmtBytes, residencyTone } from "../xray/model";
+import { fmtBytes, residencyTone, xrayMappingSuffix } from "../xray/model";
 import { slotLayers } from "./layout";
 import type { Xray3dModel } from "./model";
-import { fmtPercent, TONE_TEXT, toneIndex, TONES } from "./tones";
+import { fmtPercent, fmtResident, TONE_TEXT, toneIndex, TONES } from "./tones";
 
 /**
  * The flat "Memory (X-ray)" panel's hint, word for word (src/xray/panel.ts
@@ -39,7 +39,13 @@ export interface MemoryRow {
      * unknown, never shown as 0.
      */
     faults: number | null;
+    /**
+     * Set only on a layer cell whose `faults` is null although the model's per-layer fault totals exist: the
+     * report has no entry for the cell. Such a cell reads "not reported", not "not traced" and not 0.
+     */
+    faultsUnreported?: true;
     faultBytes: number | null;
+    /** True when the tensor took a hard fault since X-ray's latest residency sample at the cursor (`Xray3dTensor.faultedNow`). */
     faultedNow: boolean;
     /** Event to open for this row; "" when there is none. */
     evidenceId: string;
@@ -47,8 +53,8 @@ export interface MemoryRow {
 
 /**
  * True when the model's hard faults are traced (X-ray runs with --hard-faults): a tensor carries a fault total
- * (the table rows have the fields, or a fault entry followed the table), a tensor faulted in the cursor's tick,
- * or the per-layer fault totals are present. False means the totals are unknown, which is not 0.
+ * (the table rows have the fields, or a fault entry followed the table), a tensor faulted since X-ray's latest
+ * sample, or the per-layer fault totals are present. False means the totals are unknown, which is not 0.
  */
 export function faultsTraced(model: Xray3dModel): boolean {
     return model.faultLayers !== null || model.tensors.some((t) => t.faultsTotal !== null || t.faultedNow);
@@ -80,7 +86,9 @@ export function buildRows(model: Xray3dModel | null): MemoryRow[] {
         return model.layers.map((ratio, index) => {
             const { from, to } = slotLayers(model, index);
             const range = to > from ? `${from}-${to}` : String(from);
-            return {
+            // A cell the per-layer report does not reach has no total: unknown, never a made-up 0.
+            const faults = model.faultLayers ? (model.faultLayers[index] ?? null) : null;
+            const row: MemoryRow = {
                 index,
                 id: `layer-slot:${index}`,
                 name: to > from ? `layers ${range}` : `layer ${range}`,
@@ -90,11 +98,15 @@ export function buildRows(model: Xray3dModel | null): MemoryRow[] {
                 type: "",
                 bytes: null,
                 ratio,
-                faults: model.faultLayers ? (model.faultLayers[index] ?? 0) : null,
+                faults,
                 faultBytes: null,
                 faultedNow: false,
                 evidenceId: model.latestEventId,
             };
+            if (faults === null && model.faultLayers) {
+                row.faultsUnreported = true;
+            }
+            return row;
         });
     }
     return [];
@@ -193,9 +205,12 @@ export function chooseModel(models: readonly Xray3dModel[], userKey: string | nu
     return (userKey !== null ? models.find((m) => m.key === userKey) : undefined) ?? models[0]!;
 }
 
-/** Picker text of each model: the file and node, plus the producer instance where two models would read the same. */
+/**
+ * Picker text of each model: the file and node, with " · mapping N" after the file where two models of one producer
+ * share a name (`xrayMappingSuffix`), plus the producer instance where two models would still read the same.
+ */
 export function modelOptionLabels(models: readonly Xray3dModel[]): string[] {
-    const base = models.map((m) => `${m.modelFile} · ${m.node}`);
+    const base = models.map((m) => `${m.modelFile}${xrayMappingSuffix(m, models)} · ${m.node}`);
     return models.map((m, i) => {
         const twin = base.some((b, j) => j !== i && b === base[i]);
         return `${base[i]!}${twin ? ` · ${m.instance}` : ""}${m.unmapped ? " (unmapped)" : ""}`;
@@ -262,8 +277,8 @@ export function modelFacts(model: Xray3dModel): string[] {
  * how many tensors, the resident share X-ray last sampled, and how the
  * tensors spread over the five tones.
  */
-export function summaryText(model: Xray3dModel, rows: readonly MemoryRow[], synthetic: boolean): string {
-    const who = `${model.modelFile} on ${model.node}${synthetic ? " (synthetic data)" : ""}`;
+export function summaryText(model: Xray3dModel, rows: readonly MemoryRow[], synthetic: boolean, mapping = ""): string {
+    const who = `${model.modelFile}${mapping} on ${model.node}${synthetic ? " (synthetic data)" : ""}`;
     if (model.unmapped) {
         return `${who}: unmapped at the replay cursor. The process no longer maps this file, so nothing is drawn as resident.`;
     }
@@ -279,7 +294,7 @@ export function summaryText(model: Xray3dModel, rows: readonly MemoryRow[], synt
     }
     const layers = model.layerCount > 0 ? ` in ${plural(model.layerCount, "layer", "layers")}` : "";
     const faulted = rows.filter((r) => r.faultedNow).length;
-    const faults = faultsTraced(model) ? `${plural(faulted, "tensor", "tensors")} faulted in the cursor's tick.` : `Hard faults are ${NOT_TRACED}.`;
+    const faults = faultsTraced(model) ? `${plural(faulted, "tensor", "tensors")} faulted since X-ray's latest sample.` : UNTRACED_TEXT;
     return `${who}: ${plural(rows.length, "tensor", "tensors")}${layers}. ${share} Resident share by tensor: ${spread}. ${faults} The table below lists every tensor.`;
 }
 
@@ -289,10 +304,24 @@ export function summaryText(model: Xray3dModel, rows: readonly MemoryRow[], synt
  */
 export const NOT_TRACED = "not traced";
 
-/** "12 (768.0 KiB)", "0", or "not traced". */
-export function faultsText(row: Pick<MemoryRow, "faults" | "faultBytes">): string {
+/** For a layer cell the model's per-layer fault totals have no entry for (`MemoryRow.faultsUnreported`). */
+export const NOT_REPORTED = "not reported";
+
+/** The legend entry and the summary sentence of a model whose hard faults are not traced: what is missing and how to get it. */
+export const UNTRACED_TEXT = `Hard faults: ${NOT_TRACED}. Start sonder-xray elevated with --hard-faults to mark faulting blocks.`;
+
+/** What a row that faulted since X-ray's latest sample is tagged with (hover label, selection readout, table). */
+export const FAULTING_NOW = "faulting now";
+
+/** The legend entry of the fault pin; the flash is named only while it is shown (not with reduced motion). */
+export function faultLegendText(reducedMotion: boolean): string {
+    return `Pin above a block: hard page faults since X-ray's latest sample at the cursor${reducedMotion ? "" : "; the block also flashes"}`;
+}
+
+/** "12 (768.0 KiB)", "0", "not traced" or "not reported". */
+export function faultsText(row: Pick<MemoryRow, "faults" | "faultBytes" | "faultsUnreported">): string {
     if (row.faults === null) {
-        return NOT_TRACED;
+        return row.faultsUnreported ? NOT_REPORTED : NOT_TRACED;
     }
     return row.faultBytes !== null && row.faultBytes > 0 ? `${row.faults} (${fmtBytes(row.faultBytes)})` : String(row.faults);
 }
@@ -313,9 +342,70 @@ export function rowFacts(row: MemoryRow): string[] {
     if (what.length > 0) {
         lines.push(what.join(" · "));
     }
-    lines.push(`resident ${fmtPercent(row.ratio)} (${TONE_TEXT[residencyTone(row.ratio)]})`);
-    lines.push(`hard faults ${faultsText(row)}${row.faultedNow ? " · faulted in the cursor's tick" : ""}`);
+    // The percentage is the tone's own (fmtResident), so the number and the words in the brackets never disagree.
+    lines.push(`resident ${fmtResident(row.ratio)} (${TONE_TEXT[residencyTone(row.ratio)]})`);
+    lines.push(`hard faults ${faultsText(row)}${row.faultedNow ? ` · ${FAULTING_NOW}` : ""}`);
     return lines;
+}
+
+/** A line above the scene: what is missing or different at the replay cursor. `strong` is the lead sentence. */
+export interface MemoryNotice {
+    id: "webgl" | "no-model" | "unmapped" | "table-reset" | "table-waiting" | "layers" | "waiting";
+    strong: string;
+    text: string;
+}
+
+/**
+ * The notices for the model shown (null: no model at the cursor). At most one is about the model:
+ * - unmapped;
+ * - "table-reset": the producer sends tensor tables but the one in view was reset or is partial (`tableState`
+ *   "interrupted");
+ * - "waiting": no residency sample yet, so there is nothing to draw at all;
+ * - "table-waiting": the producer sends tables and none is in view yet ("awaited"), layers are shown meanwhile;
+ * - "layers": the producer is older than 0.2.0 ("unsupported"), layers are all it reports.
+ * A model in "tensors" mode has none.
+ */
+export function memoryNotices(model: Xray3dModel | null, webgl: boolean): MemoryNotice[] {
+    const items: MemoryNotice[] = [];
+    if (!webgl) {
+        items.push({
+            id: "webgl",
+            strong: "WebGL 2 is unavailable in this browser. ",
+            text: "The table below is the whole view: it lists every tensor with the numbers the 3D scene would show.",
+        });
+    }
+    if (!model) {
+        items.push({ id: "no-model", strong: "No model file is mapped at the replay cursor. ", text: "X-ray is connected; a model appears here once the process maps one." });
+    } else if (model.unmapped) {
+        items.push({
+            id: "unmapped",
+            strong: "The model file is no longer mapped. ",
+            text: "There are no tensors to show at the replay cursor; they return when the process maps the file again.",
+        });
+    } else if (model.mode === "tensors") {
+        // A complete table is drawn: nothing is missing.
+    } else if (model.tableState === "interrupted") {
+        items.push({
+            id: "table-reset",
+            strong: "Waiting for a complete tensor list from X-ray. ",
+            text: "The model was re-mapped or events were dropped, so per-tensor blocks are hidden until X-ray sends the full list again (every 60 s by default; in a recording, move the cursor forward).",
+        });
+    } else if (model.mode === "none") {
+        items.push({ id: "waiting", strong: "No residency sample for this model at the replay cursor yet. ", text: "Nothing is drawn until X-ray reports one." });
+    } else if (model.tableState === "awaited") {
+        items.push({
+            id: "table-waiting",
+            strong: "Waiting for X-ray's tensor list. ",
+            text: "Per-layer residency is shown until it arrives (X-ray repeats the list every 60 s by default).",
+        });
+    } else {
+        items.push({
+            id: "layers",
+            strong: "Per-tensor detail needs Sonder X-ray 0.2.0 or newer. ",
+            text: `This session carries per-layer residency only: one slab per layer${model.layerBucket > 1 ? ` cell (${model.layerBucket} layers each)` : ""}.`,
+        });
+    }
+    return items;
 }
 
 /** A scene label projected to the canvas, in CSS pixels from the canvas's top left. */
@@ -327,6 +417,16 @@ export interface ProjectedLabel {
     y: number;
     /** False when the anchor is behind the camera. */
     visible: boolean;
+    /** Other anchors the label may use, in order of preference, when it does not fit at `x`, `y` (`LabelAnchor.alt`). */
+    alt?: { x: number; y: number; visible: boolean }[];
+}
+
+/**
+ * Estimated width of a label's text in CSS pixels. Row labels are set in the 11 px mono face without padding
+ * (about 6.6 px a character in the widest of the stack's fonts); the others in the sans face, estimated wider.
+ */
+function labelWidth(label: Pick<ProjectedLabel, "kind" | "text">): number {
+    return label.kind === "row" ? label.text.length * 6.7 + 2 : label.text.length * 7 + 10;
 }
 
 /** Where a label's box sits relative to its anchor: rows end at it, GPU names sit above it, the rest hang below it. */
@@ -339,7 +439,7 @@ const LABEL_ANCHOR: Record<ProjectedLabel["kind"], { dx: number; dy: number }> =
 
 /** Box of a label, with a width estimated from its length (no text is measured; the estimate only decides what to drop). */
 export function labelBox(label: ProjectedLabel): { left: number; top: number; width: number; height: number } {
-    const width = label.text.length * 7 + 10;
+    const width = labelWidth(label);
     const height = 16;
     const a = LABEL_ANCHOR[label.kind];
     return { left: label.x + a.dx * width, top: label.y + a.dy * height, width, height };
@@ -351,14 +451,17 @@ export function labelBox(label: ProjectedLabel): { left: number; top: number; wi
  * box is inside the canvas and it does not touch a label already kept. A
  * centred label (a cap or a GPU name) whose anchor is in the canvas but whose
  * text would cross the left or right edge is moved in along x instead of
- * dropped; the returned copy carries the moved `x`.
+ * dropped. A label that does not fit at its anchor is tried at its other
+ * anchors (`alt`) in order before it is dropped. A label that moved is
+ * returned as a copy carrying the `x` and `y` it was placed at.
  */
 export function cullLabels(labels: readonly ProjectedLabel[], width: number, height: number): ProjectedLabel[] {
     const kept: ProjectedLabel[] = [];
     const boxes: ReturnType<typeof labelBox>[] = [];
-    for (const source of labels) {
-        if (!source.visible || source.text === "") {
-            continue;
+    /** The label at this anchor, when it fits there. */
+    const place = (source: ProjectedLabel): boolean => {
+        if (!source.visible) {
+            return false;
         }
         let label = source;
         let box = labelBox(label);
@@ -371,12 +474,23 @@ export function cullLabels(labels: readonly ProjectedLabel[], width: number, hei
             }
         }
         if (box.left < 0 || box.top < 0 || box.left + box.width > width || box.top + box.height > height) {
+            return false;
+        }
+        if (boxes.some((b) => box.left < b.left + b.width + 2 && b.left < box.left + box.width + 2 && box.top < b.top + b.height && b.top < box.top + box.height)) {
+            return false;
+        }
+        kept.push(label);
+        boxes.push(box);
+        return true;
+    };
+    for (const source of labels) {
+        if (source.text === "" || place(source)) {
             continue;
         }
-        const hit = boxes.some((b) => box.left < b.left + b.width + 2 && b.left < box.left + box.width + 2 && box.top < b.top + b.height && b.top < box.top + box.height);
-        if (!hit) {
-            kept.push(label);
-            boxes.push(box);
+        for (const at of source.alt ?? []) {
+            if (place({ ...source, x: at.x, y: at.y, visible: at.visible })) {
+                break;
+            }
         }
     }
     return kept;

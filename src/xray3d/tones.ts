@@ -22,6 +22,22 @@ export const TONE_TEXT: Record<ResidencyTone, string> = {
     full: "90% or more resident",
 };
 
+/** Each tone in a few words, for the key inside the canvas frame; every one is the start of its TONE_TEXT. */
+export const TONE_KEY: Record<ResidencyTone, string> = {
+    cold: "cold",
+    low: "under 25%",
+    mid: "25% to under 50%",
+    high: "50% to under 90%",
+    full: "90% or more",
+};
+
+/**
+ * The CSS variable of the hard-fault pin and its legend swatch: `semantic.attention` (purple). It is not one of the
+ * tokens the five tones are made of, and red (`semantic.error`, the "under 25%" tone) means error in this app
+ * (docs/UX.md). tests/xray3d/tones.test.ts checks its distance from every tone in both themes.
+ */
+export const FAULT_TOKEN = "--semantic-attention";
+
 /** Index into TONES for a resident ratio. */
 export function toneIndex(ratio: number): number {
     return TONES.indexOf(residencyTone(ratio));
@@ -30,6 +46,27 @@ export function toneIndex(ratio: number): number {
 /** "52%", as the flat panel prints a ratio. */
 export function fmtPercent(ratio: number): string {
     return `${Math.round(ratio * 100)}%`;
+}
+
+/** The whole percentages a tone can print: its thresholds in src/xray/model.ts (`residencyTone`), as integers. */
+const TONE_PERCENT: Record<ResidencyTone, readonly [number, number]> = {
+    cold: [0, 0],
+    low: [0, 24],
+    mid: [25, 49],
+    high: [50, 89],
+    full: [90, 100],
+};
+
+/**
+ * A resident ratio as a percentage that never contradicts the ratio's tone: rounded down and kept inside the
+ * tone's range, so 0.896 is "89%" (50% to under 90%), not "90%". A tensor that is not cold but under 1% is "<1%".
+ * For a number shown next to its tone (table, hover label, selection readout); `fmtPercent` is for the others.
+ */
+export function fmtResident(ratio: number): string {
+    const [lo, hi] = TONE_PERCENT[residencyTone(ratio)];
+    // The small addend keeps 0.29 * 100 (28.999999999999996) at 29.
+    const percent = Math.min(hi, Math.max(lo, Math.floor(ratio * 100 + 1e-9)));
+    return percent === 0 && hi > 0 ? "<1%" : `${percent}%`;
 }
 
 export type Rgb = readonly [number, number, number];
