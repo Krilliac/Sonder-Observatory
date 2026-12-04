@@ -525,7 +525,9 @@
 }
 
 .i3d-label-layer {
-    color: var(--color-link);
+    color: var(--color-text);
+    background: color-mix(in srgb, var(--color-background) 70%, transparent);
+    border-radius: var(--radius-sm);
 }
 
 .i3d-label-lane {
