@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ObservatoryEvent } from "../../src/protocol/events";
 import { validateEvent } from "../../src/protocol/validate";
-import { buildXrayView, fmtBytes, residencyTone, XRAY_HISTORY, xrayMappingSuffix, xrayModelKey } from "../../src/xray/model";
+import { buildXrayView, fmtBytes, residencyTone, XRAY_HISTORY, XRAY_MAPPING_TITLE, xrayMappingSuffix, xrayMappingTitle, xrayModelKey } from "../../src/xray/model";
 import { xrayFixtureSession } from "../../scripts/xray-fixture-events.mjs";
 import { at } from "../helpers";
 
@@ -153,12 +153,18 @@ describe("X-ray read model: mappings (`mapping`)", () => {
     const QWEN = { model: "qwen", model_file: "qwen.gguf" };
     const keys = (events: ObservatoryEvent[]): string[] => buildXrayView(events).models.map((m) => m.key);
 
-    it("the key is the instance and the mapping id when the event has a numeric one, else the instance and the model file", () => {
+    it("the key is the instance and the mapping id when the event has one (an integer from 1), else the instance and the model file", () => {
         const e = xr(1, "xray.model.mapped", { ...QWEN, mapping: 3 });
         expect(xrayModelKey(e, e.attributes as Record<string, unknown>)).toBe(`${INSTANCE}#3`);
         expect(xrayModelKey(e, { ...QWEN })).toBe(`${INSTANCE}|qwen.gguf`);
         expect(xrayModelKey(e, { model: "qwen" })).toBe(`${INSTANCE}|qwen`);
-        for (const mapping of ["3", null, NaN, Infinity, true, {}]) expect(xrayModelKey(e, { ...QWEN, mapping }), String(mapping)).toBe(`${INSTANCE}|qwen.gguf`);
+        expect(xrayModelKey(e, { ...QWEN, mapping: 1 })).toBe(`${INSTANCE}#1`);
+        // Only an integer from 1 is a mapping id: 0, negatives, fractions, strings and the rest fall back to the name.
+        for (const mapping of ["3", null, NaN, Infinity, true, {}, 0, -1, -3, 1.5, 0.5, -0.5]) {
+            expect(xrayModelKey(e, { ...QWEN, mapping }), String(mapping)).toBe(`${INSTANCE}|qwen.gguf`);
+            const odd = buildXrayView([xr(1, "xray.model.mapped", { ...QWEN, mapping }), residency(2, [1], { mapping })]);
+            expect(odd.models.map((m) => [m.key, m.mapping, m.history.length]), String(mapping)).toEqual([[`${INSTANCE}|qwen.gguf`, null, 1]]);
+        }
         // Events without `mapping` (X-ray 0.1.0, older recordings): one model per file, as before.
         const legacy = buildXrayView([xr(1, "xray.model.mapped", QWEN), residency(2, [1, 0]), residency(3, [1, 1])]);
         expect(legacy.models.map((m) => [m.key, m.mapping, m.history.length])).toEqual([[`${INSTANCE}|qwen.gguf`, null, 2]]);
@@ -225,6 +231,41 @@ describe("X-ray read model: mappings (`mapping`)", () => {
         expect(legacy.models.map((m) => [m.key, m.siModel])).toEqual([[`${INSTANCE}|qwen.gguf`, "qwen-coder"]]);
     });
 
+    it("a sample does not bring an unmapped mapping back: only its own xray.model.mapped makes a mapping live", () => {
+        const gone = [xr(1, "xray.model.mapped", { ...QWEN, mapping: 1 }), residency(2, [1], { mapping: 1 }), xr(3, "xray.model.unmapped", { ...QWEN, mapping: 1 })];
+        const lateResidency = residency(4, [0.5], { mapping: 1, resident_bytes: 5 });
+        const lateFaults = xr(5, "xray.faults.sample", { ...QWEN, mapping: 1, layers_total: [2], hard_faults_total: 2, hard_fault_bytes_total: 8192 });
+        for (const late of [[lateResidency], [lateFaults], [lateResidency, lateFaults]]) {
+            expect(buildXrayView([...gone, ...late]).models.map((m) => [m.key, m.unmapped]), late.map((e) => e.event_type).join()).toEqual([[`${INSTANCE}#1`, true]]);
+        }
+        // The late sample is still read (it is what the producer measured); it only does not undo the unmap.
+        expect(buildXrayView([...gone, lateResidency]).models[0]!.residentBytes).toBe(5);
+        // So the re-map still replaces it.
+        expect(keys([...gone, lateResidency, xr(6, "xray.model.mapped", { ...QWEN, mapping: 2 })])).toEqual([`${INSTANCE}#2`]);
+        // Its own xray.model.mapped is what makes a mapping live.
+        expect(buildXrayView([...gone, xr(4, "xray.model.mapped", { ...QWEN, mapping: 1 })]).models.map((m) => m.unmapped)).toEqual([false]);
+        // Events without `mapping`: a residency sample after the unmap shows the model again, as before.
+        const legacy = buildXrayView([xr(1, "xray.model.mapped", QWEN), xr(2, "xray.model.unmapped", QWEN), residency(3, [1])]);
+        expect(legacy.models.map((m) => [m.key, m.unmapped])).toEqual([[`${INSTANCE}|qwen.gguf`, false]]);
+    });
+
+    it("a link after the unmap adds no model keyed by the name and does not bring the mapping back", () => {
+        const gone = [xr(1, "xray.model.mapped", { ...QWEN, mapping: 1 }), xr(2, "xray.model.unmapped", { ...QWEN, mapping: 1 })];
+        for (const link of [{ ...QWEN, si_model: "qwen-coder" }, { ...QWEN, si_model: "qwen-coder", mapping: 1 }]) {
+            const view = buildXrayView([...gone, xr(3, "xray.model.linked", link)]);
+            expect(view.models.map((m) => [m.key, m.unmapped, m.siModel]), JSON.stringify(link)).toEqual([[`${INSTANCE}#1`, true, "qwen-coder"]]);
+        }
+        // After the re-map (which removes the unmapped model) the link without `mapping` is read for the new mapping.
+        const both = buildXrayView([...gone, xr(3, "xray.model.mapped", { model: "aux", model_file: "aux.gguf", mapping: 2 }), xr(4, "xray.model.mapped", { ...QWEN, mapping: 3 }), xr(5, "xray.model.linked", { ...QWEN, si_model: "qwen-coder" })]);
+        expect(both.models.map((m) => [m.key, m.unmapped, m.siModel])).toEqual([
+            [`${INSTANCE}#2`, false, null],
+            [`${INSTANCE}#3`, false, "qwen-coder"],
+        ]);
+        // Events without `mapping` throughout: a link after the unmap shows the model again, as before.
+        const legacy = buildXrayView([xr(1, "xray.model.mapped", QWEN), xr(2, "xray.model.unmapped", QWEN), xr(3, "xray.model.linked", { ...QWEN, si_model: "qwen-coder" })]);
+        expect(legacy.models.map((m) => [m.key, m.unmapped, m.siModel])).toEqual([[`${INSTANCE}|qwen.gguf`, false, "qwen-coder"]]);
+    });
+
     it("names: ' · mapping N' only where two listed models of one producer share model and model_file", () => {
         const model = (key: string, extra: Partial<{ instance: string; model: string; modelFile: string; mapping: number | null }> = {}) => ({ key, instance: INSTANCE, model: "qwen", modelFile: "qwen.gguf", mapping: 1 as number | null, ...extra });
         const one = model("a");
@@ -239,5 +280,17 @@ describe("X-ray read model: mappings (`mapping`)", () => {
         const legacy = model("d", { mapping: null });
         expect(xrayMappingSuffix(legacy, [legacy, one])).toBe("");
         expect(xrayMappingSuffix(one, [legacy, one])).toBe(" · mapping 1");
+    });
+
+    it("a name with ' · mapping N' has a title that says what the number is; a name without it has none", () => {
+        expect(XRAY_MAPPING_TITLE).toBe("X-ray's number for this mapping; the process has mapped more than one file with this name.");
+        const view = buildXrayView([xr(1, "xray.model.mapped", { ...QWEN, mapping: 1 }), xr(2, "xray.model.mapped", { ...QWEN, mapping: 2 }), xr(3, "xray.model.mapped", { model: "aux", model_file: "aux.gguf", mapping: 3 })]);
+        expect(view.models.map((m) => [m.modelFile, xrayMappingSuffix(m, view.models), xrayMappingTitle(m, view.models)])).toEqual([
+            ["qwen.gguf", " · mapping 1", XRAY_MAPPING_TITLE],
+            ["qwen.gguf", " · mapping 2", XRAY_MAPPING_TITLE],
+            ["aux.gguf", "", undefined],
+        ]);
+        const single = buildXrayView([xr(1, "xray.model.mapped", { ...QWEN, mapping: 1 })]);
+        expect(xrayMappingTitle(single.models[0]!, single.models)).toBeUndefined();
     });
 });

@@ -38,7 +38,9 @@ from 1, unique within one X-ray run (one producer instance) and never reused.
 A re-map gets a new id. The read model (`xrayModelKey` in
 `src/xray/model.ts`) keys a model by it:
 
-- producer instance + `mapping` when the event has a numeric `mapping`;
+- producer instance + `mapping` when the event has a mapping id: an integer
+  from 1 (`xrayMapping`; 0, a negative number, a fraction or a string is no
+  id);
 - else producer instance + model file (`model_file`, or `model` when there is
   no `model_file`): X-ray 0.1.0 and older recordings, read as before.
 
@@ -47,12 +49,19 @@ and a draft model with the same basename) are two models, each with its own
 samples, history and fault totals. An unmapped model leaves the list when a
 later `xray.model.mapped` of the same instance carries the same `model` and
 `model_file` (a re-map), so re-maps do not pile up; an unmapped model with no
-such successor stays listed as "unmapped". `xray.model.linked` without a
-`mapping` is read for the mapped models of that name that have one.
+such successor stays listed as "unmapped". Only its own `xray.model.mapped`
+makes a mapping live: a residency sample, a faults sample or a link with the
+id of an unmapped mapping is read for it but does not show it as mapped again
+(ids are never reused; events without a mapping id keep the older behaviour).
+`xray.model.linked` without a `mapping` is read for the models of that name
+that have one, unmapped ones included, and never adds a model keyed by the
+name beside them.
 
 When two listed models of one producer instance share `model` and
 `model_file`, the model heading reads "file · mapping N ..."
-(`xrayMappingSuffix`); a single model shows no mapping number. The 3D Memory
+(`xrayMappingSuffix`) and has the `title` "X-ray's number for this mapping;
+the process has mapped more than one file with this name."
+(`XRAY_MAPPING_TITLE`); a single model shows no mapping number. The 3D Memory
 tab uses the same key and the same suffix ([xray3d.md](xray3d.md), "Which
 model an event belongs to").
 

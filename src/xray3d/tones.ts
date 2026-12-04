@@ -22,13 +22,16 @@ export const TONE_TEXT: Record<ResidencyTone, string> = {
     full: "90% or more resident",
 };
 
-/** Each tone in a few words, for the key inside the canvas frame; every one is the start of its TONE_TEXT. */
+/**
+ * Each tone as briefly as it can be said, for the key inside the canvas frame (one line in a 440 px canvas). The
+ * ranges are the whole percentages the tone prints (`fmtResident`), so "25–49%" is TONE_TEXT's "25% to under 50%".
+ */
 export const TONE_KEY: Record<ResidencyTone, string> = {
     cold: "cold",
-    low: "under 25%",
-    mid: "25% to under 50%",
-    high: "50% to under 90%",
-    full: "90% or more",
+    low: "<25%",
+    mid: "25–49%",
+    high: "50–89%",
+    full: "90%+",
 };
 
 /**

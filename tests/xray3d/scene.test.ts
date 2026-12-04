@@ -496,14 +496,16 @@ describe("3D Memory scene: activity, context loss and teardown", () => {
         expect(h.labels[1]!.labels[0]!.x).not.toBeCloseTo(h.labels[0]!.labels[0]!.x, 0);
     });
 
-    it("default view at the canvas sizes of 1024x768 and 1440x1000: the embeddings label is kept and no row label lies on the embeddings block", () => {
+    it("default view at the canvas sizes of 1024x768 and 1440x1000: the embeddings label, the row labels and the first and last layer label are kept, and no row label lies on the embeddings block", () => {
         // The fixture's own model (as the e2e test opens it), with its GPU column.
         const model = buildXray3dView(xrayFixtureEvents()).models[0]!;
         const layout = layoutModel(model, [adapter("gpu-0", "Synthetic GPU")]);
         const embd = model.tensors.findIndex((t) => t.name === "token_embd.weight");
         expect(embd).toBeGreaterThanOrEqual(0);
         for (const [width, height] of [
+            [360, 300],
             [440, 353],
+            [600, 420],
             [705, 458],
             [800, 600],
         ] as const) {
@@ -520,6 +522,17 @@ describe("3D Memory scene: activity, context loss and teardown", () => {
             const size = `${width}x${height}`;
             expect(ids, size).toContain("cap:embd");
             for (const row of ["row:attn", "row:ffn", "row:norm"]) expect(ids, size).toContain(row);
+            // Where the layers start and end is always named: "L11" is not dropped for touching "L10" or "output".
+            expect(ids, size).toContain("layer:0");
+            expect(ids, size).toContain("layer:11");
+            expect(ids, size).toContain("cap:output");
+            const layerLabels = kept.filter((l) => l.kind === "layer");
+            if (width >= 705) expect(layerLabels, size).toHaveLength(12);
+            // A layer label that moved is on a second line: lower on screen than where it would have been.
+            for (const l of layerLabels) {
+                const at = projected.labels.find((p) => p.id === l.id)!;
+                if (l.y !== at.y) expect(l.y, `${size} ${l.id}`).toBeGreaterThan(at.y + 8);
+            }
             const block = h.scene.screenBox(embd)!;
             expect(block, size).not.toBeNull();
             expect(block.right - block.left, size).toBeGreaterThan(4);

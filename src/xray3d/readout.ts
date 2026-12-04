@@ -294,7 +294,7 @@ export function summaryText(model: Xray3dModel, rows: readonly MemoryRow[], synt
     }
     const layers = model.layerCount > 0 ? ` in ${plural(model.layerCount, "layer", "layers")}` : "";
     const faulted = rows.filter((r) => r.faultedNow).length;
-    const faults = faultsTraced(model) ? `${plural(faulted, "tensor", "tensors")} faulted since X-ray's latest sample.` : UNTRACED_TEXT;
+    const faults = faultsTraced(model) ? `${plural(faulted, "tensor", "tensors")} faulted since X-ray's latest sample.` : UNTRACED_SUMMARY;
     return `${who}: ${plural(rows.length, "tensor", "tensors")}${layers}. ${share} Resident share by tensor: ${spread}. ${faults} The table below lists every tensor.`;
 }
 
@@ -307,8 +307,46 @@ export const NOT_TRACED = "not traced";
 /** For a layer cell the model's per-layer fault totals have no entry for (`MemoryRow.faultsUnreported`). */
 export const NOT_REPORTED = "not reported";
 
-/** The legend entry and the summary sentence of a model whose hard faults are not traced: what is missing and how to get it. */
+/** The legend entry of a model whose hard faults are not traced: what is missing and how to get it. */
 export const UNTRACED_TEXT = `Hard faults: ${NOT_TRACED}. Start sonder-xray elevated with --hard-faults to mark faulting blocks.`;
+
+/** The same fact in the summary, without the instruction (the legend entry above the summary has it). */
+export const UNTRACED_SUMMARY = `Hard faults are ${NOT_TRACED}.`;
+
+/** Appended to the table's count line while the tensor table is wider than its box: what is out of sight to the right. */
+export const TABLE_SCROLL_CUE = " · scroll sideways for layer, group and type";
+
+/**
+ * The line beside the table's title: how many rows, " · file order" while the table is in the file's order, and
+ * the scroll cue while the tensor table overflows its box sideways (`overflows`). "" for no rows.
+ */
+export function tableCountText(rows: number, mode: "tensors" | "layers", sorted: boolean, overflows: boolean): string {
+    if (rows === 0) {
+        return "";
+    }
+    const count = mode === "layers" ? plural(rows, "layer cell", "layer cells") : plural(rows, "tensor", "tensors");
+    return `${count}${sorted ? "" : " · file order"}${overflows && mode === "tensors" ? TABLE_SCROLL_CUE : ""}`;
+}
+
+/** The note in the middle of the canvas of an unmapped model with no block drawn. */
+export const UNMAPPED_NOTE = "Model file unmapped: no tensors to draw.";
+
+/**
+ * The note in the middle of the canvas, "" for none: the 3D context was lost; else, with no block drawn, that the
+ * model is unmapped (its GPU columns may still stand beside the note) or that there is nothing at all to draw.
+ */
+export function canvasNoteText(scene: { contextLost: boolean; blocks: number; gpu: number; unmapped: boolean }): string {
+    if (scene.contextLost) {
+        return "The 3D context was lost. The table below has the same data; the scene returns when the browser restores the context.";
+    }
+    if (scene.blocks > 0) {
+        return "";
+    }
+    if (scene.unmapped) {
+        return UNMAPPED_NOTE;
+    }
+    return scene.gpu === 0 ? "Nothing to draw at the replay cursor." : "";
+}
 
 /** What a row that faulted since X-ray's latest sample is tagged with (hover label, selection readout, table). */
 export const FAULTING_NOW = "faulting now";
@@ -358,11 +396,12 @@ export interface MemoryNotice {
 /**
  * The notices for the model shown (null: no model at the cursor). At most one is about the model:
  * - unmapped;
- * - "table-reset": the producer sends tensor tables but the one in view was reset or is partial (`tableState`
- *   "interrupted");
+ * - "table-reset": no complete tensor table is in view: it was reset, or it is partial or still arriving
+ *   (`tableState` "interrupted");
  * - "waiting": no residency sample yet, so there is nothing to draw at all;
- * - "table-waiting": the producer sends tables and none is in view yet ("awaited"), layers are shown meanwhile;
- * - "layers": the producer is older than 0.2.0 ("unsupported"), layers are all it reports.
+ * - "table-waiting": the producer may send tables (0.2.0 or newer, or a version that does not read as one) and
+ *   none is in view yet ("awaited"), layers are shown meanwhile;
+ * - "layers": the producer's version reads as older than 0.2.0 ("unsupported"), layers are all it reports.
  * A model in "tensors" mode has none.
  */
 export function memoryNotices(model: Xray3dModel | null, webgl: boolean): MemoryNotice[] {
@@ -388,7 +427,7 @@ export function memoryNotices(model: Xray3dModel | null, webgl: boolean): Memory
         items.push({
             id: "table-reset",
             strong: "Waiting for a complete tensor list from X-ray. ",
-            text: "The model was re-mapped or events were dropped, so per-tensor blocks are hidden until X-ray sends the full list again (every 60 s by default; in a recording, move the cursor forward).",
+            text: "The model was re-mapped, events were dropped, or the list is still arriving, so per-tensor blocks are hidden until X-ray sends the full list (every 60 s by default; in a recording, move the cursor forward).",
         });
     } else if (model.mode === "none") {
         items.push({ id: "waiting", strong: "No residency sample for this model at the replay cursor yet. ", text: "Nothing is drawn until X-ray reports one." });

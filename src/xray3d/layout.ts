@@ -130,8 +130,8 @@ export interface LabelAnchor {
     y: number;
     z: number;
     /**
-     * Row labels only: other points the label may be anchored to, in order of preference, when a more important
-     * label (a cap's) is in the way at the first one.
+     * Row and layer labels: other points the label may be anchored to, in order of preference, when a label placed
+     * before it (a cap's, the layer label next to it) is in the way at the first one.
      */
     alt?: Vec3[];
 }
@@ -208,6 +208,12 @@ const LABEL_GAP = 0.28;
 export const ROW_LABEL_GAP = 0.5;
 /** How far inside its band's back or front edge a row label's other anchors are (a quarter of the band for a shallow one). */
 export const ROW_LABEL_INSET = 0.3;
+/**
+ * How much further to the front a layer label's other anchors are: a second line of labels below the first on
+ * screen. The nearer one is a label's height lower in a wide canvas; the farther one is for a narrow canvas,
+ * where the same distance is fewer pixels.
+ */
+export const LAYER_LABEL_DROPS: readonly number[] = [0.8, 1.2];
 
 function shortName(name: string): string {
     return name.length > 28 ? `${name.slice(0, 27)}…` : name;
@@ -216,7 +222,12 @@ function shortName(name: string): string {
 /**
  * Label anchors, most important first: the two caps (in front of their
  * column), the group of each row, the GPU adapters (above their column), then
- * every `layerLabelStep`-th layer (in front of the layers).
+ * every `layerLabelStep`-th layer (in front of the layers): the first and the
+ * last of those labels, which say where the layers start and end, then the
+ * ones between them in order. A layer label has two more places to go
+ * (`alt`), both further to the front: a label that would touch one placed
+ * before it (in a narrow canvas, or "L10" beside "L11") is drawn on a second
+ * line instead of dropped.
  *
  * A row label is anchored at its row's height, left of the leftmost block of
  * the whole layout: left of the front cap column when there is one, so its
@@ -269,11 +280,14 @@ function placeLabels(placed: Placed, gpu: readonly GpuSlot[]): LabelAnchor[] {
     if (layerFront) {
         const layerColumns = columns.filter((c) => c.kind === "layer");
         const step = layerLabelStep(layerColumns.length);
-        layerColumns.forEach((c, i) => {
-            if (i % step === 0) {
-                labels.push({ id: `layer:${i}`, text: c.label, kind: "layer", x: c.x, y: layerFront!.y, z: layerFront!.z + LABEL_GAP });
-            }
-        });
+        const { y } = layerFront;
+        const z = layerFront.z + LABEL_GAP;
+        const labelled = layerColumns.map((_, i) => i).filter((i) => i % step === 0);
+        // The two ends first: they keep a place when a narrow canvas has no room for every label.
+        for (const i of [...new Set([labelled[0]!, labelled[labelled.length - 1]!]), ...labelled.slice(1, -1)]) {
+            const c = layerColumns[i]!;
+            labels.push({ id: `layer:${i}`, text: c.label, kind: "layer", x: c.x, y, z, alt: LAYER_LABEL_DROPS.map((drop): Vec3 => [c.x, y, z + drop]) });
+        }
     }
     return labels;
 }

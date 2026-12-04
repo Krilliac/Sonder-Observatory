@@ -15,13 +15,14 @@
  */
 import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
-import { fmtBytes, residencyTone, xrayMappingSuffix, type XrayGpuAdapter } from "../xray/model";
+import { fmtBytes, residencyTone, xrayMappingSuffix, xrayMappingTitle, type XrayGpuAdapter } from "../xray/model";
 // The tone classes (.xray-cold ... .xray-full) of the flat Memory panel colour the legend and the table here too.
 import "../xray/xray.css";
 import { layoutKey, layoutModel, type Bounds, type MemoryLayout } from "./layout";
 import { buildXray3dView, xray3dStamp, type Xray3dModel, type Xray3dView } from "./model";
 import {
     buildRows,
+    canvasNoteText,
     chooseModel,
     cullLabels,
     faultLegendText,
@@ -34,6 +35,7 @@ import {
     rowFacts,
     sortRows,
     summaryText,
+    tableCountText,
     UNTRACED_TEXT,
     XRAY3D_HINT,
     type MemoryRow,
@@ -187,6 +189,10 @@ export class Xray3dPanel {
     private readonly fileOrder: HTMLButtonElement;
     private readonly motionNote: HTMLElement;
     private readonly table: TensorTable;
+    /** Reports when the table or its scroll box changes size; null where the browser has no ResizeObserver (the table is then measured after each render). */
+    private readonly tableObserver: ResizeObserver | null;
+    /** Whether the table is wider than its box (`TensorTable.overflowsSideways`), as last measured. */
+    private tableOverflows = false;
     private scene: MemoryScene | null = null;
     private palette: MemoryPalette | null = null;
     private readonly webgl: boolean;
@@ -229,7 +235,12 @@ export class Xray3dPanel {
         this.renderLegend();
     };
     private readonly onVisibilityChange = (): void => this.scene?.setActive(this.active && !document.hidden);
-    private readonly onWindowResize = (): void => this.scene?.resize();
+    private readonly onWindowResize = (): void => {
+        this.scene?.resize();
+        if (!this.tableObserver) {
+            this.measureTable();
+        }
+    };
 
     constructor(cb: Xray3dCallbacks) {
         this.cb = cb;
@@ -275,6 +286,11 @@ export class Xray3dPanel {
             onActivate: (row) => this.select(row.id, "table"),
             onSort: (key) => this.setSort(nextSort(this.sort, key)),
         });
+        // After layout, so measuring costs no extra one; it also fires when the tab is shown (the box gets its size).
+        this.tableObserver = typeof ResizeObserver === "function" ? new ResizeObserver(() => this.measureTable()) : null;
+        for (const el of this.table.sized) {
+            this.tableObserver?.observe(el);
+        }
         this.fileOrder.addEventListener("click", () => this.setSort(FILE_ORDER));
         this.picker.addEventListener("change", () => {
             this.userKey = this.picker.value;
@@ -502,11 +518,19 @@ export class Xray3dPanel {
         if (stamp !== this.pickerStamp) {
             // Rebuilt only when the list changes, so an open dropdown is not replaced under the user.
             this.pickerStamp = stamp;
-            this.picker.replaceChildren(...models.map((m, i) => h("option", { value: m.key, text: labels[i]! })));
+            // An entry with " · mapping N" says what the number is (the labels, and so the stamp, carry the suffix).
+            this.picker.replaceChildren(...models.map((m, i) => h("option", { value: m.key, text: labels[i]!, title: xrayMappingTitle(m, models) })));
         }
         this.pickerLabel.hidden = models.length < 2;
         if (this.model && this.picker.value !== this.model.key) {
             this.picker.value = this.model.key;
+        }
+        // The closed picker shows the chosen entry: the same title there.
+        const title = this.model ? xrayMappingTitle(this.model, models) : undefined;
+        if (title === undefined) {
+            this.picker.removeAttribute("title");
+        } else if (this.picker.title !== title) {
+            this.picker.title = title;
         }
     }
 
@@ -534,11 +558,12 @@ export class Xray3dPanel {
     }
 
     private renderCanvasNote(): void {
-        const text = this.contextLost
-            ? "The 3D context was lost. The table below has the same data; the scene returns when the browser restores the context."
-            : this.layout.blocks.length === 0 && this.layout.gpu.length === 0
-              ? "Nothing to draw at the replay cursor."
-              : "";
+        const text = canvasNoteText({
+            contextLost: this.contextLost,
+            blocks: this.layout.blocks.length,
+            gpu: this.layout.gpu.length,
+            unmapped: this.model?.unmapped ?? false,
+        });
         this.canvasNote.hidden = text === "";
         if (this.canvasNote.textContent !== text) {
             this.canvasNote.textContent = text;
@@ -630,7 +655,6 @@ export class Xray3dPanel {
         const n = this.rows.length;
         this.tableTitle.textContent = layers ? "Layers" : "Tensors";
         const sorted = this.sort.key !== "file";
-        this.tableCount.textContent = n === 0 ? "" : `${n} ${layers ? (n === 1 ? "layer cell" : "layer cells") : n === 1 ? "tensor" : "tensors"}${sorted ? "" : " · file order"}`;
         this.fileOrder.hidden = !sorted || n === 0;
         const model = this.model;
         this.table.render({
@@ -646,6 +670,28 @@ export class Xray3dPanel {
                   ? "Unmapped at the replay cursor: there are no tensors to list."
                   : "No tensors or layers to list at the replay cursor.",
         });
+        if (this.tableObserver) {
+            this.renderTableCount();
+        } else {
+            this.measureTable(true);
+        }
+    }
+
+    /** The count line beside the table's title, with the scroll cue while the tensor table is wider than its box. */
+    private renderTableCount(): void {
+        const text = tableCountText(this.rows.length, this.layout.mode === "layers" ? "layers" : "tensors", this.sort.key !== "file", this.tableOverflows);
+        if (this.tableCount.textContent !== text) {
+            this.tableCount.textContent = text;
+        }
+    }
+
+    /** Reads whether the table overflows its box sideways; the count line is written again when that changed (or when `always`). */
+    private measureTable(always = false): void {
+        const overflows = this.table.overflowsSideways();
+        if (overflows !== this.tableOverflows || always) {
+            this.tableOverflows = overflows;
+            this.renderTableCount();
+        }
     }
 
     private setSort(sort: SortState): void {
@@ -780,6 +826,7 @@ export class Xray3dPanel {
         this.motion?.removeEventListener?.("change", this.onMotionChange);
         document.removeEventListener("visibilitychange", this.onVisibilityChange);
         window.removeEventListener("resize", this.onWindowResize);
+        this.tableObserver?.disconnect();
         this.active = false;
         this.scene?.dispose();
         this.scene = null;

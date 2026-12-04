@@ -129,14 +129,24 @@ function instanceOf(e: ObservatoryEvent): string {
 }
 
 /**
+ * The mapping id of an X-ray model event's attributes: `mapping` when it is
+ * an integer from 1, which is what X-ray sends. Anything else (0, a negative
+ * number, a fraction, a string, nothing) is no id: null.
+ */
+export function xrayMapping(a: Record<string, unknown>): number | null {
+    const m = a.mapping;
+    return typeof m === "number" && Number.isInteger(m) && m >= 1 ? m : null;
+}
+
+/**
  * Key of the model an X-ray model event is about: the producer instance and
- * the event's `mapping` (an integer from 1 that X-ray gives each mapping,
- * never reused within one run) when it has a numeric one, else the instance
- * and the model file, as before `mapping` existed. Two mappings of one file
- * name are therefore two models; a re-map is a new model.
+ * the event's mapping id (`xrayMapping`: an integer from 1 that X-ray gives
+ * each mapping, never reused within one run) when it has one, else the
+ * instance and the model file, as before `mapping` existed. Two mappings of
+ * one file name are therefore two models; a re-map is a new model.
  */
 export function xrayModelKey(e: ObservatoryEvent, a: Record<string, unknown>): string {
-    const mapping = num(a.mapping);
+    const mapping = xrayMapping(a);
     if (mapping !== null) return `${instanceOf(e)}#${mapping}`;
     return `${instanceOf(e)}|${str(a.model_file) ?? str(a.model) ?? "model"}`;
 }
@@ -159,6 +169,14 @@ export function xrayMappingSuffix(m: XrayModelName, all: readonly XrayModelName[
     return all.some((o) => o.key !== m.key && xraySameName(o, m)) ? ` · mapping ${m.mapping}` : "";
 }
 
+/** The `title` of a name shown with " · mapping N": what the number is and why it is there. */
+export const XRAY_MAPPING_TITLE = "X-ray's number for this mapping; the process has mapped more than one file with this name.";
+
+/** XRAY_MAPPING_TITLE for a model whose name carries " · mapping N" (`xrayMappingSuffix`), undefined (no `title`) for every other. */
+export function xrayMappingTitle(m: XrayModelName, all: readonly XrayModelName[]): string | undefined {
+    return xrayMappingSuffix(m, all) === "" ? undefined : XRAY_MAPPING_TITLE;
+}
+
 function emptyModel(e: ObservatoryEvent, a: Record<string, unknown>): XrayModel {
     const file = str(a.model_file) ?? str(a.model) ?? "model";
     return {
@@ -167,7 +185,7 @@ function emptyModel(e: ObservatoryEvent, a: Record<string, unknown>): XrayModel 
         node: e.producer.node_id,
         model: str(a.model) ?? file,
         modelFile: file,
-        mapping: num(a.mapping),
+        mapping: xrayMapping(a),
         siModel: null,
         modelInstanceId: null,
         architecture: null,
@@ -283,13 +301,14 @@ export function buildXrayView(events: readonly ObservatoryEvent[]): XrayView {
             }
             case "xray.model.mapped":
             case "xray.model.linked": {
-                // A link without `mapping` names a file, not one mapping: it is read for every mapped model of that
-                // name which has a mapping id, so it never adds a second model keyed by the name.
+                // A link without `mapping` names a file, not one mapping: it is read for every model of that name
+                // which has a mapping id (unmapped ones too), so it never adds a second model keyed by the name.
                 const named = emptyModel(e, a);
-                const linked = e.event_type === "xray.model.linked" && named.mapping === null ? [...models.values()].filter((o) => o.mapping !== null && !o.unmapped && xraySameName(o, named)) : [];
+                const linked = e.event_type === "xray.model.linked" && named.mapping === null ? [...models.values()].filter((o) => o.mapping !== null && xraySameName(o, named)) : [];
                 for (const m of linked.length > 0 ? linked : [model(e, a)]) {
                     m.latestEventId = e.event_id;
-                    m.unmapped = false;
+                    // A mapping id is never reused: only its own xray.model.mapped makes a mapping live.
+                    if (e.event_type === "xray.model.mapped" || m.mapping === null) m.unmapped = false;
                     m.architecture = str(a.architecture) ?? m.architecture;
                     m.layerCount = num(a.layer_count) ?? m.layerCount;
                     m.fileBytes = num(a.file_bytes) ?? m.fileBytes;
@@ -306,7 +325,8 @@ export function buildXrayView(events: readonly ObservatoryEvent[]): XrayView {
                 break;
             case "xray.residency.sample": {
                 const m = model(e, a);
-                m.unmapped = false;
+                // A sample of an unmapped mapping (the two streams are replayed independently) does not bring it back.
+                if (m.mapping === null) m.unmapped = false;
                 m.totalBytes = num(a.total_bytes) ?? 0;
                 m.residentBytes = num(a.resident_bytes) ?? 0;
                 m.residentRatio = num(a.resident_ratio) ?? 0;

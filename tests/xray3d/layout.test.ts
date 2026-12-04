@@ -16,6 +16,7 @@ import {
     GPU_MIN_HEIGHT,
     GPU_PITCH,
     GPU_SIZE,
+    LAYER_LABEL_DROPS,
     LAYER_PITCH,
     layerLabelStep,
     layoutKey,
@@ -438,7 +439,8 @@ describe("layoutModel: layers mode, unmapped and empty", () => {
         expect(new Set(layout.blocks.map((b) => b.sz))).toEqual(new Set([SLAB_DEPTH]));
         expect(layout.blocks.map((b) => b.x)).toEqual([-1.5, -0.5, 0.5, 1.5].map((v) => v * LAYER_PITCH));
         expect(overlappingPairs(layout.blocks)).toBe(0);
-        expect(layout.labels.map((l) => l.id)).toEqual(["layer:0", "layer:1", "layer:2", "layer:3"]);
+        // The two ends first, then the ones between them.
+        expect(layout.labels.map((l) => l.id)).toEqual(["layer:0", "layer:3", "layer:1", "layer:2"]);
     });
 
     it("layers mode with bucketed slots: a column is named by the first layer of its slot", () => {
@@ -555,7 +557,7 @@ describe("layoutModel: GPU columns", () => {
 });
 
 describe("layoutModel: scene labels", () => {
-    it("the fixture: both caps, the group rows, the GPU, then every layer, most important first", () => {
+    it("the fixture: both caps, the group rows, the GPU, then the layers (the first and the last before the rest), most important first", () => {
         const { layout } = fixture();
         // The caps come before the rows: where the two would touch, the cap keeps its label.
         expect(layout.labels.map((l) => l.id)).toEqual([
@@ -565,9 +567,12 @@ describe("layoutModel: scene labels", () => {
             "row:ffn",
             "row:norm",
             "gpu:0",
-            ...Array.from({ length: 12 }, (_, i) => `layer:${i}`),
+            // Where the layers start and end, then the ones between them in order.
+            "layer:0",
+            "layer:11",
+            ...Array.from({ length: 10 }, (_, i) => `layer:${i + 1}`),
         ]);
-        expect(layout.labels.filter((l) => l.kind === "layer").map((l) => l.text)).toEqual(Array.from({ length: 12 }, (_, i) => `L${i}`));
+        expect(layout.labels.filter((l) => l.kind === "layer").map((l) => [l.id, l.text])).toEqual([0, 11, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((i) => [`layer:${i}`, `L${i}`]));
         expect(layout.labels.filter((l) => l.kind === "cap").map((l) => l.text)).toEqual(["embeddings", "output"]);
     });
 
@@ -606,8 +611,34 @@ describe("layoutModel: scene labels", () => {
             expect(backward![2]).toBeLessThan(row.z);
             expect(forward![2]).toBeGreaterThan(row.z);
         }
-        // Only row labels move.
-        expect(layout.labels.filter((l) => l.kind !== "row").some((l) => l.alt !== undefined)).toBe(false);
+        // Cap and GPU labels have one place only.
+        expect(layout.labels.filter((l) => l.kind === "cap" || l.kind === "gpu").some((l) => l.alt !== undefined)).toBe(false);
+    });
+
+    it("a layer label has two more anchors: further to the front of its own column, at the same x and height", () => {
+        expect(LAYER_LABEL_DROPS).toHaveLength(2);
+        expect(LAYER_LABEL_DROPS[0]!).toBeGreaterThan(0);
+        expect(LAYER_LABEL_DROPS[1]!).toBeGreaterThan(LAYER_LABEL_DROPS[0]!);
+        for (const layout of [fixture().layout, layoutModel(layersModel([1, 0.5, 0, 1]), []), layoutModel(tensorModel(transformer(48, 9)), [])]) {
+            const layers = layout.labels.filter((l) => l.kind === "layer");
+            expect(layers.length).toBeGreaterThan(2);
+            for (const l of layers) {
+                expect(l.alt, l.id).toEqual(LAYER_LABEL_DROPS.map((drop) => [l.x, l.y, expect.closeTo(l.z + drop, 10)]));
+            }
+        }
+    });
+
+    it("the first and the last layer label come before the ones between them, each layer once", () => {
+        const ids = (layers: number): string[] =>
+            layoutModel(layersModel(Array.from({ length: layers }, () => 1)), [])
+                .labels.filter((l) => l.kind === "layer")
+                .map((l) => l.id);
+        expect(ids(1)).toEqual(["layer:0"]);
+        expect(ids(2)).toEqual(["layer:0", "layer:1"]);
+        expect(ids(3)).toEqual(["layer:0", "layer:2", "layer:1"]);
+        expect(ids(12)).toEqual(["layer:0", "layer:11", ...Array.from({ length: 10 }, (_, i) => `layer:${i + 1}`)]);
+        // With a stride the last label is the last labelled layer, not the last layer.
+        expect(ids(24)).toEqual(["layer:0", "layer:22", ...Array.from({ length: 10 }, (_, i) => `layer:${(i + 1) * 2}`)]);
     });
 
     it("row labels stay left of a front cap that wrapped into several columns", () => {
@@ -639,8 +670,8 @@ describe("layoutModel: scene labels", () => {
         const layerColumns = layout.columns.filter((c) => c.kind === "layer");
         layout.labels
             .filter((l) => l.kind === "layer")
-            .forEach((l, i) => {
-                expect(l.x).toBe(layerColumns[i]!.x);
+            .forEach((l) => {
+                expect(l.x, l.id).toBe(layerColumns[Number(l.id.slice("layer:".length))]!.x);
                 expect(l.z).toBeGreaterThan(foremost);
                 expect(l.z).toBeLessThan(foremost + 0.5);
             });
@@ -648,7 +679,8 @@ describe("layoutModel: scene labels", () => {
 
     it("48 layers: every fourth layer is labelled", () => {
         const layout = layoutModel(tensorModel(transformer(48, 9)), []);
-        expect(layout.labels.filter((l) => l.kind === "layer").map((l) => l.text)).toEqual(Array.from({ length: 12 }, (_, i) => `L${i * 4}`));
+        const texts = layout.labels.filter((l) => l.kind === "layer").map((l) => l.text);
+        expect(texts).toEqual(["L0", "L44", ...Array.from({ length: 10 }, (_, i) => `L${(i + 1) * 4}`)]);
     });
 
     it("a table with no layer tensors has no layer axis: its groups are the rows, labelled at the caps", () => {
@@ -745,15 +777,16 @@ describe("fitCamera and framePoints", () => {
     it("framePoints: the eight corners of every block and GPU column and every label anchor", () => {
         const { layout } = fixture();
         const points = framePoints(layout);
-        // Every anchor of every label: a row label has its own and two more it may move to.
+        // Every anchor of every label: a row label and a layer label have their own and two more they may move to.
         const anchors = layout.labels.reduce((sum, l) => sum + 1 + (l.alt?.length ?? 0), 0);
-        expect(anchors).toBe(layout.labels.length + 2 * layout.rows.length);
+        expect(anchors).toBe(layout.labels.length + 2 * layout.rows.length + 2 * layout.labels.filter((l) => l.kind === "layer").length);
         expect(points).toHaveLength(8 * (layout.blocks.length + layout.gpu.length) + anchors);
         for (const l of layout.labels) for (const p of l.alt ?? []) expect(points).toContainEqual(p);
         const b = layout.blocks[0]!;
         expect(points.slice(0, 8)).toContainEqual([b.x - b.sx / 2, b.y + b.sy / 2, b.z + b.sz / 2]);
+        // In label order, each label's own anchor and then its others.
         const last = layout.labels[layout.labels.length - 1]!;
-        expect(points[points.length - 1]).toEqual([last.x, last.y, last.z]);
+        expect(points.slice(-3)).toEqual([[last.x, last.y, last.z], ...last.alt!]);
     });
 
     for (const aspect of [0.6, 1, 1.52, 2.6]) {

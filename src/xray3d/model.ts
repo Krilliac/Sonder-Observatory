@@ -15,20 +15,22 @@
  */
 import type { ObservatoryEvent } from "../protocol/events";
 import { sequenceStreamKey } from "../query/identity";
-import { buildXrayView, isXrayEvent, xrayModelKey, xraySameName, type XrayGpuAdapter, type XrayModel } from "../xray/model";
+import { buildXrayView, isXrayEvent, xrayMapping, xrayModelKey, xraySameName, type XrayGpuAdapter, type XrayModel } from "../xray/model";
 
 export type Xray3dMode = "tensors" | "layers" | "none";
 
 /**
  * Where the model's tensor table stands at the cursor:
  * - "complete": a complete table is in use (mode "tensors").
- * - "unsupported": no table part is in view and the producer's version is below 0.2.0 (the first version that
- *   sends tables) or cannot be read as a version.
- * - "awaited": the producer sends tables (version 0.2.0 or newer, or a table part was seen whatever the version
- *   says), no part of one is in view yet and nothing reset the model's per-tensor state. X-ray repeats the table.
- * - "interrupted": the producer sends tables, and either a table is partly in view (parts missing, or rows that
- *   do not add up to `tensor_count`), or the per-tensor state was reset (a new mapping or an unmap after table
- *   parts were seen, or a gap in the producer's main-stream sequence) and no complete table has followed.
+ * - "unsupported": no table part is in view and the producer's version reads as a version below 0.2.0 (the
+ *   first that sends tables).
+ * - "awaited": the producer may send tables (its version is 0.2.0 or newer, or does not read as a version at
+ *   all: a development build, a commit hash), no part of one is in view yet and nothing reset the model's
+ *   per-tensor state. X-ray repeats the table.
+ * - "interrupted": a table is partly in view (parts missing, rows that do not add up to `tensor_count`, or the
+ *   first table still arriving), or the per-tensor state was reset (a new mapping or an unmap after table parts
+ *   were seen, or a gap in the main-stream sequence of a producer that may send tables) and no complete table
+ *   has followed.
  */
 export type Xray3dTableState = "complete" | "unsupported" | "awaited" | "interrupted";
 
@@ -37,17 +39,19 @@ export const XRAY_TABLE_MIN_VERSION: readonly [number, number, number] = [0, 2, 
 
 /**
  * True when `version` reads as `major.minor[.patch]` (an optional leading "v", anything after the numbers
- * ignored, so "0.2.0-dev" counts as 0.2.0) and is at least XRAY_TABLE_MIN_VERSION. False for anything else.
+ * ignored, so "0.1.9-dev" counts as 0.1.9) and is below XRAY_TABLE_MIN_VERSION: an X-ray that sends no tensor
+ * table. False for 0.2.0 or newer, and for anything that does not read as a version ("dev", a commit hash, no
+ * version at all): such a build is not known to be older.
  */
-export function xraySendsTables(version: unknown): boolean {
+export function xrayPredatesTables(version: unknown): boolean {
     if (typeof version !== "string") return false;
     const m = /^v?(\d+)\.(\d+)(?:\.(\d+))?/.exec(version.trim());
     if (!m) return false;
     const got = [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)];
     for (let i = 0; i < 3; i += 1) {
-        if (got[i]! !== XRAY_TABLE_MIN_VERSION[i]!) return got[i]! > XRAY_TABLE_MIN_VERSION[i]!;
+        if (got[i]! !== XRAY_TABLE_MIN_VERSION[i]!) return got[i]! < XRAY_TABLE_MIN_VERSION[i]!;
     }
-    return true;
+    return false;
 }
 
 export interface Xray3dTensor {
@@ -369,7 +373,7 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
                 node: e.producer.node_id,
                 model: str(a.model) ?? file,
                 modelFile: file,
-                mapping: num(a.mapping),
+                mapping: xrayMapping(a),
                 unmapped: false,
                 pending: null,
                 best: null,
@@ -427,19 +431,21 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
                 break;
             }
             case "xray.model.linked": {
-                // As in src/xray/model.ts: a link without `mapping` is read for the mapped models of that name
-                // which have a mapping id, and adds no model keyed by the name beside them.
+                // As in src/xray/model.ts: a link without `mapping` is read for the models of that name which
+                // have a mapping id (unmapped ones too), and adds no model keyed by the name beside them.
                 const linked =
-                    num(a.mapping) === null
+                    xrayMapping(a) === null
                         ? (byInstance.get(instanceOf(e)) ?? []).filter((o) => {
                               const file = str(a.model_file) ?? str(a.model) ?? "model";
-                              return o.mapping !== null && !o.unmapped && o.modelFile === file && o.model === (str(a.model) ?? file);
+                              return o.mapping !== null && o.modelFile === file && o.model === (str(a.model) ?? file);
                           })
                         : [];
                 if (linked.length > 0) {
                     for (const s of linked) s.latest = e;
                 } else {
-                    stateFor(e, a).unmapped = false;
+                    const s = stateFor(e, a);
+                    // A mapping id is never reused: only its own xray.model.mapped makes a mapping live.
+                    if (s.mapping === null) s.unmapped = false;
                 }
                 break;
             }
@@ -451,7 +457,8 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
             }
             case "xray.residency.sample": {
                 const s = stateFor(e, a);
-                s.unmapped = false;
+                // As in src/xray/model.ts: a sample does not bring an unmapped mapping back.
+                if (s.mapping === null) s.unmapped = false;
                 const ns = e.mono_ns;
                 if (s.residencyNs === null || ns > s.residencyNs) {
                     s.residencyNs = ns;
@@ -633,8 +640,8 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
         // The table parts repeat what xray.model.mapped says; they fill in when that event is not in view.
         const meta = s.meta;
         // A table part in view shows that the producer sends tables, whatever its version string says.
-        const sendsTables = s.partsSeen || xraySendsTables(s.latest.producer.version);
-        const tableState: Xray3dTableState = table !== null ? "complete" : !sendsTables ? "unsupported" : s.partsSeen || s.gapped ? "interrupted" : "awaited";
+        const older = !s.partsSeen && xrayPredatesTables(s.latest.producer.version);
+        const tableState: Xray3dTableState = table !== null ? "complete" : older ? "unsupported" : s.partsSeen || s.gapped ? "interrupted" : "awaited";
         return {
             key: s.key,
             instance: s.instance,

@@ -145,6 +145,19 @@ export class TensorTable {
         });
     }
 
+    /** The elements whose sizes decide `overflowsSideways`: the scroll box and the table in it (for a ResizeObserver). */
+    get sized(): readonly HTMLElement[] {
+        return [this.element, this.table];
+    }
+
+    /**
+     * True when the table is wider than its scroll box, so columns to the right are out of sight until it is
+     * scrolled sideways. Reads layout: call it from a ResizeObserver, or once after a render.
+     */
+    overflowsSideways(): boolean {
+        return this.element.scrollWidth > this.element.clientWidth + 1;
+    }
+
     private setTabStop(id: string | null): void {
         if (id === this.tabStop) {
             return;
@@ -245,6 +258,8 @@ export class TensorTable {
         if (mode !== this.mode) {
             this.mode = mode;
             this.structure = "";
+            // The seven-column table has a minimum width (xray3d.css); the three-column one fits any box.
+            this.table.dataset.mode = mode;
             this.buildHead(mode);
         }
         for (const th of this.head.children) {

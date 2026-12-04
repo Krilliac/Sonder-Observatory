@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { MAX_ATTRIBUTE_ARRAY_LENGTH, MAX_ATTRIBUTE_NODES, type ObservatoryEvent } from "../../src/protocol/events";
 import { validateEvent } from "../../src/protocol/validate";
-import { buildXray3dView, XRAY3D_GROUP_ORDER, xray3dStamp, xraySendsTables, type Xray3dModel } from "../../src/xray3d/model";
+import { buildXray3dView, XRAY3D_GROUP_ORDER, xray3dStamp, xrayPredatesTables, type Xray3dModel } from "../../src/xray3d/model";
 import { buildXrayView } from "../../src/xray/model";
 import { DEFAULT_INSTANCE_ID, TABLE_CHUNK, xrayFixtureEvents, xrayFixtureSession } from "../../scripts/xray-fixture-events.mjs";
 import { at } from "../helpers";
@@ -801,14 +801,16 @@ describe("buildXray3dView: why there is no tensor table (tableState)", () => {
     const versioned = (events: ObservatoryEvent[], version: string): ObservatoryEvent[] => events.map((e) => ({ ...e, producer: { ...e.producer, version } }));
     const noTable = (): ObservatoryEvent[] => [xr(1, "xray.model.mapped", MAPPED), residency(2), changed(3, [["a", 0.5]]), residency(4)];
 
-    it("reads the producer's version: 0.2.0 or newer sends tables, anything older or unreadable does not", () => {
-        for (const v of ["0.2.0", "0.2", "v0.2.0", "0.2.1", "0.3.0", "0.10.0", "1.0.0", "12.0", "0.2.0-dev", "0.2.0+build.7", " 0.2.0 "]) expect(xraySendsTables(v), v).toBe(true);
-        for (const v of ["0.1.0", "0.1.99", "0.1", "0.0.9", "v0.1.9", "", "dev", "2", "x0.2.0", "0.x.0"]) expect(xraySendsTables(v), v).toBe(false);
-        for (const v of [undefined, null, 2, 0.2, ["0.2.0"]]) expect(xraySendsTables(v), String(v)).toBe(false);
+    it("reads the producer's version: only one that reads as a version below 0.2.0 predates tables", () => {
+        for (const v of ["0.1.0", "0.1.99", "0.1", "0.0.9", "v0.1.9", "0.1.9-dev", "0.1.0+build.7", " 0.1.0 "]) expect(xrayPredatesTables(v), v).toBe(true);
+        for (const v of ["0.2.0", "0.2", "v0.2.0", "0.2.1", "0.3.0", "0.10.0", "1.0.0", "12.0", "0.2.0-dev", "0.2.0+build.7", " 0.2.0 "]) expect(xrayPredatesTables(v), v).toBe(false);
+        // What does not read as a version (a development build, a commit hash, nothing) is not known to be older.
+        for (const v of ["", "dev", "unknown", "a1b2c3d", "0f3c9e1", "2", "x0.1.0", "0.x.0"]) expect(xrayPredatesTables(v), v).toBe(false);
+        for (const v of [undefined, null, 0, 0.1, ["0.1.0"]]) expect(xrayPredatesTables(v), String(v)).toBe(false);
     });
 
-    it("older producer (below 0.2.0, or no version that can be read): unsupported, whatever else happens", () => {
-        for (const v of ["0.1.0", "0.1.9", "", "unknown"]) {
+    it("older producer (a version that reads as below 0.2.0): unsupported, whatever else happens", () => {
+        for (const v of ["0.1.0", "0.1.9", "v0.1.2", "0.1.9-dev"]) {
             const m = build(versioned(noTable(), v));
             expect([m.mode, m.tableState, m.tableComplete, m.tensors.length], v).toEqual(["layers", "unsupported", true, 0]);
         }
@@ -819,6 +821,18 @@ describe("buildXray3dView: why there is no tensor table (tableState)", () => {
         expect(only(numbered.filter((_, i) => i !== 4)).tableState).toBe("unsupported");
         // Before the first residency sample too.
         expect(build(versioned([xr(1, "xray.model.mapped", MAPPED)], "0.1.0")).tableState).toBe("unsupported");
+    });
+
+    it("a version that does not read as one is not an older producer: awaited, and interrupted after a gap", () => {
+        for (const v of ["dev", "a1b2c3d", "0f3c9e1", "", "unknown"]) {
+            const m = build(versioned(noTable(), v));
+            expect([m.mode, m.tableState, m.tableComplete, m.tensors.length], v).toEqual(["layers", "awaited", true, 0]);
+            expect(build(versioned([xr(1, "xray.model.mapped", MAPPED)], v)).tableState, v).toBe("awaited");
+            // Its table may be among what a main-stream gap dropped.
+            const numbered = seq(versioned([...noTable(), changed(5, [["a", 0.6]]), changed(6, [["a", 0.7]])], v));
+            expect(only(numbered).tableState, v).toBe("awaited");
+            expect(only(numbered.filter((_, i) => i !== 4)).tableState, v).toBe("interrupted");
+        }
     });
 
     it("0.2.0 or newer and no table in view yet: awaited", () => {
@@ -959,8 +973,8 @@ describe("buildXray3dView: mappings (`mapping`)", () => {
         const legacy = [xr(1, "xray.model.mapped", MAPPED), table(2, 1, 0, 1, [row("a", 0.4)]), changed(3, [["a", 0.6]]), residency(4)];
         const m = build([...legacy]);
         expect([m.key, m.mapping, tensorOf(m, "a").ratio]).toEqual([`${INSTANCE}|m.gguf`, null, 0.6]);
-        // A value that is not a number is no mapping id.
-        for (const mapping of ["1", null, NaN, true]) {
+        // Only an integer from 1 is a mapping id: X-ray sends nothing else.
+        for (const mapping of ["1", null, NaN, true, 0, -1, -2, 1.5, 0.5, Infinity]) {
             const odd = build([xr(1, "xray.model.mapped", { ...MAPPED, mapping }), table(2, 1, 0, 1, [row("a", 0.4)], 1, { ...FILE, mapping } as typeof FILE), residency(3)]);
             expect([odd.key, odd.mapping, odd.tensorCount], String(mapping)).toEqual([`${INSTANCE}|m.gguf`, null, 1]);
         }
@@ -1038,6 +1052,42 @@ describe("buildXray3dView: mappings (`mapping`)", () => {
         // Events without `mapping` throughout: as before.
         const legacy = build([xr(1, "xray.model.mapped", MAPPED), xr(2, "xray.model.linked", link), residency(3)]);
         expect([legacy.key, legacy.siModel]).toEqual([`${INSTANCE}|m.gguf`, "si-m"]);
+    });
+
+    it("a sample does not bring an unmapped mapping back: only its own xray.model.mapped makes a mapping live", () => {
+        const gone = [xr(1, "xray.model.mapped", { ...MAPPED, mapping: 1 }), residency(2, [1, 1], M1), xr(3, "xray.model.unmapped", M1)];
+        // A residency sample and a faults sample of mapping 1 after its unmap (the samples stream is replayed on its own).
+        const lateFaults = sample(5, "xray.faults.sample", { ...M1, layers_total: [1, 0], hard_faults_total: 1, hard_fault_bytes_total: 4096 });
+        const late = seq([...gone, residency(4, [0.5, 0.5], M1), lateFaults]);
+        const m = only(late);
+        expect([m.key, m.mapping, m.unmapped]).toEqual([`${INSTANCE}#1`, 1, true]);
+        expect(buildXrayView(late).models.map((x) => [x.key, x.unmapped])).toEqual([[`${INSTANCE}#1`, true]]);
+        for (const one of [residency(4, [0.5, 0.5], M1), lateFaults]) expect(build([...gone, { ...one }]).unmapped, one.event_type).toBe(true);
+        // So the re-map still replaces it: one model, in both read models.
+        const remapped = seq([...gone, residency(4, [0.5, 0.5], M1), xr(5, "xray.model.mapped", { ...MAPPED, mapping: 2 }), residency(6, [0.25, 0.25], M2)]);
+        const next = only(remapped);
+        expect([next.key, next.unmapped, next.layers]).toEqual([`${INSTANCE}#2`, false, [0.25, 0.25]]);
+        expect(buildXrayView(remapped).models.map((x) => x.key)).toEqual([`${INSTANCE}#2`]);
+        // Its own xray.model.mapped is what makes a mapping live.
+        expect(build([...gone, xr(4, "xray.model.mapped", { ...MAPPED, mapping: 1 })]).unmapped).toBe(false);
+        // Events without `mapping`: a sample after the unmap shows the model again, as before.
+        const legacy = build([xr(1, "xray.model.mapped", MAPPED), residency(2), xr(3, "xray.model.unmapped", FILE), residency(4)]);
+        expect([legacy.key, legacy.mapping, legacy.unmapped]).toEqual([`${INSTANCE}|m.gguf`, null, false]);
+    });
+
+    it("a link after the unmap adds no model keyed by the name and does not bring the mapping back", () => {
+        const link = { ...FILE, si_model: "si-m" };
+        const gone = [xr(1, "xray.model.mapped", { ...MAPPED, mapping: 1 }), residency(2, [1, 1], M1), xr(3, "xray.model.unmapped", M1)];
+        for (const attributes of [link, { ...link, mapping: 1 }]) {
+            const events = seq([...gone, xr(4, "xray.model.linked", attributes)]);
+            const m = only(events);
+            expect([m.key, m.mapping, m.unmapped, m.siModel, m.latestEventId]).toEqual([`${INSTANCE}#1`, 1, true, "si-m", events[3]!.event_id]);
+            expect(buildXrayView(events).models.map((x) => [x.key, x.unmapped, x.siModel])).toEqual([[`${INSTANCE}#1`, true, "si-m"]]);
+            // The re-map after it is still one model.
+            const remapped = seq([...gone, xr(4, "xray.model.linked", attributes), xr(5, "xray.model.mapped", { ...MAPPED, mapping: 2 }), residency(6, [0.5, 0.5], M2)]);
+            expect([only(remapped).key, only(remapped).unmapped]).toEqual([`${INSTANCE}#2`, false]);
+            expect(buildXrayView(remapped).models.map((x) => x.key)).toEqual([`${INSTANCE}#2`]);
+        }
     });
 
     it("the fixture's two same-named mappings are two models, each with exactly what the fixture last sent for it", () => {

@@ -451,10 +451,14 @@
 
 .x3d-table {
     width: 100%;
-    /* Seven columns keep a readable name column; narrower than this the table scrolls sideways inside its own box. */
-    min-width: 40rem;
     border-collapse: collapse;
     font-size: var(--font-size-sm);
+}
+
+/* Seven columns keep a readable name column; narrower than this the table scrolls sideways inside its own box
+   (the count line then says so). The three columns of layers mode fit any box. */
+.x3d-table[data-mode="tensors"] {
+    min-width: 40rem;
 }
 
 .x3d-table thead th {

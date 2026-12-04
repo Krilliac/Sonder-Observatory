@@ -40,10 +40,18 @@ describe("residency tones: the flat Memory panel's five tones", () => {
         expect([0, 0.004, 0.005, 0.524, 0.999, 1].map(fmtPercent)).toEqual(["0%", "0%", "1%", "52%", "100%", "100%"]);
     });
 
-    it("the key's short words are the start of each tone's full text", () => {
+    it("the key names each tone in at most six characters, by the whole percentages the tone prints", () => {
         expect(Object.keys(TONE_KEY).sort()).toEqual([...TONES].sort());
-        for (const tone of TONES) expect(TONE_TEXT[tone].startsWith(TONE_KEY[tone]), tone).toBe(true);
-        expect(TONES.map((t) => TONE_KEY[t])).toEqual(["cold", "under 25%", "25% to under 50%", "50% to under 90%", "90% or more"]);
+        expect(TONES.map((t) => TONE_KEY[t])).toEqual(["cold", "<25%", "25\u201349%", "50\u201389%", "90%+"]);
+        expect(new Set(Object.values(TONE_KEY)).size).toBe(TONES.length);
+        for (const tone of TONES) expect(TONE_KEY[tone].length, tone).toBeLessThanOrEqual(6);
+        // The ends of each range are percentages `fmtResident` prints for that tone, and the next whole percentage is the next tone's.
+        expect([0.25, 0.4999].map(fmtResident)).toEqual(["25%", "49%"]);
+        expect([0.5, 0.8999].map(fmtResident)).toEqual(["50%", "89%"]);
+        expect([0.2499, 0.9].map(fmtResident)).toEqual(["24%", "90%"]);
+        expect([0.2499, 0.25, 0.4999, 0.5, 0.8999, 0.9].map((r) => TONES[toneIndex(r)])).toEqual(["low", "mid", "mid", "high", "high", "full"]);
+        // The long wording stays where there is room for it (legend without WebGL, hover label, table tooltip).
+        expect(TONES.map((t) => TONE_TEXT[t])).toEqual(["cold, not resident", "under 25% resident", "25% to under 50% resident", "50% to under 90% resident", "90% or more resident"]);
     });
 
     it("fmtResident never prints a percentage outside the ratio's tone", () => {

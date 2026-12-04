@@ -5,6 +5,7 @@ import { xrayFixtureEvents } from "../../scripts/xray-fixture-events.mjs";
 import { buildXray3dView, type Xray3dModel } from "../../src/xray3d/model";
 import {
     buildRows,
+    canvasNoteText,
     chooseModel,
     cullLabels,
     faultLegendText,
@@ -24,7 +25,11 @@ import {
     rowFacts,
     sortRows,
     summaryText,
+    TABLE_SCROLL_CUE,
+    tableCountText,
     toneCounts,
+    UNMAPPED_NOTE,
+    UNTRACED_SUMMARY,
     UNTRACED_TEXT,
     XRAY3D_HINT,
     type MemoryRow,
@@ -134,7 +139,9 @@ describe("buildRows", () => {
         expect(rows).toHaveLength(111);
         expect(rows.every((r) => r.faults === null && r.faultBytes === null && !r.faultedNow)).toBe(true);
         expect(new Set(rows.map(faultsText))).toEqual(new Set(["not traced"]));
-        expect(summaryText(off, rows, true)).toContain("Hard faults: not traced. Start sonder-xray elevated with --hard-faults to mark faulting blocks.");
+        // The summary states the fact; how to turn tracing on is the legend's sentence, said once.
+        expect(summaryText(off, rows, true)).toContain(" Hard faults are not traced. The table below lists every tensor.");
+        expect(summaryText(off, rows, true)).not.toContain("--hard-faults");
 
         const on = buildXray3dView(xrayFixtureEvents()).models[0]!;
         expect(faultsTraced(on)).toBe(true);
@@ -358,7 +365,7 @@ describe("the words of the view", () => {
         expect(text).toBe(
             "big.gguf on pc: 4 tensors in 2 layers. X-ray's last sample: resident 1.7 GiB of 4.0 GiB (43%). " +
                 "Resident share by tensor: 1 cold, 1 under 25%, 0 at 25% to under 50%, 1 at 50% to under 90%, 1 at 90% or more. " +
-                "Hard faults: not traced. Start sonder-xray elevated with --hard-faults to mark faulting blocks. The table below lists every tensor.",
+                "Hard faults are not traced. The table below lists every tensor.",
         );
     });
 
@@ -391,6 +398,7 @@ describe("the words of the view", () => {
         expect(faultLegendText(false)).toBe("Pin above a block: hard page faults since X-ray's latest sample at the cursor; the block also flashes");
         expect(faultLegendText(true)).toBe("Pin above a block: hard page faults since X-ray's latest sample at the cursor");
         expect(UNTRACED_TEXT).toBe("Hard faults: not traced. Start sonder-xray elevated with --hard-faults to mark faulting blocks.");
+        expect(UNTRACED_SUMMARY).toBe("Hard faults are not traced.");
         expect(FAULTING_NOW).toBe("faulting now");
     });
 
@@ -546,6 +554,37 @@ describe("scene labels that fit", () => {
     });
 });
 
+describe("the table's count line and the note in the canvas", () => {
+    it("count line: the rows, the file order, and the scroll cue only while the tensor table overflows sideways", () => {
+        expect(TABLE_SCROLL_CUE).toBe(" · scroll sideways for layer, group and type");
+        expect(tableCountText(111, "tensors", false, false)).toBe("111 tensors · file order");
+        expect(tableCountText(111, "tensors", false, true)).toBe("111 tensors · file order · scroll sideways for layer, group and type");
+        expect(tableCountText(111, "tensors", true, true)).toBe("111 tensors · scroll sideways for layer, group and type");
+        expect(tableCountText(111, "tensors", true, false)).toBe("111 tensors");
+        expect(tableCountText(1, "tensors", true, false)).toBe("1 tensor");
+        // The three columns of layers mode are not the ones the cue names.
+        expect(tableCountText(12, "layers", false, true)).toBe("12 layer cells · file order");
+        expect(tableCountText(1, "layers", true, true)).toBe("1 layer cell");
+        // No rows, no line.
+        for (const mode of ["tensors", "layers"] as const) expect(tableCountText(0, mode, false, true)).toBe("");
+    });
+
+    it("canvas note: an unmapped model with no block drawn says so, with or without a GPU column beside it", () => {
+        expect(UNMAPPED_NOTE).toBe("Model file unmapped: no tensors to draw.");
+        const note = (scene: Partial<Parameters<typeof canvasNoteText>[0]>): string => canvasNoteText({ contextLost: false, blocks: 0, gpu: 0, unmapped: false, ...scene });
+        expect(note({ unmapped: true, gpu: 1 })).toBe(UNMAPPED_NOTE);
+        expect(note({ unmapped: true, gpu: 0 })).toBe(UNMAPPED_NOTE);
+        // Blocks are drawn: nothing to say.
+        expect(note({ blocks: 111, gpu: 1 })).toBe("");
+        expect(note({ blocks: 111, unmapped: true })).toBe("");
+        // A mapped model with nothing drawn: only when there is no GPU column either.
+        expect(note({})).toBe("Nothing to draw at the replay cursor.");
+        expect(note({ gpu: 1 })).toBe("");
+        // A lost context comes first.
+        for (const scene of [{}, { unmapped: true }, { blocks: 3 }]) expect(note({ ...scene, contextLost: true })).toContain("The 3D context was lost.");
+    });
+});
+
 describe("memoryNotices: what is missing at the cursor, in the words of the view", () => {
     const lead = (list: ReturnType<typeof memoryNotices>): string[] => list.map((n) => `${n.id}: ${n.strong}${n.text}`);
     const layers = (extra: Partial<Xray3dModel>): Xray3dModel => layersModel([1, 0.5], extra);
@@ -568,9 +607,9 @@ describe("memoryNotices: what is missing at the cursor, in the words of the view
         expect(lead(list).join(" ")).not.toContain("0.2.0");
     });
 
-    it("0.2.0 or newer, reset or partial: waiting for a complete list, with or without layers to show", () => {
+    it("reset, partial or still arriving: waiting for a complete list, with or without layers to show", () => {
         const want =
-            "table-reset: Waiting for a complete tensor list from X-ray. The model was re-mapped or events were dropped, so per-tensor blocks are hidden until X-ray sends the full list again (every 60 s by default; in a recording, move the cursor forward).";
+            "table-reset: Waiting for a complete tensor list from X-ray. The model was re-mapped, events were dropped, or the list is still arriving, so per-tensor blocks are hidden until X-ray sends the full list (every 60 s by default; in a recording, move the cursor forward).";
         const list = memoryNotices(layers({ tableState: "interrupted", tableComplete: false }), true);
         expect(lead(list)).toEqual([want]);
         expect(list[0]!.strong).toBe("Waiting for a complete tensor list from X-ray. ");
@@ -594,10 +633,21 @@ describe("memoryNotices: what is missing at the cursor, in the words of the view
         const afterTable = events.filter((e, i) => !main(e) || i > lastPart);
         expect(notice(afterTable)).toEqual(["table-waiting"]);
         // The same list from a producer that says 0.1.0.
-        expect(notice(afterTable.map((e) => ({ ...e, producer: { ...e.producer, version: "0.1.0" } })))).toEqual(["layers"]);
+        const versioned = (list: typeof events, version: string): typeof events => list.map((e) => ({ ...e, producer: { ...e.producer, version } }));
+        expect(notice(versioned(afterTable, "0.1.0"))).toEqual(["layers"]);
+        // A version that does not read as one (a development build, a commit hash) is not an older X-ray: its list is awaited.
+        for (const version of ["dev", "a1b2c3d", ""]) expect(notice(versioned(afterTable, version)), version).toEqual(["table-waiting"]);
         // 0.2.0, one main-stream event after the last table is missing.
         const dropped = events.findIndex((e, i) => i > lastPart && main(e));
         expect(notice(events.filter((_, i) => i !== dropped))).toEqual(["table-reset"]);
+        expect(notice(versioned(events.filter((_, i) => i !== dropped), "dev"))).toEqual(["table-reset"]);
+        // The first table still arriving (its first part is in view, the rest is not yet): the same line.
+        const firstPart = events.findIndex((e) => e.event_type === "xray.model.tensors");
+        expect((events[firstPart]!.attributes as { parts: number }).parts).toBeGreaterThan(1);
+        const arriving = events.slice(0, firstPart + 1);
+        expect(buildXray3dView(arriving).models[0]!.tableState).toBe("interrupted");
+        expect(notice(arriving)).toEqual(["table-reset"]);
+        expect(memoryNotices(buildXray3dView(arriving).models[0]!, true)[0]!.text).toContain("or the list is still arriving");
         // Nothing missing: no notice.
         expect(notice(events)).toEqual([]);
     });

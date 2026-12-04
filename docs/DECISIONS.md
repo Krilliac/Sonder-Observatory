@@ -496,7 +496,7 @@ Inference"), in `src/xray3d/` (docs/integration/xray3d.md).
 - **Bundle:** both tabs are loaded with `import()`. The build puts three.js and
   OrbitControls in one chunk that the two tabs share (`OrbitControls-*.js`,
   563.18 kB, 139.05 kB gzip), loaded by whichever 3D tab is opened first.
-  `xray3dPanel-*.js` is 61.50 kB (20.64 kB gzip) plus 7.84 kB CSS. The main
+  `xray3dPanel-*.js` is 62.92 kB (21.34 kB gzip) plus 7.87 kB CSS. The main
   chunk has no three code.
 - **CSP:** unchanged, for the reasons of the 3D Inference entry (bundled
   locally, no `eval`, labels use inline `style` attributes).
@@ -506,9 +506,10 @@ Inference"), in `src/xray3d/` (docs/integration/xray3d.md).
   ratio does not count, and hard faults read "not traced" instead of 0 when
   the events carry no total.
 - **No table:** the tab falls back to one slab per layer and says which of
-  three reasons applies, using `producer.version`: an X-ray older than 0.2.0,
-  a 0.2.0 or newer X-ray whose table is not in view yet, or a table
-  interrupted by a re-map or dropped events.
+  three reasons applies, using `producer.version`: an X-ray whose version
+  reads as older than 0.2.0, any other X-ray (0.2.0 or newer, or a version
+  that does not read as one) whose table is not in view yet, or a table that
+  is still arriving or was interrupted by a re-map or dropped events.
 - **Design tokens:** none added. The fault pin uses `--semantic-attention`,
   which is outside the residency tones and is checked against them in both
   themes (`tests/xray3d/tones.test.ts`).
