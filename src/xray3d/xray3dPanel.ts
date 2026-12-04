@@ -1,0 +1,754 @@
+/**
+ * 3D Memory tab (lazy chunk: this module and three.js load on first use).
+ *
+ * One block per GGUF tensor of the model Sonder X-ray watches, placed by
+ * layer and tensor group, sized by bytes and coloured by how much of it is
+ * resident in RAM at the replay cursor. The scene is drawn by scene.ts from
+ * the layout of layout.ts; this module owns the DOM around it: the model
+ * picker, the camera buttons, the legend, the hover label, the selection
+ * readout, the GPU list and the tensor table (the text alternative of the
+ * canvas and the whole view without WebGL).
+ *
+ * It displays only what the visible X-ray events carry (model.ts) and never
+ * talks to X-ray itself.
+ */
+import type { ObservatoryEvent } from "../protocol/events";
+import { h } from "../renderer/dom";
+import { fmtBytes, residencyTone, type XrayGpuAdapter } from "../xray/model";
+// The tone classes (.xray-cold ... .xray-full) of the flat Memory panel colour the legend and the table here too.
+import "../xray/xray.css";
+import { layoutKey, layoutModel, type MemoryLayout } from "./layout";
+import { buildXray3dView, xray3dStamp, type Xray3dModel, type Xray3dView } from "./model";
+import {
+    buildRows,
+    chooseModel,
+    cullLabels,
+    FILE_ORDER,
+    modelFacts,
+    modelOptionLabels,
+    nextSort,
+    rowFacts,
+    sortRows,
+    summaryText,
+    XRAY3D_HINT,
+    type MemoryRow,
+    type ProjectedLabel,
+    type SortState,
+} from "./readout";
+import {
+    createMemoryRenderer,
+    MemoryScene,
+    readMemoryPalette,
+    type CameraNudge,
+    type MemoryPalette,
+    type MemorySceneStats,
+    type MemoryState,
+    type SceneHit,
+} from "./scene";
+import { TensorTable } from "./tensorTable";
+import { fmtPercent, TONE_TEXT, toneIndex, TONES } from "./tones";
+import "./xray3d.css";
+
+export interface Xray3dCallbacks {
+    /** Opens an evidence event in the Inspector (no cursor move). */
+    onInspect(event: ObservatoryEvent): void;
+    /** Evidence ids of the selection, for highlighting in the timeline and the event table (empty = none). */
+    onEvidence(ids: string[]): void;
+}
+
+export interface Xray3dInput {
+    /** Events at or before the replay cursor, in replay order. */
+    visible: readonly ObservatoryEvent[];
+}
+
+export interface Xray3dTestHook {
+    webgl: boolean;
+    /** What the tab shows: "hint" (no X-ray events), "tensors", "layers" or "empty". */
+    mode(): string;
+    modelKey(): string | null;
+    /** Block instances the scene draws (0 without WebGL). */
+    blockCount(): number;
+    /** Rows of the table. */
+    rowCount(): number;
+    /** Row ids (tensor names) in block order. */
+    blockIds(): string[];
+    /** Client coordinates of the middle of a block's top face. */
+    screenPoint(id: string): { x: number; y: number } | null;
+    selected(): string | null;
+    /** Ids of the blocks marked as faulting in the cursor's tick. */
+    faulted(): string[];
+    animating(): boolean;
+    reducedMotion(): boolean;
+    /** Last frame's WebGL draw calls and triangles (null without WebGL). */
+    frameStats(): { calls: number; triangles: number; frames: number } | null;
+    /** How often instance buffers were made, layouts applied and colours written (null without WebGL). */
+    sceneStats(): MemorySceneStats | null;
+    /** The colours the scene was last given (null without WebGL). */
+    palette(): MemoryPalette | null;
+}
+
+declare global {
+    interface Window {
+        /** Read-only hook for e2e tests of the 3D Memory tab. */
+        __observatoryXray3d?: Xray3dTestHook;
+    }
+}
+
+type CameraAction = CameraNudge | "reset";
+
+const CAMERA_BUTTONS: readonly (readonly [CameraNudge, string, string])[] = [
+    ["left", "Rotate left", "⟲"],
+    ["right", "Rotate right", "⟳"],
+    ["up", "Tilt up", "↑"],
+    ["down", "Tilt down", "↓"],
+    ["in", "Zoom in", "+"],
+    ["out", "Zoom out", "−"],
+];
+
+function cameraControls(onAction: (action: CameraAction) => void): HTMLElement {
+    const group = h(
+        "div",
+        { class: "x3d-camera", role: "group", "aria-label": "Camera" },
+        ...CAMERA_BUTTONS.map(([action, label, glyph]) =>
+            h("button", { type: "button", class: "small x3d-cam-btn", "data-camera": action, "aria-label": label, title: label, text: glyph }),
+        ),
+        h("button", { type: "button", class: "small", "data-camera": "reset", text: "Reset view" }),
+    );
+    group.addEventListener("click", (ev) => {
+        const action = (ev.target as HTMLElement).closest<HTMLElement>("[data-camera]")?.dataset.camera as CameraAction | undefined;
+        if (action) {
+            onAction(action);
+        }
+    });
+    return group;
+}
+
+function isSynthetic(view: Xray3dView, model: Xray3dModel): boolean {
+    return view.events.get(model.latestEventId)?.producer.synthetic === true;
+}
+
+/** Share of an adapter's dedicated memory the process holds, or null when X-ray reports no total. */
+function gpuShare(g: XrayGpuAdapter): number | null {
+    return g.dedicatedTotal > 0 ? Math.min(1, Math.max(0, g.processDedicated / g.dedicatedTotal)) : null;
+}
+
+function gpuVramText(g: XrayGpuAdapter): string {
+    const share = gpuShare(g);
+    return share === null
+        ? `process VRAM ${fmtBytes(g.processDedicated)} (adapter total not reported)`
+        : `process VRAM ${fmtBytes(g.processDedicated)} of ${fmtBytes(g.dedicatedTotal)} (${fmtPercent(share)})`;
+}
+
+/**
+ * Owns its DOM subtree, the scene (with the renderer and its WebGL context)
+ * and the listeners it adds to `document`, `window` and the motion media
+ * query; `dispose` releases them. Main thread only.
+ */
+export class Xray3dPanel {
+    readonly element: HTMLElement;
+    private readonly cb: Xray3dCallbacks;
+    private readonly hint: HTMLElement;
+    private readonly body: HTMLElement;
+    private readonly pickerLabel: HTMLElement;
+    private readonly picker: HTMLSelectElement;
+    private readonly modelName: HTMLElement;
+    private readonly syntheticTag: HTMLElement;
+    private readonly unmappedTag: HTMLElement;
+    private readonly facts: HTMLElement;
+    private readonly camera: HTMLElement;
+    private readonly notices: HTMLElement;
+    private readonly canvasWrap: HTMLElement;
+    private readonly canvas: HTMLCanvasElement;
+    private readonly labels: HTMLElement;
+    private readonly hoverLabel: HTMLElement;
+    private readonly canvasNote: HTMLElement;
+    private readonly legend: HTMLElement;
+    private readonly summary: HTMLElement;
+    private readonly selection: HTMLElement;
+    private readonly gpuSection: HTMLElement;
+    private readonly gpuList: HTMLElement;
+    private readonly tableTitle: HTMLElement;
+    private readonly tableCount: HTMLElement;
+    private readonly fileOrder: HTMLButtonElement;
+    private readonly motionNote: HTMLElement;
+    private readonly table: TensorTable;
+    private scene: MemoryScene | null = null;
+    private palette: MemoryPalette | null = null;
+    private readonly webgl: boolean;
+    private contextLost = false;
+    private active = false;
+    private readonly motion: MediaQueryList | null;
+
+    private stamp: string | null = null;
+    private firstVisible: ObservatoryEvent | null = null;
+    private dirty = true;
+    private view: Xray3dView = { present: false, models: [], gpu: [], events: new Map() };
+    private model: Xray3dModel | null = null;
+    /** The model the user picked; kept while absent, so it comes back when the cursor returns to it. */
+    private userKey: string | null = null;
+    private pickerStamp = "";
+    private rows: MemoryRow[] = [];
+    private readonly rowsById = new Map<string, MemoryRow>();
+    private layout: MemoryLayout = layoutModel(null, []);
+    private sort: SortState = FILE_ORDER;
+    private selectedId: string | null = null;
+    private hover: SceneHit | null = null;
+    private hoverStamp = "";
+    private labelStamp = "";
+    private legendStamp = "";
+    private noticeStamp = "";
+    private gpuStamp = "";
+    private selectionStamp = "";
+
+    private readonly onMotionChange = (): void => {
+        this.scene?.setReducedMotion(this.reducedMotion());
+        this.renderMotionNote();
+        this.legendStamp = "";
+        this.renderLegend();
+    };
+    private readonly onVisibilityChange = (): void => this.scene?.setActive(this.active && !document.hidden);
+    private readonly onWindowResize = (): void => this.scene?.resize();
+
+    constructor(cb: Xray3dCallbacks) {
+        this.cb = cb;
+        this.motion = window.matchMedia?.("(prefers-reduced-motion: reduce)") ?? null;
+        this.hint = h("p", { class: "muted x3d-hint", "data-testid": "x3d-hint", text: XRAY3D_HINT, hidden: true });
+        this.picker = h("select", { id: "x3d-model" });
+        this.pickerLabel = h("label", { class: "x3d-picker", hidden: true }, h("span", { text: "Model" }), this.picker);
+        this.modelName = h("strong", { class: "x3d-model-name" });
+        this.syntheticTag = h("span", { class: "tag tag-synthetic", hidden: true, text: "synthetic" });
+        this.unmappedTag = h("span", { class: "tag x3d-unmapped", hidden: true, text: "unmapped" });
+        this.facts = h("span", { class: "muted small x3d-facts" });
+        this.camera = cameraControls((action) => {
+            if (action === "reset") {
+                this.scene?.reset();
+            } else {
+                this.scene?.nudge(action);
+            }
+        });
+        this.notices = h("div", { class: "x3d-notices" });
+        this.canvas = h("canvas", { class: "x3d-canvas", role: "img", "aria-label": "3D memory map", "aria-describedby": "x3d-summary" });
+        this.labels = h("div", { class: "x3d-labels", "aria-hidden": "true" });
+        this.hoverLabel = h("div", { class: "x3d-hover", "aria-hidden": "true", hidden: true });
+        this.canvasNote = h("p", { class: "muted x3d-canvas-note", hidden: true });
+        this.canvasWrap = h("div", { class: "x3d-canvas-wrap" }, this.canvas, this.labels, this.canvasNote, this.hoverLabel);
+        this.legend = h("ul", { class: "legend x3d-legend", "aria-label": "3D Memory legend" });
+        this.summary = h("p", { id: "x3d-summary", class: "muted small x3d-summary" });
+        this.selection = h("div", { class: "x3d-selection", "aria-live": "polite" });
+        this.gpuList = h("ul", { class: "x3d-gpu-list" });
+        this.gpuSection = h("section", { class: "x3d-gpu", "aria-labelledby": "x3d-gpu-title", hidden: true }, h("h3", { id: "x3d-gpu-title", text: "GPU memory of the process" }), this.gpuList);
+        this.tableTitle = h("h3", { id: "x3d-tensors-title", text: "Tensors" });
+        this.tableCount = h("span", { class: "muted small x3d-table-count" });
+        this.fileOrder = h("button", { type: "button", class: "small", text: "File order", title: "Sort the table in the order of the model file" });
+        this.motionNote = h("span", { class: "muted small x3d-motion" });
+        this.table = new TensorTable({
+            onActivate: (row) => this.select(row.id, "table"),
+            onSort: (key) => this.setSort(nextSort(this.sort, key)),
+        });
+        this.fileOrder.addEventListener("click", () => this.setSort(FILE_ORDER));
+        this.picker.addEventListener("change", () => {
+            this.userKey = this.picker.value;
+            this.dirty = true;
+            this.render();
+        });
+
+        this.body = h(
+            "div",
+            { class: "x3d-body" },
+            h(
+                "div",
+                { class: "x3d-bar" },
+                h("div", { class: "x3d-model" }, this.pickerLabel, this.modelName, this.syntheticTag, this.unmappedTag, this.facts),
+                this.camera,
+            ),
+            this.notices,
+            this.canvasWrap,
+            this.legend,
+            this.summary,
+            this.selection,
+            this.gpuSection,
+            h(
+                "section",
+                { class: "x3d-tensors", "aria-labelledby": "x3d-tensors-title" },
+                h("div", { class: "x3d-tensors-head" }, this.tableTitle, this.tableCount, this.fileOrder),
+                this.table.element,
+            ),
+        );
+        this.element = h(
+            "section",
+            { class: "x3d", "aria-labelledby": "x3d-title", tabindex: -1 },
+            h(
+                "div",
+                { class: "x3d-head" },
+                h("h2", { id: "x3d-title", text: "3D Memory" }),
+                h("p", {
+                    class: "muted small x3d-lede",
+                    text: "One block per tensor of the model file, coloured by how much of it is resident in RAM at the replay cursor (Sonder X-ray).",
+                }),
+                this.motionNote,
+            ),
+            this.hint,
+            this.body,
+        );
+        this.element.addEventListener("keydown", (ev) => {
+            if (ev.key === "Escape" && this.selectedId !== null) {
+                this.select(null, "table");
+            }
+        });
+
+        const renderer = createMemoryRenderer(this.canvas);
+        this.webgl = renderer !== null;
+        if (renderer) {
+            this.scene = new MemoryScene(renderer, this.readPalette(), {
+                reducedMotion: this.reducedMotion(),
+                onPick: (index) => this.select(index === null ? null : (this.rows[index]?.id ?? null), "scene"),
+                onHover: (hit, x, y) => this.showHover(hit, x, y),
+                onLabels: (labels, width, height) => this.placeLabels(labels, width, height),
+                onContextLost: () => this.setContextLost(true),
+                onContextRestored: () => this.setContextLost(false),
+            });
+        } else {
+            this.canvasWrap.hidden = true;
+            this.camera.hidden = true;
+        }
+        this.motion?.addEventListener?.("change", this.onMotionChange);
+        document.addEventListener("visibilitychange", this.onVisibilityChange);
+        window.addEventListener("resize", this.onWindowResize);
+        this.renderMotionNote();
+        window.__observatoryXray3d = {
+            webgl: this.webgl,
+            mode: () => (!this.view.present ? "hint" : this.layout.mode),
+            modelKey: () => this.model?.key ?? null,
+            blockCount: () => this.scene?.instanceCounts.blocks ?? 0,
+            rowCount: () => this.rows.length,
+            blockIds: () => this.rows.map((r) => r.id),
+            screenPoint: (id) => {
+                const row = this.rowsById.get(id);
+                return row ? (this.scene?.screenPoint(row.index) ?? null) : null;
+            },
+            selected: () => this.selectedId,
+            faulted: () => this.rows.filter((r) => r.faultedNow).map((r) => r.id),
+            animating: () => this.scene?.animating ?? false,
+            reducedMotion: () => this.reducedMotion(),
+            frameStats: () => this.scene?.frameStats ?? null,
+            sceneStats: () => (this.scene ? { ...this.scene.stats } : null),
+            palette: () => (this.palette ? { ...this.palette, tones: { ...this.palette.tones } } : null),
+        };
+    }
+
+    /**
+     * The theme's colours, read from the document root where the theme defines
+     * its tokens. Not from this panel's element: the scene is made in the
+     * constructor, before the element is in the document, and a detached
+     * element has no computed token values.
+     */
+    private readPalette(): MemoryPalette {
+        this.palette = readMemoryPalette(document.documentElement);
+        return this.palette;
+    }
+
+    private reducedMotion(): boolean {
+        return this.motion?.matches ?? false;
+    }
+
+    private renderMotionNote(): void {
+        this.motionNote.textContent = this.webgl && this.reducedMotion() ? "Reduced motion: a faulting block is marked but does not flash." : "";
+    }
+
+    /** The tab became visible or hidden: the scene renders only while visible. Called per app render; no-op when unchanged. */
+    setActive(active: boolean): void {
+        if (active === this.active) {
+            return;
+        }
+        this.active = active;
+        this.scene?.setActive(active && !document.hidden);
+    }
+
+    /** Re-reads the theme colours (theme toggle). */
+    invalidatePalette(): void {
+        this.scene?.setPalette(this.readPalette());
+    }
+
+    private setContextLost(lost: boolean): void {
+        this.contextLost = lost;
+        this.canvas.hidden = lost;
+        this.labels.hidden = lost;
+        if (lost) {
+            this.hoverLabel.hidden = true;
+        }
+        this.renderCanvasNote();
+    }
+
+    /**
+     * Shows the events at the replay cursor. Nothing is derived or drawn again
+     * while the last visible X-ray event and the number of visible X-ray
+     * events are the same (`xray3dStamp`); the first visible event's identity
+     * is part of the check so another recording with the same ids is seen.
+     */
+    update(input: Xray3dInput): void {
+        const stamp = xray3dStamp(input.visible);
+        const first = input.visible[0] ?? null;
+        if (!this.dirty && stamp === this.stamp && first === this.firstVisible) {
+            return;
+        }
+        this.stamp = stamp;
+        this.firstVisible = first;
+        try {
+            this.view = buildXray3dView(input.visible);
+            this.render();
+        } catch (error) {
+            // Not shown: the same input is tried again at the next update instead of being skipped.
+            this.dirty = true;
+            throw error;
+        }
+    }
+
+    private render(): void {
+        this.dirty = false;
+        const view = this.view;
+        this.hint.hidden = view.present;
+        this.body.hidden = !view.present;
+        const model = view.present ? chooseModel(view.models, this.userKey) : null;
+        this.model = model;
+        this.rows = buildRows(model);
+        this.rowsById.clear();
+        for (const row of this.rows) {
+            this.rowsById.set(row.id, row);
+        }
+        const gpu = view.present ? view.gpu : [];
+        if (layoutKey(model, gpu) !== this.layout.key) {
+            this.layout = layoutModel(model, gpu);
+        }
+        if (this.scene) {
+            const tones = new Uint8Array(this.rows.length);
+            const faulted: number[] = [];
+            for (const row of this.rows) {
+                tones[row.index] = toneIndex(row.ratio);
+                if (row.faultedNow) {
+                    faulted.push(row.index);
+                }
+            }
+            const state: MemoryState = { tones, faulted, gpuFill: gpu.map(gpuShare) };
+            this.scene.show(this.layout, state);
+            this.scene.setSelected(this.selectedRow()?.index ?? null);
+        }
+        if (!view.present) {
+            this.hoverLabel.hidden = true;
+            return;
+        }
+        this.renderPicker();
+        this.renderBar();
+        this.renderNotices();
+        this.renderCanvasNote();
+        this.renderLegend();
+        this.renderSummary();
+        this.renderGpu();
+        this.renderTable();
+        this.renderSelection();
+        this.renderHover();
+    }
+
+    private selectedRow(): MemoryRow | undefined {
+        return this.selectedId !== null ? this.rowsById.get(this.selectedId) : undefined;
+    }
+
+    private renderPicker(): void {
+        const models = this.view.models;
+        const labels = modelOptionLabels(models);
+        const stamp = models.map((m, i) => `${m.key}\u0001${labels[i]!}`).join("\u0002");
+        if (stamp !== this.pickerStamp) {
+            // Rebuilt only when the list changes, so an open dropdown is not replaced under the user.
+            this.pickerStamp = stamp;
+            this.picker.replaceChildren(...models.map((m, i) => h("option", { value: m.key, text: labels[i]! })));
+        }
+        this.pickerLabel.hidden = models.length < 2;
+        if (this.model && this.picker.value !== this.model.key) {
+            this.picker.value = this.model.key;
+        }
+    }
+
+    private renderBar(): void {
+        const model = this.model;
+        const several = this.view.models.length > 1;
+        this.modelName.hidden = several || !model;
+        this.modelName.textContent = model ? `${model.modelFile} · ${model.node}` : "";
+        this.syntheticTag.hidden = !(model && isSynthetic(this.view, model));
+        this.unmappedTag.hidden = !(model && model.unmapped);
+        const facts = model ? modelFacts(model).join(" · ") : "";
+        if (this.facts.textContent !== facts) {
+            this.facts.textContent = facts;
+        }
+    }
+
+    private renderNotices(): void {
+        const model = this.model;
+        const items: { id: string; strong: string; text: string }[] = [];
+        if (!this.webgl) {
+            items.push({
+                id: "webgl",
+                strong: "WebGL 2 is unavailable in this browser. ",
+                text: "The table below is the whole view: it lists every tensor with the numbers the 3D scene would show.",
+            });
+        }
+        if (!model) {
+            items.push({ id: "no-model", strong: "No model file is mapped at the replay cursor. ", text: "X-ray is connected; a model appears here once the process maps one." });
+        } else if (model.unmapped) {
+            items.push({ id: "unmapped", strong: "Unmapped. ", text: "The process no longer maps this file at the replay cursor, so nothing is drawn as resident." });
+        } else if (!model.tableComplete) {
+            items.push({
+                id: "incomplete",
+                strong: "The tensor table is incomplete at the replay cursor. ",
+                text: `Parts of it are missing, so no tensors are drawn.${model.mode === "layers" ? " Per-layer residency is shown instead." : ""}`,
+            });
+        } else if (model.mode === "layers") {
+            items.push({
+                id: "layers",
+                strong: "Per-tensor detail needs Sonder X-ray 0.2.0 or newer. ",
+                text: `This session carries per-layer residency only: one slab per layer${model.layerBucket > 1 ? ` cell (${model.layerBucket} layers each)` : ""}.`,
+            });
+        } else if (model.mode === "none") {
+            items.push({ id: "waiting", strong: "No residency sample for this model at the replay cursor yet. ", text: "Nothing is drawn until X-ray reports one." });
+        }
+        const stamp = items.map((i) => `${i.id}|${i.text}`).join("\u0001");
+        if (stamp === this.noticeStamp) {
+            return;
+        }
+        this.noticeStamp = stamp;
+        this.notices.replaceChildren(...items.map((i) => h("div", { class: "x3d-notice", role: "note", "data-notice": i.id }, h("strong", { text: i.strong }), i.text)));
+    }
+
+    private renderCanvasNote(): void {
+        const text = this.contextLost
+            ? "The 3D context was lost. The table below has the same data; the scene returns when the browser restores the context."
+            : this.layout.blocks.length === 0 && this.layout.gpu.length === 0
+              ? "Nothing to draw at the replay cursor."
+              : "";
+        this.canvasNote.hidden = text === "";
+        if (this.canvasNote.textContent !== text) {
+            this.canvasNote.textContent = text;
+        }
+    }
+
+    private renderLegend(): void {
+        const layout = this.layout;
+        const reduced = this.reducedMotion();
+        const rows = layout.rows.map((r) => r.group).join(", ");
+        const stamp = `${this.webgl}|${layout.mode}|${rows}|${layout.gpu.length}|${reduced}|${this.model?.layerBucket ?? 1}|${this.rows[0]?.faults === null}`;
+        if (stamp === this.legendStamp) {
+            return;
+        }
+        this.legendStamp = stamp;
+        const item = (swatch: string, text: string): HTMLElement => h("li", {}, h("span", { class: `swatch x3d-sw ${swatch}`, "aria-hidden": "true" }), text);
+        const items: HTMLElement[] = TONES.map((tone) => item(`xray-${tone}`, `${TONE_TEXT[tone][0]!.toUpperCase()}${TONE_TEXT[tone].slice(1)}`));
+        if (this.webgl && layout.mode === "tensors") {
+            items.push(
+                item("x3d-sw-size", "Block depth: tensor bytes on a compressed scale (fourth root). 1 MiB or less is the smallest block, 1 GiB or more the largest"),
+                item("x3d-sw-axis", "Left to right: embeddings, then the layers in order, then output"),
+                item("x3d-sw-rows", `Rows, back and highest first: ${rows}`),
+            );
+            if (this.rows[0]?.faults !== null) {
+                items.push(item("x3d-sw-fault", `Marker above a block: it hard-faulted in the cursor's tick${reduced ? " (no flash: reduced motion)" : "; the block also flashes"}`));
+            }
+        } else if (this.webgl && layout.mode === "layers") {
+            const bucket = this.model?.layerBucket ?? 1;
+            items.push(item("x3d-sw-axis", `Left to right: one slab per layer${bucket > 1 ? ` cell (${bucket} layers each)` : ""}, in order`));
+        }
+        if (this.webgl && layout.gpu.length > 0) {
+            items.push(item("x3d-sw-gpu", "Column beside the model: the process's VRAM (fill) against the adapter's dedicated memory (outline)"));
+        }
+        if (this.webgl && layout.blocks.length > 0) {
+            items.push(item("x3d-sw-selected", "Outline: the selected block"));
+        }
+        this.legend.replaceChildren(...items);
+    }
+
+    private renderSummary(): void {
+        const model = this.model;
+        const text = model ? summaryText(model, this.rows, isSynthetic(this.view, model)) : "No model file is mapped at the replay cursor.";
+        if (this.summary.textContent !== text) {
+            this.summary.textContent = text;
+            this.canvas.setAttribute("aria-label", model ? `3D memory map of ${model.modelFile}` : "3D memory map");
+        }
+    }
+
+    private renderGpu(): void {
+        const gpu = this.view.gpu;
+        this.gpuSection.hidden = gpu.length === 0;
+        const stamp = gpu.map((g) => `${g.luid}|${g.name}|${g.processDedicated}|${g.dedicatedTotal}|${g.processShared}`).join("\u0001");
+        if (stamp === this.gpuStamp) {
+            return;
+        }
+        this.gpuStamp = stamp;
+        this.gpuList.replaceChildren(
+            ...gpu.map((g) => {
+                const share = gpuShare(g);
+                const vram = gpuVramText(g);
+                const fill = h("span", { class: "x3d-meter-fill", style: `width:${share === null ? 0 : Math.round(share * 1000) / 10}%` });
+                const meter =
+                    share === null
+                        ? null
+                        : h("span", { class: "x3d-meter", role: "meter", "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": Math.round(share * 100), "aria-label": `${g.name}: ${vram}` }, fill);
+                return h("li", { class: "x3d-gpu-item", "data-luid": g.luid }, h("strong", { text: g.name }), meter, h("span", { class: "muted", text: `${vram} · shared ${fmtBytes(g.processShared)}` }));
+            }),
+        );
+    }
+
+    private renderTable(): void {
+        const layers = this.layout.mode === "layers";
+        const n = this.rows.length;
+        this.tableTitle.textContent = layers ? "Layers" : "Tensors";
+        const sorted = this.sort.key !== "file";
+        this.tableCount.textContent = n === 0 ? "" : `${n} ${layers ? (n === 1 ? "layer cell" : "layer cells") : n === 1 ? "tensor" : "tensors"}${sorted ? "" : " · file order"}`;
+        this.fileOrder.hidden = !sorted || n === 0;
+        const model = this.model;
+        this.table.render({
+            structureKey: this.layout.key,
+            mode: layers ? "layers" : "tensors",
+            rows: sortRows(this.rows, this.sort),
+            sort: this.sort,
+            selectedId: this.selectedId,
+            caption: `${layers ? "Layers" : "Tensors"} of ${model ? model.modelFile : "the model"} at the replay cursor. Activate a row to open its evidence event in the Inspector; Up and Down move between rows.`,
+            emptyText: !model
+                ? "No model file is mapped at the replay cursor."
+                : model.unmapped
+                  ? "Unmapped at the replay cursor: there are no tensors to list."
+                  : "No tensors or layers to list at the replay cursor.",
+        });
+    }
+
+    private setSort(sort: SortState): void {
+        this.sort = sort;
+        this.renderTable();
+    }
+
+    private renderSelection(): void {
+        const row = this.selectedRow();
+        const event = row && row.evidenceId !== "" ? this.view.events.get(row.evidenceId) : undefined;
+        const stamp = this.selectedId === null ? "none" : !row ? `gone|${this.selectedId}` : `${row.id}|${rowFacts(row).join("|")}|${event?.event_id ?? ""}`;
+        if (stamp === this.selectionStamp) {
+            return;
+        }
+        this.selectionStamp = stamp;
+        if (this.selectedId === null) {
+            this.selection.replaceChildren(h("p", { class: "muted small", text: "Select a block in the scene or a row of the table to open its evidence event in the Inspector." }));
+            return;
+        }
+        if (!row) {
+            this.selection.replaceChildren(h("p", { class: "muted small", text: `The selected tensor (${this.selectedId}) is not in the model shown at the replay cursor.` }));
+            return;
+        }
+        const open = h("button", { type: "button", class: "link", text: event ? `${event.event_type} · ${event.event_id}` : "no evidence event at the cursor" });
+        if (event) {
+            open.addEventListener("click", () => this.cb.onInspect(event));
+        } else {
+            open.disabled = true;
+        }
+        const clear = h("button", { type: "button", class: "small", text: "Clear selection", title: "Clear the selection (Escape)" });
+        clear.addEventListener("click", () => this.select(null, "table"));
+        this.selection.replaceChildren(
+            h("p", {}, h("strong", { class: "x3d-selected-name", text: `Selected ${row.name}` }), ` · ${rowFacts(row).join(" · ")}`),
+            h("p", { class: "x3d-selection-actions" }, h("span", { class: "muted small", text: "Evidence: " }), open, clear),
+        );
+    }
+
+    /** Selects a block or row (null clears) and opens its evidence event in the Inspector without moving the cursor. */
+    select(id: string | null, from: "scene" | "table"): void {
+        this.selectedId = id;
+        const row = this.selectedRow();
+        this.scene?.setSelected(row ? row.index : null);
+        this.renderTable();
+        this.renderSelection();
+        if (row && from === "scene") {
+            this.table.reveal(row.id);
+        }
+        const event = row && row.evidenceId !== "" ? this.view.events.get(row.evidenceId) : undefined;
+        this.cb.onEvidence(event ? [event.event_id] : []);
+        if (event) {
+            this.cb.onInspect(event);
+        }
+    }
+
+    // -------------------------------------------------------------- hover + labels
+
+    private showHover(hit: SceneHit | null, clientX: number, clientY: number): void {
+        this.hover = hit;
+        this.renderHover();
+        if (hit === null || this.hoverLabel.hidden) {
+            return;
+        }
+        // Beside the pointer, kept inside the canvas box.
+        const wrap = this.canvasWrap.getBoundingClientRect();
+        const w = this.hoverLabel.offsetWidth;
+        const hgt = this.hoverLabel.offsetHeight;
+        let x = clientX - wrap.left + 14;
+        let y = clientY - wrap.top + 14;
+        if (x + w > wrap.width - 4) {
+            x = clientX - wrap.left - w - 10;
+        }
+        if (y + hgt > wrap.height - 4) {
+            y = clientY - wrap.top - hgt - 10;
+        }
+        this.hoverLabel.style.transform = `translate(${Math.round(Math.max(4, x))}px, ${Math.round(Math.max(4, y))}px)`;
+    }
+
+    /** Fills the hover label for the current hit (also after an update, so the numbers under a resting pointer stay current). */
+    private renderHover(): void {
+        const hit = this.hover;
+        let name = "";
+        let lines: string[] = [];
+        let tone = "";
+        if (hit?.kind === "block") {
+            const row = this.rows[hit.index];
+            if (row) {
+                name = row.name;
+                lines = rowFacts(row);
+                tone = residencyTone(row.ratio);
+            }
+        } else if (hit?.kind === "gpu") {
+            const g = this.view.gpu[hit.index];
+            if (g) {
+                name = g.name;
+                lines = [gpuVramText(g), `shared GPU memory ${fmtBytes(g.processShared)}`];
+            }
+        }
+        if (name === "") {
+            this.hoverLabel.hidden = true;
+            this.hoverStamp = "";
+            return;
+        }
+        const stamp = `${name}\u0001${tone}\u0001${lines.join("\u0001")}`;
+        if (stamp !== this.hoverStamp) {
+            this.hoverStamp = stamp;
+            this.hoverLabel.replaceChildren(
+                h("div", { class: "x3d-hover-name" }, tone ? h("span", { class: `x3d-tone xray-${tone}` }) : null, h("strong", { text: name })),
+                ...lines.map((line) => h("div", { class: "x3d-hover-line", text: line })),
+            );
+        }
+        this.hoverLabel.hidden = false;
+    }
+
+    private placeLabels(labels: ProjectedLabel[], width: number, height: number): void {
+        const kept = cullLabels(labels, width, height);
+        const stamp = kept.map((l) => `${l.id}:${Math.round(l.x)},${Math.round(l.y)}`).join("|");
+        if (stamp === this.labelStamp) {
+            return;
+        }
+        this.labelStamp = stamp;
+        this.labels.replaceChildren(
+            ...kept.map((l) => h("span", { class: `x3d-label x3d-label-${l.kind}`, style: `transform: translate(${Math.round(l.x)}px, ${Math.round(l.y)}px)`, text: l.text })),
+        );
+    }
+
+    /** Removes the listeners this panel added and releases the scene with its WebGL context. */
+    dispose(): void {
+        this.motion?.removeEventListener?.("change", this.onMotionChange);
+        document.removeEventListener("visibilitychange", this.onVisibilityChange);
+        window.removeEventListener("resize", this.onWindowResize);
+        this.active = false;
+        this.scene?.dispose();
+        this.scene = null;
+        if (window.__observatoryXray3d) {
+            delete window.__observatoryXray3d;
+        }
+    }
+}

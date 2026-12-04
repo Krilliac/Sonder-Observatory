@@ -9,8 +9,10 @@ synthetic fixture, WebSocket/file transport, recorder/replay, tests, and CI
 described in docs/ROADMAP.md Milestone 1. Do not add model downloads, backend
 or inference code, or producer instrumentation in this phase. On 2026-09-27
 the owner requested the 3D Inference view (Milestone 3 "3D token/pipeline
-view"): three.js is allowed in `src/inference3d/` only, lazy-loaded, and it
-may draw only what telemetry reports (docs/integration/inference3d.md).
+view"), and on 2026-12-04 the 3D Memory view: three.js is allowed in
+`src/inference3d/` and `src/xray3d/` only, lazy-loaded, and it may draw only
+what telemetry reports (docs/integration/inference3d.md,
+docs/integration/xray3d.md).
 
 ## Working rules
 

@@ -1,0 +1,918 @@
+/**
+ * three.js scene of the 3D Memory view. Only this module (and the panel that
+ * lazy-loads it) imports three, so three stays out of the main bundle.
+ *
+ * The scene draws a `MemoryLayout` (layout.ts decides every position and
+ * size) and a `MemoryState` (tone per block, which blocks faulted, GPU fill).
+ * All blocks of a model are one `InstancedMesh`; a second one draws their
+ * outlines (the same boxes, slightly larger, back faces only). Geometries and
+ * materials are created once in the constructor and shared; a state update
+ * writes instance colours in place, a new layout writes instance matrices,
+ * and an instanced mesh is replaced only when it has to hold more instances
+ * than it was made for.
+ */
+import {
+    BackSide,
+    BoxGeometry,
+    Color,
+    EdgesGeometry,
+    Float32BufferAttribute,
+    InstancedMesh,
+    LineBasicMaterial,
+    LineSegments,
+    Matrix4,
+    Mesh,
+    MeshBasicMaterial,
+    PerspectiveCamera,
+    PlaneGeometry,
+    Quaternion,
+    Raycaster,
+    Scene,
+    Vector2,
+    Vector3,
+    WebGLRenderer,
+    type Material,
+} from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { fitCamera, framePoints, pickBox, VIEW_DIRECTION, type Box, type MemoryLayout, type Vec3 } from "./layout";
+import type { ProjectedLabel } from "./readout";
+import { TONES, toneColors, type ResidencyTone } from "./tones";
+
+// ------------------------------------------------------------------ palette
+
+export interface MemoryPalette {
+    /** Opaque colour per residency tone. */
+    tones: Record<ResidencyTone, string>;
+    /** Outline around every block. */
+    outline: string;
+    /** Plate under the model. */
+    ground: string;
+    /** Marker above a block that faulted in the cursor's tick. */
+    fault: string;
+    /** Colour a faulting block flashes towards. */
+    flash: string;
+    selected: string;
+    hover: string;
+    gpuFill: string;
+    gpuShell: string;
+}
+
+/**
+ * Reads the theme's colours from the CSS variables on `el` (the tokens the
+ * flat Memory panel's classes use). `el` has to be in the document: a
+ * detached element computes no token values and would get the fallbacks.
+ */
+export function readMemoryPalette(el: Element): MemoryPalette {
+    const css = getComputedStyle(el);
+    const v = (name: string, fallback: string): string => css.getPropertyValue(name).trim() || fallback;
+    return {
+        tones: toneColors({
+            elevated: v("--color-elevated", "#162238"),
+            surface: v("--color-surface", "#0F1726"),
+            error: v("--semantic-error", "#EF4444"),
+            warning: v("--semantic-warning", "#F59E0B"),
+            healthy: v("--semantic-healthy", "#10B981"),
+        }),
+        outline: v("--color-borderStrong", "#3A4D6B"),
+        ground: v("--color-border", "#24334A"),
+        fault: v("--semantic-error", "#EF4444"),
+        flash: v("--color-text", "#E6EDF7"),
+        selected: v("--color-markSelected", "#FFFFFF"),
+        hover: v("--color-text", "#E6EDF7"),
+        gpuFill: v("--semantic-token", "#3B82F6"),
+        gpuShell: v("--color-borderStrong", "#3A4D6B"),
+    };
+}
+
+// ------------------------------------------------------------------ scene
+
+export interface MemoryState {
+    /** Tone per block, as an index into TONES. */
+    tones: ArrayLike<number>;
+    /** Indices of the blocks that faulted in the cursor's tick. */
+    faulted: readonly number[];
+    /** Per GPU column: the share of the adapter's dedicated memory the process holds (0..1); null when the total is not reported. */
+    gpuFill: readonly (number | null)[];
+}
+
+export type SceneHit = { kind: "block"; index: number } | { kind: "gpu"; index: number };
+
+export type CameraNudge = "left" | "right" | "up" | "down" | "in" | "out";
+
+export interface MemorySceneOptions {
+    reducedMotion: boolean;
+    /** A click: the block under it, or null for empty space. */
+    onPick(index: number | null): void;
+    /** The pointer is over `hit` at these client coordinates; null when it is over nothing or has left. */
+    onHover(hit: SceneHit | null, clientX: number, clientY: number): void;
+    /** New label positions (only when the camera, the size or the layout changed), with the canvas size in CSS pixels. */
+    onLabels?(labels: ProjectedLabel[], width: number, height: number): void;
+    /** The WebGL context was lost: nothing draws until it is restored. */
+    onContextLost?(): void;
+    onContextRestored?(): void;
+}
+
+/** Counters for tests: how often GPU-side instance buffers were (re)made, layouts applied and colours written. */
+export interface MemorySceneStats {
+    allocations: number;
+    layouts: number;
+    colorWrites: number;
+}
+
+const CAMERA_FOV = 32;
+/** Air around the model when it is framed (also room for the labels beside it). */
+const FIT_MARGIN = 1.2;
+/** How far the outline box reaches past its block on each side. */
+const OUTLINE = 0.022;
+const PIN_WIDTH = 0.3;
+const PIN_HEIGHT = 0.5;
+const PIN_GAP = 0.14;
+/** Flashes of a faulting block per second (well under the three-per-second limit of WCAG 2.3.1). */
+const PULSE_HZ = 1.1;
+/** Brightness of a box's faces relative to its top: the scene has no lights, so a block's top face is exactly its tone. */
+const SHADE_FRONT = 0.62;
+const SHADE_SIDE = 0.45;
+const SHADE_BOTTOM = 0.3;
+
+const IDENTITY = new Quaternion();
+const tmp = new Vector3();
+const tmpScale = new Vector3();
+const tmpMatrix = new Matrix4();
+
+function shadedBox(): BoxGeometry {
+    const geometry = new BoxGeometry(1, 1, 1);
+    const normal = geometry.getAttribute("normal");
+    const shade = new Float32Array(normal.count * 3);
+    for (let i = 0; i < normal.count; i += 1) {
+        const ny = normal.getY(i);
+        const nz = normal.getZ(i);
+        const s = ny > 0.5 ? 1 : ny < -0.5 ? SHADE_BOTTOM : Math.abs(nz) > 0.5 ? SHADE_FRONT : SHADE_SIDE;
+        shade[i * 3] = s;
+        shade[i * 3 + 1] = s;
+        shade[i * 3 + 2] = s;
+    }
+    geometry.setAttribute("color", new Float32BufferAttribute(shade, 3));
+    return geometry;
+}
+
+function capacityFor(count: number): number {
+    return Math.max(64, 2 ** Math.ceil(Math.log2(Math.max(1, count))));
+}
+
+/** Creates the WebGL 2 renderer (three r163+ has no WebGL 1 path), or returns null when WebGL 2 is unavailable. */
+export function createMemoryRenderer(canvas: HTMLCanvasElement): WebGLRenderer | null {
+    try {
+        const context = canvas.getContext("webgl2", { antialias: true, alpha: true });
+        if (!context) {
+            return null;
+        }
+        return new WebGLRenderer({ canvas, context, antialias: true, alpha: true });
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Owns the renderer it is given, the camera controls and every scene object,
+ * geometry and material; `dispose` releases them all and gives the WebGL
+ * context back. Main thread only.
+ *
+ * Nothing renders while the scene is inactive or its context is lost. A still
+ * scene draws single frames on demand; the render loop runs only while a
+ * faulting block flashes (never with reduced motion). Per frame: no
+ * allocation and no layout read; labels are projected only after the camera,
+ * the canvas size or the layout changed.
+ */
+export class MemoryScene {
+    private readonly renderer: WebGLRenderer;
+    private readonly canvas: HTMLCanvasElement;
+    private readonly scene = new Scene();
+    private readonly camera = new PerspectiveCamera(CAMERA_FOV, 1, 0.1, 400);
+    private readonly controls: OrbitControls;
+    private readonly raycaster = new Raycaster();
+    private readonly options: MemorySceneOptions;
+
+    private readonly box = shadedBox();
+    private readonly edges = new EdgesGeometry(new BoxGeometry(1, 1, 1));
+    private readonly plane = new PlaneGeometry(1, 1);
+    private readonly blockMaterial = new MeshBasicMaterial({ vertexColors: true });
+    private readonly outlineMaterial = new MeshBasicMaterial({ side: BackSide });
+    private readonly pinMaterial = new MeshBasicMaterial({ vertexColors: true });
+    private readonly flashMaterial = new MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false });
+    private readonly selectMaterial = new MeshBasicMaterial({ side: BackSide });
+    private readonly selectEdgeMaterial = new LineBasicMaterial({ depthTest: false });
+    private readonly hoverMaterial = new MeshBasicMaterial({ side: BackSide });
+    private readonly groundMaterial = new MeshBasicMaterial({ transparent: true, opacity: 0.16, depthWrite: false });
+    private readonly gpuShellMaterial = new LineBasicMaterial();
+    private readonly gpuFillMaterial = new MeshBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.85 });
+    private readonly materials: readonly Material[] = [
+        this.blockMaterial,
+        this.outlineMaterial,
+        this.pinMaterial,
+        this.flashMaterial,
+        this.selectMaterial,
+        this.selectEdgeMaterial,
+        this.hoverMaterial,
+        this.groundMaterial,
+        this.gpuShellMaterial,
+        this.gpuFillMaterial,
+    ];
+
+    private readonly ground = new Mesh(this.plane, this.groundMaterial);
+    private readonly selectHull = new Mesh(this.box, this.selectMaterial);
+    private readonly selectEdges = new LineSegments(this.edges, this.selectEdgeMaterial);
+    private readonly hoverHull = new Mesh(this.box, this.hoverMaterial);
+    private blocks: InstancedMesh | null = null;
+    private outlines: InstancedMesh | null = null;
+    private blockCapacity = 0;
+    private pins: InstancedMesh | null = null;
+    private flashes: InstancedMesh | null = null;
+    private pinCapacity = 0;
+    private readonly gpuObjects: { shell: LineSegments; fill: Mesh }[] = [];
+
+    private readonly toneColor: Color[] = TONES.map(() => new Color());
+    /** Tone last written per block (-1: none yet). */
+    private toneOf = new Int8Array(0);
+    private layout: MemoryLayout | null = null;
+    /** What the camera frames: the corners and label anchors of the layout shown (computed once per layout). */
+    private framed: Vec3[] = [];
+    private state: MemoryState = { tones: [], faulted: [], gpuFill: [] };
+    private faultKey = "";
+    private faultCount = 0;
+    private labels: { id: string; text: string; kind: ProjectedLabel["kind"]; at: Vector3 }[] = [];
+    private labelsDirty = true;
+    private selected: number | null = null;
+    private hover: SceneHit | null = null;
+    private pointer: { x: number; y: number } | null = null;
+    private hoverFrame = 0;
+    private downAt: { x: number; y: number } | null = null;
+
+    private reducedMotion: boolean;
+    private active = false;
+    private contextLost = false;
+    private disposed = false;
+    private frame = 0;
+    private raf = 0;
+    private userMoved = false;
+    private readonly home = { position: new Vector3(), target: new Vector3(), distance: 10 };
+    private sizeDirty = true;
+    private clientW = 0;
+    private clientH = 0;
+    private readonly resizeObserver: ResizeObserver | null;
+    readonly stats: MemorySceneStats = { allocations: 0, layouts: 0, colorWrites: 0 };
+
+    private readonly onWheel = (ev: WheelEvent): void => {
+        // The wheel scrolls the page; Ctrl/Cmd + wheel zooms, so the canvas never traps scrolling.
+        if (ev.ctrlKey || ev.metaKey) {
+            ev.preventDefault();
+            this.nudge(ev.deltaY < 0 ? "in" : "out");
+        }
+    };
+    private readonly onPointerDown = (ev: PointerEvent): void => {
+        this.downAt = { x: ev.clientX, y: ev.clientY };
+    };
+    private readonly onPointerUp = (ev: PointerEvent): void => {
+        // A drag orbits the camera; only a click (little movement) picks.
+        const d = this.downAt;
+        this.downAt = null;
+        if (!d || Math.hypot(ev.clientX - d.x, ev.clientY - d.y) >= 5) {
+            return;
+        }
+        const hit = this.hitAt(ev.clientX, ev.clientY);
+        if (hit === null) {
+            this.options.onPick(null);
+        } else if (hit.kind === "block") {
+            this.options.onPick(hit.index);
+        }
+    };
+    private readonly onPointerMove = (ev: PointerEvent): void => {
+        if (ev.buttons !== 0) {
+            return;
+        }
+        this.pointer = { x: ev.clientX, y: ev.clientY };
+        if (this.hoverFrame === 0) {
+            // At most one pick per frame, however many move events arrive.
+            this.hoverFrame = requestAnimationFrame(() => {
+                this.hoverFrame = 0;
+                this.updateHover();
+            });
+        }
+    };
+    private readonly onPointerLeave = (): void => {
+        this.pointer = null;
+        this.setHover(null, 0, 0);
+    };
+    private readonly onContextLost = (ev: Event): void => {
+        // Without preventDefault the browser never restores the context.
+        ev.preventDefault();
+        this.contextLost = true;
+        this.halt();
+        this.options.onContextLost?.();
+    };
+    private readonly onContextRestored = (): void => {
+        this.contextLost = false;
+        this.sizeDirty = true;
+        this.options.onContextRestored?.();
+        this.syncLoop();
+        this.requestRender();
+    };
+    private readonly onControlsChange = (): void => {
+        this.labelsDirty = true;
+        this.requestRender();
+    };
+    private readonly onControlsStart = (): void => {
+        this.userMoved = true;
+    };
+
+    constructor(renderer: WebGLRenderer, palette: MemoryPalette, options: MemorySceneOptions) {
+        this.renderer = renderer;
+        this.canvas = renderer.domElement;
+        this.options = options;
+        this.reducedMotion = options.reducedMotion;
+        renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+
+        this.ground.rotation.x = -Math.PI / 2;
+        this.ground.visible = false;
+        this.selectHull.visible = false;
+        this.selectEdges.visible = false;
+        this.selectEdges.renderOrder = 2;
+        this.hoverHull.visible = false;
+        this.scene.add(this.ground, this.selectHull, this.selectEdges, this.hoverHull);
+        this.applyPalette(palette);
+
+        this.controls = new OrbitControls(this.camera, this.canvas);
+        this.controls.enableDamping = !this.reducedMotion;
+        this.controls.enableZoom = false;
+        this.canvas.addEventListener("wheel", this.onWheel, { passive: false });
+        // A moving camera (drag, damping) asks for its next frame itself; no render loop is needed for it.
+        this.controls.addEventListener("change", this.onControlsChange);
+        this.controls.addEventListener("start", this.onControlsStart);
+        this.canvas.addEventListener("pointerdown", this.onPointerDown);
+        this.canvas.addEventListener("pointerup", this.onPointerUp);
+        this.canvas.addEventListener("pointermove", this.onPointerMove);
+        this.canvas.addEventListener("pointerleave", this.onPointerLeave);
+        this.canvas.addEventListener("webglcontextlost", this.onContextLost);
+        this.canvas.addEventListener("webglcontextrestored", this.onContextRestored);
+        if (typeof ResizeObserver === "function") {
+            this.resizeObserver = new ResizeObserver(() => {
+                this.sizeDirty = true;
+                this.requestRender();
+            });
+            this.resizeObserver.observe(this.canvas);
+        } else {
+            this.resizeObserver = null;
+        }
+    }
+
+    // -------------------------------------------------------------- state in
+
+    private applyPalette(palette: MemoryPalette): void {
+        TONES.forEach((tone, i) => this.toneColor[i]!.set(palette.tones[tone]));
+        this.outlineMaterial.color.set(palette.outline);
+        this.pinMaterial.color.set(palette.fault);
+        this.flashMaterial.color.set(palette.flash);
+        this.selectMaterial.color.set(palette.selected);
+        this.selectEdgeMaterial.color.set(palette.selected);
+        this.hoverMaterial.color.set(palette.hover);
+        this.groundMaterial.color.set(palette.ground);
+        this.gpuShellMaterial.color.set(palette.gpuShell);
+        this.gpuFillMaterial.color.set(palette.gpuFill);
+    }
+
+    /** New theme colours: materials are recoloured in place and every block's colour is written again. */
+    setPalette(palette: MemoryPalette): void {
+        if (this.disposed) {
+            return;
+        }
+        this.applyPalette(palette);
+        this.toneOf.fill(-1);
+        this.applyState(this.state);
+        this.requestRender();
+    }
+
+    setReducedMotion(reduced: boolean): void {
+        this.reducedMotion = reduced;
+        this.controls.enableDamping = !reduced;
+        if (this.flashes) {
+            this.flashes.visible = !reduced;
+        }
+        this.syncLoop();
+        this.requestRender();
+    }
+
+    /** Starts or stops all rendering (the tab is hidden, or the page is in the background). No-op when unchanged. */
+    setActive(active: boolean): void {
+        if (active === this.active || this.disposed) {
+            return;
+        }
+        this.active = active;
+        if (!active) {
+            this.halt();
+            return;
+        }
+        this.sizeDirty = true;
+        this.syncLoop();
+        this.requestRender();
+    }
+
+    /**
+     * Shows a layout and the state of its blocks. The same layout object again
+     * (the usual case: only residency moved) touches no instance matrix and
+     * creates nothing; a different one rewrites the matrices.
+     */
+    show(layout: MemoryLayout, state: MemoryState): void {
+        if (this.disposed) {
+            return;
+        }
+        if (layout !== this.layout) {
+            this.applyLayout(layout);
+        }
+        this.applyState(state);
+        this.syncLoop();
+        this.requestRender();
+    }
+
+    private instanced(material: Material, capacity: number): InstancedMesh {
+        const mesh = new InstancedMesh(this.box, material, capacity);
+        mesh.count = 0;
+        // One draw call either way; culling would need the bounding sphere recomputed after every layout.
+        mesh.frustumCulled = false;
+        this.scene.add(mesh);
+        this.stats.allocations += 1;
+        return mesh;
+    }
+
+    private release(mesh: InstancedMesh | null): void {
+        if (mesh) {
+            this.scene.remove(mesh);
+            // Frees the instance matrix and colour buffers; the shared geometry and material stay.
+            mesh.dispose();
+        }
+    }
+
+    private setInstance(mesh: InstancedMesh, i: number, b: Box, grow: number): void {
+        tmpMatrix.compose(tmp.set(b.x, b.y, b.z), IDENTITY, tmpScale.set(b.sx + grow, b.sy + grow, b.sz + grow));
+        mesh.setMatrixAt(i, tmpMatrix);
+    }
+
+    private applyLayout(layout: MemoryLayout): void {
+        const previous = this.layout;
+        this.layout = layout;
+        this.stats.layouts += 1;
+        const n = layout.blocks.length;
+        if (n > this.blockCapacity) {
+            this.release(this.blocks);
+            this.release(this.outlines);
+            this.blockCapacity = capacityFor(n);
+            this.outlines = this.instanced(this.outlineMaterial, this.blockCapacity);
+            this.blocks = this.instanced(this.blockMaterial, this.blockCapacity);
+        }
+        if (this.blocks && this.outlines) {
+            for (let i = 0; i < n; i += 1) {
+                const b = layout.blocks[i]!;
+                this.setInstance(this.blocks, i, b, 0);
+                this.setInstance(this.outlines, i, b, OUTLINE * 2);
+            }
+            this.blocks.count = n;
+            this.outlines.count = n;
+            this.blocks.instanceMatrix.needsUpdate = true;
+            this.outlines.instanceMatrix.needsUpdate = true;
+        }
+        // Instance i may now be another tensor: every colour is written again by the state that follows.
+        if (this.toneOf.length !== n) {
+            this.toneOf = new Int8Array(n);
+        }
+        this.toneOf.fill(-1);
+        this.faultKey = "\u0000";
+
+        const bb = layout.blockBounds;
+        this.ground.visible = bb !== null;
+        if (bb) {
+            this.ground.scale.set(bb.max[0] - bb.min[0] + 0.8, bb.max[2] - bb.min[2] + 0.8, 1);
+            this.ground.position.set((bb.min[0] + bb.max[0]) / 2, bb.min[1] - 0.04, (bb.min[2] + bb.max[2]) / 2);
+        }
+
+        while (this.gpuObjects.length < layout.gpu.length) {
+            const pair = { shell: new LineSegments(this.edges, this.gpuShellMaterial), fill: new Mesh(this.box, this.gpuFillMaterial) };
+            this.scene.add(pair.shell, pair.fill);
+            this.gpuObjects.push(pair);
+        }
+        while (this.gpuObjects.length > layout.gpu.length) {
+            const pair = this.gpuObjects.pop()!;
+            this.scene.remove(pair.shell, pair.fill);
+        }
+        layout.gpu.forEach((g, i) => {
+            const shell = this.gpuObjects[i]!.shell;
+            shell.position.set(g.x, g.y, g.z);
+            shell.scale.set(g.sx, g.sy, g.sz);
+        });
+
+        this.framed = framePoints(layout);
+        this.labels = layout.labels.map((l) => ({ id: l.id, text: l.text, kind: l.kind, at: new Vector3(l.x, l.y, l.z) }));
+        this.labelsDirty = true;
+
+        // The indices of the old layout mean nothing in the new one; the panel selects again after `show`.
+        this.selected = null;
+        this.placeSelection();
+        this.setHover(null, 0, 0);
+
+        const shape = (l: MemoryLayout): string => `${l.mode}|${l.columns.length}|${l.rows.length}|${l.gpu.length}`;
+        if (!previous || previous.modelKey !== layout.modelKey) {
+            // Another model is another object: frame it, whatever the user did to the camera before.
+            this.userMoved = false;
+            this.frameCamera();
+        } else if (!this.userMoved && shape(previous) !== shape(layout)) {
+            this.frameCamera();
+        }
+    }
+
+    private applyState(state: MemoryState): void {
+        this.state = state;
+        const layout = this.layout;
+        const n = layout ? layout.blocks.length : 0;
+        if (this.blocks && n > 0) {
+            let changed = false;
+            for (let i = 0; i < n; i += 1) {
+                const tone = state.tones[i] ?? 0;
+                if (tone !== this.toneOf[i]) {
+                    this.blocks.setColorAt(i, this.toneColor[tone] ?? this.toneColor[0]!);
+                    this.toneOf[i] = tone;
+                    this.stats.colorWrites += 1;
+                    changed = true;
+                }
+            }
+            if (changed && this.blocks.instanceColor) {
+                this.blocks.instanceColor.needsUpdate = true;
+            }
+        }
+
+        const faultKey = state.faulted.join(",");
+        if (faultKey !== this.faultKey) {
+            this.faultKey = faultKey;
+            this.placeFaults(state.faulted);
+        }
+
+        if (layout) {
+            layout.gpu.forEach((g, i) => {
+                const fill = this.gpuObjects[i]?.fill;
+                if (!fill) {
+                    return;
+                }
+                const share = state.gpuFill[i];
+                const used = share === null || share === undefined ? 0 : Math.min(1, Math.max(0, share));
+                fill.visible = used > 0;
+                if (fill.visible) {
+                    const h = g.sy * used;
+                    fill.scale.set(g.sx * 0.94, h, g.sz * 0.94);
+                    fill.position.set(g.x, g.y - g.sy / 2 + h / 2, g.z);
+                }
+            });
+        }
+    }
+
+    /** A marker above each faulting block (always), and a shell around it whose opacity is the flash (hidden with reduced motion). */
+    private placeFaults(faulted: readonly number[]): void {
+        const layout = this.layout;
+        const boxes = layout ? faulted.map((i) => layout.blocks[i]).filter((b): b is NonNullable<typeof b> => b !== undefined) : [];
+        if (boxes.length > this.pinCapacity) {
+            this.release(this.pins);
+            this.release(this.flashes);
+            this.pinCapacity = capacityFor(boxes.length);
+            this.pins = this.instanced(this.pinMaterial, this.pinCapacity);
+            this.flashes = this.instanced(this.flashMaterial, this.pinCapacity);
+            this.flashes.visible = !this.reducedMotion;
+        }
+        this.faultCount = boxes.length;
+        if (!this.pins || !this.flashes) {
+            return;
+        }
+        boxes.forEach((b, k) => {
+            const pin: Box = { x: b.x, y: b.y + b.sy / 2 + PIN_GAP + PIN_HEIGHT / 2, z: b.z, sx: PIN_WIDTH, sy: PIN_HEIGHT, sz: Math.min(PIN_WIDTH, b.sz) };
+            this.setInstance(this.pins!, k, pin, 0);
+            this.setInstance(this.flashes!, k, b, 0.05);
+        });
+        this.pins.count = boxes.length;
+        this.flashes.count = boxes.length;
+        this.pins.instanceMatrix.needsUpdate = true;
+        this.flashes.instanceMatrix.needsUpdate = true;
+    }
+
+    /** Marks a block as selected (null: none). Indices are those of the layout shown last. */
+    setSelected(index: number | null): void {
+        if (index === this.selected) {
+            return;
+        }
+        this.selected = index;
+        this.placeSelection();
+        this.requestRender();
+    }
+
+    private placeSelection(): void {
+        const b = this.selected !== null ? this.layout?.blocks[this.selected] : undefined;
+        this.selectHull.visible = b !== undefined;
+        this.selectEdges.visible = b !== undefined;
+        if (b) {
+            this.selectHull.position.set(b.x, b.y, b.z);
+            this.selectHull.scale.set(b.sx + 0.14, b.sy + 0.14, b.sz + 0.14);
+            this.selectEdges.position.copy(this.selectHull.position);
+            this.selectEdges.scale.copy(this.selectHull.scale);
+        }
+    }
+
+    // -------------------------------------------------------------- pointer
+
+    private boxOf(hit: SceneHit | null): Box | undefined {
+        if (!hit || !this.layout) {
+            return undefined;
+        }
+        return hit.kind === "block" ? this.layout.blocks[hit.index] : this.layout.gpu[hit.index];
+    }
+
+    private setHover(hit: SceneHit | null, clientX: number, clientY: number): void {
+        const same = hit === this.hover || (hit !== null && this.hover !== null && hit.kind === this.hover.kind && hit.index === this.hover.index);
+        if (!same) {
+            this.hover = hit;
+            const b = hit?.kind === "block" ? this.boxOf(hit) : undefined;
+            this.hoverHull.visible = b !== undefined;
+            if (b) {
+                this.hoverHull.position.set(b.x, b.y, b.z);
+                this.hoverHull.scale.set(b.sx + 0.09, b.sy + 0.09, b.sz + 0.09);
+            }
+            this.canvas.style.cursor = hit?.kind === "block" ? "pointer" : "";
+            this.requestRender();
+        }
+        if (hit !== null || !same) {
+            // A hit that stays the same still reports the pointer, so the label follows it.
+            this.options.onHover(hit, clientX, clientY);
+        }
+    }
+
+    private updateHover(): void {
+        if (!this.pointer || !this.canWork()) {
+            return;
+        }
+        this.setHover(this.hitAt(this.pointer.x, this.pointer.y), this.pointer.x, this.pointer.y);
+    }
+
+    /** What is under a client point: the nearest block or GPU column, or null. */
+    hitAt(clientX: number, clientY: number): SceneHit | null {
+        const layout = this.layout;
+        if (!layout) {
+            return null;
+        }
+        // Per click or hover frame, never per rendered frame: the rect is read fresh so a scrolled page picks correctly.
+        const rect = this.canvas.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) {
+            return null;
+        }
+        const ndc = new Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -((clientY - rect.top) / rect.height) * 2 + 1);
+        this.camera.updateMatrixWorld();
+        this.raycaster.setFromCamera(ndc, this.camera);
+        const o = this.raycaster.ray.origin;
+        const d = this.raycaster.ray.direction;
+        const origin: Vec3 = [o.x, o.y, o.z];
+        const direction: Vec3 = [d.x, d.y, d.z];
+        const block = pickBox(origin, direction, layout.blocks);
+        const gpu = pickBox(origin, direction, layout.gpu);
+        if (block && (!gpu || block.distance <= gpu.distance)) {
+            return { kind: "block", index: block.index };
+        }
+        return gpu ? { kind: "gpu", index: gpu.index } : null;
+    }
+
+    /** Client coordinates of the middle of a block's top face (tests; reads the canvas rect, so not for per-frame use). */
+    screenPoint(index: number): { x: number; y: number } | null {
+        const b = this.layout?.blocks[index];
+        if (!b) {
+            return null;
+        }
+        this.camera.updateMatrixWorld();
+        tmp.set(b.x, b.y + b.sy / 2, b.z).project(this.camera);
+        if (tmp.z > 1 || tmp.z < -1) {
+            return null;
+        }
+        const rect = this.canvas.getBoundingClientRect();
+        return { x: rect.left + ((tmp.x + 1) / 2) * rect.width, y: rect.top + ((1 - tmp.y) / 2) * rect.height };
+    }
+
+    // -------------------------------------------------------------- camera
+
+    /** Frames everything drawn from in front and above, at the smallest distance that shows all of it. */
+    private frameCamera(): void {
+        const fit = fitCamera(this.framed, VIEW_DIRECTION, this.camera.fov, this.camera.aspect, FIT_MARGIN);
+        const distance = Math.max(4, fit.distance);
+        this.home.distance = distance;
+        this.home.target.set(fit.target[0], fit.target[1], fit.target[2]);
+        this.home.position.set(VIEW_DIRECTION[0], VIEW_DIRECTION[1], VIEW_DIRECTION[2]).normalize().multiplyScalar(distance).add(this.home.target);
+        // The clip planes follow the model: a deep model is far away, a small one close.
+        this.camera.near = Math.max(0.05, distance / 400);
+        this.camera.far = distance * 8 + 50;
+        this.camera.updateProjectionMatrix();
+        this.camera.position.copy(this.home.position);
+        this.controls.target.copy(this.home.target);
+        this.controls.update();
+        this.labelsDirty = true;
+        this.requestRender();
+    }
+
+    /** Back to the framed view; the camera follows the model's shape and the canvas size again. */
+    reset(): void {
+        this.userMoved = false;
+        this.sizeDirty = true;
+        this.syncSize();
+        this.frameCamera();
+    }
+
+    /** Camera buttons (and Ctrl/Cmd + wheel): rotate around the target, tilt, or move closer or away. */
+    nudge(action: CameraNudge): void {
+        this.userMoved = true;
+        const offset = this.camera.position.clone().sub(this.controls.target);
+        if (action === "in" || action === "out") {
+            const length = Math.min(this.home.distance * 5, Math.max(this.home.distance * 0.04, offset.length() * (action === "in" ? 0.85 : 1 / 0.85)));
+            offset.setLength(length);
+        } else {
+            const axis = action === "left" || action === "right" ? new Vector3(0, 1, 0) : new Vector3().crossVectors(offset, new Vector3(0, 1, 0)).normalize();
+            const angle = (action === "left" || action === "up" ? 1 : -1) * (Math.PI / 12);
+            offset.applyAxisAngle(axis, angle);
+        }
+        this.camera.position.copy(this.controls.target).add(offset);
+        this.controls.update();
+        this.labelsDirty = true;
+        this.requestRender();
+    }
+
+    // -------------------------------------------------------------- rendering
+
+    /** Draw calls and triangles of the last rendered frame (renderer.info; tests use it to see that WebGL drew). */
+    get frameStats(): { calls: number; triangles: number; frames: number } {
+        const r = this.renderer.info.render;
+        return { calls: r.calls, triangles: r.triangles, frames: r.frame };
+    }
+
+    /** True while the render loop runs (a faulting block flashes); a still scene draws single frames on demand. */
+    get animating(): boolean {
+        return this.raf !== 0;
+    }
+
+    /** True between a lost WebGL context and its restore. */
+    get isContextLost(): boolean {
+        return this.contextLost;
+    }
+
+    /** Instances drawn: blocks, and fault markers. */
+    get instanceCounts(): { blocks: number; faults: number } {
+        return { blocks: this.blocks?.count ?? 0, faults: this.faultCount };
+    }
+
+    /** Re-reads the canvas size at the next frame (the window was resized). */
+    resize(): void {
+        this.sizeDirty = true;
+        this.requestRender();
+    }
+
+    /** Applies a changed canvas size; true when it changed. With a ResizeObserver the size is read only after it reported a change. */
+    private syncSize(): boolean {
+        if (this.resizeObserver && !this.sizeDirty) {
+            return false;
+        }
+        const w = this.canvas.clientWidth;
+        const h = this.canvas.clientHeight;
+        if (w === 0 || h === 0) {
+            return false;
+        }
+        this.sizeDirty = false;
+        if (w === this.clientW && h === this.clientH) {
+            return false;
+        }
+        this.clientW = w;
+        this.clientH = h;
+        this.renderer.setSize(w, h, false);
+        this.camera.aspect = w / h;
+        this.camera.updateProjectionMatrix();
+        this.labelsDirty = true;
+        return true;
+    }
+
+    private canWork(): boolean {
+        return this.active && !this.contextLost && !this.disposed;
+    }
+
+    /** Stops the loop and any pending frame. */
+    private halt(): void {
+        this.syncLoop();
+        if (this.frame !== 0) {
+            cancelAnimationFrame(this.frame);
+            this.frame = 0;
+        }
+        if (this.hoverFrame !== 0) {
+            cancelAnimationFrame(this.hoverFrame);
+            this.hoverFrame = 0;
+        }
+    }
+
+    /** Asks for one frame. No-op while a frame is already coming (requested, or the render loop runs). */
+    requestRender(): void {
+        if (this.frame !== 0 || this.raf !== 0 || !this.canWork()) {
+            return;
+        }
+        this.frame = requestAnimationFrame((t) => {
+            this.frame = 0;
+            this.draw(t);
+        });
+    }
+
+    /** The render loop runs only while something animates on its own: the flash of a faulting block. */
+    private syncLoop(): void {
+        const want = this.canWork() && !this.reducedMotion && this.faultCount > 0;
+        if (want && this.raf === 0) {
+            if (this.frame !== 0) {
+                // The loop draws the next frame; a single frame on top of it would draw twice.
+                cancelAnimationFrame(this.frame);
+                this.frame = 0;
+            }
+            const loop = (t: number): void => {
+                this.raf = requestAnimationFrame(loop);
+                this.draw(t);
+            };
+            this.raf = requestAnimationFrame(loop);
+        } else if (!want && this.raf !== 0) {
+            cancelAnimationFrame(this.raf);
+            this.raf = 0;
+        }
+    }
+
+    private draw(t: number): void {
+        if (!this.canWork()) {
+            return;
+        }
+        if (this.syncSize() && !this.userMoved) {
+            // Keep the model framed when the canvas changes shape (window, inspector splitter).
+            this.frameCamera();
+        }
+        if (!this.reducedMotion) {
+            // With damping a still-moving camera dispatches "change", which requests the next frame.
+            this.controls.update();
+        }
+        this.flashMaterial.opacity = this.reducedMotion || this.faultCount === 0 ? 0 : 0.06 + 0.42 * (0.5 + 0.5 * Math.sin((t / 1000) * PULSE_HZ * Math.PI * 2));
+        this.renderer.render(this.scene, this.camera);
+        if (this.labelsDirty && this.options.onLabels) {
+            this.labelsDirty = false;
+            const w = this.clientW;
+            const h = this.clientH;
+            this.options.onLabels(
+                this.labels.map((l) => {
+                    tmp.copy(l.at).project(this.camera);
+                    const inFront = tmp.z >= -1 && tmp.z <= 1;
+                    return { id: l.id, text: l.text, kind: l.kind, x: inFront ? ((tmp.x + 1) / 2) * w : 0, y: inFront ? ((1 - tmp.y) / 2) * h : 0, visible: inFront };
+                }),
+                w,
+                h,
+            );
+        }
+    }
+
+    /** Stops everything, removes every listener, frees every GPU resource and gives the WebGL context back. */
+    dispose(): void {
+        if (this.disposed) {
+            return;
+        }
+        this.active = false;
+        this.halt();
+        this.disposed = true;
+        this.canvas.removeEventListener("wheel", this.onWheel);
+        this.canvas.removeEventListener("pointerdown", this.onPointerDown);
+        this.canvas.removeEventListener("pointerup", this.onPointerUp);
+        this.canvas.removeEventListener("pointermove", this.onPointerMove);
+        this.canvas.removeEventListener("pointerleave", this.onPointerLeave);
+        this.canvas.removeEventListener("webglcontextlost", this.onContextLost);
+        this.canvas.removeEventListener("webglcontextrestored", this.onContextRestored);
+        this.resizeObserver?.disconnect();
+        this.controls.removeEventListener("change", this.onControlsChange);
+        this.controls.removeEventListener("start", this.onControlsStart);
+        this.controls.dispose();
+        this.release(this.blocks);
+        this.release(this.outlines);
+        this.release(this.pins);
+        this.release(this.flashes);
+        this.blocks = null;
+        this.outlines = null;
+        this.pins = null;
+        this.flashes = null;
+        this.blockCapacity = 0;
+        this.pinCapacity = 0;
+        this.gpuObjects.length = 0;
+        this.scene.clear();
+        this.labels = [];
+        this.framed = [];
+        this.layout = null;
+        this.box.dispose();
+        this.edges.dispose();
+        this.plane.dispose();
+        for (const m of this.materials) {
+            m.dispose();
+        }
+        this.renderer.dispose();
+        // Dropping the last reference does not free a WebGL context promptly; browsers also cap live contexts.
+        this.renderer.forceContextLoss();
+    }
+}

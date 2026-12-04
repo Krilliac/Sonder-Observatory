@@ -476,7 +476,7 @@ test.describe("metric strip", () => {
         await expect(page.locator("#analysis > .view-bar > [role=tablist]")).toHaveCount(1);
         await expect(page.locator("#analysis > .view-bar > #metrics-toggle")).toHaveCount(1);
         await expect(page.locator("[role=tablist] #metrics-toggle")).toHaveCount(0);
-        await expect(page.locator("[role=tablist] > [role=tab]")).toHaveCount(6);
+        await expect(page.locator("[role=tablist] > [role=tab]")).toHaveCount(7);
         await expect(page.locator("[role=tablist] > :not([role=tab])")).toHaveCount(0);
         // Bands of #analysis in order: view bar, dock, strip, split.
         const order = await page.evaluate(() => [...document.getElementById("analysis")!.children].map((el) => el.id || el.className));
@@ -652,10 +652,10 @@ test.describe("view tabs", () => {
         expect(tabs.height).toBeLessThanOrEqual(48);
         // One row: every tab has the same top.
         const tops = await page.locator("[role=tablist] > [role=tab]").evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().top)));
-        expect(tops).toHaveLength(6);
+        expect(tops).toHaveLength(7);
         expect(new Set(tops).size).toBe(1);
         const compare = page.getByRole("tab", { name: "Compare", exact: true });
-        // Six tabs do not fit 420 px, so the row scrolls: Compare starts off screen.
+        // Seven tabs do not fit 420 px, so the row scrolls: Compare starts off screen.
         await expect(compare).not.toBeInViewport({ ratio: 1 });
         await page.getByRole("tab", { name: "Events", exact: true }).focus();
         await page.keyboard.press("End");

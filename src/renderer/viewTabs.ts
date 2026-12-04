@@ -1,6 +1,6 @@
 /**
- * View tab activation, lazy-loaded tabs (Compare, 3D Inference), Diagnostics
- * findings, Agents topology, and registered extra overview panels.
+ * View tab activation, lazy-loaded tabs (Compare, 3D Inference, 3D Memory),
+ * Diagnostics findings, Agents topology, and registered extra overview panels.
  */
 import type { ComparePanel } from "../compare/panel";
 import { findingsSignature, FindingsController, renderFindingsPanel, runDiagnostics } from "../diagnostics";
@@ -10,6 +10,7 @@ import type { ObservatoryEvent } from "../protocol/events";
 import type { ReplayCursor } from "../replay/controller";
 import type { SessionStore } from "../replay/session";
 import { TopologyPanel } from "../topology";
+import type { Xray3dPanel } from "../xray3d/xray3dPanel";
 import { VIEWS, type ViewId } from "./appLayout";
 import { byId, h } from "./dom";
 import { fmtRelNs } from "./format";
@@ -62,6 +63,11 @@ export class ViewTabsController {
     private inference3dPainted = "";
     /** The one warning element of the 3D tab: reused for every failed update, so failures do not pile up nodes. */
     private inference3dWarning: HTMLElement | null = null;
+    /** 3D Memory tab (src/xray3d, with three.js): its own lazy chunk, loaded on first use. */
+    private readonly xray3dLazy: LazyPanel<Xray3dPanel>;
+    private xray3dPainted = "";
+    /** The one warning element of the 3D Memory tab, reused for every failed update. */
+    private xray3dWarning: HTMLElement | null = null;
 
     constructor(panels: readonly ObservatoryPanel[], hooks: ViewTabsHooks) {
         this.panels = panels;
@@ -77,6 +83,16 @@ export class ViewTabsController {
             async () => {
                 const { Inference3DPanel } = await import("../inference3d/inference3dPanel");
                 return new Inference3DPanel({
+                    onInspect: (event) => this.hooks.selectEvent(event),
+                    onEvidence: (ids) => this.hooks.setHighlighted(ids),
+                });
+            },
+            () => this.hooks.onRender(),
+        );
+        this.xray3dLazy = new LazyPanel(
+            async () => {
+                const { Xray3dPanel } = await import("../xray3d/xray3dPanel");
+                return new Xray3dPanel({
                     onInspect: (event) => this.hooks.selectEvent(event),
                     onEvidence: (ids) => this.hooks.setHighlighted(ids),
                 });
@@ -108,6 +124,7 @@ export class ViewTabsController {
 
     invalidatePalette(): void {
         this.inference3dLazy.value?.invalidatePalette();
+        this.xray3dLazy.value?.invalidatePalette();
     }
 
     render(view: ViewId, visible: readonly ObservatoryEvent[]): void {
@@ -125,6 +142,7 @@ export class ViewTabsController {
         this.renderTopology();
         this.renderCompare(visible);
         this.render3d(visible);
+        this.renderXray3d(visible);
     }
 
     renderExtraPanels(view: ViewId, visible: readonly ObservatoryEvent[]): void {
@@ -222,6 +240,44 @@ export class ViewTabsController {
         } catch (error) {
             const warning = (this.inference3dWarning ??= h("p", { class: "warning" }));
             warning.textContent = `3D view failed: ${(error as Error).message}`;
+            if (warning.parentNode !== container) {
+                container.append(warning);
+            }
+        }
+    }
+
+    /**
+     * 3D Memory tab: loads its chunk (and three.js) on first use; hidden tabs stop rendering. The panel is fed the
+     * events at the replay cursor and redraws only when the X-ray events among them change.
+     */
+    private renderXray3d(visible: readonly ObservatoryEvent[]): void {
+        const container = byId("view-xray3d");
+        if (container.hidden) {
+            this.xray3dLazy.value?.setActive(false);
+            return;
+        }
+        const xray3d = this.xray3dLazy.value;
+        if (!xray3d) {
+            this.xray3dPainted = paintLazyState(
+                container,
+                this.xray3dLazy,
+                { loading: "Loading the 3D Memory view…", failed: "The 3D Memory view failed to load" },
+                this.xray3dPainted,
+                () => this.hooks.onRender(),
+            );
+            return;
+        }
+        if (this.xray3dPainted !== "ready") {
+            this.xray3dPainted = "ready";
+            container.replaceChildren(xray3d.element);
+        }
+        xray3d.setActive(true);
+        try {
+            xray3d.update({ visible });
+            this.xray3dWarning?.remove();
+        } catch (error) {
+            const warning = (this.xray3dWarning ??= h("p", { class: "warning" }));
+            warning.textContent = `3D Memory view failed: ${(error as Error).message}`;
             if (warning.parentNode !== container) {
                 container.append(warning);
             }

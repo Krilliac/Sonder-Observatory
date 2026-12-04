@@ -1,0 +1,474 @@
+/* 3D Memory tab (src/xray3d). Token-only colours (design/tokens.json);
+   tests/xray3d/readout.test.ts checks this file for colour literals. The
+   residency tones are the flat Memory panel's classes (.xray-cold ...
+   .xray-full, src/xray/xray.css). */
+
+.x3d {
+    /* Containing block for .sr-only text inside the scrolling tab, so it cannot stretch the page. */
+    position: relative;
+    container-type: inline-size;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+    min-width: 0;
+}
+
+.x3d:focus {
+    outline: none;
+}
+
+/* Several parts are shown and hidden with the hidden attribute; their display rules below must not undo it. */
+.x3d [hidden] {
+    display: none;
+}
+
+.x3d-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--space-3) var(--space-5);
+}
+
+.x3d-head h2 {
+    font-size: var(--font-size-xl);
+    font-weight: var(--font-weight-bold);
+    letter-spacing: -0.01em;
+}
+
+.x3d-lede,
+.x3d-summary,
+.x3d-hint {
+    margin: 0;
+}
+
+.x3d-hint {
+    font-size: var(--font-size-sm);
+}
+
+.x3d-body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+    min-width: 0;
+}
+
+/* ------------------------------------------------------------ model bar */
+
+.x3d-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3) var(--space-5);
+    min-width: 0;
+}
+
+.x3d-model {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2) var(--space-4);
+    min-width: 0;
+}
+
+.x3d-picker {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-3);
+    min-width: 0;
+    font-size: var(--font-size-sm);
+    color: var(--color-muted);
+}
+
+.x3d-picker select {
+    min-width: 0;
+}
+
+.x3d-model-name {
+    font-family: var(--font-family-mono);
+    font-size: var(--font-size-md);
+    overflow-wrap: anywhere;
+}
+
+.x3d-unmapped {
+    color: var(--color-textWarning);
+    border-color: color-mix(in srgb, var(--color-warning) 70%, var(--color-border));
+}
+
+.x3d-facts {
+    overflow-wrap: anywhere;
+    font-variant-numeric: tabular-nums;
+}
+
+.x3d-camera {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+}
+
+.x3d-cam-btn {
+    min-width: 30px;
+    justify-content: center;
+}
+
+/* ------------------------------------------------------------ notices */
+
+.x3d-notices {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+}
+
+.x3d-notices:empty {
+    display: none;
+}
+
+.x3d-notice {
+    font-size: var(--font-size-sm);
+    border: 1px solid var(--color-borderStrong);
+    border-left: 3px solid var(--semantic-warning);
+    border-radius: var(--radius-md);
+    background: var(--color-surface);
+    padding: var(--space-3) var(--space-5);
+}
+
+/* ------------------------------------------------------------ scene */
+
+.x3d-canvas-wrap {
+    position: relative;
+    height: clamp(300px, 46vh, 560px);
+    border: 1px solid color-mix(in srgb, var(--color-primary) 30%, var(--color-border));
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+    background:
+        radial-gradient(ellipse at 50% 38%, color-mix(in srgb, var(--semantic-token) 10%, transparent), transparent 66%),
+        var(--color-background);
+    box-shadow:
+        inset 0 0 42px color-mix(in srgb, var(--neutral-n900) 45%, transparent),
+        0 8px 28px color-mix(in srgb, var(--neutral-n900) 30%, transparent);
+}
+
+.x3d-canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: grab;
+    touch-action: none;
+}
+
+.x3d-canvas:active {
+    cursor: grabbing;
+}
+
+.x3d-labels {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    overflow: hidden;
+}
+
+.x3d-label {
+    position: absolute;
+    left: 0;
+    top: 0;
+    white-space: nowrap;
+    font-size: var(--font-size-xs);
+    line-height: 1.3;
+    color: var(--color-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+/* Where the label sits relative to its anchor (the same offsets as labelBox in readout.ts). */
+.x3d-label-row {
+    translate: -100% -50%;
+    font-family: var(--font-family-mono);
+    color: var(--color-text);
+}
+
+.x3d-label-cap,
+.x3d-label-layer {
+    translate: -50% 0;
+}
+
+.x3d-label-cap {
+    color: var(--color-text);
+}
+
+.x3d-label-gpu {
+    translate: -50% -100%;
+    color: var(--color-text);
+}
+
+.x3d-canvas-note {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin: 0;
+    padding: var(--space-7);
+    text-align: center;
+    font-size: var(--font-size-sm);
+    pointer-events: none;
+}
+
+.x3d-hover {
+    position: absolute;
+    left: 0;
+    top: 0;
+    max-width: min(340px, calc(100% - 2 * var(--space-4)));
+    padding: var(--space-3) var(--space-4);
+    border: 1px solid var(--color-borderStrong);
+    border-radius: var(--radius-md);
+    background: var(--color-surface);
+    box-shadow: 0 6px 20px color-mix(in srgb, var(--neutral-n900) 40%, transparent);
+    font-size: var(--font-size-sm);
+    pointer-events: none;
+}
+
+.x3d-hover-name {
+    display: flex;
+    align-items: baseline;
+    gap: var(--space-3);
+    font-family: var(--font-family-mono);
+    overflow-wrap: anywhere;
+}
+
+.x3d-hover-line {
+    color: var(--color-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+/* ------------------------------------------------------------ legend */
+
+.x3d-legend {
+    margin: 0;
+    font-size: var(--font-size-sm);
+}
+
+.x3d-sw,
+.x3d-tone {
+    display: inline-block;
+    flex: none;
+    width: 12px;
+    height: 12px;
+    border-radius: 2px;
+    border: 1px solid var(--color-borderStrong);
+}
+
+.x3d-tone {
+    width: 10px;
+    height: 10px;
+}
+
+.x3d-sw-size {
+    width: 22px;
+    border: none;
+    background: linear-gradient(90deg, var(--color-muted) 0 5px, transparent 5px 8px, var(--color-muted) 8px 22px);
+}
+
+.x3d-sw-axis {
+    width: 18px;
+    height: 2px;
+    border: none;
+    border-radius: 0;
+    background: var(--color-muted);
+}
+
+.x3d-sw-rows {
+    border: none;
+    border-radius: 0;
+    background: linear-gradient(180deg, var(--color-muted) 0 3px, transparent 3px 5px, var(--color-muted) 5px 8px, transparent 8px 10px, var(--color-muted) 10px 12px);
+}
+
+.x3d-sw-fault {
+    width: 6px;
+    margin: 0 3px;
+    border: none;
+    background: var(--semantic-error);
+}
+
+.x3d-sw-gpu {
+    border-color: var(--color-borderStrong);
+    background: linear-gradient(0deg, var(--semantic-token) 45%, transparent 45%);
+}
+
+.x3d-sw-selected {
+    border: 2px solid var(--color-markSelected);
+    background: transparent;
+}
+
+/* ------------------------------------------------------------ selection + GPU */
+
+.x3d-selection {
+    font-size: var(--font-size-sm);
+}
+
+.x3d-selection p {
+    margin: 0;
+    overflow-wrap: anywhere;
+}
+
+.x3d-selected-name {
+    font-family: var(--font-family-mono);
+}
+
+.x3d-selection-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2) var(--space-4);
+}
+
+.x3d-gpu h3,
+.x3d-tensors h3 {
+    font-size: var(--font-size-md);
+    font-weight: var(--font-weight-bold);
+}
+
+.x3d-gpu {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+}
+
+.x3d-gpu-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    font-size: var(--font-size-sm);
+}
+
+.x3d-gpu-item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2) var(--space-4);
+    font-variant-numeric: tabular-nums;
+}
+
+.x3d-meter {
+    position: relative;
+    display: inline-block;
+    flex: 0 1 12rem;
+    min-width: 6rem;
+    height: 0.75rem;
+    border: 1px solid var(--color-borderStrong);
+    border-radius: var(--radius-sm);
+    background: var(--color-surface);
+    overflow: hidden;
+}
+
+.x3d-meter-fill {
+    position: absolute;
+    inset: 0 auto 0 0;
+    background: var(--semantic-token);
+}
+
+/* ------------------------------------------------------------ table */
+
+.x3d-tensors {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    min-width: 0;
+    background: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-lg);
+    padding: var(--space-4) var(--space-5);
+}
+
+.x3d-tensors-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2) var(--space-4);
+}
+
+.x3d-table-wrap {
+    max-height: 340px;
+    overflow: auto;
+}
+
+.x3d-table-empty {
+    margin: 0;
+}
+
+.x3d-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: var(--font-size-sm);
+}
+
+.x3d-table thead th {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    text-align: left;
+    font-weight: var(--font-weight-medium);
+    color: var(--color-muted);
+    background: var(--color-surface);
+    padding: var(--space-1) var(--space-3);
+    border-bottom: 1px solid var(--color-border);
+    white-space: nowrap;
+}
+
+.x3d-table td,
+.x3d-table tbody th {
+    padding: 0 var(--space-3);
+    border-bottom: 1px solid var(--color-border);
+    text-align: left;
+    font-weight: var(--font-weight-regular);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.x3d-table .x3d-num {
+    text-align: right;
+}
+
+.x3d-table .x3d-name {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+.x3d-table tr.selected td,
+.x3d-table tr.selected th {
+    background: var(--color-elevated);
+}
+
+.x3d-resident .x3d-tone {
+    margin-right: var(--space-3);
+    vertical-align: -1px;
+}
+
+.x3d-now {
+    margin-left: var(--space-3);
+    color: var(--color-textError);
+    border-color: color-mix(in srgb, var(--color-error) 70%, var(--color-border));
+}
+
+/* A column header is a plain-looking button: the whole label sorts. */
+.x3d .x3d-sort {
+    min-height: var(--space-7);
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-sm);
+    box-shadow: none;
+    background: none;
+    color: inherit;
+    font: inherit;
+    font-weight: var(--font-weight-medium);
+}
+
+.x3d .x3d-sort:hover {
+    color: var(--color-text);
+    background: none;
+}
+
+.x3d-sort-mark {
+    color: var(--color-text);
+}

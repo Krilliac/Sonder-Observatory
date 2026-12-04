@@ -28,3 +28,8 @@ events at the replay cursor:
 
 Without X-ray events the panel shows a one-line hint. It is redrawn only when
 the last visible X-ray event or the visible event count changes.
+
+The "3D Memory" tab draws the same producer per tensor: one block per GGUF
+tensor, coloured by residency, from `xray.model.tensors` (the tensor table,
+X-ray 0.2.0 or newer), `xray.tensors.changed` and `xray.faults.tensors`
+(per-tensor hard faults). See [xray3d.md](xray3d.md).
