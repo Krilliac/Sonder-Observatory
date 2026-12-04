@@ -669,10 +669,10 @@ describe("onboarding and brand", () => {
             return { ok: url.includes("8766"), discovery: null, streamUrl: url, error: url.includes("8766") ? null : "refused", corsSuspected: false };
         });
         const results = await probePresets(undefined, probe);
-        expect(probe).toHaveBeenCalledTimes(3);
-        expect(results.map((r) => r.result.ok)).toEqual([false, false, true]);
+        expect(probe).toHaveBeenCalledTimes(4);
+        expect(results.map((r) => r.result.ok)).toEqual([false, false, false, true]);
         expect(results[1]!.result.error).toBe("boom");
-        expect(presetLine(results[2]!)).toBe("Fake live producer (synthetic) at http://127.0.0.1:8766/sse");
+        expect(presetLine(results[3]!)).toBe("Fake live producer (synthetic) at http://127.0.0.1:8766/sse");
     });
 
     it("namespaces the icon's ids for inline use", () => {

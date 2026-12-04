@@ -37,7 +37,7 @@ const SECRET_QUERY_PARAM_SET = new Set<string>(SECRET_QUERY_PARAMS);
  *
  * - 5174, 5175: local loopback telemetry bridges (Runtime, Node1 Inference)
  * - 8765, 8766: local fake/dev telemetry producers
- * - 11435, 11437, 11441: local Sonder Runtime, Sonder-Inference, and Observatory live ports
+ * - 11435, 11437, 11439, 11441: local Sonder Runtime, Sonder-Inference, Sonder X-ray and Observatory live ports
  * - 18435, 18437: ecosystem E2E local Runtime / Inference ports
  *
  * Any other loopback port or any non-loopback host supplied via query
@@ -50,6 +50,7 @@ export const AUTO_CONNECT_LOOPBACK_PORTS: ReadonlySet<number> = new Set([
     8766,
     11435,
     11437,
+    11439,
     11441,
     18435,
     18437,

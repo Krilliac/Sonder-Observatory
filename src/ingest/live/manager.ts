@@ -121,9 +121,10 @@ export interface LiveConnectionManagerOptions {
 }
 
 /** Well-known local producers (contract section 6 default ports). */
-export const LOCAL_PRESETS: readonly { label: string; url: string; role: "runtime" | "inference" | "fixture" }[] = [
+export const LOCAL_PRESETS: readonly { label: string; url: string; role: "runtime" | "inference" | "fixture" | "system" }[] = [
     { label: "Sonder Runtime (local)", url: "http://127.0.0.1:11435", role: "runtime" },
     { label: "Sonder-Inference (local)", url: "http://127.0.0.1:11437", role: "inference" },
+    { label: "Sonder X-ray (local)", url: "http://127.0.0.1:11439", role: "system" },
     { label: "Fake live producer (synthetic)", url: "http://127.0.0.1:8766/sse", role: "fixture" },
 ];
 

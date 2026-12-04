@@ -33,7 +33,7 @@ export const DISCOVERY_OPTIONAL_FIELDS = ["sampling_level", "text_capture", "lin
 /** Required `producer` fields, in schema order. */
 export const DISCOVERY_PRODUCER_FIELDS = ["name", "version", "node_id", "instance_id", "role", "synthetic"] as const;
 
-export const DISCOVERY_PRODUCER_ROLES = ["inference", "runtime", "fixture"] as const;
+export const DISCOVERY_PRODUCER_ROLES = ["inference", "runtime", "fixture", "system"] as const;
 export type DiscoveryProducerRole = (typeof DISCOVERY_PRODUCER_ROLES)[number];
 
 export const STREAM_TRANSPORTS = ["sse", "ndjson", "websocket"] as const;

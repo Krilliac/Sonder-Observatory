@@ -450,3 +450,29 @@ Open:
   document do not state the maximum yet.
 - Whether `/2` should carry the clock in a form without this range (for
   example a per-producer origin declared in discovery, or a string).
+
+## 2026-12-04 - Producer role `system` (Sonder X-ray)
+
+Context: Sonder X-ray (repository Sonder-Xray) is a native Windows collector
+that watches an inference process from outside (working-set residency of
+each GGUF tensor, large and locked pages, NUMA node, ETW hard faults, PDH GPU
+memory and engine load) and serves it over the Live producer protocol v1. It
+is neither Runtime nor Inference, and it is not synthetic, so none of the
+three v1 roles fit, and v1 discovery refuses a document with any other role.
+
+Decision (owner request, 2026-12-04): `system` joins the v1 role enum in
+`protocol/producer-discovery.schema.json`, `DISCOVERY_PRODUCER_ROLES` and
+`KNOWN_PRODUCER_ROLES`, without a new schema major. Producers are unaffected;
+only consumers change, and only by accepting one more value. Its events use
+the `xray.*` vocabulary (`sonder.xray.events/1`, documented in the X-ray
+repository, docs/EVENTS.md) and are read by the "Memory (X-ray)" overview
+panel (`src/xray/`, docs/integration/xray.md). Local presets list
+`http://127.0.0.1:11439`.
+
+Consequence: an Observatory build from before this change refuses X-ray's
+discovery document with the role message; its stream URL
+(`http://127.0.0.1:11439/v1/telemetry/sse`) can still be entered directly.
+
+Not taken: reuse `inference` for X-ray (it would mix X-ray's events into the
+per-producer inference identity and health lookups), or open the enum (v1
+documents that it is closed).
