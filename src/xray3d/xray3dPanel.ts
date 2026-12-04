@@ -23,10 +23,12 @@ import {
     buildRows,
     chooseModel,
     cullLabels,
+    faultsTraced,
     FILE_ORDER,
     modelFacts,
     modelOptionLabels,
     nextSort,
+    NOT_TRACED,
     rowFacts,
     sortRows,
     summaryText,
@@ -533,7 +535,8 @@ export class Xray3dPanel {
         const layout = this.layout;
         const reduced = this.reducedMotion();
         const rows = layout.rows.map((r) => r.group).join(", ");
-        const stamp = `${this.webgl}|${layout.mode}|${rows}|${layout.gpu.length}|${reduced}|${this.model?.layerBucket ?? 1}|${this.rows[0]?.faults === null}`;
+        const traced = this.model !== null && faultsTraced(this.model);
+        const stamp = `${this.webgl}|${layout.mode}|${rows}|${layout.gpu.length}|${reduced}|${this.model?.layerBucket ?? 1}|${traced}`;
         if (stamp === this.legendStamp) {
             return;
         }
@@ -546,12 +549,16 @@ export class Xray3dPanel {
                 item("x3d-sw-axis", "Left to right: embeddings, then the layers in order, then output"),
                 item("x3d-sw-rows", `Rows, back and highest first: ${rows}`),
             );
-            if (this.rows[0]?.faults !== null) {
+            if (traced) {
                 items.push(item("x3d-sw-fault", `Marker above a block: it hard-faulted in the cursor's tick${reduced ? " (no flash: reduced motion)" : "; the block also flashes"}`));
             }
         } else if (this.webgl && layout.mode === "layers") {
             const bucket = this.model?.layerBucket ?? 1;
             items.push(item("x3d-sw-axis", `Left to right: one slab per layer${bucket > 1 ? ` cell (${bucket} layers each)` : ""}, in order`));
+        }
+        if (layout.mode !== "empty" && !traced) {
+            // Said with or without WebGL: the table's hard-faults column reads the same words.
+            items.push(item("x3d-sw-untraced", `Hard faults: ${NOT_TRACED} in this session (X-ray reports no fault totals), so no block is marked`));
         }
         if (this.webgl && layout.gpu.length > 0) {
             items.push(item("x3d-sw-gpu", "Column beside the model: the process's VRAM (fill) against the adapter's dedicated memory (outline)"));

@@ -6,8 +6,15 @@
  * `xray.model.tensors` keyframes, `xray.tensors.changed` and
  * `xray.faults.tensors` events (Sonder-Xray, docs/EVENTS.md). It only reads
  * what those events carry; nothing is estimated. Pure: no DOM, no three.js.
+ *
+ * Per-tensor ratios and fault totals come from X-ray's main stream only, in
+ * main-stream order (docs/integration/xray3d.md, "Rebuilding per-tensor
+ * state"): a subscriber receives the main and the samples stream as two
+ * independent suffixes, and across streams only `mono_ns` orders events. The
+ * samples stream is read for one thing here: the tick a fault pulse belongs to.
  */
 import type { ObservatoryEvent } from "../protocol/events";
+import { sequenceStreamKey } from "../query/identity";
 import { buildXrayView, isXrayEvent, type XrayGpuAdapter, type XrayModel } from "../xray/model";
 
 export type Xray3dMode = "tensors" | "layers" | "none";
@@ -22,14 +29,26 @@ export interface Xray3dTensor {
     group: string;
     type: string;
     bytes: number;
-    /** Resident ratio 0..1 at the cursor: the keyframe value, then later xray.tensors.changed. */
+    /** Resident ratio 0..1 at the cursor: the table row's value, then `to` of each xray.tensors.changed entry after the table. */
     ratio: number;
-    /** Cumulative hard faults (0 when never reported). */
-    faultsTotal: number;
-    faultBytesTotal: number;
-    /** True when the tensor is in the newest xray.faults.tensors event and that event belongs to the cursor's tick. */
+    /**
+     * Cumulative hard faults of this mapping: the table row's `hard_faults_total`, then the larger of that and
+     * every xray.faults.tensors entry after the table. Null when neither carries one (hard-fault tracing is
+     * off): unknown, which is not 0.
+     */
+    faultsTotal: number | null;
+    /** Cumulative hard-fault bytes, by the same rule as `faultsTotal`; null when not reported. */
+    faultBytesTotal: number | null;
+    /**
+     * True when an xray.faults.tensors event of the model lists this tensor with `hard_faults` > 0 and that
+     * event's `mono_ns` is at or after the `mono_ns` of the model's newest xray.residency.sample (the cursor's
+     * tick). Always false while no residency sample is visible.
+     */
     faultedNow: boolean;
-    /** Id of the newest visible event that says something about this tensor (table part, change, or fault report). */
+    /**
+     * Id of the newest visible main-stream event that says something about this tensor since the table in use
+     * began: its table part, a later change, or a later fault entry.
+     */
     evidenceId: string;
 }
 
@@ -45,9 +64,13 @@ export interface Xray3dModel {
     layerCount: number;
     layerBucket: number;
     mode: Xray3dMode;
-    /** table_seq of the keyframe in use, null in "layers"/"none" mode. */
+    /** table_seq of the keyframe in use, null in "layers"/"none" mode. Restarts at 1 for a new mapping. */
     tableSeq: number | null;
-    /** False when the newest table seen has parts missing and no older complete one exists. */
+    /**
+     * False when table parts of this model were seen but no complete table is in use: parts are missing, the
+     * rows do not add up to `tensor_count`, or the per-tensor state was reset since (a new mapping, an unmap,
+     * or a gap in the producer's main-stream sequence) and no complete table has followed.
+     */
     tableComplete: boolean;
     tensorCount: number;
     /** File order. Empty unless mode is "tensors". */
@@ -61,7 +84,7 @@ export interface Xray3dModel {
     residentRatio: number;
     hardFaultTracing: string | null;
     unmapped: boolean;
-    /** mono_ns of the newest X-ray sample for this model (0 when none). */
+    /** mono_ns of the newest xray.residency.sample or xray.faults.sample of this model (0 when none). */
     lastSampleNs: number;
     latestEventId: string;
 }
@@ -80,9 +103,6 @@ export interface Xray3dView {
 /** Row order of tensor groups in the scene; unknown groups sort last, alphabetically. */
 export const XRAY3D_GROUP_ORDER: readonly string[] = ["attn", "ffn", "ssm", "norm", "other"];
 
-/** A faults.tensors event is "the cursor's tick" when it is at most this much older than the newest sample. */
-const FAULT_TICK_NS = 1_500_000_000;
-
 interface RawTensor {
     name: string;
     layer: number;
@@ -90,24 +110,27 @@ interface RawTensor {
     type: string;
     bytes: number;
     ratio: number;
+    /** Null when the row carries no total (tracing off). */
+    faults: number | null;
+    faultBytes: number | null;
 }
 
 interface PartRec {
     ev: ObservatoryEvent;
+    pos: number;
     rows: RawTensor[];
 }
 
 interface TableRec {
     seq: number;
     parts: number;
+    /** `tensor_count` of the parts; null when they carry none (such a table never completes). */
+    count: number | null;
     got: Map<number, PartRec>;
-    /** Event index of the part that last completed this table. */
-    lastPos: number;
 }
 
 interface ChangeRec {
     pos: number;
-    name: string;
     to: number;
     ev: ObservatoryEvent;
 }
@@ -115,24 +138,42 @@ interface ChangeRec {
 interface FaultRec {
     pos: number;
     total: number;
-    bytes: number;
+    bytes: number | null;
     ev: ObservatoryEvent;
 }
 
+/** What the table parts say about the file itself (they repeat xray.model.mapped). */
+interface TableMeta {
+    architecture: string | null;
+    layerCount: number | null;
+    siModel: string | null;
+}
+
+/**
+ * Per-model state while the events are read. `pending`, `best`, `changes`,
+ * `faults`, `pulses` and `meta` are the per-tensor state a reset clears.
+ */
 interface ModelState {
     key: string;
     instance: string;
     node: string;
     model: string;
     modelFile: string;
-    tables: Map<number, TableRec>;
+    /** The table being assembled: the parts of the `table_seq` seen last. */
+    pending: TableRec | null;
+    /** The complete table in use (the base). */
     best: TableRec | null;
+    /** True once any table part of this model was seen; a reset does not clear it. */
     partsSeen: boolean;
-    /** Changes since the best table's last part (or since the mapping began when none). */
-    changes: ChangeRec[];
+    /** Per tensor, the newest change after the base table. Empty while there is no base. */
+    changes: Map<string, ChangeRec>;
+    /** Per tensor, the largest totals of the fault entries after the base table. Empty while there is no base. */
     faults: Map<string, FaultRec>;
-    lastFaults: { ev: ObservatoryEvent; names: Set<string> } | null;
-    residencyNs: number;
+    /** Fault events since the last reset that are not older than the newest residency sample: mono_ns and the tensors with `hard_faults` > 0. */
+    pulses: { ns: number; names: string[] }[];
+    meta: TableMeta | null;
+    /** mono_ns of the newest xray.residency.sample; null while none is visible. */
+    residencyNs: number | null;
     sampleNs: number;
     latest: ObservatoryEvent;
 }
@@ -149,17 +190,33 @@ function clamp01(n: number): number {
     return Math.min(1, Math.max(0, n));
 }
 
+function nonNegative(v: unknown): number | null {
+    const n = num(v);
+    return n === null ? null : Math.max(0, n);
+}
+
 function instanceOf(e: ObservatoryEvent): string {
     return e.producer.instance_id ?? `${e.producer.name}@${e.producer.node_id}`;
 }
 
-function resetMapping(s: ModelState): void {
-    s.tables.clear();
+/** True for an event of a producer's default (main) sequence stream. */
+function onMainStream(e: ObservatoryEvent): boolean {
+    const named = e.producer.stream;
+    return typeof named !== "string" || named === "";
+}
+
+/**
+ * Drops everything known per tensor: after this the model's per-tensor values
+ * are unknown until the next complete table. The residency tick and
+ * `partsSeen` are kept (they are not per-tensor state).
+ */
+function resetPerTensor(s: ModelState): void {
+    s.pending = null;
     s.best = null;
-    s.partsSeen = false;
-    s.changes = [];
+    s.changes.clear();
     s.faults.clear();
-    s.lastFaults = null;
+    s.pulses = [];
+    s.meta = null;
 }
 
 function parseRows(v: unknown): RawTensor[] {
@@ -180,6 +237,8 @@ function parseRows(v: unknown): RawTensor[] {
             type: str(t.type) ?? "?",
             bytes: bytes === null ? 0 : Math.max(0, bytes),
             ratio: ratio === null ? 0 : clamp01(ratio),
+            faults: nonNegative(t.hard_faults_total),
+            faultBytes: nonNegative(t.hard_fault_bytes_total),
         });
     }
     return rows;
@@ -188,33 +247,79 @@ function parseRows(v: unknown): RawTensor[] {
 /**
  * Builds the view from events in replay order. Only X-ray events are read; a
  * session without any gives `present: false`.
+ *
+ * The per-tensor rule, per model (key: producer instance + model file):
+ * 1. `xray.model.mapped`, `xray.model.unmapped` and a gap in the `sequence`
+ *    of the producer's main stream reset the model's tables, changes, fault
+ *    totals and pulses. A gap in the samples stream resets nothing.
+ * 2. A table is complete when parts 0..parts-1 of one `table_seq` are present
+ *    and their rows add up to `tensor_count`. It then becomes the base, and
+ *    changes and fault totals from before it are dropped. `table_seq` is never
+ *    compared across tables: the table completed last is the base.
+ * 3. Ratio: the row's value, then `to` of every change after the base.
+ * 4. Fault totals: the row's fields (null when absent), then the larger of
+ *    that and every fault entry after the base.
+ * 5. Pulse: see `Xray3dTensor.faultedNow`.
+ * 6. Without a base there are no tensors (mode "layers" or "none").
+ *
+ * "After" is the position in `events`. Within one producer's main stream that
+ * is the stream's own order, because any step of its `sequence` other than +1
+ * resets the state.
+ *
+ * Cost: one pass over the events, a few map writes per table row, change and
+ * fault entry, then one pass over the tensors of each model. Allocates the
+ * per-model maps and the result; nothing is kept between calls.
  */
 export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView {
     const base = buildXrayView(events);
     const states = new Map<string, ModelState>();
+    /** The model states of each producer instance: a gap in its main stream resets them all. */
+    const byInstance = new Map<string, ModelState[]>();
+    /** Last `sequence` seen per main sequence stream (`sequenceStreamKey`). */
+    const lastMainSeq = new Map<string, number>();
+    /** Producer names that sent an X-ray event: their other main-stream events use the same counter. */
+    const xrayProducers = new Set<string>();
+    // The key of the previous main-stream event, reused while the producer's name, node and instance are the same.
+    let memo: { name: string; node: string; instance: string; key: string } | null = null;
+    const mainKey = (e: ObservatoryEvent): string => {
+        const p = e.producer;
+        const instance = typeof p.instance_id === "string" ? p.instance_id : "";
+        if (memo !== null && instance !== "" && memo.instance === instance && memo.name === p.name && memo.node === p.node_id) {
+            return memo.key;
+        }
+        const key = sequenceStreamKey(e);
+        // With an explicit instance the key depends on these three fields only; without one it can depend on the event id.
+        memo = instance !== "" ? { name: p.name, node: p.node_id, instance, key } : null;
+        return key;
+    };
 
     const stateFor = (e: ObservatoryEvent, a: Record<string, unknown>): ModelState => {
         const file = str(a.model_file) ?? str(a.model) ?? "model";
-        const key = `${instanceOf(e)}|${file}`;
+        const instance = instanceOf(e);
+        const key = `${instance}|${file}`;
         let s = states.get(key);
         if (!s) {
             s = {
                 key,
-                instance: instanceOf(e),
+                instance,
                 node: e.producer.node_id,
                 model: str(a.model) ?? file,
                 modelFile: file,
-                tables: new Map(),
+                pending: null,
                 best: null,
                 partsSeen: false,
-                changes: [],
+                changes: new Map(),
                 faults: new Map(),
-                lastFaults: null,
-                residencyNs: 0,
+                pulses: [],
+                meta: null,
+                residencyNs: null,
                 sampleNs: 0,
                 latest: e,
             };
             states.set(key, s);
+            const list = byInstance.get(instance);
+            if (list) list.push(s);
+            else byInstance.set(instance, [s]);
         }
         s.latest = e;
         return s;
@@ -222,22 +327,39 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
 
     for (let pos = 0; pos < events.length; pos += 1) {
         const e = events[pos]!;
-        if (!isXrayEvent(e)) continue;
+        const xray = isXrayEvent(e);
+        if (!xray && !xrayProducers.has(e.producer.name)) continue;
+        if (onMainStream(e)) {
+            if (xray) xrayProducers.add(e.producer.name);
+            const key = mainKey(e);
+            const last = lastMainSeq.get(key);
+            if (last !== undefined && e.sequence !== last + 1) {
+                // Main-stream events are missing (or out of order): what was built from the ones before cannot be continued.
+                for (const s of byInstance.get(instanceOf(e)) ?? []) resetPerTensor(s);
+            }
+            lastMainSeq.set(key, e.sequence);
+        }
+        if (!xray) continue;
         const a = e.attributes as Record<string, unknown>;
         switch (e.event_type) {
             case "xray.model.mapped":
-                resetMapping(stateFor(e, a));
+                resetPerTensor(stateFor(e, a));
                 break;
             case "xray.model.linked":
                 stateFor(e, a);
                 break;
             case "xray.model.unmapped":
-                resetMapping(stateFor(e, a));
+                resetPerTensor(stateFor(e, a));
                 break;
             case "xray.residency.sample": {
                 const s = stateFor(e, a);
-                s.residencyNs = Math.max(s.residencyNs, e.mono_ns);
-                s.sampleNs = Math.max(s.sampleNs, e.mono_ns);
+                const ns = e.mono_ns;
+                if (s.residencyNs === null || ns > s.residencyNs) {
+                    s.residencyNs = ns;
+                    // Fault events of earlier ticks can no longer pulse.
+                    if (s.pulses.some((p) => p.ns < ns)) s.pulses = s.pulses.filter((p) => p.ns >= ns);
+                }
+                s.sampleNs = Math.max(s.sampleNs, ns);
                 break;
             }
             case "xray.faults.sample": {
@@ -251,56 +373,75 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
                 const parts = num(a.parts);
                 if (seq === null || part === null || parts === null) break;
                 if (!Number.isInteger(part) || !Number.isInteger(parts) || part < 0 || parts < 1 || part >= parts) break;
+                const total = num(a.tensor_count);
                 const s = stateFor(e, a);
-                if (s.best !== null && seq < s.best.seq) break;
                 s.partsSeen = true;
-                let t = s.tables.get(seq);
-                if (!t || t.parts !== parts) {
-                    t = { seq, parts, got: new Map(), lastPos: -1 };
-                    s.tables.set(seq, t);
+                const layerCount = num(a.layer_count);
+                s.meta = {
+                    architecture: str(a.architecture) ?? s.meta?.architecture ?? null,
+                    layerCount: layerCount !== null && layerCount > 0 ? Math.trunc(layerCount) : (s.meta?.layerCount ?? null),
+                    siModel: str(a.si_model) ?? s.meta?.siModel ?? null,
+                };
+                let t = s.pending;
+                if (!t || t.seq !== seq || t.parts !== parts || t.count !== total) {
+                    t = { seq, parts, count: total, got: new Map() };
+                    s.pending = t;
                 }
-                t.got.set(part, { ev: e, rows: parseRows(a.tensors) });
-                if (t.got.size === parts) {
-                    t.lastPos = pos;
-                    s.best = t;
-                    for (const k of [...s.tables.keys()]) if (k < seq) s.tables.delete(k);
-                    if (s.changes.length > 0) s.changes = s.changes.filter((c) => c.pos > pos);
+                t.got.set(part, { ev: e, pos, rows: parseRows(a.tensors) });
+                if (t.count !== null && t.got.size === parts) {
+                    let rows = 0;
+                    for (const p of t.got.values()) rows += p.rows.length;
+                    if (rows === t.count) {
+                        // Complete: this part is the table's last. Everything recorded so far is before it.
+                        s.best = t;
+                        s.pending = null;
+                        s.changes.clear();
+                        s.faults.clear();
+                    }
                 }
                 break;
             }
             case "xray.tensors.changed": {
-                const list = Array.isArray(a.changes) ? (a.changes as unknown[]) : [];
                 const s = stateFor(e, a);
-                for (const item of list) {
+                // Without a base no change can count: any later table is positioned after it.
+                if (s.best === null || !Array.isArray(a.changes)) break;
+                for (const item of a.changes as unknown[]) {
                     if (item === null || typeof item !== "object") continue;
                     const c = item as Record<string, unknown>;
                     const name = str(c.tensor);
                     const to = num(c.to);
                     if (name === null || to === null) continue;
-                    s.changes.push({ pos, name, to: clamp01(to), ev: e });
+                    s.changes.set(name, { pos, to: clamp01(to), ev: e });
                 }
                 break;
             }
             case "xray.faults.tensors": {
-                const list = Array.isArray(a.tensors) ? (a.tensors as unknown[]) : [];
                 const s = stateFor(e, a);
-                const names = new Set<string>();
-                for (const item of list) {
+                if (!Array.isArray(a.tensors)) break;
+                const pulsing: string[] = [];
+                for (const item of a.tensors as unknown[]) {
                     if (item === null || typeof item !== "object") continue;
                     const f = item as Record<string, unknown>;
                     const name = str(f.tensor);
-                    const total = num(f.hard_faults_total);
-                    if (name === null || total === null) continue;
-                    names.add(name);
+                    if (name === null) continue;
+                    const delta = num(f.hard_faults);
+                    if (delta !== null && delta > 0) pulsing.push(name);
+                    const total = nonNegative(f.hard_faults_total);
+                    // Without a base no total can count (see xray.tensors.changed above).
+                    if (total === null || s.best === null) continue;
+                    const bytes = nonNegative(f.hard_fault_bytes_total);
+                    const prev = s.faults.get(name);
                     s.faults.set(name, {
                         pos,
-                        total: Math.max(0, total),
-                        bytes: Math.max(0, num(f.hard_fault_bytes_total) ?? s.faults.get(name)?.bytes ?? 0),
+                        total: prev ? Math.max(prev.total, total) : total,
+                        bytes: bytes === null ? (prev?.bytes ?? null) : prev && prev.bytes !== null ? Math.max(prev.bytes, bytes) : bytes,
                         ev: e,
                     });
                 }
-                s.lastFaults = { ev: e, names };
-                s.sampleNs = Math.max(s.sampleNs, e.mono_ns);
+                // Kept whether or not a base exists: in a keyframe's tick the fault events come before the table parts.
+                if (pulsing.length > 0 && (s.residencyNs === null || e.mono_ns >= s.residencyNs)) {
+                    s.pulses.push({ ns: e.mono_ns, names: pulsing });
+                }
                 break;
             }
             default:
@@ -331,7 +472,7 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
                 for (const r of part.rows) {
                     const index = tensors.length;
                     byName.set(r.name, index);
-                    evPos.push(-1);
+                    evPos.push(part.pos);
                     evRef.push(part.ev);
                     tensors.push({
                         index,
@@ -341,38 +482,45 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
                         type: r.type,
                         bytes: r.bytes,
                         ratio: r.ratio,
-                        faultsTotal: 0,
-                        faultBytesTotal: 0,
+                        faultsTotal: r.faults,
+                        faultBytesTotal: r.faultBytes,
                         faultedNow: false,
                         evidenceId: part.ev.event_id,
                     });
                 }
             }
-            for (const c of s.changes) {
-                if (c.pos <= table.lastPos) continue;
-                const i = byName.get(c.name);
+            // Both maps hold entries positioned after the base only (they are emptied when a table completes).
+            for (const [name, c] of s.changes) {
+                const i = byName.get(name);
                 if (i === undefined) continue;
                 tensors[i]!.ratio = c.to;
-                evPos[i] = c.pos;
-                evRef[i] = c.ev;
+                if (c.pos > evPos[i]!) {
+                    evPos[i] = c.pos;
+                    evRef[i] = c.ev;
+                }
             }
             for (const [name, f] of s.faults) {
                 const i = byName.get(name);
                 if (i === undefined) continue;
                 const t = tensors[i]!;
-                t.faultsTotal = f.total;
-                t.faultBytesTotal = f.bytes;
-                if (f.pos > Math.max(evPos[i]!, table.lastPos)) {
+                t.faultsTotal = t.faultsTotal === null ? f.total : Math.max(t.faultsTotal, f.total);
+                if (f.bytes !== null) {
+                    t.faultBytesTotal = t.faultBytesTotal === null ? f.bytes : Math.max(t.faultBytesTotal, f.bytes);
+                }
+                if (f.pos > evPos[i]!) {
                     evPos[i] = f.pos;
                     evRef[i] = f.ev;
                 }
             }
-            const lf = s.lastFaults;
-            const now = lf !== null && lf.ev.mono_ns >= s.residencyNs - FAULT_TICK_NS;
-            if (lf !== null && now) {
-                for (const name of lf.names) {
-                    const i = byName.get(name);
-                    if (i !== undefined) tensors[i]!.faultedNow = true;
+            // The cursor's tick starts at the newest residency sample; compared by value, so a tie in mono_ns pulses.
+            const tick = s.residencyNs;
+            if (tick !== null) {
+                for (const pulse of s.pulses) {
+                    if (pulse.ns < tick) continue;
+                    for (const name of pulse.names) {
+                        const i = byName.get(name);
+                        if (i !== undefined) tensors[i]!.faultedNow = true;
+                    }
                 }
             }
             for (let i = 0; i < tensors.length; i += 1) {
@@ -382,15 +530,17 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
             }
         }
         evidence.set(s.latest.event_id, s.latest);
+        // The table parts repeat what xray.model.mapped says; they fill in when that event is not in view.
+        const meta = s.meta;
         return {
             key: s.key,
             instance: s.instance,
             node: s.node,
             model: s.model,
             modelFile: s.modelFile,
-            siModel: b?.siModel ?? null,
-            architecture: b?.architecture ?? null,
-            layerCount: b?.layerCount ?? 0,
+            siModel: b?.siModel ?? meta?.siModel ?? null,
+            architecture: b?.architecture ?? meta?.architecture ?? null,
+            layerCount: b && b.layerCount > 0 ? b.layerCount : (meta?.layerCount ?? 0),
             layerBucket: b?.layerBucket ?? 1,
             mode,
             tableSeq,

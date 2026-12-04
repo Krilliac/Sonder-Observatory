@@ -153,16 +153,45 @@ describe("layoutModel: the fixture's tensor table", () => {
         expect(outside).toEqual(["token_embd.weight", "output_norm.weight", "output.weight"]);
     });
 
-    it("y: one row per group present, in group order, each one step lower", () => {
+    it("y: one row per group that occurs inside the layers, in group order, each one step lower", () => {
         const { model, layout } = fixture();
-        expect(layout.rows.map((r) => r.group)).toEqual(["attn", "ffn", "norm", "embd", "output"]);
+        // The fixture's table also has the groups embd and output, on tensors outside the layers only: no row for them.
+        expect(new Set(model.tensors.map((t) => t.group))).toEqual(new Set(["attn", "ffn", "norm", "embd", "output"]));
+        expect(layout.rows.map((r) => r.group)).toEqual(["attn", "ffn", "norm"]);
         layout.rows.forEach((r, i) => {
             expect(r.y).toBeCloseTo((layout.rows.length - 1 - i) * ROW_STEP, 10);
         });
+        const rowGroups = new Set(layout.rows.map((r) => r.group));
         model.tensors.forEach((t, i) => {
             const b = layout.blocks[i]!;
-            expect(layout.rows[b.row]!.group).toBe(t.group);
+            expect(b.row).toBeLessThan(layout.rows.length);
             expect(b.y).toBe(layout.rows[b.row]!.y);
+            if (rowGroups.has(t.group)) {
+                // In a layer or in a cap: a tensor whose group has a row is on it.
+                expect(layout.rows[b.row]!.group, t.name).toBe(t.group);
+            } else {
+                expect(t.layer, t.name).toBe(-1);
+                expect(layout.columns[b.column]!.kind, t.name).not.toBe("layer");
+            }
+        });
+    });
+
+    it("caps: the embeddings and the output tensor are stacked in their cap's back row, the output norm sits on the norm row", () => {
+        const { model, layout } = fixture();
+        const block = (name: string) => layout.blocks[model.tensors.findIndex((t) => t.name === name)]!;
+        const rowOf = (name: string): string => layout.rows[block(name).row]!.group;
+        expect([rowOf("token_embd.weight"), rowOf("output_norm.weight"), rowOf("output.weight")]).toEqual(["attn", "norm", "attn"]);
+        for (const name of ["token_embd.weight", "output.weight"]) {
+            const row = layout.rows[block(name).row]!;
+            // At the back edge of the row's band, and inside it: the row did not have to grow.
+            expect(back(block(name))).toBeCloseTo(row.z - row.depth / 2, 10);
+            expect(front(block(name))).toBeLessThanOrEqual(row.z + row.depth / 2 + 1e-9);
+        }
+        // The rows are exactly as deep as the layers make them.
+        const layerBlocks = layout.blocks.filter((b) => layout.columns[b.column]!.kind === "layer");
+        layout.rows.forEach((r, i) => {
+            const inRow = layerBlocks.filter((b) => b.row === i);
+            expect(r.depth).toBeCloseTo(Math.max(...inRow.map(front)) - Math.min(...inRow.map(back)), 10);
         });
     });
 
@@ -322,6 +351,69 @@ describe("layoutModel: unusual tables", () => {
         expect(layout.labels.filter((l) => l.kind === "cap").map((l) => l.text)).toEqual(["embeddings", "output"]);
     });
 
+    it("tensors outside the layers never add a row: they fill their cap's cells, back row first, inside the rows' depth", () => {
+        // Rows attn (two 16 MiB tensors deep) and norm (one small tensor deep).
+        const layerTensors = [0, 1].flatMap((l) => [tensor(`blk.${l}.q`, l, "attn", 16 * MIB), tensor(`blk.${l}.k`, l, "attn", 16 * MIB), tensor(`blk.${l}.n`, l, "norm", 4 * KIB)]);
+        const cap = [
+            tensor("out.0", -1, "output", 16 * MIB),
+            tensor("out.1", -1, "output", 16 * MIB),
+            tensor("out.2", -1, "output", 16 * MIB),
+            tensor("out.3", -1, "cls", 4 * KIB),
+            tensor("out.4", -1, "cls", 16 * MIB),
+            tensor("out.5", -1, "cls", 4 * KIB),
+        ];
+        const model = tensorModel([tensor("token_embd.weight", -1, "embd", 16 * MIB), tensor("pos_embd.weight", -1, "embd", 4 * KIB), ...layerTensors, tensor("output_norm.weight", -1, "norm", 4 * KIB), ...cap]);
+        const layout = layoutModel(model, []);
+        expect(layout.rows.map((r) => r.group)).toEqual(["attn", "norm"]);
+        expect(layout.rows[0]!.depth).toBeCloseTo(2 * blockDepth(16 * MIB) + TENSOR_GAP, 10);
+        expect(layout.rows[1]!.depth).toBeCloseTo(MIN_DEPTH, 10);
+        const place = (name: string): [string, number, string] => {
+            const b = layout.blocks[model.tensors.findIndex((t) => t.name === name)]!;
+            const kind = layout.columns[b.column]!.kind;
+            const first = layout.columns.findIndex((c) => c.kind === kind);
+            return [kind, b.column - first, layout.rows[b.row]!.group];
+        };
+        // Embeddings cap: both fit in the attn cell.
+        expect(place("token_embd.weight")).toEqual(["embd", 0, "attn"]);
+        expect(place("pos_embd.weight")).toEqual(["embd", 0, "attn"]);
+        // Output cap, in file order: "out.0" and "out.1" fill the attn cell. "out.2" fits neither there nor in the
+        // norm cell (which holds the output norm), so it starts a second cap column, where the small "out.3" fits
+        // beside it. "out.4" is too deep for what is left of that cell and for the norm row: a third column.
+        expect(place("output_norm.weight")).toEqual(["output", 0, "norm"]);
+        expect(place("out.0")).toEqual(["output", 0, "attn"]);
+        expect(place("out.1")).toEqual(["output", 0, "attn"]);
+        expect(place("out.2")).toEqual(["output", 1, "attn"]);
+        expect(place("out.3")).toEqual(["output", 1, "attn"]);
+        expect(place("out.4")).toEqual(["output", 2, "attn"]);
+        expect(place("out.5")).toEqual(["output", 2, "attn"]);
+        expect(layout.columns.filter((c) => c.kind === "output").map((c) => c.label)).toEqual(["output", "", ""]);
+        expect(overlappingPairs(layout.blocks)).toBe(0);
+        expect(hiddenTops(layout)).toBe(0);
+        // Only the rows are labelled as rows; the caps have their own labels.
+        expect(layout.labels.filter((l) => l.kind === "row").map((l) => l.id)).toEqual(["row:attn", "row:norm"]);
+        expect(layout.labels.filter((l) => l.kind === "cap").map((l) => l.id)).toEqual(["cap:embd", "cap:output"]);
+    });
+
+    it("a cap tensor deeper than every row takes a cap column of its own in the deepest row", () => {
+        const model = tensorModel([
+            tensor("token_embd.weight", -1, "embd", GIB),
+            tensor("type_embd.weight", -1, "embd", 4 * KIB),
+            tensor("blk.0.n", 0, "norm", 4 * KIB),
+            tensor("blk.0.q", 0, "attn", 8 * MIB),
+        ]);
+        const layout = layoutModel(model, []);
+        expect(layout.rows.map((r) => r.group)).toEqual(["attn", "norm"]);
+        expect(layout.columns.map((c) => c.kind)).toEqual(["embd", "embd", "layer"]);
+        const [big, small] = [layout.blocks[0]!, layout.blocks[1]!];
+        expect([big.column, layout.rows[big.row]!.group]).toEqual([0, "attn"]);
+        expect([small.column, layout.rows[small.row]!.group]).toEqual([1, "attn"]);
+        // The attn row grew to hold it; the norm row did not.
+        expect(layout.rows[0]!.depth).toBeCloseTo(MAX_DEPTH, 10);
+        expect(layout.rows[1]!.depth).toBeCloseTo(MIN_DEPTH, 10);
+        expect(overlappingPairs(layout.blocks)).toBe(0);
+        expect(hiddenTops(layout)).toBe(0);
+    });
+
     it("a table with one tensor still gives a block, a column and a row", () => {
         const layout = layoutModel(tensorModel([tensor("only", 0, "attn", 3 * MIB)]), []);
         expect(layout.blocks).toHaveLength(1);
@@ -443,7 +535,7 @@ describe("layoutModel: scene labels", () => {
             expect(label.x).toBeLessThan(firstLayerX - BLOCK_WIDTH / 2);
             expect(label.x).toBeGreaterThan(firstLayerX - BLOCK_WIDTH / 2 - 0.5);
         }
-        // Rows only a cap fills are named by the cap's own label.
+        // The caps are named by their own labels, never as rows.
         expect(layout.labels.some((l) => l.id === "row:embd" || l.id === "row:output")).toBe(false);
     });
 
@@ -473,9 +565,11 @@ describe("layoutModel: scene labels", () => {
         expect(layout.labels.filter((l) => l.kind === "layer").map((l) => l.text)).toEqual(Array.from({ length: 12 }, (_, i) => `L${i * 4}`));
     });
 
-    it("a table with no layer tensors labels its rows at the caps", () => {
+    it("a table with no layer tensors has no layer axis: its groups are the rows, labelled at the caps", () => {
         const model = tensorModel([tensor("token_embd.weight", -1, "embd", 64 * MIB), tensor("output.weight", -1, "output", 64 * MIB)]);
         const layout = layoutModel(model, []);
+        expect(layout.rows.map((r) => r.group)).toEqual(["embd", "output"]);
+        expect(layout.columns.map((c) => c.kind)).toEqual(["embd", "output"]);
         expect(layout.labels.map((l) => l.id)).toEqual(["row:embd", "row:output", "cap:embd", "cap:output"]);
     });
 });

@@ -207,10 +207,11 @@ export class TensorTable {
             els.percent.textContent = percent;
             shown.percent = percent;
         }
-        const faults = row.faults === null ? "—" : faultsText(row);
+        // "not traced" for a total the events do not carry: unknown is never shown as 0 or as a dash.
+        const faults = faultsText(row);
         if (faults !== shown.faults) {
             els.faults.textContent = faults;
-            els.faults.title = row.faults === null ? "Hard faults are not reported for this model" : "Cumulative hard faults";
+            els.faults.title = row.faults === null ? "Hard-fault tracing is off: X-ray reports no total for this row" : "Cumulative hard faults";
             shown.faults = faults;
         }
         if (row.faultedNow !== shown.now) {

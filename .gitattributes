@@ -6,6 +6,7 @@
 *.ts text eol=lf
 *.js text eol=lf
 *.mjs text eol=lf
+*.mts text eol=lf
 *.json text eol=lf
 *.ndjson text eol=lf
 *.jsonl text eol=lf

@@ -34,7 +34,10 @@ export interface MemoryRow {
     /** null in layers mode: X-ray's layer samples carry no sizes. */
     bytes: number | null;
     ratio: number;
-    /** Cumulative hard faults; null when the session carries no hard-fault report for this model. */
+    /**
+     * Cumulative hard faults; null when the events carry no total for this row (hard-fault tracing is off):
+     * unknown, never shown as 0.
+     */
     faults: number | null;
     faultBytes: number | null;
     faultedNow: boolean;
@@ -42,9 +45,13 @@ export interface MemoryRow {
     evidenceId: string;
 }
 
-/** True when any hard-fault report for the model is visible (X-ray runs with --hard-faults). */
-export function faultsReported(model: Xray3dModel): boolean {
-    return model.faultLayers !== null || model.tensors.some((t) => t.faultsTotal > 0 || t.faultedNow);
+/**
+ * True when the model's hard faults are traced (X-ray runs with --hard-faults): a tensor carries a fault total
+ * (the table rows have the fields, or a fault entry followed the table), a tensor faulted in the cursor's tick,
+ * or the per-layer fault totals are present. False means the totals are unknown, which is not 0.
+ */
+export function faultsTraced(model: Xray3dModel): boolean {
+    return model.faultLayers !== null || model.tensors.some((t) => t.faultsTotal !== null || t.faultedNow);
 }
 
 /** The table rows of a model, in file order (tensors) or layer order (layers mode); none for an unmapped model. */
@@ -53,7 +60,6 @@ export function buildRows(model: Xray3dModel | null): MemoryRow[] {
         return [];
     }
     if (model.mode === "tensors") {
-        const reported = faultsReported(model);
         return model.tensors.map((t, index) => ({
             index,
             id: t.name,
@@ -64,8 +70,8 @@ export function buildRows(model: Xray3dModel | null): MemoryRow[] {
             type: t.type,
             bytes: t.bytes,
             ratio: t.ratio,
-            faults: reported ? t.faultsTotal : null,
-            faultBytes: reported ? t.faultBytesTotal : null,
+            faults: t.faultsTotal,
+            faultBytes: t.faultBytesTotal,
             faultedNow: t.faultedNow,
             evidenceId: t.evidenceId,
         }));
@@ -147,7 +153,10 @@ export function naturalCompare(a: string, b: string): number {
     return pa.length - pb.length;
 }
 
-/** A sorted copy. Ties keep file order in both directions; rows without a value sort last in both. */
+/**
+ * A sorted copy. Ties keep file order in both directions; rows without a value (bytes of a layer cell, hard
+ * faults that are not traced) sort last in both, in file order among themselves.
+ */
 export function sortRows(rows: readonly MemoryRow[], sort: SortState): MemoryRow[] {
     const out = [...rows];
     if (sort.key === "file") {
@@ -270,14 +279,20 @@ export function summaryText(model: Xray3dModel, rows: readonly MemoryRow[], synt
     }
     const layers = model.layerCount > 0 ? ` in ${plural(model.layerCount, "layer", "layers")}` : "";
     const faulted = rows.filter((r) => r.faultedNow).length;
-    const faults = rows[0]!.faults === null ? "Hard faults are not reported." : `${plural(faulted, "tensor", "tensors")} faulted in the cursor's tick.`;
+    const faults = faultsTraced(model) ? `${plural(faulted, "tensor", "tensors")} faulted in the cursor's tick.` : `Hard faults are ${NOT_TRACED}.`;
     return `${who}: ${plural(rows.length, "tensor", "tensors")}${layers}. ${share} Resident share by tensor: ${spread}. ${faults} The table below lists every tensor.`;
 }
 
-/** "12 (768.0 KiB)", "0", or "not reported". */
+/**
+ * What every text of the view says for a hard-fault total the events do not carry. The flat Memory panel
+ * (src/xray/panel.ts) has no wording for this case: it leaves the fact out.
+ */
+export const NOT_TRACED = "not traced";
+
+/** "12 (768.0 KiB)", "0", or "not traced". */
 export function faultsText(row: Pick<MemoryRow, "faults" | "faultBytes">): string {
     if (row.faults === null) {
-        return "not reported";
+        return NOT_TRACED;
     }
     return row.faultBytes !== null && row.faultBytes > 0 ? `${row.faults} (${fmtBytes(row.faultBytes)})` : String(row.faults);
 }

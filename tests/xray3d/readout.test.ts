@@ -7,14 +7,15 @@ import {
     buildRows,
     chooseModel,
     cullLabels,
-    faultsReported,
     faultsText,
+    faultsTraced,
     FILE_ORDER,
     labelBox,
     modelFacts,
     modelOptionLabels,
     naturalCompare,
     nextSort,
+    NOT_TRACED,
     residentText,
     rowFacts,
     sortRows,
@@ -86,24 +87,53 @@ describe("buildRows", () => {
         ]);
     });
 
-    it("hard faults are null (not reported) until the session carries a fault report, then numbers, 0 included", () => {
+    it("hard faults: a total the events do not carry stays null (not traced), a traced 0 stays 0", () => {
+        // Tracing off: the table rows carry no totals.
         const quiet = tensorModel([tensor("a", 0, "attn", MIB), tensor("b", 0, "attn", MIB)]);
-        expect(faultsReported(quiet)).toBe(false);
-        expect(buildRows(quiet).map((r) => r.faults)).toEqual([null, null]);
+        expect(faultsTraced(quiet)).toBe(false);
+        expect(buildRows(quiet).map((r) => [r.faults, r.faultBytes])).toEqual([
+            [null, null],
+            [null, null],
+        ]);
 
-        const traced = tensorModel([tensor("a", 0, "attn", MIB), tensor("b", 0, "attn", MIB)], { faultLayers: [0] });
-        expect(faultsReported(traced)).toBe(true);
+        // Tracing on and nothing faulted: zeros, which are not "unknown".
+        const zero = { faultsTotal: 0, faultBytesTotal: 0 };
+        const traced = tensorModel([tensor("a", 0, "attn", MIB, zero), tensor("b", 0, "attn", MIB, zero)]);
+        expect(faultsTraced(traced)).toBe(true);
         expect(buildRows(traced).map((r) => [r.faults, r.faultBytes])).toEqual([
             [0, 0],
             [0, 0],
         ]);
 
-        const faulted = tensorModel([tensor("a", 0, "attn", MIB, { faultsTotal: 12, faultBytesTotal: 768 * KIB, faultedNow: true }), tensor("b", 0, "attn", MIB)]);
-        expect(faultsReported(faulted)).toBe(true);
-        expect(buildRows(faulted).map((r) => [r.faults, r.faultBytes, r.faultedNow])).toEqual([
+        // The per-layer totals alone do not turn an unknown tensor total into 0.
+        const layersOnly = tensorModel([tensor("a", 0, "attn", MIB)], { faultLayers: [0] });
+        expect(faultsTraced(layersOnly)).toBe(true);
+        expect(buildRows(layersOnly).map((r) => r.faults)).toEqual([null]);
+
+        // Rows without totals, then a fault entry for one tensor: that one is known, the other is not.
+        const mixed = tensorModel([tensor("a", 0, "attn", MIB, { faultsTotal: 12, faultBytesTotal: 768 * KIB, faultedNow: true }), tensor("b", 0, "attn", MIB)]);
+        expect(faultsTraced(mixed)).toBe(true);
+        expect(buildRows(mixed).map((r) => [r.faults, r.faultBytes, r.faultedNow])).toEqual([
             [12, 768 * KIB, true],
-            [0, 0, false],
+            [null, null, false],
         ]);
+    });
+
+    it("the fixture with tracing off: every row's hard faults are unknown; with tracing on, every row has a number", () => {
+        const off = buildXray3dView(xrayFixtureEvents({ hardFaultTracing: false })).models[0]!;
+        expect(off.mode).toBe("tensors");
+        expect(faultsTraced(off)).toBe(false);
+        expect(off.hardFaultTracing).toBeNull();
+        const rows = buildRows(off);
+        expect(rows).toHaveLength(111);
+        expect(rows.every((r) => r.faults === null && r.faultBytes === null && !r.faultedNow)).toBe(true);
+        expect(new Set(rows.map(faultsText))).toEqual(new Set(["not traced"]));
+        expect(summaryText(off, rows, true)).toContain("Hard faults are not traced.");
+
+        const on = buildXray3dView(xrayFixtureEvents()).models[0]!;
+        expect(faultsTraced(on)).toBe(true);
+        expect(buildRows(on).every((r) => typeof r.faults === "number" && typeof r.faultBytes === "number")).toBe(true);
+        expect(summaryText(on, buildRows(on), true)).toContain("0 tensors faulted in the cursor's tick.");
     });
 
     it("layers mode: one row per layer slot, without sizes, opening the model's newest event", () => {
@@ -218,10 +248,14 @@ describe("sorting the table", () => {
         expect(sortRows(rows, { key: "bytes", dir: "asc" }).map((r) => r.index)).toEqual([0, 2, 1, 3]);
     });
 
-    it("rows without a value sort last in both directions", () => {
-        const rows = [row(0, { faults: null }), row(1, { faults: 3 }), row(2, { faults: 0 }), row(3, { faults: null })];
-        expect(sortRows(rows, { key: "faults", dir: "desc" }).map((r) => r.index)).toEqual([1, 2, 0, 3]);
-        expect(sortRows(rows, { key: "faults", dir: "asc" }).map((r) => r.index)).toEqual([2, 1, 0, 3]);
+    it("rows without a value sort last in both directions, in file order among themselves", () => {
+        // Not traced (null) is not 0: it is never mixed in with the zeros.
+        const rows = [row(0, { faults: null }), row(1, { faults: 3 }), row(2, { faults: 0 }), row(3, { faults: null }), row(4, { faults: 0 })];
+        expect(sortRows(rows, { key: "faults", dir: "desc" }).map((r) => r.index)).toEqual([1, 2, 4, 0, 3]);
+        expect(sortRows(rows, { key: "faults", dir: "asc" }).map((r) => r.index)).toEqual([2, 4, 1, 0, 3]);
+        const unknown = [row(0, { faults: null }), row(1, { faults: null }), row(2, { faults: null })];
+        expect(sortRows(unknown, { key: "faults", dir: "desc" }).map((r) => r.index)).toEqual([0, 1, 2]);
+        expect(sortRows(unknown, { key: "faults", dir: "asc" }).map((r) => r.index)).toEqual([0, 1, 2]);
         const sizes = [row(0, { bytes: null }), row(1, { bytes: 7 })];
         expect(sortRows(sizes, { key: "bytes", dir: "asc" }).map((r) => r.index)).toEqual([1, 0]);
     });
@@ -296,7 +330,7 @@ describe("the words of the view", () => {
         expect(text).toBe(
             "big.gguf on pc: 4 tensors in 2 layers. X-ray's last sample: resident 1.7 GiB of 4.0 GiB (43%). " +
                 "Resident share by tensor: 1 cold, 1 under 25%, 0 at 25% to under 50%, 1 at 50% to under 90%, 1 at 90% or more. " +
-                "Hard faults are not reported. The table below lists every tensor.",
+                "Hard faults are not traced. The table below lists every tensor.",
         );
     });
 
@@ -325,8 +359,9 @@ describe("the words of the view", () => {
         expect(summaryText(empty, buildRows(empty), false)).toBe("m.gguf on host: nothing to draw at the replay cursor. No residency sample at the replay cursor yet.");
     });
 
-    it("words hard faults: a count, a count with bytes, or not reported", () => {
-        expect(faultsText({ faults: null, faultBytes: null })).toBe("not reported");
+    it("words hard faults: a count, a count with bytes, or not traced", () => {
+        expect(NOT_TRACED).toBe("not traced");
+        expect(faultsText({ faults: null, faultBytes: null })).toBe("not traced");
         expect(faultsText({ faults: 0, faultBytes: 0 })).toBe("0");
         expect(faultsText({ faults: 12, faultBytes: 768 * KIB })).toBe("12 (768.0 KiB)");
         expect(faultsText({ faults: 4, faultBytes: null })).toBe("4");
@@ -341,7 +376,7 @@ describe("the words of the view", () => {
         expect(rowFacts(row(0, { type: "F32", bytes: 16 * KIB, layer: -1, group: "norm", ratio: 0, faults: null, faultBytes: null }))).toEqual([
             "F32 · 16.0 KiB · outside the layers · group norm",
             "resident 0% (cold, not resident)",
-            "hard faults not reported",
+            "hard faults not traced",
         ]);
         // A layer cell (layers mode) has no type, size or group to state.
         expect(rowFacts(row(0, { type: "", bytes: null, group: "", ratio: 1, faults: 0, faultBytes: null }))).toEqual(["resident 100% (90% or more resident)", "hard faults 0"]);

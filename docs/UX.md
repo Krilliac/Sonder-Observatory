@@ -45,7 +45,9 @@ Implemented (src/renderer/, see src/renderer/README.md):
   sidebar with **Producers** and **Sources**; views as tabs: **Overview**
   (metric cards and timeline), **Events** (table), **3D Inference** (three.js
   pipeline, layer/operator, KV and token-probability views in
-  `src/inference3d/`), **Diagnostics**, **Agents**, **Compare** (two sessions,
+  `src/inference3d/`), **3D Memory** (three.js map of the model file's
+  tensors by resident share, from Sonder X-ray, in `src/xray3d/`),
+  **Diagnostics**, **Agents**, **Compare** (two sessions,
   A = baseline and B = candidate, each
   a recording or the current session, aligned by run, request or turn; a
   growing live session is re-analysed at most once per second); one replay
@@ -134,7 +136,7 @@ bottom. The chrome above the view has a height budget that
    pack closer.
 2. **Notices**: the synthetic notice is one line (two at most below 900 px)
    with the full sentence in its tooltip.
-3. **View bar**: the six view tabs in one row at every width. Where they do
+3. **View bar**: the seven view tabs in one row at every width. Where they do
    not fit, the tab rail scrolls sideways inside itself; keyboard focus and a
    view change bring the active tab on screen. The **Metrics** toggle sits at
    the end of the bar, outside the tablist.

@@ -8,8 +8,9 @@ import { inspectorEventId, openFixture, scrubTo, shot } from "./helpers";
 
 /**
  * 3D Memory tab (src/xray3d). The recording is the SYNTHETIC X-ray session of
- * scripts/xray-fixture-events.mjs (12 layers, a tensor table keyframe, tensor
- * changes and per-tensor hard faults), uploaded as a file like any recording.
+ * scripts/xray-fixture-events.mjs (12 layers, tensor table keyframes with
+ * fault totals, tensor changes and per-tensor hard faults on the main stream,
+ * as Sonder X-ray 0.2.0 sends them), uploaded as a file like any recording.
  * `window.__observatoryXray3d` (read-only) gives the block count, the block
  * ids and their projected screen positions, so picking goes through the real
  * pointer path of the scene.
@@ -126,9 +127,17 @@ test.describe("3D Memory", () => {
         expect((await hook(page, (h) => h.frameStats()))!.calls).toBeLessThan(12);
 
         const legend = page.getByRole("list", { name: "3D Memory legend" });
-        for (const text of ["Cold, not resident", "Under 25% resident", "90% or more resident", "Block depth: tensor bytes", "Rows, back and highest first: attn, ffn, norm, embd, output"]) {
+        for (const text of ["Cold, not resident", "Under 25% resident", "90% or more resident", "Block depth: tensor bytes", "Marker above a block"]) {
             await expect(legend).toContainText(text);
         }
+        // The rows are the groups inside the layers; the embeddings and output tensors are in the caps, not rows.
+        await expect(legend.locator("li").filter({ hasText: "Rows, back and highest first" })).toHaveText("Rows, back and highest first: attn, ffn, norm");
+        // Tracing is on in this recording: totals are numbers, 0 included, and nothing reads "not traced".
+        await expect(legend).not.toContainText("not traced");
+        const faultCell = (name: string) => page.locator(`.x3d-table tr[data-row="${name}"] td:last-child > span:first-child`);
+        await expect(faultCell("blk.5.ffn_up.weight")).toHaveText("0");
+        await expect(faultCell("blk.3.ffn_up.weight")).toHaveText(/^\d+ \(\d+(\.\d)? [KMG]iB\)$/);
+        await expect(page.locator(".x3d-facts")).toContainText("hard-fault tracing on");
         const summary = page.locator("#x3d-summary");
         await expect(summary).toContainText(`${MODEL_FILE} on synthetic-host (synthetic data): ${TENSORS} tensors in 12 layers`);
         await expect(summary).toContainText(/resident \d+(\.\d)? [KMG]iB of \d+(\.\d)? [KMG]iB \(\d+%\)/);
@@ -229,9 +238,11 @@ test.describe("3D Memory", () => {
         await expect(page.locator('[data-notice="no-model"]')).toBeVisible();
         expect(await hook(page, (h) => [h.mode(), h.blockCount()])).toEqual(["empty", 0]);
 
-        // Just after a per-tensor fault report: those tensors are marked and flash.
+        // Just after a per-tensor fault report (a main-stream event of the tick): those tensors are marked and flash.
         const faultEvent = EVENTS.find((e) => e.event_type === "xray.faults.tensors")!;
-        const faultedNames = (faultEvent.attributes as { tensors: { tensor: string }[] }).tensors.map((t) => t.tensor);
+        expect(faultEvent.producer.stream).toBeUndefined();
+        const faultedNames = (faultEvent.attributes as { tensors: { tensor: string; hard_faults: number }[] }).tensors.filter((t) => t.hard_faults > 0).map((t) => t.tensor);
+        expect(faultedNames).toHaveLength(18);
         await scrubTo(page, scrubValueAfter(faultEvent));
         await expect.poll(() => hook(page, (h) => h.faulted().length)).toBe(faultedNames.length);
         expect(await hook(page, (h) => h.faulted())).toEqual(faultedNames);
@@ -267,6 +278,35 @@ test.describe("3D Memory", () => {
         const stats = (await hook(page, (h) => h.sceneStats()))!;
         expect(stats.allocations).toBeLessThanOrEqual(4);
         expect(stats.layouts).toBeGreaterThan(layoutsAtEnd);
+    });
+
+    test("without hard-fault tracing the hard-faults column, the hover label, the legend and the summary read not traced, never 0", async ({ page }) => {
+        const untraced = xrayFixtureEvents({ hardFaultTracing: false });
+        expect(untraced.some((e) => e.event_type === "xray.faults.tensors" || e.event_type === "xray.faults.sample" || e.event_type === "xray.fault_tracing")).toBe(false);
+        await openRecording(page, untraced, "", "xray-untraced.ndjson");
+        expect(await hook(page, (h) => [h.mode(), h.blockCount(), h.rowCount(), h.faulted().length])).toEqual(["tensors", TENSORS, TENSORS, 0]);
+        // Every row's hard-faults cell: the words, not a number and not a dash.
+        const cells = page.locator(".x3d-table tbody tr td:last-child > span:first-child");
+        await expect(cells).toHaveCount(TENSORS);
+        expect(new Set(await cells.allTextContents())).toEqual(new Set(["not traced"]));
+        await expect(page.locator(".x3d-table tbody .x3d-now:visible")).toHaveCount(0);
+        await expect(page.locator("#x3d-summary")).toContainText("Hard faults are not traced.");
+        await expect(page.locator("#x3d-summary")).not.toContainText("faulted in the cursor's tick");
+        const legend = page.getByRole("list", { name: "3D Memory legend" });
+        await expect(legend).toContainText("Hard faults: not traced");
+        await expect(legend).not.toContainText("Marker above a block");
+        await expect(page.locator(".x3d-facts")).not.toContainText("hard-fault tracing");
+        // Sorting by hard faults keeps the file order: there is nothing to order by.
+        await page.locator('.x3d-table th[data-column="faults"]').getByRole("button").click();
+        await expect(page.locator(".x3d-table tbody tr").first()).toHaveAttribute("data-row", TENSOR_NAMES[0]!);
+        // The hover label and the selection readout say the same.
+        await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
+        const point = await hook(page, (h) => h.screenPoint("blk.5.ffn_up.weight"));
+        expect(point).not.toBeNull();
+        await page.mouse.move(point!.x, point!.y);
+        await expect(page.locator(".x3d-hover")).toContainText("hard faults not traced");
+        await page.mouse.click(point!.x, point!.y);
+        await expect(page.locator(".x3d-selection")).toContainText("hard faults not traced");
     });
 
     test("mid-session two layers are cold: the table and the summary say so", async ({ page }, testInfo) => {

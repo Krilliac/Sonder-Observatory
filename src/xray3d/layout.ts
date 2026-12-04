@@ -5,8 +5,16 @@
  *
  * World axes (y is up):
  *   x  embeddings cap | layer 0 ... layer N-1 | output cap
- *   y  one row per tensor group; the first row is the highest
+ *   y  one row per tensor group that occurs inside the layers; the first row
+ *      is the highest
  *   z  the tensors of one layer and group side by side, in file order
+ *
+ * The two caps hold the tensors outside the layers (`layer` -1): group `embd`
+ * in front of the first layer, every other one behind the last. They are
+ * columns only and never add a row. A cap tensor whose group has a row sits on
+ * that row; the others (`embd`, `output`, any group the layers do not use) are
+ * stacked in the cap's cells, back row first, inside the depth the rows
+ * already have (`placeTensors`).
  *
  * The rows form a terrace: each row is one step lower than the row before it
  * and starts where that row ends on z, so from the default view (in front and
@@ -41,7 +49,7 @@ export const DEPTH_CAP_BYTES = 1024 * 1024 * 1024;
 /** Depth of the largest block: every tensor of DEPTH_CAP_BYTES or more. */
 export const MAX_DEPTH = MIN_DEPTH * (DEPTH_CAP_BYTES / DEPTH_FLOOR_BYTES) ** 0.25;
 
-/** A cap cell wraps into another cap column once it is deeper than this (and than the layers' deepest cell of that row). */
+/** A cap cell of its row's own group wraps into another cap column once it is deeper than this (and than the layers' deepest cell of that row). */
 export const CAP_WRAP_DEPTH = 6;
 /** Depth of a per-layer slab ("layers" mode: an X-ray that sends no tensor table). */
 export const SLAB_DEPTH = 2.4;
@@ -76,7 +84,10 @@ export interface BlockSlot extends Box {
     index: number;
     /** Index into `MemoryLayout.columns`. */
     column: number;
-    /** Index into `MemoryLayout.rows`; 0 in layers mode. */
+    /**
+     * Index into `MemoryLayout.rows`; 0 in layers mode. For a cap tensor whose group has no row this is the
+     * row whose height and band it is stacked in, not its group.
+     */
     row: number;
 }
 
@@ -181,11 +192,11 @@ function shortName(name: string): string {
 }
 
 /**
- * Label anchors, most important first: the group of each row that has layer
- * blocks (left of its first layer block), the two caps (in front of their
- * column), the GPU adapters (above their column), then every
- * `layerLabelStep`-th layer (in front of the layers). A row that only a cap
- * fills gets no row label: the cap's own label is beside its block.
+ * Label anchors, most important first: the group of each row (left of its
+ * first layer block), the two caps (in front of their column), the GPU
+ * adapters (above their column), then every `layerLabelStep`-th layer (in
+ * front of the layers). Cap blocks never move a row label: the caps have
+ * their own.
  */
 function placeLabels(placed: Placed, gpu: readonly GpuSlot[]): LabelAnchor[] {
     const { blocks, columns, rows } = placed;
@@ -317,9 +328,29 @@ export function slotLayers(model: Pick<Xray3dModel, "layerBucket" | "layerCount"
     return { from, to: Math.max(from, to) };
 }
 
+/**
+ * Places the blocks of a tensor table.
+ *
+ * Rows: the groups that occur on tensors inside layers (`layer` >= 0), in
+ * `orderGroups` order. A table with no layer tensor at all has no layer axis,
+ * so there its groups are the rows.
+ *
+ * Caps (tensors with `layer` -1; group `embd` in front, the rest behind):
+ * 1. A cap tensor whose group has a row goes to that row's cell of its cap,
+ *    wrapping into a further cap column when the cell would get deeper than
+ *    `CAP_WRAP_DEPTH` (or the layers' deepest cell of the row, if deeper).
+ * 2. The other cap tensors are stacked in file order into the cap's cells,
+ *    back row first: a cell takes tensors while they fit inside the depth its
+ *    row already has (from the layers and from 1), then the next row, and
+ *    after the last row a further cap column. So they add no row and do not
+ *    make a row deeper.
+ * 3. A tensor deeper than every row takes a cap column of its own, in the
+ *    deepest row (that row then grows to hold it).
+ */
 function placeTensors(model: Xray3dModel): Placed {
     const tensors = model.tensors;
-    const groups = orderGroups(tensors.map((t) => t.group));
+    const inLayers = tensors.filter((t) => t.layer >= 0).map((t) => t.group);
+    const groups = orderGroups(inLayers.length > 0 ? inLayers : tensors.map((t) => t.group));
     const rowOf = new Map(groups.map((g, i) => [g, i]));
     const rowCount = groups.length;
     const depth = tensors.map((t) => blockDepth(t.bytes));
@@ -338,14 +369,17 @@ function placeTensors(model: Xray3dModel): Placed {
     const layerCells = layerIds.map(emptyRows);
     const front = emptyRows();
     const back = emptyRows();
+    // Cap tensors whose group has no row, in file order.
+    const frontLoose: number[] = [];
+    const backLoose: number[] = [];
     tensors.forEach((t, i) => {
-        const row = rowOf.get(t.group)!;
+        const row = rowOf.get(t.group);
         if (t.layer >= 0) {
-            layerCells[rankOf.get(t.layer)!]![row]!.push(i);
-        } else if (t.group === "embd") {
-            front[row]!.push(i);
+            layerCells[rankOf.get(t.layer)!]![row!]!.push(i);
+        } else if (row === undefined) {
+            (t.group === "embd" ? frontLoose : backLoose).push(i);
         } else {
-            back[row]!.push(i);
+            (t.group === "embd" ? front : back)[row]!.push(i);
         }
     });
 
@@ -373,6 +407,56 @@ function placeTensors(model: Xray3dModel): Placed {
     };
     const frontColumns = wrapCap(front);
     const backColumns = wrapCap(back);
+
+    // The depth each row has before the loose cap tensors are stacked into it.
+    const natural = groups.map((_, row) => {
+        let deepest = MIN_DEPTH;
+        for (const column of [...layerCells, ...frontColumns, ...backColumns]) {
+            deepest = Math.max(deepest, cellDepth(column[row]!));
+        }
+        return deepest;
+    });
+    let deepestRow = 0;
+    natural.forEach((d, row) => {
+        if (d > natural[deepestRow]!) {
+            deepestRow = row;
+        }
+    });
+    const stackCap = (columns: number[][][], ids: readonly number[]): void => {
+        let c = 0;
+        let r = 0;
+        // The cursor (cap column, row) only moves forward, so file order is kept along x, then down the rows, then along z.
+        for (const i of ids) {
+            let placed = false;
+            while (!placed) {
+                while (columns.length <= c) {
+                    columns.push(emptyRows());
+                }
+                const column = columns[c]!;
+                while (!placed && r < rowCount) {
+                    const cell = column[r]!;
+                    const need = cell.length > 0 ? cellDepth(cell) + TENSOR_GAP + depth[i]! : depth[i]!;
+                    if (need <= natural[r]! + 1e-9) {
+                        cell.push(i);
+                        placed = true;
+                    } else {
+                        r += 1;
+                    }
+                }
+                if (!placed) {
+                    if (column.every((cell) => cell.length === 0)) {
+                        // Deeper than every row: alone in this column, in the deepest row.
+                        column[deepestRow]!.push(i);
+                        placed = true;
+                    }
+                    c += 1;
+                    r = 0;
+                }
+            }
+        }
+    };
+    stackCap(frontColumns, frontLoose);
+    stackCap(backColumns, backLoose);
 
     const columns: ColumnSlot[] = [];
     const cells: number[][][] = [];
