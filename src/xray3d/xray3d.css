@@ -108,7 +108,8 @@
     min-width: 0;
 }
 
-.x3d-colour-by {
+.x3d-colour-by,
+.x3d-show {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -120,7 +121,22 @@
     color: var(--color-muted);
 }
 
-.x3d-colour-option {
+/* "Show" (one model, or all of them) is on the page only while more than one model is in view. It then stands on a
+   line of its own above "Colour by", and the two labels take the same width so the options line up. */
+.x3d-show .x3d-colour-label,
+.x3d-show:not([hidden]) ~ .x3d-colour-by .x3d-colour-label {
+    min-width: 5em;
+}
+
+/* The lines of "Show" stand between the two controls: room above "Colour by" as well. */
+.x3d-show,
+.x3d-show-reason:not(:empty),
+.x3d-show-status:not(:empty) {
+    margin-bottom: var(--space-1);
+}
+
+.x3d-colour-option,
+.x3d-show-option {
     display: inline-flex;
     align-items: center;
     gap: var(--space-2);
@@ -128,7 +144,8 @@
 }
 
 /* The app's text-field box (padding, 32px minimum height) is not for a radio button: the row stays one text line high. */
-.x3d-colour-option input {
+.x3d-colour-option input,
+.x3d-show-option input {
     margin: 0;
     padding: 0;
     min-height: 0;
@@ -136,25 +153,31 @@
 
 /* The app's text-field focus glow is not for a radio button either; the keyboard ring (the global :focus-visible
    outline) stays. */
-.x3d-colour-option input:focus {
+.x3d-colour-option input:focus,
+.x3d-show-option input:focus {
     box-shadow: none;
 }
 
 /* A mode whose data is not in view; the line under the control and its title say what it needs. */
-.x3d-colour-option.disabled {
+.x3d-colour-option.disabled,
+.x3d-show-option.disabled {
     color: var(--color-muted);
 }
 
 /* Under the control: why an option is disabled (always readable, not only on hover), and the status line. Both
    are empty, and so take no room, in a session that has the data of all three modes. */
 .x3d-colour-reasons,
-.x3d-colour-status {
+.x3d-colour-status,
+.x3d-show-reason,
+.x3d-show-status {
     margin: 0;
     max-width: 60ch;
 }
 
 .x3d-colour-reasons:not(:empty),
-.x3d-colour-status:not(:empty) {
+.x3d-colour-status:not(:empty),
+.x3d-show-reason:not(:empty),
+.x3d-show-status:not(:empty) {
     margin-top: var(--space-2);
 }
 
@@ -264,6 +287,13 @@
 .x3d-label-gpu {
     translate: -50% -100%;
     color: var(--color-text);
+}
+
+/* A model's name, in the gap behind the model while several are shown: it ends at its anchor and sits above it. */
+.x3d-label-model {
+    translate: -100% -100%;
+    color: var(--color-text);
+    font-weight: var(--font-weight-medium);
 }
 
 /* The five tones of the mode shown ("Colour by"), inside the canvas frame (bottom left). Opaque surface and
@@ -383,6 +413,13 @@
     border: none;
     border-radius: 0;
     background: var(--color-muted);
+}
+
+/* Several models one behind another. */
+.x3d-sw-models {
+    border: none;
+    border-radius: 0;
+    background: linear-gradient(180deg, var(--color-muted) 0 4px, transparent 4px 8px, var(--color-muted) 8px 12px);
 }
 
 .x3d-sw-rows {
@@ -530,6 +567,15 @@
     min-width: 47rem;
 }
 
+/* With the "Model" column (only while several models are shown) there is one more. */
+.x3d-table[data-mode="tensors"][data-models] {
+    min-width: 50rem;
+}
+
+.x3d-table[data-mode="tensors"][data-models][data-change] {
+    min-width: 57rem;
+}
+
 .x3d-table thead th {
     position: sticky;
     top: 0;
@@ -558,6 +604,12 @@
 }
 
 .x3d-table .x3d-name {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+.x3d-table .x3d-model-cell {
+    max-width: 16rem;
     white-space: normal;
     overflow-wrap: anywhere;
 }

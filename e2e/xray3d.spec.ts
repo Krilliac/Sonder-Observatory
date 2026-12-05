@@ -2,11 +2,13 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page, type TestInfo } from "@playwright/test";
+import { build } from "vite";
 import { xrayFixtureEvents } from "../scripts/xray-fixture-events.mjs";
 import type { ObservatoryEvent } from "../src/protocol/events";
 import { buildXray3dView } from "../src/xray3d/model";
-import { buildRows, changeText, chooseModel, colourScale, colourUnavailable, resolveColourBy, rowTone } from "../src/xray3d/readout";
+import { buildRows, changeText, chooseModel, colourScale, colourUnavailable, memoryNotices, resolveColourBy, rowTone } from "../src/xray3d/readout";
 import type { MemoryPalette } from "../src/xray3d/scene";
+import { modelShortLabels, modelsInView, shownModelLines, shownRowId, shownSummary, showModels } from "../src/xray3d/showAll";
 import { inspectorEventId, openFixture, scrubTo, shot } from "./helpers";
 
 /**
@@ -41,6 +43,8 @@ interface Hook {
     palette(): MemoryPalette | null;
     colourBy(): "resident" | "faults" | "recency";
     blockTones(): number[];
+    showMode(): "one" | "all";
+    modelsShown(): number;
 }
 
 declare global {
@@ -2127,3 +2131,1334 @@ for (const theme of ["dark", "light"] as const) {
         }
     });
 }
+
+function showGroup(page: Page) {
+    return page.getByRole("radiogroup", { name: "Show" });
+}
+
+function showRadio(page: Page, name: "One model" | "All models") {
+    return showGroup(page).getByRole("radio", { name, exact: true });
+}
+
+/** Chooses "All models" and waits until `models` of them are shown. */
+async function showAllModels(page: Page, models: number): Promise<void> {
+    await showRadio(page, "All models").check();
+    await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["all", models]);
+}
+
+/** Per model key, the client rectangle around all of its blocks as drawn ("All models": a block id starts with its model's key). */
+function modelRects(page: Page): Promise<Record<string, Rect>> {
+    return hook(page, (h) => {
+        const out: Record<string, { left: number; top: number; right: number; bottom: number }> = {};
+        for (const id of h.blockIds()) {
+            const box = h.screenBox(id);
+            if (!box) {
+                continue;
+            }
+            // A row id of several models: the length of the model key, ":", the key, "/", the row's own id (`shownRowId`).
+            const colon = id.indexOf(":");
+            const key = id.slice(colon + 1, colon + 1 + Number(id.slice(0, colon)));
+            const r = out[key] ?? { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity };
+            out[key] = { left: Math.min(r.left, box.left), top: Math.min(r.top, box.top), right: Math.max(r.right, box.right), bottom: Math.max(r.bottom, box.bottom) };
+        }
+        return out;
+    });
+}
+
+/** The client rectangles of the parts of the tab that must not overlap, and of every label over the canvas. */
+function showRects(page: Page) {
+    return page.evaluate(() => {
+        const rect = (el: Element) => {
+            const r = el.getBoundingClientRect();
+            return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+        };
+        const q = (selector: string): Element => document.querySelector(`#view-xray3d ${selector}`)!;
+        return {
+            page: { scrollWidth: document.documentElement.scrollWidth, innerWidth: window.innerWidth },
+            show: rect(q(".x3d-show")),
+            colourBy: rect(q(".x3d-colour-by")),
+            controls: rect(q(".x3d-colour")),
+            picker: rect(q(".x3d-picker")),
+            model: rect(q(".x3d-model")),
+            camera: rect(q(".x3d-camera")),
+            wrap: rect(q(".x3d-canvas-wrap")),
+            key: rect(q(".x3d-key")),
+            labels: [...document.querySelectorAll("#view-xray3d .x3d-label")].map((el) => ({ id: (el as HTMLElement).dataset.label ?? "", ...rect(el) })),
+        };
+    });
+}
+
+/** Asserts that every model is drawn inside the canvas, that no two models are drawn over each other, and that each has its name over the canvas. */
+async function expectModelsApart(page: Page, keys: readonly string[], names: readonly string[]): Promise<void> {
+    await expect.poll(() => hook(page, (h) => h.frameStats()?.frames ?? 0)).toBeGreaterThan(0);
+    await expect(page.locator('#view-xray3d .x3d-label[data-label^="model:"]')).toHaveText([...names]);
+    const rects = await modelRects(page);
+    const m = await showRects(page);
+    expect(Object.keys(rects).sort()).toEqual([...keys].sort());
+    keys.forEach((key, i) => {
+        const r = rects[key]!;
+        expect(r.left, `${key} left`).toBeGreaterThanOrEqual(m.wrap.left);
+        expect(r.right, `${key} right`).toBeLessThanOrEqual(m.wrap.right);
+        expect(r.top, `${key} top`).toBeGreaterThanOrEqual(m.wrap.top);
+        expect(r.bottom, `${key} bottom`).toBeLessThanOrEqual(m.wrap.bottom);
+        for (const other of keys.slice(i + 1)) {
+            expect(intersects(r, rects[other]!), `${key} over ${other}`).toBe(false);
+        }
+        if (i > 0) {
+            // The first model is the furthest back: each next one is drawn below it.
+            expect(r.top, `${key} below the model behind it`).toBeGreaterThan(rects[keys[i - 1]!]!.bottom);
+        }
+    });
+    // No label over another label or over the key, and every label inside the canvas frame.
+    m.labels.forEach((a, i) => {
+        expect(a.left, a.id).toBeGreaterThanOrEqual(m.wrap.left - 0.5);
+        expect(a.right, a.id).toBeLessThanOrEqual(m.wrap.right + 0.5);
+        expect(a.top, a.id).toBeGreaterThanOrEqual(m.wrap.top - 0.5);
+        expect(a.bottom, a.id).toBeLessThanOrEqual(m.wrap.bottom + 0.5);
+        expect(intersects(a, m.key), `${a.id} under the key`).toBe(false);
+        for (const b of m.labels.slice(i + 1)) {
+            expect(intersects(a, b), `${a.id} over ${b.id}`).toBe(false);
+        }
+    });
+}
+
+/** The models in view of a recording at its end, in the order "All models" draws them, with their short names and rows. */
+function shownAtEnd(events: readonly ObservatoryEvent[], by: "resident" | "faults" | "recency" = "resident") {
+    const view = buildXray3dView(events);
+    const inView = modelsInView(view.models);
+    const together = showModels(inView, modelShortLabels(view.models), by);
+    return { view, inView, shown: together.shown, keys: inView.map((m) => m.key), names: together.shown.map((s) => s.label), blocks: together.shown.reduce((n, s) => n + s.rows.length, 0) };
+}
+
+/** Scrubber value (0..1000) of a time in a recording. */
+function scrubValueAt(events: readonly ObservatoryEvent[], ns: number): number {
+    const first = events[0]!.mono_ns;
+    const last = events[events.length - 1]!.mono_ns;
+    return Math.round(((ns - first) / (last - first)) * 1000);
+}
+
+/**
+ * SYNTHETIC: two X-ray instances, the second cut off right after it reports its model file mapped: that model is in
+ * view with no tensor list and no residency sample yet, so it has nothing to show beside the first.
+ */
+const SECOND_NOT_SAMPLED: ObservatoryEvent[] = (() => {
+    const second = xrayFixtureEvents({ instanceId: "xr-0000000000b2", layers: 6, startMonoNs: EVENTS[0]!.mono_ns + 500_000 }) as ObservatoryEvent[];
+    const mapped = second.findIndex((e) => e.event_type === "xray.model.mapped");
+    return [...EVENTS, ...second.slice(0, mapped + 1)].sort((a, b) => a.mono_ns - b.mono_ns);
+})();
+
+const SECOND = 1_000_000_000;
+const SHOW_ALONE = "All models is not available at the replay cursor: only one model is in view. Showing One model until a second model returns.";
+const SHOW_TOO_MANY = "All models is not available at the replay cursor: more than four models in view. Showing One model until there are four or fewer.";
+const MODEL_COLUMNS = ["Model", ...SEVEN_COLUMNS];
+/** SYNTHETIC: one process with a main and a draft model (two files). */
+const MAIN_AND_DRAFT: ObservatoryEvent[] = xrayFixtureEvents({ models: 2 });
+/** SYNTHETIC: two X-ray instances connected at once, watching the same model file (12 and 6 layers). */
+const TWO_INSTANCES: ObservatoryEvent[] = [...EVENTS, ...(xrayFixtureEvents({ instanceId: "xr-0000000000b2", layers: 6, startMonoNs: EVENTS[0]!.mono_ns + 500_000 }) as ObservatoryEvent[])].sort(
+    (a, b) => a.mono_ns - b.mono_ns,
+);
+
+/** SYNTHETIC: `events` with every `pid` attribute set to `pid`, or taken out for null (an X-ray that does not report the process id). */
+function withPid(events: readonly ObservatoryEvent[], pid: number | null): ObservatoryEvent[] {
+    return events.map((e) => {
+        const attributes = { ...(e.attributes as Record<string, unknown>) };
+        if (!("pid" in attributes)) {
+            return e;
+        }
+        if (pid === null) {
+            delete attributes.pid;
+        } else {
+            attributes.pid = pid;
+        }
+        return { ...e, attributes } as ObservatoryEvent;
+    });
+}
+
+/** SYNTHETIC: a second X-ray instance attaches 20 s into the first one's session (one model in view before that, two after). */
+function lateSecondInstance(): ObservatoryEvent[] {
+    const late = xrayFixtureEvents({ instanceId: "xr-0000000000b2", layers: 6, ticks: 15, startMonoNs: EVENTS[0]!.mono_ns + 20 * SECOND }) as ObservatoryEvent[];
+    return [...EVENTS, ...late].sort((x, y) => x.mono_ns - y.mono_ns);
+}
+
+/**
+ * "Show: One model | All models". Every recording here is SYNTHETIC (scripts/xray-fixture-events.mjs), one or more
+ * producers merged by time. Ran on Windows Chromium on 2026-12-04; Linux fonts are checked by CI.
+ */
+test.describe("3D Memory: Show", () => {
+    test("a recording with one model has no Show control, and its table header is unchanged", async ({ page }) => {
+        await openRecording(page, EVENTS);
+        await expect(showGroup(page)).toBeHidden();
+        await expect(page.locator("#view-xray3d .x3d-show")).toHaveCount(1);
+        await expect(page.locator("#view-xray3d .x3d-show-reason")).toHaveText("");
+        await expect(page.locator("#view-xray3d .x3d-show-status")).toHaveText("");
+        expect(await hook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["one", 1]);
+        expect(await page.locator(".x3d-table thead th").allTextContents()).toEqual(SEVEN_COLUMNS);
+        await expect(page.locator("#view-xray3d .x3d-picker")).toBeHidden();
+        await expect(page.locator('#view-xray3d .x3d-label[data-label^="model:"]')).toHaveCount(0);
+        await expect(page.locator("#x3d-gpu-title")).toHaveText("GPU memory of the process");
+        await expect(page.getByRole("list", { name: "3D Memory legend" }).locator('li[data-legend="model"]')).toHaveCount(0);
+    });
+
+    test("a main and a draft model of one process: One model by default; All models draws both, with a Model column, one set of GPU columns and each model on its own hard-fault scale", async ({ page }, testInfo) => {
+        const at = shownAtEnd(MAIN_AND_DRAFT);
+        expect(at.names).toEqual(["synthetic-xray-12l.gguf", "synthetic-xray-aux.gguf"]);
+        expect(new Set(at.inView.map((m) => m.instance)).size).toBe(1);
+        await openRecording(page, MAIN_AND_DRAFT, "", "xray-main-and-draft.ndjson");
+
+        // The default is what the tab showed before: one model, the picker, seven columns.
+        await expect(showGroup(page)).toBeVisible();
+        expect(await showGroup(page).locator("label").allTextContents()).toEqual(["One model", "All models"]);
+        await expect(showRadio(page, "One model")).toBeChecked();
+        await expect(showRadio(page, "All models")).toBeEnabled();
+        expect(await hook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["one", 1]);
+        expect(await page.locator(".x3d-table thead th").allTextContents()).toEqual(SEVEN_COLUMNS);
+        const picker = page.locator("#x3d-model");
+        await expect(picker).toHaveAccessibleName("Model");
+        // In the toolbar row, in the same box as "Colour by" and above it (the lines of "Show" stand between the two).
+        expect(await showGroup(page).evaluate((el) => [el.closest(".x3d-bar") !== null, el.parentElement?.className, el.parentElement?.firstElementChild === el])).toEqual([true, "x3d-colour", true]);
+
+        await showAllModels(page, 2);
+        expect(await hook(page, (h) => [h.blockCount(), h.rowCount(), h.modelKey(), h.mode()])).toEqual([at.blocks, at.blocks, null, "tensors"]);
+        expect(await hook(page, (h) => h.blockIds())).toEqual(at.shown.flatMap((s) => s.rows.map((r) => r.id)));
+        expect(await page.locator(".x3d-table thead th").allTextContents()).toEqual(MODEL_COLUMNS);
+        await expect(page.locator(".x3d-table tbody tr")).toHaveCount(at.blocks);
+        expect(await page.locator(".x3d-table tbody tr td.x3d-model-cell").evaluateAll((els) => [...new Set(els.map((el) => el.textContent))])).toEqual(at.names);
+        await expect(page.locator(".x3d-table-count")).toContainText(`${at.blocks} tensors of 2 models · model and file order`);
+        await expect(page.locator("#view-xray3d .x3d-facts")).toHaveText("2 models shown");
+        await expect(page.locator("#view-xray3d .tag-synthetic")).toBeVisible();
+        await expect(page.locator("#view-xray3d canvas")).toHaveAttribute("aria-label", "3D memory map of 2 models");
+        await expect(page.locator("#x3d-summary")).toContainText("2 models at the replay cursor, drawn one behind another.");
+        for (const s of at.shown) {
+            await expect(page.locator("#x3d-summary")).toContainText(`${s.label} on synthetic-host (synthetic data): ${s.rows.length} tensors`);
+        }
+        // Each block in its own model's tone.
+        expect(await drawnTones(page)).toEqual(at.shown.flatMap((s) => s.rows.map((r) => rowTone(r, s.scale))));
+        await expectModelsApart(page, at.keys, at.names);
+        // VRAM is per process: the two models of one process share one column.
+        expect(await hook(page, (h) => [h.gpuBox(0) !== null, h.gpuBox(1)])).toEqual([true, null]);
+        await expect(page.locator("#x3d-gpu-title")).toHaveText("GPU memory per process");
+        await expect(page.locator(".x3d-gpu-item")).toHaveCount(1);
+        await expect(page.locator(".x3d-gpu-item strong")).toContainText(`process of ${at.names.join(" and ")}`);
+        const legend = page.getByRole("list", { name: "3D Memory legend" });
+        await expect(legend.locator('li[data-legend="model"]')).toHaveText(shownModelLines("resident", at.shown));
+        await expect(legend).toContainText("the models of one process share one set of columns");
+        await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
+        await viewportShot(page, testInfo, "xray3d-all-main-and-draft-dark");
+
+        // Hard faults: each model against its own maximum, and the key says so.
+        await colourBy(page, "Hard faults");
+        const faults = shownAtEnd(MAIN_AND_DRAFT, "faults");
+        expect(faults.shown.map((s) => s.scale.by)).toEqual(["faults", "faults"]);
+        const key = page.getByRole("group", { name: "Block colour: hard faults against each model's own maximum" });
+        await expect(key.locator(".x3d-key-title")).toHaveText("Hard faults (max per model)");
+        await expect(legend.locator('li[data-legend="model"]')).toHaveText(shownModelLines("faults", faults.shown));
+        await expect(legend.locator('li[data-legend="model"]').first()).toContainText(`largest hard-fault total ${faults.shown[0]!.scale.faultMax}`);
+        expect(await drawnTones(page)).toEqual(faults.shown.flatMap((s) => s.rows.map((r) => rowTone(r, s.scale))));
+        expect(await swatches(page, "faults")).toEqual(faults.shown.flatMap((s) => s.rows.map((r) => [r.id, `x3d-tone xray-${TONE_CLASS[rowTone(r, s.scale)]}`])));
+        await colourBy(page, "Resident");
+
+        // One selection across the models: a row of the second model, named with its model in the readout.
+        const second = at.shown[1]!;
+        const target = second.rows.find((r) => r.name === "blk.2.attn_q.weight")!;
+        await page.locator(`[data-row-button="${target.id}"]`).click();
+        expect(await hook(page, (h) => h.selected())).toBe(target.id);
+        await expect(page.locator(".x3d-selection")).toContainText(`Selected blk.2.attn_q.weight · model ${second.label} ·`);
+        await expect(page.locator(".x3d-table tr.selected")).toHaveCount(1);
+        // The hover label names the model too.
+        await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
+        const at2 = await page.evaluate((id) => window.__observatoryXray3d!.screenPoint(id), at.shown[0]!.rows.find((r) => r.name === "blk.5.ffn_up.weight")!.id);
+        expect(at2).not.toBeNull();
+        await page.mouse.move(at2!.x, at2!.y);
+        await expect(page.locator("#view-xray3d .x3d-hover")).toContainText("blk.5.ffn_up.weight");
+        await expect(page.locator("#view-xray3d .x3d-hover .x3d-hover-line").first()).toHaveText(`model ${at.names[0]!}`);
+        await page.mouse.move(0, 0);
+
+        // The picker is a filter of the table: the scene keeps both models.
+        await expect(picker).toHaveAccessibleName("Table rows");
+        expect(await picker.locator("option").allTextContents()).toEqual(["All", ...at.names]);
+        await expect(picker).toHaveValue("");
+        const before = await modelRects(page);
+        await picker.selectOption(second.model.key);
+        await expect(page.locator(".x3d-table tbody tr")).toHaveCount(second.rows.length);
+        expect(await page.locator(".x3d-table tbody tr td.x3d-model-cell").evaluateAll((els) => [...new Set(els.map((el) => el.textContent))])).toEqual([second.label]);
+        await expect(page.locator(".x3d-table-count")).toContainText(`${second.rows.length} tensors of 1 model`);
+        expect(await page.locator(".x3d-table-wrap").evaluate((el) => el.scrollTop)).toBe(0);
+        expect(await hook(page, (h) => [h.showMode(), h.modelsShown(), h.blockCount(), h.selected()])).toEqual(["all", 2, at.blocks, target.id]);
+        // Nothing in the scene moved, and nothing above the canvas changed size.
+        expect(await modelRects(page)).toEqual(before);
+        await expect(page.locator("#view-xray3d .x3d-facts")).toHaveText("2 models shown");
+
+        // "Reset view" returns to the fit of all models.
+        await page.locator('#view-xray3d [data-camera="in"]').click();
+        await page.locator('#view-xray3d [data-camera="left"]').click();
+        await expect.poll(() => modelRects(page)).not.toEqual(before);
+        await page.locator('#view-xray3d [data-camera="reset"]').click();
+        await expect.poll(() => modelRects(page)).toEqual(before);
+
+        // Back to one model: the model the table was filtered to, with the selection kept, and the seven columns.
+        await showRadio(page, "One model").check();
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown(), h.modelKey(), h.selected()])).toEqual(["one", 1, second.model.key, "blk.2.attn_q.weight"]);
+        expect(await page.locator(".x3d-table thead th").allTextContents()).toEqual(SEVEN_COLUMNS);
+        await expect(picker).toHaveAccessibleName("Model");
+        await expect(picker).toHaveValue(second.model.key);
+    });
+
+    test("keyboard: Show is one Tab stop and the arrow keys move the choice", async ({ page }) => {
+        await openRecording(page, MAIN_AND_DRAFT, "", "xray-main-and-draft.ndjson");
+        await showRadio(page, "One model").focus();
+        await page.keyboard.press("ArrowRight");
+        await expect(showRadio(page, "All models")).toBeChecked();
+        await expect(showRadio(page, "All models")).toBeFocused();
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["all", 2]);
+        // Tab leaves the group for "Colour by": one stop each.
+        await page.keyboard.press("Tab");
+        await expect(colourRadio(page, "Resident")).toBeFocused();
+        await page.keyboard.press("Shift+Tab");
+        await expect(showRadio(page, "All models")).toBeFocused();
+        await page.keyboard.press("ArrowLeft");
+        await expect(showRadio(page, "One model")).toBeChecked();
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["one", 1]);
+    });
+
+    test("the choice survives a scrub, falls back to one model before the second model appears and says so once, and returns with it", async ({ page }) => {
+        // SYNTHETIC: a second X-ray instance attaches 20 s into the first one's session.
+        const start = EVENTS[0]!.mono_ns;
+        const late = xrayFixtureEvents({ instanceId: "xr-0000000000b2", layers: 6, ticks: 15, startMonoNs: start + 20 * SECOND }) as ObservatoryEvent[];
+        const merged = [...EVENTS, ...late].sort((a, b) => a.mono_ns - b.mono_ns);
+        const early = scrubValueAt(merged, start + 10 * SECOND);
+        const both = scrubValueAt(merged, start + 30 * SECOND);
+        const countAt = (value: number): number => {
+            const ns = start + ((merged[merged.length - 1]!.mono_ns - start) * value) / 1000;
+            return modelsInView(buildXray3dView(merged.filter((e) => e.mono_ns <= ns)).models).length;
+        };
+        expect([countAt(early), countAt(both), countAt(1000)]).toEqual([1, 2, 2]);
+        await openRecording(page, merged, "", "xray-late-second-instance.ndjson");
+        await showAllModels(page, 2);
+        const status = page.locator("#view-xray3d .x3d-show-status");
+        await expect(status).toHaveText("");
+
+        // A scrub among cursors with both models: the choice stays.
+        await scrubTo(page, both);
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["all", 2]);
+        await expect(status).toHaveText("");
+        // With a selection in the second instance's model, to see it return.
+        const lateKey = modelsInView(buildXray3dView(merged).models).find((m) => m.instance === "xr-0000000000b2")!.key;
+        await page.locator(`[data-row-button="${shownRowId(lateKey, "blk.1.attn_q.weight")}"]`).click();
+        await expect(page.locator(".x3d-selection")).toContainText("Selected blk.1.attn_q.weight · model synthetic-xray-12l.gguf · xr-0000000000b2");
+
+        // Before the second model: one model, no control, and the status line says why.
+        await scrubTo(page, early);
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["one", 1]);
+        await expect(showGroup(page)).toBeHidden();
+        await expect(status).toHaveText(SHOW_ALONE);
+        await expect(status).toHaveAttribute("role", "status");
+        expect(await page.locator(".x3d-table thead th").allTextContents()).toEqual(SEVEN_COLUMNS);
+        await expect(page.locator('#view-xray3d .x3d-label[data-label^="model:"]')).toHaveCount(0);
+        // The line is written once: another cursor in the same state does not write it again.
+        await status.evaluate((el) => {
+            (window as unknown as { __showWrites: number }).__showWrites = 0;
+            new MutationObserver((records) => {
+                (window as unknown as { __showWrites: number }).__showWrites += records.length;
+            }).observe(el, { childList: true, characterData: true, subtree: true });
+        });
+        await scrubTo(page, early + 40);
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["one", 1]);
+        expect(await page.evaluate(() => (window as unknown as { __showWrites: number }).__showWrites)).toBe(0);
+
+        // The second model returns: all models again, nothing said, and the selection is back.
+        await scrubTo(page, 1000);
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown(), h.selected()])).toEqual(["all", 2, shownRowId(lateKey, "blk.1.attn_q.weight")]);
+        await expect(showGroup(page)).toBeVisible();
+        await expect(showRadio(page, "All models")).toBeChecked();
+        await expect(status).toHaveText("");
+        expect(await page.locator(".x3d-table thead th").allTextContents()).toEqual(MODEL_COLUMNS);
+        await expect(page.locator(".x3d-selection")).toContainText("Selected blk.1.attn_q.weight · model synthetic-xray-12l.gguf · xr-0000000000b2");
+    });
+
+    test("four models are drawn together; with more than four All models is disabled with its reason and the view stays on one", async ({ page }, testInfo) => {
+        // SYNTHETIC: two processes with a main and a draft model each, and a third such process attaching 20 s in.
+        const start = EVENTS[0]!.mono_ns;
+        const merged = [
+            ...MAIN_AND_DRAFT,
+            ...(xrayFixtureEvents({ models: 2, instanceId: "xr-0000000000b2", startMonoNs: start + 500_000 }) as ObservatoryEvent[]),
+            ...(xrayFixtureEvents({ models: 2, instanceId: "xr-0000000000c3", ticks: 15, startMonoNs: start + 20 * SECOND }) as ObservatoryEvent[]),
+        ].sort((a, b) => a.mono_ns - b.mono_ns);
+        const four = scrubValueAt(merged, start + 10 * SECOND);
+        const atFour = shownAtEnd(merged.filter((e) => e.mono_ns <= start + ((merged[merged.length - 1]!.mono_ns - start) * four) / 1000));
+        expect(atFour.inView).toHaveLength(4);
+        expect(modelsInView(buildXray3dView(merged).models)).toHaveLength(6);
+        await openRecording(page, merged, "", "xray-six-models.ndjson");
+
+        // Six models in view: the option is disabled, and its reason is on the page.
+        await expect(showGroup(page)).toBeVisible();
+        await expect(showRadio(page, "All models")).toBeDisabled();
+        await expect(showRadio(page, "All models")).toHaveAttribute("title", "More than four models in view");
+        await expect(showRadio(page, "All models")).toHaveAttribute("aria-describedby", "x3d-show-reason");
+        await expect(page.locator("#x3d-show-reason")).toHaveText("All models: more than four models in view.");
+        await expect(page.locator("#x3d-show-reason")).toBeVisible();
+        await expect(page.locator("#view-xray3d .x3d-show-status")).toHaveText("");
+        expect(await hook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["one", 1]);
+
+        // Four models: all of them, two processes, so two sets of GPU columns.
+        await scrubTo(page, four);
+        await expect(showRadio(page, "All models")).toBeEnabled();
+        await expect(page.locator("#x3d-show-reason")).toHaveText("");
+        await showAllModels(page, 4);
+        expect(await hook(page, (h) => h.blockCount())).toBe(atFour.blocks);
+        await expectModelsApart(page, atFour.keys, atFour.names);
+        expect(await hook(page, (h) => [h.gpuBox(0) !== null, h.gpuBox(1) !== null, h.gpuBox(2)])).toEqual([true, true, null]);
+        await expect(page.locator(".x3d-gpu-item")).toHaveCount(2);
+        await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
+        await viewportShot(page, testInfo, "xray3d-all-four-models-dark");
+
+        // The fifth and sixth model appear: back to one model, and the status line gives the reason (once on the page).
+        await scrubTo(page, 1000);
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["one", 1]);
+        await expect(page.locator("#view-xray3d .x3d-show-status")).toHaveText(SHOW_TOO_MANY);
+        await expect(page.locator("#x3d-show-reason")).toHaveText("");
+        await expect(showRadio(page, "All models")).toBeDisabled();
+        await expect(showRadio(page, "All models")).toHaveAttribute("aria-describedby", "x3d-show-status");
+        await expect(showRadio(page, "One model")).toBeChecked();
+        expect(await page.locator(".x3d-table thead th").allTextContents()).toEqual(SEVEN_COLUMNS);
+        // A click on "One model" while it stands in makes it the choice: the status line goes, the reason line returns.
+        await showRadio(page, "One model").click();
+        await expect(page.locator("#view-xray3d .x3d-show-status")).toHaveText("");
+        await expect(page.locator("#x3d-show-reason")).toHaveText("All models: more than four models in view.");
+        await scrubTo(page, four);
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["one", 1]);
+    });
+
+    test("two mappings of one file: the names in the scene, the table and the filter tell them apart", async ({ page }) => {
+        const twins = xrayFixtureEvents({ models: 2, sameName: true }) as ObservatoryEvent[];
+        const at = shownAtEnd(twins);
+        expect(at.names).toEqual([`${MODEL_FILE} · mapping 1`, `${MODEL_FILE} · mapping 2`]);
+        await openRecording(page, twins, "", "xray-same-name.ndjson");
+        await showAllModels(page, 2);
+        await expectModelsApart(page, at.keys, at.names);
+        expect(await page.locator(".x3d-table tbody tr td.x3d-model-cell").evaluateAll((els) => [...new Set(els.map((el) => el.textContent))])).toEqual(at.names);
+        const picker = page.locator("#x3d-model");
+        expect(await picker.locator("option").allTextContents()).toEqual(["All", ...at.names]);
+        expect(await picker.locator("option").evaluateAll((els) => els.map((el) => el.getAttribute("title")))).toEqual([null, MAPPING_TITLE, MAPPING_TITLE]);
+        // The same tensor name in both mappings: two rows, and a selection is one of them.
+        const ids = at.shown.map((s) => s.rows.find((r) => r.name === "blk.0.attn_q.weight")!.id);
+        await page.locator(`[data-row-button="${ids[1]!}"]`).click();
+        await expect(page.locator(".x3d-table tr.selected")).toHaveCount(1);
+        await expect(page.locator(".x3d-selection")).toContainText(`Selected blk.0.attn_q.weight · model ${at.names[1]!} ·`);
+        expect(await hook(page, (h) => h.selected())).toBe(ids[1]);
+    });
+
+    test("a model without fault totals beside one with them: Hard faults stays on, that model is in the Resident tones, and the legend and the key say so", async ({ page }) => {
+        // SYNTHETIC: one X-ray instance started with --hard-faults and one without.
+        const merged = [...EVENTS, ...(xrayFixtureEvents({ instanceId: "xr-0000000000b2", layers: 6, hardFaultTracing: false, startMonoNs: EVENTS[0]!.mono_ns + 500_000 }) as ObservatoryEvent[])].sort(
+            (a, b) => a.mono_ns - b.mono_ns,
+        );
+        const at = shownAtEnd(merged, "faults");
+        expect(at.shown.map((s) => [s.scale.by, s.reason])).toEqual(expect.arrayContaining([["faults", null], ["resident", NEEDS_FAULTS]]));
+        await openRecording(page, merged, "", "xray-one-untraced.ndjson");
+        await showAllModels(page, 2);
+        await expect(colourRadio(page, "Hard faults")).toBeEnabled();
+        await colourBy(page, "Hard faults");
+        await expect(page.locator("#view-xray3d .x3d-colour-status")).toHaveText("");
+        // One model is coloured by its faults: the key and the legend name it, and neither says "each model".
+        const coloured = at.shown.find((s) => s.reason === null)!;
+        const unlit = at.shown.find((s) => s.reason !== null)!;
+        const key = page.getByRole("group", { name: `Block colour: hard faults against the maximum of ${coloured.label}` });
+        await expect(key.locator(".x3d-key-title")).toHaveText(`Hard faults (max ${coloured.scale.faultMax})`);
+        await expect(key.locator(".x3d-key-note")).toHaveText("1 model in the Resident tones (see the legend)");
+        const legend = page.getByRole("list", { name: "3D Memory legend" });
+        await expect(legend.locator('li[data-legend="colour"]')).toHaveText(`Colour of ${coloured.label}: hard faults against its busiest tensor (max ${coloured.scale.faultMax})`);
+        await expect(legend.locator('li[data-legend="model"]')).toHaveText(shownModelLines("faults", at.shown));
+        await expect(legend).toContainText(`${unlit.label}: ${unlit.rows.length} tensors, in the Resident tones (Hard faults: needs X-ray started with --hard-faults)`);
+        await expect(legend.locator('li[data-legend="untraced"]')).toHaveText(`Hard faults: not traced for ${unlit.label}. Start its sonder-xray elevated with --hard-faults to mark faulting blocks.`);
+        await expect(legend.locator("li").filter({ hasText: "Pin above a block" })).toHaveText([`Pin above a block of ${coloured.label}: hard page faults since X-ray's latest sample at the cursor; the block also flashes`]);
+        await expect(legend).not.toContainText("each model's own");
+        // Nothing is drawn from fault data the model does not have: its blocks keep their resident tones.
+        expect(await drawnTones(page)).toEqual(at.shown.flatMap((s) => s.rows.map((r) => rowTone(r, s.scale))));
+        const untraced = at.shown.find((s) => s.reason !== null)!;
+        const residentOnly = shownAtEnd(merged, "resident").shown.find((s) => s.model.key === untraced.model.key)!;
+        expect(untraced.rows.map((r) => rowTone(r, untraced.scale))).toEqual(residentOnly.rows.map((r) => rowTone(r, residentOnly.scale)));
+        // Its rows have the swatch beside the resident share, the other model's beside the hard faults.
+        const inFaults = new Map(await swatches(page, "faults"));
+        const inResident = new Map(await swatches(page, "resident"));
+        expect(untraced.rows.every((r) => inFaults.get(r.id) === "" && inResident.get(r.id) !== "")).toBe(true);
+        const traced = at.shown.find((s) => s.reason === null)!;
+        expect(traced.rows.every((r) => inFaults.get(r.id) !== "" && inResident.get(r.id) === "")).toBe(true);
+    });
+
+    test("without WebGL 2 the table with its Model column, the legend and the readout carry the view of all models", async ({ page }) => {
+        await page.addInitScript(() => {
+            const original = HTMLCanvasElement.prototype.getContext;
+            HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, ...args: unknown[]) {
+                if (type === "webgl2" || type === "webgl") {
+                    return null;
+                }
+                return (original as (...a: unknown[]) => RenderingContext | null).call(this, type, ...args);
+            } as typeof HTMLCanvasElement.prototype.getContext;
+        });
+        const at = shownAtEnd(TWO_INSTANCES, "faults");
+        await openRecording(page, TWO_INSTANCES, "", "xray-two-instances.ndjson");
+        await showAllModels(page, 2);
+        expect(await hook(page, (h) => [h.webgl, h.blockCount(), h.rowCount()])).toEqual([false, 0, at.blocks]);
+        await expect(page.locator("#view-xray3d .x3d-canvas-wrap")).toBeHidden();
+        expect(await page.locator(".x3d-table thead th").allTextContents()).toEqual(MODEL_COLUMNS);
+        await expect(page.locator(".x3d-table tbody tr")).toHaveCount(at.blocks);
+        await colourBy(page, "Hard faults");
+        const legend = page.getByRole("list", { name: "3D Memory legend" });
+        // The models shown, each with what differs; the rule of the colour; the five tones in words.
+        await expect(legend.locator('li[data-legend="model"]')).toHaveText(shownModelLines("faults", at.shown));
+        await expect(legend.locator('li[data-legend="colour"]')).toHaveText("Colour: hard faults against each model's own busiest tensor; the maximum of each model is listed with it below");
+        await expect(legend).toContainText("90% or more of its model's maximum");
+        await expect(legend).not.toContainText("the model's maximum");
+        // There is no scene: nothing of one is in the legend.
+        for (const ofScene of ["Back to front", "back to front", "Left to right", "Block length", "Pin above", "Column beside", "Outline"]) {
+            await expect(legend).not.toContainText(ofScene);
+        }
+        const target = at.shown[1]!.rows.find((r) => r.name === "blk.3.attn_q.weight")!;
+        await page.locator(`[data-row-button="${target.id}"]`).click();
+        await expect(page.locator(".x3d-selection")).toContainText(`Selected blk.3.attn_q.weight · model ${at.names[1]!} ·`);
+        await expect(inspectorEventId(page)).toHaveText(target.evidenceId);
+        // The table filtered to one model: the summary and the notice say so, and neither says the table lists every model.
+        const summary = page.locator("#x3d-summary");
+        const lists = async (): Promise<number> => ((await summary.textContent()) ?? "").split("The table below lists every tensor.").length - 1;
+        const notice = page.locator('#view-xray3d [data-notice="webgl"]');
+        await expect(summary).toContainText("2 models at the replay cursor, listed together in the table. ");
+        await expect.poll(lists).toBe(2);
+        await expect(notice).toHaveText("WebGL 2 is unavailable in this browser. The table below has the numbers the 3D scene would show.");
+        await page.locator("#x3d-model").selectOption(at.keys[1]!);
+        await expect(page.locator(".x3d-table tbody tr")).toHaveCount(at.shown[1]!.rows.length);
+        await expect(summary).toContainText(`2 models at the replay cursor; the table is filtered to ${at.names[1]!}. `);
+        await expect(summary).not.toContainText("listed together in the table");
+        await expect.poll(lists).toBe(1);
+        await expect(notice).toHaveText(
+            `WebGL 2 is unavailable in this browser. The table below has the numbers the 3D scene would show. It is filtered to ${at.names[1]!}: choose "All" under "Table rows" to list every model.`,
+        );
+        await page.locator("#x3d-model").selectOption("");
+        await expect(summary).toContainText("2 models at the replay cursor, listed together in the table. ");
+        await expect(notice).toHaveText("WebGL 2 is unavailable in this browser. The table below has the numbers the 3D scene would show.");
+    });
+
+    test("without WebGL 2, a model that is mapped but not sampled yet: the summary counts what the table lists, and nothing speaks of drawing", async ({ page }) => {
+        await page.addInitScript(() => {
+            const original = HTMLCanvasElement.prototype.getContext;
+            HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, ...args: unknown[]) {
+                if (type === "webgl2" || type === "webgl") {
+                    return null;
+                }
+                return (original as (...a: unknown[]) => RenderingContext | null).call(this, type, ...args);
+            } as typeof HTMLCanvasElement.prototype.getContext;
+        });
+        const at = shownAtEnd(SECOND_NOT_SAMPLED);
+        const listed = at.shown.find((s) => s.rows.length > 0)!;
+        const waiting = at.shown.find((s) => s.rows.length === 0)!;
+        expect([at.shown.length, listed.rows.length > 0, memoryNotices(waiting.model, true).map((n) => n.id)]).toEqual([2, true, ["waiting"]]);
+        await openRecording(page, SECOND_NOT_SAMPLED, "", "xray-second-not-sampled.ndjson");
+        await showAllModels(page, 2);
+        expect(await hook(page, (h) => [h.webgl, h.rowCount()])).toEqual([false, listed.rows.length]);
+        // The whole description: one model is listed, the other has nothing to list, and each has the name the page gives it.
+        const summary = page.locator("#x3d-summary");
+        const said = shownSummary(at.shown, () => true, false);
+        expect(said.startsWith("2 models at the replay cursor, 1 listed in the table (1 has nothing to list). ")).toBe(true);
+        expect(said).toContain(`${waiting.label} on synthetic-host (synthetic data): nothing to show at the replay cursor. No residency sample at the replay cursor yet.`);
+        expect(said).toContain(`${listed.label} on synthetic-host (synthetic data): ${listed.rows.length} tensors in `);
+        await expect(summary).toHaveText(said);
+        // What it says is what the table lists.
+        await expect(page.locator(".x3d-table caption")).toHaveText(`Tensors of ${listed.label} at the replay cursor. Activate a row to open its evidence event in the Inspector; Up and Down move between rows.`);
+        await expect(page.locator(".x3d-table-count")).toContainText(`${listed.rows.length} tensors of 1 model · model and file order`);
+        await expect(page.locator(".x3d-table tbody tr")).toHaveCount(listed.rows.length);
+        await expect(page.locator("#view-xray3d .x3d-facts")).toHaveText("1 of 2 models shown, 1 with nothing to show");
+        await expect(page.locator("#view-xray3d .x3d-notice")).toHaveText([
+            "WebGL 2 is unavailable in this browser. The table below has the numbers the 3D scene would show.",
+            `${waiting.label}: No residency sample at the replay cursor yet. It has nothing to show until X-ray reports one.`,
+        ]);
+        const legend = page.getByRole("list", { name: "3D Memory legend" });
+        await expect(legend.locator('li[data-legend="model"]')).toHaveText(at.shown.map((s) => (s === waiting ? `${s.label}: nothing to show at the replay cursor` : `${s.label}: ${s.rows.length} tensors`)));
+        // There is no scene: no sentence of the view says anything is drawn.
+        for (const part of [summary, legend, page.locator("#view-xray3d .x3d-notices"), page.locator("#view-xray3d .x3d-facts")]) {
+            await expect(part).not.toContainText(/\bdraw/i);
+        }
+        // The table filtered to the model that has nothing to list: it says so in place of its rows.
+        await page.locator("#x3d-model").selectOption(waiting.model.key);
+        await expect(page.locator(".x3d-table tbody tr")).toHaveCount(0);
+        await expect(page.locator(".x3d-table-empty")).toBeVisible();
+        await expect(page.locator(".x3d-table-empty")).toHaveText(`No tensors or layers of ${waiting.label} to list at the replay cursor.`);
+        await expect(page.locator(".x3d-table-count")).toHaveText("");
+        const filtered = shownSummary(at.shown, () => true, false, waiting);
+        expect(filtered.startsWith(`2 models at the replay cursor; the table is filtered to ${waiting.label}. `)).toBe(true);
+        expect(filtered).not.toContain("The table below lists every");
+        await expect(summary).toHaveText(filtered);
+    });
+
+    test("a model that is mapped but not sampled yet, with a scene: one model is drawn, and the legend's axes are that model's", async ({ page }) => {
+        const at = shownAtEnd(SECOND_NOT_SAMPLED);
+        const listed = at.shown.find((s) => s.rows.length > 0)!;
+        const waiting = at.shown.find((s) => s.rows.length === 0)!;
+        await openRecording(page, SECOND_NOT_SAMPLED, "", "xray-second-not-sampled.ndjson");
+        await showAllModels(page, 2);
+        expect(await hook(page, (h) => [h.webgl, h.blockCount()])).toEqual([true, listed.rows.length]);
+        const said = shownSummary(at.shown, () => true);
+        expect(said.startsWith("2 models at the replay cursor, 1 drawn (1 has nothing to draw). ")).toBe(true);
+        await expect(page.locator("#x3d-summary")).toHaveText(said);
+        const legend = page.getByRole("list", { name: "3D Memory legend" });
+        // One model has blocks: nothing stands behind another, and no axis is "each model's".
+        await expect(legend).not.toContainText("one behind another");
+        await expect(legend).not.toContainText("each model");
+        await expect(legend.locator("li").filter({ hasText: "Left to right" })).toHaveText([`Left to right in ${listed.label}: embeddings, then the layers in order, then output`]);
+        await expect(legend.locator("li").filter({ hasText: "back to front" })).toHaveText([`Rows of ${listed.label}, back to front: attn, ffn, norm`]);
+        await expect(page.locator('#view-xray3d [data-notice="waiting"]')).toHaveText(`${waiting.label}: No residency sample at the replay cursor yet. It has nothing to show until X-ray reports one.`);
+    });
+
+    for (const theme of ["dark", "light"] as const) {
+        test(`${theme} theme, two X-ray instances: both models with their names and a set of GPU columns each, and axe is clean`, async ({ page }, testInfo) => {
+            const at = shownAtEnd(TWO_INSTANCES);
+            expect(at.names.slice().sort()).toEqual([`${MODEL_FILE} · xr-0000000000b2`, `${MODEL_FILE} · xr-5f3a9c1d2e44`]);
+            await openRecording(page, TWO_INSTANCES, `theme=${theme}`, "xray-two-instances.ndjson");
+            await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+            await showAllModels(page, 2);
+            await expectModelsApart(page, at.keys, at.names);
+            // Two processes (the fixture gives every instance its own pid): a column each, although it is the same adapter.
+            expect(new Set(at.view.processes.map((p) => p.pid)).size).toBe(2);
+            expect(await hook(page, (h) => [h.gpuBox(0) !== null, h.gpuBox(1) !== null, h.gpuBox(2)])).toEqual([true, true, null]);
+            await expect(page.locator(".x3d-gpu-item")).toHaveCount(2);
+            // The control and a model's name read in the theme's text colour.
+            const colors = await page.evaluate(() => {
+                const root = getComputedStyle(document.documentElement);
+                const probe = document.createElement("span");
+                document.body.append(probe);
+                probe.style.color = root.getPropertyValue("--color-text").trim();
+                const text = getComputedStyle(probe).color;
+                probe.remove();
+                const of = (selector: string): string => getComputedStyle(document.querySelector(`#view-xray3d ${selector}`)!).color;
+                return { text, option: of('.x3d-show [data-show="all"]'), name: of('.x3d-label[data-label="model:0"]') };
+            });
+            expect([colors.option, colors.name]).toEqual([colors.text, colors.text]);
+            // The scene has the theme's five tones, as in the one-model view.
+            const palette = await hook(page, (h) => h.palette());
+            expect(new Set(Object.values(palette!.tones)).size).toBe(5);
+            await page.locator(`[data-row-button="${at.shown[1]!.rows[5]!.id}"]`).click();
+            await expect(page.locator(".x3d-selection")).toContainText(`model ${at.names[1]!}`);
+            const results = await new AxeBuilder({ page }).withTags(TAGS).analyze();
+            expect(results.violations.map((v) => ({ id: v.id, targets: v.nodes.map((n) => n.target.join(" ")) }))).toEqual([]);
+            await page.locator("#view-xray3d .x3d-bar").scrollIntoViewIfNeeded();
+            await viewportShot(page, testInfo, `xray3d-all-two-instances-${theme}`);
+            await shot(page, testInfo, `xray3d-all-two-instances-${theme}-page`);
+        });
+    }
+
+    test("1024x768: the two radio groups, the picker, the key and the canvas labels are over nothing", async ({ page }, testInfo) => {
+        await page.setViewportSize({ width: 1024, height: 768 });
+        const twins = xrayFixtureEvents({ models: 2, sameName: true }) as ObservatoryEvent[];
+        const at = shownAtEnd(twins);
+        await openRecording(page, twins, "", "xray-same-name.ndjson");
+        await showAllModels(page, 2);
+        for (const name of ["Resident", "Hard faults", "Last change"] as const) {
+            await colourBy(page, name);
+            await expectModelsApart(page, at.keys, at.names);
+            const m = await showRects(page);
+            expect(m.page.scrollWidth, "the page does not scroll sideways").toBeLessThanOrEqual(m.page.innerWidth);
+            // The two groups are one line each, one above the other, inside their box and above the canvas.
+            expect(m.show.bottom - m.show.top, "Show is one line").toBeLessThan(30);
+            expect(m.colourBy.bottom - m.colourBy.top, "Colour by is one line").toBeLessThan(30);
+            expect(intersects(m.show, m.colourBy), "Show over Colour by").toBe(false);
+            expect(m.show.bottom).toBeLessThanOrEqual(m.colourBy.top + 0.5);
+            expect(m.controls.bottom, "the controls end above the canvas").toBeLessThanOrEqual(m.wrap.top + 0.5);
+            expect(m.show.right).toBeLessThanOrEqual(m.controls.right + 0.5);
+            for (const [what, r] of [["the picker", m.picker], ["the model's facts", m.model], ["the camera buttons", m.camera]] as const) {
+                expect(intersects(m.controls, r), `the controls over ${what}`).toBe(false);
+                expect(r.bottom, `${what} above the canvas`).toBeLessThanOrEqual(m.wrap.top + 0.5);
+            }
+            expect(intersects(m.picker, m.camera), "the picker over the camera buttons").toBe(false);
+            // The key is inside the canvas frame.
+            expect(m.key.top).toBeGreaterThanOrEqual(m.wrap.top);
+            expect(m.key.bottom).toBeLessThanOrEqual(m.wrap.bottom);
+            expect(m.key.right).toBeLessThanOrEqual(m.wrap.right);
+        }
+        await colourBy(page, "Hard faults");
+        await page.locator("#view-xray3d .x3d-bar").scrollIntoViewIfNeeded();
+        await viewportShot(page, testInfo, "xray3d-all-1024x768");
+        // The canvas alone, with both models, their names and the key.
+        const sceneShot = path.join(process.env.E2E_SHOTS_DIR ?? path.join(process.cwd(), "test-results", "shots"), "xray3d-all-1024x768-scene.png");
+        await page.locator("#view-xray3d .x3d-canvas-wrap").screenshot({ path: sceneShot, animations: "disabled" });
+        await testInfo.attach("xray3d-all-1024x768-scene", { path: sceneShot, contentType: "image/png" });
+        // The table scrolls inside its own box; its first columns are in sight.
+        await page.locator("#view-xray3d .x3d-tensors").scrollIntoViewIfNeeded();
+        expect(await page.locator(".x3d-table thead th").allTextContents()).toEqual(MODEL_COLUMNS);
+        const t = await page.evaluate(() => {
+            const wrap = document.querySelector("#view-xray3d .x3d-table-wrap")!.getBoundingClientRect();
+            const heads = [...document.querySelectorAll("#view-xray3d .x3d-table thead th")].map((el) => el.getBoundingClientRect());
+            return { wrap: { left: wrap.left, right: wrap.right }, heads: heads.map((r) => ({ left: r.left, right: r.right })), scroll: document.documentElement.scrollWidth <= window.innerWidth };
+        });
+        expect(t.scroll).toBe(true);
+        for (const head of t.heads.slice(0, 3)) {
+            expect(head.left).toBeGreaterThanOrEqual(t.wrap.left - 0.5);
+            expect(head.right).toBeLessThanOrEqual(t.wrap.right + 0.5);
+        }
+        await viewportShot(page, testInfo, "xray3d-all-1024x768-table");
+    });
+
+    test("two X-ray instances attached to one process share one set of GPU columns; without a pid the columns are per X-ray instance and say so", async ({ page }) => {
+        // SYNTHETIC: the second instance's events carry the first one's pid, as two X-rays attached to one process do.
+        const second = xrayFixtureEvents({ instanceId: "xr-0000000000b2", layers: 6, startMonoNs: EVENTS[0]!.mono_ns + 500_000 }) as ObservatoryEvent[];
+        const onePid = [...EVENTS, ...withPid(second, 4242)].sort((a, b) => a.mono_ns - b.mono_ns);
+        const at = shownAtEnd(onePid);
+        await openRecording(page, onePid, "", "xray-two-instances-one-pid.ndjson");
+        await showAllModels(page, 2);
+        await expectModelsApart(page, at.keys, at.names);
+        // One process: one column, one entry, named for both models.
+        expect(await hook(page, (h) => [h.gpuBox(0) !== null, h.gpuBox(1)])).toEqual([true, null]);
+        await expect(page.locator(".x3d-gpu-item")).toHaveCount(1);
+        await expect(page.locator("#x3d-gpu-title")).toHaveText("GPU memory per process");
+        await expect(page.locator(".x3d-gpu-item strong")).toContainText(`process of ${at.names.join(" and ")}`);
+        const legend = page.getByRole("list", { name: "3D Memory legend" });
+        await expect(legend).toContainText("the models of one process share one set of columns");
+        expect(at.view.processes.map((p) => [p.pid, p.instances.length])).toEqual([[4242, 2]]);
+
+        // SYNTHETIC: neither instance reports a pid. The columns are per X-ray instance, and the words say that.
+        const noPid = [...withPid(EVENTS, null), ...withPid(second, null)].sort((a, b) => a.mono_ns - b.mono_ns);
+        await openRecording(page, noPid, "", "xray-two-instances-no-pid.ndjson");
+        await showAllModels(page, 2);
+        expect(await hook(page, (h) => [h.gpuBox(0) !== null, h.gpuBox(1) !== null, h.gpuBox(2)])).toEqual([true, true, null]);
+        await expect(page.locator(".x3d-gpu-item")).toHaveCount(2);
+        await expect(page.locator("#x3d-gpu-title")).toHaveText("GPU memory per X-ray instance (process id not in view)");
+        await expect(page.locator(".x3d-gpu-item strong").first()).toContainText("X-ray instance of ");
+        await expect(page.locator(".x3d-gpu-item strong").first()).toContainText("(process id not in view)");
+        await expect(legend).toContainText("one set of columns per X-ray instance (process id not in view)");
+        await expect(legend).not.toContainText("the models of one process");
+    });
+
+    test("Last change with a tensors-mode model beside a layers-mode model: one table, and a layer cell's last change reads 'not reported'", async ({ page }) => {
+        // SYNTHETIC: a second X-ray instance that sends no tensor table, as an X-ray older than 0.2.0: layers mode.
+        const second = xrayFixtureEvents({ instanceId: "xr-0000000000b2", layers: 6, startMonoNs: EVENTS[0]!.mono_ns + 500_000 }) as ObservatoryEvent[];
+        const older = renumbered(
+            second.filter((e) => e.event_type !== "xray.model.tensors" && e.event_type !== "xray.faults.tensors").map((e) => ({ ...e, producer: { ...e.producer, version: "0.1.0" } })),
+        );
+        const merged = [...EVENTS, ...older].sort((a, b) => a.mono_ns - b.mono_ns);
+        const at = shownAtEnd(merged, "recency");
+        const tensors = at.shown.find((s) => s.model.mode === "tensors")!;
+        const cells = at.shown.find((s) => s.model.mode === "layers")!;
+        expect([tensors.scale.by, cells.scale.by]).toEqual(["recency", "resident"]);
+        await openRecording(page, merged, "", "xray-tensors-and-layers.ndjson");
+        await showAllModels(page, 2);
+        await colourBy(page, "Last change");
+        await expect(page.locator(".x3d-tensors h3")).toHaveText("Tensors and layers");
+        // The name column is over tensors and layer cells, and says so.
+        expect(await page.locator(".x3d-table thead th").allTextContents()).toEqual(["Model", "Tensor or layer", "Last change", ...SEVEN_COLUMNS.slice(1)]);
+        await expect(page.locator(".x3d-table tbody tr")).toHaveCount(at.blocks);
+        // The notice is about the older X-ray's model only: the other model's tensors are on screen beside it.
+        expect(cells.model.layerBucket).toBe(1);
+        await expect(page.locator("#view-xray3d .x3d-notice")).toHaveText([`${cells.label}: Per-tensor detail needs Sonder X-ray 0.2.0 or newer. Its X-ray reports per-layer residency only: one layer cell per layer.`]);
+        await expect(page.locator("#view-xray3d .x3d-notices")).not.toContainText("This session");
+        // The legend's axes name the model they are of: "each model" would be untrue of the one with layer cells.
+        const legend = page.getByRole("list", { name: "3D Memory legend" });
+        await expect(legend.locator("li").filter({ hasText: "Left to right" })).toHaveText([
+            `Left to right in ${tensors.label}: embeddings, then the layers in order, then output`,
+            `Left to right in ${cells.label}: one slab per layer, in order`,
+        ]);
+        await expect(legend.locator("li").filter({ hasText: "Rows" })).toHaveText([`Rows of ${tensors.label}, back to front: attn, ffn, norm`]);
+        await expect(legend.locator("li").filter({ hasText: "Block length" })).toHaveText([
+            `Block length in ${tensors.label}, front to back: tensor size (16× the bytes = 2× the length); 1 MiB or less is the shortest, 1 GiB or more the longest`,
+        ]);
+        await expect(legend.locator("li").filter({ hasText: "Back to front: the models" })).toHaveText([`Back to front: the models one behind another (${at.names.join("; ")})`]);
+        await expect(legend).not.toContainText("each model");
+        await expect(page.locator("#view-xray3d .x3d-lede")).toHaveText(
+            "One block per tensor, or per layer cell of a model file with per-layer residency only, coloured by the time since its resident share last changed by 5 points or more, at the replay cursor (Sonder X-ray). A model without that data is coloured by its resident share (see the legend).",
+        );
+        await expect(page.locator("#x3d-summary")).toContainText(`${cells.label} on synthetic-host (synthetic data): per-layer residency only, ${cells.rows.length} layer cells.`);
+        await expect(page.locator(".x3d-table-count")).toContainText(`${tensors.rows.length} tensors and ${cells.rows.length} layer cells of 2 models`);
+        // Per row: the text of its "Last change" cell, its tooltip, and whether the swatch stands in that cell.
+        const read = await page.locator(".x3d-table tbody tr").evaluateAll((trs) =>
+            trs.map((tr): [string, string, string, boolean] => {
+                const span = tr.querySelector(".x3d-change > span:not(.x3d-tone)");
+                return [tr.getAttribute("data-row") ?? "", span?.textContent ?? "", span?.getAttribute("title") ?? "", tr.querySelector(".x3d-change .x3d-tone") !== null];
+            }),
+        );
+        const byId = new Map(read.map((r) => [r[0], r]));
+        // A layer cell has no change time: it says so, and its swatch stays beside its resident share.
+        for (const r of cells.rows) {
+            expect(byId.get(r.id)).toEqual([r.id, "not reported", "X-ray reports no residency changes for this row: its model has no per-tensor list in view", false]);
+        }
+        // A tensor has its own value, and the swatch beside it.
+        for (const r of tensors.rows) {
+            expect([byId.get(r.id)![1], byId.get(r.id)![3]]).toEqual([changeText(r, tensors.scale), true]);
+        }
+        expect(tensors.rows.some((r) => changeText(r, tensors.scale) === "no change in view")).toBe(true);
+        // A layer cell has no size, group or type (X-ray's layer samples carry none): each cell says so in the same words, none is a dash or blank.
+        const heads = await page.locator(".x3d-table thead th").allTextContents();
+        for (const column of ["Size", "Group", "Type"]) {
+            const at = heads.indexOf(column);
+            expect(at).toBeGreaterThan(0);
+            await expect(page.locator(`.x3d-table tr[data-row="${cells.rows[0]!.id}"] > *`).nth(at)).toHaveText("not reported");
+            await expect(page.locator(`.x3d-table tr[data-row="${tensors.rows[0]!.id}"] > *`).nth(at)).not.toHaveText("not reported");
+        }
+        // The readout of a layer cell says nothing about a change either.
+        await page.locator(`[data-row-button="${cells.rows[0]!.id}"]`).click();
+        await expect(page.locator(".x3d-selection")).toContainText(`model ${cells.label}`);
+        await expect(page.locator(".x3d-selection")).not.toContainText("residency change");
+    });
+
+    test("the choice All models does not carry over to another recording: a one-model recording opened next looks as it always did", async ({ page }) => {
+        await openRecording(page, MAIN_AND_DRAFT, "", "xray-main-and-draft.ndjson");
+        await showAllModels(page, 2);
+        // Another recording in the same page, without a reload: one model only.
+        await page.locator("#file-input").setInputFiles({ name: "xray-synthetic.ndjson", mimeType: "application/x-ndjson", buffer: Buffer.from(ndjson(EVENTS)) });
+        await expect(page.locator("#source-badge")).toContainText("xray-synthetic.ndjson");
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown(), h.rowCount()])).toEqual(["one", 1, TENSORS]);
+        await expect(showGroup(page)).toBeHidden();
+        await expect(page.locator("#view-xray3d .x3d-show-status")).toHaveText("");
+        await expect(page.locator("#view-xray3d .x3d-show-reason")).toHaveText("");
+        expect(await page.locator(".x3d-table thead th").allTextContents()).toEqual(SEVEN_COLUMNS);
+        await expect(page.locator("#x3d-gpu-title")).toHaveText("GPU memory of the process");
+        await expect(page.locator("#view-xray3d .x3d-picker")).toBeHidden();
+        await expect(page.locator('#view-xray3d .x3d-label[data-label^="model:"]')).toHaveCount(0);
+        // Scrubbing in it says nothing either.
+        await scrubTo(page, 400);
+        await expect(page.locator("#view-xray3d .x3d-show-status")).toHaveText("");
+        // A two-model recording opened after that starts on One model, as a new tab does.
+        await page.locator("#file-input").setInputFiles({ name: "xray-main-and-draft-again.ndjson", mimeType: "application/x-ndjson", buffer: Buffer.from(ndjson(MAIN_AND_DRAFT)) });
+        await expect(page.locator("#source-badge")).toContainText("xray-main-and-draft-again.ndjson");
+        await expect(showGroup(page)).toBeVisible();
+        await expect(showRadio(page, "One model")).toBeChecked();
+        expect(await hook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["one", 1]);
+        await expect(page.locator("#view-xray3d .x3d-show-status")).toHaveText("");
+    });
+
+    test("a model in the Resident tones beside one in Hard faults: the legend lists what the five tones mean for it", async ({ page }) => {
+        // SYNTHETIC: one X-ray instance started with --hard-faults and one without.
+        const merged = [...EVENTS, ...(xrayFixtureEvents({ instanceId: "xr-0000000000b2", layers: 6, hardFaultTracing: false, startMonoNs: EVENTS[0]!.mono_ns + 500_000 }) as ObservatoryEvent[])].sort(
+            (a, b) => a.mono_ns - b.mono_ns,
+        );
+        const at = shownAtEnd(merged, "faults");
+        const untraced = at.shown.find((s) => s.reason !== null)!;
+        await openRecording(page, merged, "", "xray-one-untraced.ndjson");
+        await showAllModels(page, 2);
+        const legend = page.getByRole("list", { name: "3D Memory legend" });
+        // In Resident every model is in the key's tones: no extra lines.
+        await expect(legend.locator('li[data-legend="resident-tones"]')).toHaveCount(0);
+        await colourBy(page, "Hard faults");
+        await expect(legend.locator('li[data-legend="resident-tones"]')).toHaveText(`Resident tones (${untraced.label}): the same five colours, by the share that is resident in RAM`);
+        const entries = legend.locator("li[data-resident-tone]");
+        await expect(entries).toHaveText(["Cold, not resident", "Under 25% resident", "25% to under 50% resident", "50% to under 90% resident", "90% or more resident"]);
+        expect(await entries.evaluateAll((els) => els.map((el) => el.querySelector(".swatch")?.className.match(/xray-(\w+)/)?.[1]))).toEqual(["cold", "low", "mid", "high", "full"]);
+        // The sentence under the title speaks of the models, and of the one without the data.
+        await expect(page.locator("#view-xray3d .x3d-lede")).toHaveText(
+            "One block per tensor of each model file shown, coloured by its cumulative hard faults at the replay cursor (Sonder X-ray). A model without that data is coloured by its resident share (see the legend).",
+        );
+        await showRadio(page, "One model").check();
+        await expect(legend.locator('li[data-legend="resident-tones"]')).toHaveCount(0);
+    });
+
+    test("focus is not lost when the Show control goes away under it: it moves to the checked Colour by option", async ({ page }) => {
+        const merged = lateSecondInstance();
+        const start = EVENTS[0]!.mono_ns;
+        await openRecording(page, merged, "", "xray-late-second-instance.ndjson");
+        await showAllModels(page, 2);
+        await showRadio(page, "All models").focus();
+        await expect(showRadio(page, "All models")).toBeFocused();
+        // The cursor moves to where one model is in view while the focus is on the control (no click, no key on the scrubber).
+        await page.evaluate((value) => {
+            const scrubber = document.querySelector<HTMLInputElement>("#scrubber")!;
+            scrubber.value = String(value);
+            scrubber.dispatchEvent(new Event("input", { bubbles: true }));
+        }, scrubValueAt(merged, start + 10 * SECOND));
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["one", 1]);
+        await expect(showGroup(page)).toBeHidden();
+        await expect(colourRadio(page, "Resident")).toBeFocused();
+    });
+
+    test("a selection belongs to its model: the fallback to one model does not move it to a tensor of the same name, and the picker takes it along", async ({ page }) => {
+        const merged = lateSecondInstance();
+        const start = EVENTS[0]!.mono_ns;
+        const lateKey = modelsInView(buildXray3dView(merged).models).find((m) => m.instance === "xr-0000000000b2")!.key;
+        await openRecording(page, merged, "", "xray-late-second-instance.ndjson");
+        await showAllModels(page, 2);
+        await page.locator(`[data-row-button="${shownRowId(lateKey, "blk.1.attn_q.weight")}"]`).click();
+        await expect(page.locator(".x3d-selection")).toContainText("Selected blk.1.attn_q.weight · model synthetic-xray-12l.gguf · xr-0000000000b2");
+        // Before the second model: the first model has a tensor of that name, and it is not the one that was selected.
+        await scrubTo(page, scrubValueAt(merged, start + 10 * SECOND));
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["one", 1]);
+        await expect(page.locator(`.x3d-table tr[data-row="blk.1.attn_q.weight"]`)).toHaveCount(1);
+        // The sentence says which mapping the selection is of, so it is true while a tensor of that name is listed.
+        await expect(page.locator(".x3d-selection-gone")).toHaveText(
+            "The selected tensor (blk.1.attn_q.weight) of mapping 1 of synthetic-xray-12l.gguf (X-ray xr-0000000000b2) is not shown at the replay cursor.",
+        );
+        await expect(page.locator(".x3d-table tr.selected")).toHaveCount(0);
+        // It returns with its model.
+        await scrubTo(page, 1000);
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.selected()])).toEqual(["all", shownRowId(lateKey, "blk.1.attn_q.weight")]);
+
+        // One process with two models that share tensor names.
+        const at = shownAtEnd(MAIN_AND_DRAFT);
+        const [main, draft] = at.shown as [(typeof at.shown)[number], (typeof at.shown)[number]];
+        await openRecording(page, MAIN_AND_DRAFT, "", "xray-main-and-draft.ndjson");
+        const picker = page.locator("#x3d-model");
+        // A selection made in One model has no model of its own, as before: the picker shows the tensor of that name in the other model.
+        await picker.selectOption(main.model.key);
+        await page.locator('[data-row-button="blk.2.attn_q.weight"]').click();
+        await picker.selectOption(draft.model.key);
+        await expect.poll(() => hook(page, (h) => [h.modelKey(), h.selected()])).toEqual([draft.model.key, "blk.2.attn_q.weight"]);
+        await expect(page.locator(".x3d-selection")).toContainText("Selected blk.2.attn_q.weight");
+        // All models then shows it where the user last saw it: in the draft model.
+        await showAllModels(page, 2);
+        expect(await hook(page, (h) => h.selected())).toBe(shownRowId(draft.model.key, "blk.2.attn_q.weight"));
+        await expect(page.locator(".x3d-selection")).toContainText(`Selected blk.2.attn_q.weight · model ${draft.label} ·`);
+        // A selection made in All models is of one model. One model shows that model; a pick of the other model in the picker takes the selection along.
+        await page.locator(`[data-row-button="${shownRowId(main.model.key, "blk.3.ffn_up.weight")}"]`).click();
+        await showRadio(page, "One model").check();
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelKey(), h.selected()])).toEqual(["one", main.model.key, "blk.3.ffn_up.weight"]);
+        await picker.selectOption(draft.model.key);
+        await expect(page.locator(".x3d-selection")).toContainText("Selected blk.3.ffn_up.weight");
+        await showAllModels(page, 2);
+        expect(await hook(page, (h) => h.selected())).toBe(shownRowId(draft.model.key, "blk.3.ffn_up.weight"));
+    });
+
+    test("a re-map while all models are shown: the names in the scene, the table, the filter and the legend follow the models", async ({ page }) => {
+        // SYNTHETIC: one process with two models; the first is unmapped and mapped again (a new mapping number) at tick 20.
+        const remap = xrayFixtureEvents({ models: 2, remapTick: 20 }) as ObservatoryEvent[];
+        const start = remap[0]!.mono_ns;
+        const last = remap[remap.length - 1]!.mono_ns;
+        const beforeValue = scrubValueAt(remap, start + 10 * SECOND);
+        const before = shownAtEnd(remap.filter((e) => e.mono_ns <= start + ((last - start) * beforeValue) / 1000));
+        const after = shownAtEnd(remap);
+        expect([before.keys.length, after.keys.length]).toEqual([2, 2]);
+        // The re-mapped file is a new model (a new mapping number), and it stands in another place: after the draft model.
+        expect(after.keys).not.toEqual(before.keys);
+        expect(after.names).toEqual([...before.names].reverse());
+        await openRecording(page, remap, "", "xray-remap-two-models.ndjson");
+        await showAllModels(page, 2);
+        const sceneNames = page.locator('#view-xray3d .x3d-label[data-label^="model:"]');
+        const legend = page.getByRole("list", { name: "3D Memory legend" });
+        const cellNames = (): Promise<(string | null)[]> => page.locator(".x3d-table tbody tr td.x3d-model-cell").evaluateAll((els) => [...new Set(els.map((el) => el.textContent))]);
+        await expectModelsApart(page, after.keys, after.names);
+        await expect(legend.locator('li[data-legend="model"]')).toHaveText(shownModelLines("resident", after.shown));
+        expect(await cellNames()).toEqual(after.names);
+        expect(await page.locator("#x3d-model option").allTextContents()).toEqual(["All", ...after.names]);
+        // Before the re-map: the first mapping, under its own name. The choice stays, and nothing is said.
+        await scrubTo(page, beforeValue);
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown(), h.blockCount()])).toEqual(["all", 2, before.blocks]);
+        await expect(sceneNames).toHaveText(before.names);
+        await expect(legend.locator('li[data-legend="model"]')).toHaveText(shownModelLines("resident", before.shown));
+        expect(await cellNames()).toEqual(before.names);
+        expect(await page.locator("#x3d-model option").allTextContents()).toEqual(["All", ...before.names]);
+        await expect(page.locator("#view-xray3d .x3d-show-status")).toHaveText("");
+        // And forward again over the re-map.
+        await scrubTo(page, 1000);
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown(), h.blockCount()])).toEqual(["all", 2, after.blocks]);
+        await expect(sceneNames).toHaveText(after.names);
+        expect(await hook(page, (h) => h.blockIds())).toEqual(after.shown.flatMap((s) => s.rows.map((r) => r.id)));
+        await expectModelsApart(page, after.keys, after.names);
+    });
+
+    test("a listed model that is unmapped while all models are shown: the others are drawn, and the legend names it as not shown", async ({ page }) => {
+        // SYNTHETIC: a process with two models whose first is unmapped at tick 20 and not mapped again (the fixture's
+        // re-map with the new mapping's events taken out), and a second X-ray instance with one model.
+        const remap = xrayFixtureEvents({ models: 2, remapTick: 20 }) as ObservatoryEvent[];
+        const unmapAt = remap.findIndex((e) => e.event_type === "xray.model.unmapped");
+        const stays = renumbered(remap.filter((e, i) => i <= unmapAt || (e.attributes as { mapping?: number }).mapping !== 3));
+        const second = xrayFixtureEvents({ instanceId: "xr-0000000000b2", layers: 6, startMonoNs: remap[0]!.mono_ns + 500_000 }) as ObservatoryEvent[];
+        const merged = [...stays, ...second].sort((a, b) => a.mono_ns - b.mono_ns);
+        const at = shownAtEnd(merged);
+        const unmapped = at.view.models.filter((m) => m.unmapped);
+        expect([at.view.models.length, unmapped.length, at.keys.length]).toEqual([3, 1, 2]);
+        const gone = modelShortLabels(at.view.models).get(unmapped[0]!.key)!;
+        expect(at.names).not.toContain(gone);
+        await openRecording(page, merged, "", "xray-one-unmapped-of-three.ndjson");
+        await showAllModels(page, 2);
+        await expectModelsApart(page, at.keys, at.names);
+        expect(await hook(page, (h) => h.blockCount())).toBe(at.blocks);
+        const legend = page.getByRole("list", { name: "3D Memory legend" });
+        await expect(legend.locator('li[data-legend="model"]')).toHaveText(shownModelLines("resident", at.shown, [gone]));
+        await expect(legend.locator('li[data-legend="model"]').last()).toHaveText(`${gone}: unmapped, not shown`);
+        // The table and its filter have the models shown only; the control still offers both views.
+        expect(await page.locator(".x3d-table tbody tr td.x3d-model-cell").evaluateAll((els) => [...new Set(els.map((el) => el.textContent))])).toEqual(at.names);
+        expect(await page.locator("#x3d-model option").allTextContents()).toEqual(["All", ...at.names]);
+        await expect(page.locator("#view-xray3d .x3d-facts")).toHaveText("2 models shown");
+        // One model lists all three in its picker, the unmapped one among them.
+        await showRadio(page, "One model").check();
+        await expect(page.locator("#x3d-model option")).toHaveCount(3);
+    });
+
+    test("the 3D context is lost while all models are shown: the note says so, the table and the legend carry the view, and the scene returns", async ({ page }) => {
+        const at = shownAtEnd(MAIN_AND_DRAFT);
+        await openRecording(page, MAIN_AND_DRAFT, "", "xray-main-and-draft.ndjson");
+        await showAllModels(page, 2);
+        await expectModelsApart(page, at.keys, at.names);
+        await page.evaluate(() => {
+            const canvas = document.querySelector<HTMLCanvasElement>("#view-xray3d canvas")!;
+            const lose = canvas.getContext("webgl2")!.getExtension("WEBGL_lose_context")!;
+            (window as unknown as { __lose: WEBGL_lose_context }).__lose = lose;
+            lose.loseContext();
+        });
+        await expect(page.locator("#view-xray3d canvas")).toBeHidden();
+        await expect(page.locator("#view-xray3d .x3d-labels")).toBeHidden();
+        await expect(page.locator("#view-xray3d .x3d-canvas-note")).toHaveText("The 3D context was lost. The table below has the same data; the scene returns when the browser restores the context.");
+        // Nothing is drawn while the context is away, and the description of the scene does not say so.
+        await expect(page.locator("#x3d-summary")).toContainText("2 models at the replay cursor, listed together in the table. ");
+        // With the table filtered to one model, neither the note nor the summary says the table has every model's data.
+        await page.locator("#x3d-model").selectOption(at.keys[1]!);
+        await expect(page.locator(".x3d-table tbody tr")).toHaveCount(at.shown[1]!.rows.length);
+        await expect(page.locator("#x3d-summary")).toContainText(`2 models at the replay cursor; the table is filtered to ${at.names[1]!}. `);
+        await expect(page.locator("#view-xray3d .x3d-canvas-note")).toHaveText(
+            `The 3D context was lost. The table below is filtered to ${at.names[1]!}; without the filter it has the same data. The scene returns when the browser restores the context.`,
+        );
+        await page.locator("#x3d-model").selectOption("");
+        await expect(page.locator("#view-xray3d .x3d-canvas-note")).toHaveText("The 3D context was lost. The table below has the same data; the scene returns when the browser restores the context.");
+        await expect(page.locator("#x3d-summary")).toContainText("2 models at the replay cursor, listed together in the table. ");
+        // The view is still all models: the table with its Model column, the legend's line per model, the readout.
+        expect(await hook(page, (h) => [h.showMode(), h.modelsShown(), h.rowCount()])).toEqual(["all", 2, at.blocks]);
+        expect(await page.locator(".x3d-table thead th").allTextContents()).toEqual(MODEL_COLUMNS);
+        await expect(page.locator(".x3d-table tbody tr")).toHaveCount(at.blocks);
+        const legend = page.getByRole("list", { name: "3D Memory legend" });
+        await expect(legend.locator('li[data-legend="model"]')).toHaveText(shownModelLines("resident", at.shown));
+        const target = at.shown[1]!.rows.find((r) => r.name === "blk.2.attn_q.weight")!;
+        await page.locator(`[data-row-button="${target.id}"]`).click();
+        await expect(page.locator(".x3d-selection")).toContainText(`Selected blk.2.attn_q.weight · model ${at.names[1]!} ·`);
+        // A cursor move while the context is away changes the table, and nothing throws.
+        await scrubTo(page, 700);
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["all", 2]);
+        await scrubTo(page, 1000);
+        // The browser restores the context: both models are drawn again under their names.
+        await page.evaluate(() => (window as unknown as { __lose: WEBGL_lose_context }).__lose.restoreContext());
+        await expect(page.locator("#view-xray3d canvas")).toBeVisible();
+        await expect(page.locator("#view-xray3d .x3d-canvas-note")).toBeHidden();
+        await expect(page.locator("#x3d-summary")).toContainText("2 models at the replay cursor, drawn one behind another. ");
+        await expect.poll(() => hook(page, (h) => h.blockCount())).toBe(at.blocks);
+        await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
+        await expectModelsApart(page, at.keys, at.names);
+        expect(await hook(page, (h) => h.selected())).toBe(target.id);
+    });
+
+    test("the table filtered to one model: the summary says what the table lists, and a block picked in another model ends the filter", async ({ page }) => {
+        const at = shownAtEnd(MAIN_AND_DRAFT);
+        const [main, draft] = at.shown as [(typeof at.shown)[number], (typeof at.shown)[number]];
+        await openRecording(page, MAIN_AND_DRAFT, "", "xray-main-and-draft.ndjson");
+        await showAllModels(page, 2);
+        const summary = page.locator("#x3d-summary");
+        /** How many models the summary says the table lists every tensor of. */
+        const lists = async (): Promise<number> => ((await summary.textContent()) ?? "").split("The table below lists every tensor.").length - 1;
+        await expect(summary).toContainText("2 models at the replay cursor, drawn one behind another. ");
+        await expect.poll(lists).toBe(2);
+        // The legend lists the models in their order; it does not say where their names stand (a name can be left out under the key).
+        const legend = page.getByRole("list", { name: "3D Memory legend" });
+        await expect(legend).toContainText(`Back to front: the models one behind another (${at.names.join("; ")})`);
+        // The "File order" button says what its order is here: by model first.
+        const fileOrder = page.locator("#view-xray3d button", { hasText: "File order" });
+        await expect(fileOrder).toHaveCount(1);
+        await expect(fileOrder).toHaveAttribute("title", "Sort the table by model, and each model in the order of its file");
+        const picker = page.locator("#x3d-model");
+        await picker.selectOption(draft.model.key);
+        await expect(page.locator(".x3d-table tbody tr")).toHaveCount(draft.rows.length);
+        // The summary says so, and only the model whose rows are in the table is said to be listed there.
+        await expect(summary).toContainText(`2 models at the replay cursor, drawn one behind another; the table is filtered to ${draft.label}. `);
+        await expect.poll(lists).toBe(1);
+        const said = (await summary.textContent()) ?? "";
+        expect(said.indexOf("The table below lists every tensor.")).toBeGreaterThan(said.indexOf(`${draft.model.modelFile} on `));
+        // The caption and the count line name what is listed.
+        await expect(page.locator(".x3d-table caption")).toContainText(`Tensors of ${draft.label} at the replay cursor.`);
+        await expect(page.locator(".x3d-table-count")).toContainText(`${draft.rows.length} tensors of 1 model`);
+        // A block of the main model picked in the scene: the table lists every model again, and the summary follows.
+        await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
+        const point = await page.evaluate((id) => window.__observatoryXray3d!.screenPoint(id), main.rows.find((r) => r.name === "blk.5.ffn_up.weight")!.id);
+        expect(point).not.toBeNull();
+        await page.mouse.click(point!.x, point!.y);
+        await expect(picker).toHaveValue("");
+        await expect(page.locator(".x3d-table tbody tr")).toHaveCount(at.blocks);
+        await expect(summary).toContainText("2 models at the replay cursor, drawn one behind another. ");
+        await expect.poll(lists).toBe(2);
+        // One model again: the button's order is the file's, as it always was there.
+        await showRadio(page, "One model").check();
+        await expect.poll(() => hook(page, (h) => h.showMode())).toBe("one");
+        await expect(fileOrder).toHaveAttribute("title", "Sort the table in the order of the model file");
+    });
+
+    test("route A: a selection made in One model whose tensor only one model has is shown on that model in All models, whatever the picker was on", async ({ page }) => {
+        const at = shownAtEnd(MAIN_AND_DRAFT);
+        const [main, draft] = at.shown as [(typeof at.shown)[number], (typeof at.shown)[number]];
+        // The main model has 12 layers and the draft 6: only the main model has a tensor of layer 11.
+        expect([main.rows.some((r) => r.name === "blk.11.attn_q.weight"), draft.rows.some((r) => r.name === "blk.11.attn_q.weight")]).toEqual([true, false]);
+        await openRecording(page, MAIN_AND_DRAFT, "", "xray-main-and-draft.ndjson");
+        const picker = page.locator("#x3d-model");
+        await picker.selectOption(main.model.key);
+        await page.locator('[data-row-button="blk.11.attn_q.weight"]').click();
+        await expect(page.locator(".x3d-selection")).toContainText("Selected blk.11.attn_q.weight");
+        // The draft model has no such tensor: the sentence is true here.
+        await picker.selectOption(draft.model.key);
+        await expect.poll(() => hook(page, (h) => h.modelKey())).toBe(draft.model.key);
+        await expect(page.locator('.x3d-table tr[data-row="blk.11.attn_q.weight"]')).toHaveCount(0);
+        await expect(page.locator(".x3d-selection-gone")).toHaveText("The selected tensor (blk.11.attn_q.weight) is not in the model shown at the replay cursor.");
+        // All models draws the main model's tensor: it is the selected one, and nothing says it is not shown.
+        await showAllModels(page, 2);
+        await expect(page.locator(".x3d-selection")).toContainText(`Selected blk.11.attn_q.weight · model ${main.label} ·`);
+        await expect(page.locator(".x3d-selection-gone")).toHaveCount(0);
+        await expect(page.locator(".x3d-table tr.selected")).toHaveCount(1);
+        expect(await hook(page, (h) => h.selected())).toBe(shownRowId(main.model.key, "blk.11.attn_q.weight"));
+        // Back to one model: the model of the selection.
+        await showRadio(page, "One model").check();
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelKey(), h.selected()])).toEqual(["one", main.model.key, "blk.11.attn_q.weight"]);
+        await expect(page.locator(".x3d-table tr.selected")).toHaveCount(1);
+    });
+
+    test("route B: a selection made during a one-model fallback survives a cursor with no model and is shown when all models return", async ({ page }) => {
+        const merged = lateSecondInstance();
+        const start = EVENTS[0]!.mono_ns;
+        const firstKey = modelsInView(buildXray3dView(merged).models).find((m) => m.instance !== "xr-0000000000b2")!.key;
+        const firstLabel = shownAtEnd(merged).shown.find((s) => s.model.key === firstKey)!.label;
+        // At the very start X-ray is attached and no model is mapped yet.
+        const atStart = buildXray3dView(merged.filter((e) => e.mono_ns <= merged[0]!.mono_ns));
+        expect([atStart.present, atStart.models.length]).toEqual([true, 0]);
+        await openRecording(page, merged, "", "xray-late-second-instance.ndjson");
+        await showAllModels(page, 2);
+        // Before the second model: one model is shown, and a tensor of it is selected there.
+        await scrubTo(page, scrubValueAt(merged, start + 10 * SECOND));
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown(), h.modelKey()])).toEqual(["one", 1, firstKey]);
+        await page.locator('[data-row-button="blk.1.attn_q.weight"]').click();
+        await expect(page.locator(".x3d-selection")).toContainText("Selected blk.1.attn_q.weight");
+        // To the start (no model), then to the end in one step (two models).
+        await scrubTo(page, 0);
+        await expect.poll(() => hook(page, (h) => [h.modelsShown(), h.rowCount()])).toEqual([0, 0]);
+        await scrubTo(page, 1000);
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["all", 2]);
+        await expect(page.locator(".x3d-selection")).toContainText(`Selected blk.1.attn_q.weight · model ${firstLabel} ·`);
+        await expect(page.locator(".x3d-selection-gone")).toHaveCount(0);
+        await expect(page.locator(".x3d-table tr.selected")).toHaveCount(1);
+        expect(await hook(page, (h) => h.selected())).toBe(shownRowId(firstKey, "blk.1.attn_q.weight"));
+    });
+
+    test("three mappings of one file and one shape: when the first leaves and a third enters in one step, the names in the scene change although no label moves", async ({ page }) => {
+        // SYNTHETIC: two mappings of one file with one layer each; mapping 1 is unmapped and mapping 3 mapped at tick 20.
+        const swap = xrayFixtureEvents({ models: 2, sameName: true, layers: 1, remapTick: 20 }) as ObservatoryEvent[];
+        const start = swap[0]!.mono_ns;
+        const last = swap[swap.length - 1]!.mono_ns;
+        const beforeValue = scrubValueAt(swap, start + 10 * SECOND);
+        const before = shownAtEnd(swap.filter((e) => e.mono_ns <= start + ((last - start) * beforeValue) / 1000));
+        const after = shownAtEnd(swap);
+        expect(before.names).toEqual([`${MODEL_FILE} · mapping 1`, `${MODEL_FILE} · mapping 2`]);
+        expect(after.names).toEqual([`${MODEL_FILE} · mapping 2`, `${MODEL_FILE} · mapping 3`]);
+        expect(after.blocks).toBe(before.blocks);
+        await openRecording(page, swap, "", "xray-three-mappings-one-shape.ndjson");
+        await showAllModels(page, 2);
+        await scrubTo(page, beforeValue);
+        await expect.poll(() => hook(page, (h) => h.blockIds()[0])).toBe(before.shown[0]!.rows[0]!.id);
+        const names = page.locator('#view-xray3d .x3d-label[data-label^="model:"]');
+        const placesOf = (): Promise<string[]> => page.locator("#view-xray3d .x3d-label").evaluateAll((els) => els.map((el) => `${el.getAttribute("data-label")}@${(el as HTMLElement).style.transform}`));
+        await expect(names).toHaveText(before.names);
+        const places = await placesOf();
+        expect(places.length).toBeGreaterThan(2);
+        // Over the re-map in one step: other models in the same slots.
+        await scrubTo(page, 1000);
+        await expect.poll(() => hook(page, (h) => h.blockIds()[0])).toBe(after.shown[0]!.rows[0]!.id);
+        await expect.poll(() => hook(page, (h) => h.frameStats()?.frames ?? 0)).toBeGreaterThan(0);
+        // The guard of this test: every label is where it was, with the id it had. Only the text can tell the models apart.
+        await expect.poll(placesOf).toEqual(places);
+        await expect(names).toHaveText(after.names);
+        expect(await page.locator(".x3d-table tbody tr td.x3d-model-cell").evaluateAll((els) => [...new Set(els.map((el) => el.textContent))])).toEqual(after.names);
+        // A selection of mapping 1, which leaves in that step. Mapping 3 draws a tensor of that name in the same place,
+        // and it is not the selected one: the sentence says which mapping the selection is of, so it is true.
+        await scrubTo(page, beforeValue);
+        await expect.poll(() => hook(page, (h) => h.blockIds()[0])).toBe(before.shown[0]!.rows[0]!.id);
+        const gone = before.shown[0]!.rows[0]!;
+        await page.locator(`[data-row-button="${gone.id}"]`).click();
+        await expect(page.locator(".x3d-selection")).toContainText(`Selected ${gone.name} · model ${before.names[0]!} ·`);
+        await scrubTo(page, 1000);
+        await expect(page.locator(".x3d-selection-gone")).toHaveText(
+            `The selected tensor (${gone.name}) of mapping 1 of ${MODEL_FILE} (X-ray ${before.shown[0]!.model.instance}) is not shown at the replay cursor.`,
+        );
+        expect(after.shown[1]!.rows.some((r) => r.name === gone.name)).toBe(true);
+        await expect(page.locator(".x3d-table tr.selected")).toHaveCount(0);
+        expect(await hook(page, (h) => h.selected())).toBe(gone.id);
+    });
+
+    test("a re-map of a file that keeps its name: a selection of the first mapping says which mapping it is of, in words that name no model on screen", async ({ page }) => {
+        // SYNTHETIC: one process with two models of two files; the first is unmapped and mapped again (mapping 3) at tick 20.
+        const remap = xrayFixtureEvents({ models: 2, remapTick: 20 }) as ObservatoryEvent[];
+        const start = remap[0]!.mono_ns;
+        const last = remap[remap.length - 1]!.mono_ns;
+        const beforeValue = scrubValueAt(remap, start + 10 * SECOND);
+        const before = shownAtEnd(remap.filter((e) => e.mono_ns <= start + ((last - start) * beforeValue) / 1000));
+        const after = shownAtEnd(remap);
+        const first = before.shown.find((s) => s.model.modelFile === MODEL_FILE)!;
+        const second = after.shown.find((s) => s.model.modelFile === MODEL_FILE)!;
+        // The guards: the file is mapped again as another model, which has the same name on screen and the same tensor.
+        expect([first.model.mapping, second.model.mapping]).toEqual([1, 3]);
+        expect(second.model.key).not.toBe(first.model.key);
+        expect([first.label, second.label]).toEqual([MODEL_FILE, MODEL_FILE]);
+        expect(second.rows.some((r) => r.name === "token_embd.weight")).toBe(true);
+        const rowId = shownRowId(first.model.key, "token_embd.weight");
+        await openRecording(page, remap, "", "xray-remap-two-models.ndjson");
+        await showAllModels(page, 2);
+        await scrubTo(page, beforeValue);
+        await expect.poll(() => hook(page, (h) => h.blockIds())).toContain(rowId);
+        await page.locator(`[data-row-button="${rowId}"]`).click();
+        await expect(page.locator(".x3d-selection")).toContainText(`Selected token_embd.weight · model ${MODEL_FILE} ·`);
+        await scrubTo(page, 1000);
+        await expect.poll(() => hook(page, (h) => h.blockIds())).toContain(shownRowId(second.model.key, "token_embd.weight"));
+        // The selection does not follow the re-map: the new mapping has its own residency numbers.
+        const gone = page.locator(".x3d-selection-gone");
+        await expect(gone).toBeVisible();
+        await expect(page.locator(".x3d-table tr.selected")).toHaveCount(0);
+        expect(await hook(page, (h) => h.selected())).toBe(rowId);
+        // What is on screen: the re-mapped file under the name the first mapping had, with a tensor of that name.
+        await expect(page.locator('#view-xray3d .x3d-label[data-label^="model:"]')).toHaveText(after.names);
+        const sceneNames = await page.locator('#view-xray3d .x3d-label[data-label^="model:"]').allTextContents();
+        const cellNames = await page.locator(".x3d-table tbody tr td.x3d-model-cell").evaluateAll((els) => [...new Set(els.map((el) => el.textContent ?? ""))]);
+        expect(cellNames).toEqual(after.names);
+        await expect(page.locator(`.x3d-table tr[data-row="${shownRowId(second.model.key, "token_embd.weight")}"]`)).toHaveCount(1);
+        // What the sentence calls the selection's model is not what any model on screen is called.
+        const said = (await gone.textContent()) ?? "";
+        const of = /^The selected tensor \(token_embd\.weight\) of (.+) is not (?:shown|in the models shown) at the replay cursor\.$/.exec(said)?.[1] ?? "";
+        expect(of).not.toBe("");
+        expect([...sceneNames, ...cellNames]).not.toContain(of);
+        expect(said).toBe(`The selected tensor (token_embd.weight) of mapping 1 of ${MODEL_FILE} (X-ray ${first.model.instance}) is not shown at the replay cursor.`);
+    });
+
+    test("another recording after a selection made in All models: the selection is by name again, as it always was in a one-model recording", async ({ page }) => {
+        const at = shownAtEnd(MAIN_AND_DRAFT);
+        const draft = at.shown[1]!;
+        // The one-model recording's model has another key than the draft model, and a tensor of the same name.
+        expect(buildXray3dView(EVENTS).models.map((m) => m.key)).not.toContain(draft.model.key);
+        await openRecording(page, MAIN_AND_DRAFT, "", "xray-main-and-draft.ndjson");
+        await showAllModels(page, 2);
+        await page.locator(`[data-row-button="${shownRowId(draft.model.key, "blk.2.attn_q.weight")}"]`).click();
+        await expect(page.locator(".x3d-selection")).toContainText(`Selected blk.2.attn_q.weight · model ${draft.label} ·`);
+        await page.locator("#file-input").setInputFiles({ name: "xray-synthetic.ndjson", mimeType: "application/x-ndjson", buffer: Buffer.from(ndjson(EVENTS)) });
+        await expect(page.locator("#source-badge")).toContainText("xray-synthetic.ndjson");
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown(), h.rowCount(), h.selected()])).toEqual(["one", 1, TENSORS, "blk.2.attn_q.weight"]);
+        await expect(page.locator(".x3d-selected-name")).toHaveText("Selected blk.2.attn_q.weight");
+        await expect(page.locator(".x3d-selection-gone")).toHaveCount(0);
+        await expect(page.locator(".x3d-table tr.selected")).toHaveCount(1);
+        await expect(page.locator('.x3d-table tr.selected[data-row="blk.2.attn_q.weight"]')).toHaveCount(1);
+    });
+
+    test("one model at a time, never All models: select, the readout, the picker and Escape behave as before the Show switch", async ({ page }) => {
+        // A recording with one model.
+        await openRecording(page, EVENTS);
+        expect(await hook(page, (h) => h.selected())).toBeNull();
+        await expect(page.locator(".x3d-selection")).toHaveText("Select a block in the scene or a row of the table to open its evidence event in the Inspector.");
+        await expect(page.locator("#view-xray3d button", { hasText: "File order" })).toHaveAttribute("title", "Sort the table in the order of the model file");
+        await page.locator('[data-row-button="blk.11.attn_q.weight"]').click();
+        expect(await hook(page, (h) => h.selected())).toBe("blk.11.attn_q.weight");
+        await expect(page.locator(".x3d-selected-name")).toHaveText("Selected blk.11.attn_q.weight");
+        await expect(page.locator(".x3d-selection")).not.toContainText("· model ");
+        await expect(page.locator('.x3d-table tr.selected[data-row="blk.11.attn_q.weight"]')).toHaveCount(1);
+        // The selection follows the cursor by its id: before the model is mapped it is not shown, and it is back after.
+        await scrubTo(page, 0);
+        await expect(page.locator(".x3d-selection-gone")).toHaveText("The selected tensor (blk.11.attn_q.weight) is not in the model shown at the replay cursor.");
+        expect(await hook(page, (h) => h.selected())).toBe("blk.11.attn_q.weight");
+        await scrubTo(page, 1000);
+        await expect(page.locator(".x3d-selected-name")).toHaveText("Selected blk.11.attn_q.weight");
+        await page.locator('[data-row-button="blk.11.attn_q.weight"]').press("Escape");
+        expect(await hook(page, (h) => h.selected())).toBeNull();
+        await expect(page.locator(".x3d-table tr.selected")).toHaveCount(0);
+
+        // Two models, looked at one at a time: the picker shows the tensor of that name in the model picked.
+        const at = shownAtEnd(MAIN_AND_DRAFT);
+        const [main, draft] = at.shown as [(typeof at.shown)[number], (typeof at.shown)[number]];
+        await openRecording(page, MAIN_AND_DRAFT, "", "xray-main-and-draft.ndjson");
+        const picker = page.locator("#x3d-model");
+        await picker.selectOption(main.model.key);
+        await page.locator('[data-row-button="blk.2.attn_q.weight"]').click();
+        await picker.selectOption(draft.model.key);
+        await expect.poll(() => hook(page, (h) => [h.modelKey(), h.selected()])).toEqual([draft.model.key, "blk.2.attn_q.weight"]);
+        await expect(page.locator(".x3d-selected-name")).toHaveText("Selected blk.2.attn_q.weight");
+        await expect(page.locator('.x3d-table tr.selected[data-row="blk.2.attn_q.weight"]')).toHaveCount(1);
+        // A tensor the model picked does not have: the sentence, and it is selected again in the model that has it.
+        await picker.selectOption(main.model.key);
+        await page.locator('[data-row-button="blk.11.attn_q.weight"]').click();
+        await picker.selectOption(draft.model.key);
+        await expect(page.locator(".x3d-selection-gone")).toHaveText("The selected tensor (blk.11.attn_q.weight) is not in the model shown at the replay cursor.");
+        expect(await hook(page, (h) => h.selected())).toBe("blk.11.attn_q.weight");
+        await picker.selectOption(main.model.key);
+        await expect(page.locator(".x3d-selected-name")).toHaveText("Selected blk.11.attn_q.weight");
+        await expect(page.locator(".x3d-selection-gone")).toHaveCount(0);
+    });
+});
+
+test.describe("3D Memory: Show on a live session", () => {
+    // Injects the compiled harness bundle (e2e/xray3d-live-harness.entry.ts) with page.addScriptTag({ content }).
+    test.use({ bypassCSP: true });
+
+    /** Opens the app on another tab (its own 3D Memory panel is not made) and puts the harness on the page. */
+    async function openLiveHarness(page: Page): Promise<void> {
+        await openFixture(page, "view=overview");
+        const bundle = await build({
+            configFile: false,
+            logLevel: "silent",
+            build: { write: false, minify: false, sourcemap: false, emptyOutDir: false, lib: { entry: "e2e/xray3d-live-harness.entry.ts", formats: ["iife"], name: "Xray3dLiveHarness" } },
+        });
+        const outputs = (Array.isArray(bundle) ? bundle : [bundle]).flatMap((output) => ("output" in output ? output.output : []));
+        const code = outputs.filter((item) => item.type === "chunk").map((item) => item.code).join("\n");
+        expect(code.length).toBeGreaterThan(0);
+        const css = outputs.filter((item) => item.type === "asset" && item.fileName.endsWith(".css")).map((item) => (item.type === "asset" ? String(item.source) : "")).join("\n");
+        if (css !== "") {
+            await page.addStyleTag({ content: css });
+        }
+        await page.addScriptTag({ content: code });
+    }
+
+    test("another session whose first update fails is still another session at the next update: what was chosen meanwhile does not carry over", async ({ page }) => {
+        test.setTimeout(90_000);
+        const at = shownAtEnd(MAIN_AND_DRAFT.slice(0, 150));
+        const draft = at.shown[1]!;
+        expect(at.shown.length).toBe(2);
+        expect(draft.rows.some((r) => r.name === "blk.2.attn_q.weight")).toBe(true);
+        await openLiveHarness(page);
+        // SYNTHETIC: the first 150 events of a main and a draft model.
+        await page.evaluate((input) => window.__xray3dLive!.mount(input), MAIN_AND_DRAFT.slice(0, 150));
+        const host = page.locator("#xray3d-live-harness");
+        await host.getByRole("radio", { name: "All models", exact: true }).check();
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["all", 2]);
+        const before = await page.evaluate(() => window.__xray3dLive!.state());
+        // Another session (a recording with one model); the panel's first update of it throws, so nothing of it is shown.
+        expect(await page.evaluate((input) => window.__xray3dLive!.replaceFailing(input), EVENTS)).toBe("synthetic failure");
+        expect((await page.evaluate(() => window.__xray3dLive!.state())).generation).toBe(before.generation + 1);
+        // The page still shows the session before. A row of the draft model is selected there: a selection of one model.
+        await host.locator(`[data-row-button="${shownRowId(draft.model.key, "blk.2.attn_q.weight")}"]`).click();
+        await expect(host.locator(".x3d-selection")).toContainText(`Selected blk.2.attn_q.weight · model ${draft.label} ·`);
+        // The next update shows the other session: as for any other recording, the selection is by name in it.
+        await page.evaluate(() => window.__xray3dLive!.again());
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["one", 1]);
+        await expect(host.locator(".x3d-selected-name")).toHaveText("Selected blk.2.attn_q.weight");
+        await expect(host.locator(".x3d-selection-gone")).toHaveCount(0);
+        await expect(host.locator(".x3d-table tr.selected")).toHaveCount(1);
+        await expect(host.locator(".x3d-show")).toBeHidden();
+        await expect(host.locator(".x3d-show-status")).toHaveText("");
+    });
+
+    test("a live session trimmed at its retention cap keeps the choice All models, the table filter and the selection; another session starts on One model", async ({ page }) => {
+        test.setTimeout(90_000);
+        const at = shownAtEnd(MAIN_AND_DRAFT);
+        const draft = at.shown[1]!;
+        const rowId = shownRowId(draft.model.key, "blk.2.attn_q.weight");
+        await openLiveHarness(page);
+        // SYNTHETIC: the first 150 of the 284 events of a main and a draft model, as a live session that is still running.
+        await page.evaluate((input) => window.__xray3dLive!.mount(input), MAIN_AND_DRAFT.slice(0, 150));
+        const host = page.locator("#xray3d-live-harness");
+        await host.getByRole("radio", { name: "All models", exact: true }).check();
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["all", 2]);
+        const picker = host.locator("#x3d-model");
+        await picker.selectOption(draft.model.key);
+        await host.locator(`[data-row-button="${rowId}"]`).click();
+        expect(await hook(page, (h) => h.selected())).toBe(rowId);
+        const before = await page.evaluate(() => window.__xray3dLive!.state());
+        expect(before).toMatchObject({ dropped: 0, count: 150 });
+
+        // The rest arrives: 284 events are over the store's cap of 200, so it keeps the newest 180.
+        await page.evaluate((input) => window.__xray3dLive!.append(input), MAIN_AND_DRAFT.slice(150));
+        const after = await page.evaluate(() => window.__xray3dLive!.state());
+        // Guards: the store did trim, the first event is another one, and it is the same session.
+        expect(after.dropped).toBeGreaterThan(0);
+        expect(after.first).not.toBe(before.first);
+        expect(after.generation).toBe(before.generation);
+        // Nothing the user chose is lost.
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown(), h.selected()])).toEqual(["all", 2, rowId]);
+        await expect(host.getByRole("radio", { name: "All models", exact: true })).toBeChecked();
+        await expect(picker).toHaveValue(draft.model.key);
+        await expect(host.locator(".x3d-show-status")).toHaveText("");
+        await expect(host.locator(".x3d-selection")).toContainText(`Selected blk.2.attn_q.weight · model ${draft.label} ·`);
+
+        // Another session (a recording with one model): one model, no control, nothing said.
+        await page.evaluate((input) => window.__xray3dLive!.replace(input), EVENTS);
+        expect((await page.evaluate(() => window.__xray3dLive!.state())).generation).toBe(after.generation + 1);
+        await expect.poll(() => hook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["one", 1]);
+        await expect(host.locator(".x3d-show")).toBeHidden();
+        await expect(host.locator(".x3d-show-status")).toHaveText("");
+    });
+});

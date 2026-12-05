@@ -273,7 +273,7 @@ export class ViewTabsController {
         }
         xray3d.setActive(true);
         try {
-            xray3d.update({ visible });
+            xray3d.update({ visible, session: this.hooks.getStore().generation });
             this.xray3dWarning?.remove();
         } catch (error) {
             const warning = (this.xray3dWarning ??= h("p", { class: "warning" }));

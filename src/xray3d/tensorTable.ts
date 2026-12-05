@@ -11,7 +11,9 @@
  * The one tone swatch of a row stands beside the measure the blocks are
  * coloured by ("Colour by" of the panel): in the Resident cell, in the Hard
  * faults cell, or in the "Last change" column, which the tensor table has
- * only while that mode is shown (the rows are then built again).
+ * only while that mode is shown (the rows are then built again). While
+ * several models are shown ("Show: All models") the table has a "Model"
+ * column, first; in the one-model view it has none.
  *
  * Keyboard, in Tab order: the scroll region itself (focusable so the arrow
  * keys scroll it, as the 3D Inference tab's table region is), each column
@@ -21,8 +23,21 @@
  */
 import { fmtBytes, residencyTone } from "../xray/model";
 import { h } from "../renderer/dom";
-import { changeText, FAULTING_NOW, faultsText, rowTone, type ColourScale, type MemoryRow, type SortKey, type SortState } from "./readout";
-import { FAULT_TEXT, fmtResident, RECENCY_TEXT, TONE_TEXT, TONES, type ResidencyTone } from "./tones";
+import {
+    CHANGE_NOT_REPORTED,
+    CHANGE_NOT_REPORTED_TITLE,
+    changeReported,
+    changeText,
+    FAULTING_NOW,
+    faultsText,
+    faultsTitleText,
+    rowTone,
+    type ColourScale,
+    type MemoryRow,
+    type SortKey,
+    type SortState,
+} from "./readout";
+import { fmtResident, RECENCY_TEXT, TONE_TEXT, TONES, type ResidencyTone } from "./tones";
 
 export type TableMode = "tensors" | "layers";
 
@@ -53,10 +68,18 @@ const COLUMNS: Record<TableMode, readonly Column[]> = {
 /** Only while the blocks are coloured by the last change: second, so the measure of the colours is beside the name. */
 const CHANGE_COLUMN: Column = { key: "change", title: "Last change", numeric: true };
 
-/** The columns of a table: the mode's, with "Last change" after the name in a tensor table coloured by it. */
-function columnsFor(mode: TableMode, withChange: boolean): readonly Column[] {
-    const columns = COLUMNS[mode];
-    return withChange ? [columns[0]!, CHANGE_COLUMN, ...columns.slice(1)] : columns;
+/** Only while several models are shown ("Show: All models"): first, because the rows are grouped by it. */
+const MODEL_COLUMN: Column = { key: "model", title: "Model", numeric: false };
+
+/**
+ * The columns of a table: the mode's, with "Last change" after the name in a tensor table coloured by it, and
+ * "Model" before them all while several models are shown.
+ */
+function columnsFor(mode: TableMode, withChange: boolean, withModel: boolean, nameHead: string | null): readonly Column[] {
+    const named = COLUMNS[mode];
+    const columns = nameHead === null ? named : [{ ...named[0]!, title: nameHead }, ...named.slice(1)];
+    const own = withChange ? [columns[0]!, CHANGE_COLUMN, ...columns.slice(1)] : columns;
+    return withModel ? [MODEL_COLUMN, ...own] : own;
 }
 
 const PAGE_ROWS = 10;
@@ -95,8 +118,20 @@ export interface TensorTableInput {
     /** What the blocks are coloured by: decides the tone of a row's swatch, the cell it stands in and the "Last change" column. */
     colour: ColourScale;
     caption: string;
+    /**
+     * While several models are shown: the scale of a row's own model (each model has its own, and a model the mode
+     * shown has no data for is in the Resident tones). Absent: `colour` is every row's scale.
+     */
+    colourOf?: (row: MemoryRow) => ColourScale;
     /** Shown instead of the table when there are no rows. */
     emptyText: string;
+    /** True while several models are shown: the table has a "Model" column, filled from `MemoryRow.model`. Absent or false: no such column. */
+    modelColumn?: boolean;
+    /**
+     * The head of the first column of the mode where it is not the mode's own ("Tensor", "Layers"): "Tensor or
+     * layer" while the rows of several models are tensors and layer cells. Absent: the mode's own.
+     */
+    nameHead?: string;
 }
 
 /** Owns its DOM subtree and listeners (they go with the element). Main thread only. */
@@ -114,6 +149,10 @@ export class TensorTable {
     private mode: TableMode | null = null;
     /** Whether the table has the "Last change" column. */
     private withChange = false;
+    /** Whether the table has the "Model" column. */
+    private withModel = false;
+    /** The head of the first column of the mode where it is not the mode's own; null for the mode's own. */
+    private nameHead: string | null = null;
     private order: string[] = [];
     /** The row whose button is the table's Tab stop. */
     private tabStop: string | null = null;
@@ -194,9 +233,9 @@ export class TensorTable {
         }
     }
 
-    private buildHead(mode: TableMode, withChange: boolean): void {
+    private buildHead(mode: TableMode, withChange: boolean, withModel: boolean, nameHead: string | null): void {
         this.head.replaceChildren(
-            ...columnsFor(mode, withChange).map((c) =>
+            ...columnsFor(mode, withChange, withModel, nameHead).map((c) =>
                 h(
                     "th",
                     { scope: "col", class: c.numeric ? "x3d-num" : "", "data-column": c.key },
@@ -206,7 +245,7 @@ export class TensorTable {
         );
     }
 
-    private buildRow(row: MemoryRow, mode: TableMode, withChange: boolean): RowEls {
+    private buildRow(row: MemoryRow, mode: TableMode, withChange: boolean, withModel: boolean): RowEls {
         const button = h("button", { type: "button", class: "link x3d-row-button", "data-row-button": row.id, tabindex: -1, "aria-pressed": "false", text: row.name });
         const swatch = h("span", { class: "x3d-tone", "aria-hidden": "true" });
         const percent = h("span", {});
@@ -217,21 +256,26 @@ export class TensorTable {
         const change = withChange ? h("span", {}) : null;
         const changeCell = change ? h("td", { class: "x3d-num x3d-change" }, change) : null;
         const name = h("th", { scope: "row", class: "x3d-name" }, button);
+        // The model's short name, as the scene's gap label and the legend have it.
+        const model = withModel ? h("td", { class: "x3d-model-cell", text: row.model?.label ?? "" }) : null;
         const tr =
             mode === "tensors"
                 ? h(
                       "tr",
                       { "data-row": row.id },
+                      model,
                       name,
                       changeCell,
                       residentCell,
                       faultsCell,
-                      h("td", { class: "x3d-num", text: row.bytes === null ? "—" : fmtBytes(row.bytes) }),
+                      // A layer cell among tensors (several models shown): X-ray's layer samples carry no size.
+                      h("td", { class: "x3d-num", text: row.bytes === null ? "not reported" : fmtBytes(row.bytes) }),
                       h("td", { class: "x3d-num", text: row.layerText }),
-                      h("td", { text: row.group }),
-                      h("td", { text: row.type }),
+                      // Nor a group or a type: said in the same words, not left blank.
+                      h("td", { text: row.bytes === null ? "not reported" : row.group }),
+                      h("td", { text: row.bytes === null ? "not reported" : row.type }),
                   )
-                : h("tr", { "data-row": row.id }, name, residentCell, faultsCell);
+                : h("tr", { "data-row": row.id }, model, name, residentCell, faultsCell);
         return {
             tr,
             button,
@@ -282,25 +326,25 @@ export class TensorTable {
             shown.faults = faults;
         }
         // Beside the swatch (Hard faults) the tooltip also says the tone in words, as the Resident cell's does.
-        const faultsTitle =
-            row.faults === null
-                ? row.faultsUnreported
-                    ? "X-ray's per-layer fault totals have no entry for this cell"
-                    : "Hard-fault tracing is off: X-ray reports no total for this row"
-                : colour.by === "faults"
-                  ? `Cumulative hard faults: ${FAULT_TEXT[index]}${row.faults > 0 ? ` of ${colour.faultMax}` : ""}`
-                  : "Cumulative hard faults";
+        const faultsTitle = faultsTitleText(row, colour);
         if (faultsTitle !== shown.faultsTitle) {
             els.faults.title = faultsTitle;
             shown.faultsTitle = faultsTitle;
         }
         if (els.change) {
-            const change = changeText(row, colour);
+            // Several models in one table: a row whose model has no change times (a layer cell) says so. With one
+            // model the column is only there in Last change, whose rows are tensors, so every row is reported.
+            const reported = changeReported(row, colour);
+            const change = reported ? changeText(row, colour) : CHANGE_NOT_REPORTED;
             if (change !== shown.change) {
                 els.change.textContent = change;
                 shown.change = change;
             }
-            const changeTitle = row.lastChangeNs === null ? "No residency change of this tensor is in view" : `Last residency change, before X-ray's latest sample: ${RECENCY_TEXT[index]}`;
+            const changeTitle = !reported
+                ? CHANGE_NOT_REPORTED_TITLE
+                : row.lastChangeNs === null
+                  ? "No residency change of this tensor is in view"
+                  : `Last residency change, before X-ray's latest sample: ${RECENCY_TEXT[index]}`;
             if (changeTitle !== shown.changeTitle) {
                 els.change.title = changeTitle;
                 shown.changeTitle = changeTitle;
@@ -327,9 +371,13 @@ export class TensorTable {
         }
         // Layer cells have no change times, so only the tensor table gets the column.
         const withChange = mode === "tensors" && input.colour.by === "recency";
-        if (mode !== this.mode || withChange !== this.withChange) {
+        const withModel = input.modelColumn === true;
+        const nameHead = input.nameHead ?? null;
+        if (mode !== this.mode || withChange !== this.withChange || withModel !== this.withModel || nameHead !== this.nameHead) {
             this.mode = mode;
+            this.nameHead = nameHead;
             this.withChange = withChange;
+            this.withModel = withModel;
             this.structure = "";
             // The tensor table has a minimum width (xray3d.css), a larger one with its eighth column; the three-column one fits any box.
             this.table.dataset.mode = mode;
@@ -338,7 +386,12 @@ export class TensorTable {
             } else {
                 delete this.table.dataset.change;
             }
-            this.buildHead(mode, withChange);
+            if (withModel) {
+                this.table.dataset.models = "";
+            } else {
+                delete this.table.dataset.models;
+            }
+            this.buildHead(mode, withChange, withModel, nameHead);
         }
         for (const th of this.head.children) {
             const key = (th as HTMLElement).dataset.column;
@@ -361,14 +414,14 @@ export class TensorTable {
         const order = rows.map((r) => r.id);
         let moved = false;
         // The rows are built again for another set of rows and for another set of columns.
-        const structure = `${input.structureKey}|${withChange ? "change" : ""}`;
+        const structure = `${input.structureKey}|${withChange ? "change" : ""}${withModel ? "|model" : ""}`;
         if (structure !== this.structure) {
             this.structure = structure;
             this.els.clear();
             this.tabStop = null;
             const fragment = document.createDocumentFragment();
             for (const row of rows) {
-                const els = this.buildRow(row, mode, withChange);
+                const els = this.buildRow(row, mode, withChange, withModel);
                 this.els.set(row.id, els);
                 fragment.append(els.tr);
             }
@@ -390,7 +443,7 @@ export class TensorTable {
         for (const row of rows) {
             const els = this.els.get(row.id);
             if (els) {
-                this.patchRow(els, row, row.id === input.selectedId, input.colour);
+                this.patchRow(els, row, row.id === input.selectedId, input.colourOf?.(row) ?? input.colour);
             }
         }
 

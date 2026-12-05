@@ -4,7 +4,8 @@
  *
  * The scene draws a `MemoryLayout` (layout.ts decides every position and
  * size) and a `MemoryState` (tone per block, which blocks faulted, GPU fill).
- * All blocks of a model are one `InstancedMesh`; a second one draws their
+ * All blocks of a layout (one model, or up to four drawn one behind another)
+ * are one `InstancedMesh`; a second one draws their
  * outlines (the same boxes, slightly larger, back faces only). Geometries and
  * materials are created once in the constructor and shared; a state update
  * writes instance colours in place, a new layout writes instance matrices,
@@ -219,6 +220,8 @@ export class MemoryScene {
     ];
 
     private readonly ground = new Mesh(this.plane, this.groundMaterial);
+    /** One plate per model drawn (`MemoryLayout.plates`): `ground` first, the others made when a layout of several models needs them. */
+    private readonly grounds: Mesh[] = [this.ground];
     private readonly selectHull = new Mesh(this.box, this.selectMaterial);
     private readonly selectEdges = new LineSegments(this.edges, this.selectEdgeMaterial);
     private readonly hoverHull = new Mesh(this.box, this.hoverMaterial);
@@ -490,12 +493,25 @@ export class MemoryScene {
         this.toneOf.fill(-1);
         this.faultKey = "\u0000";
 
-        const bb = layout.blockBounds;
-        this.ground.visible = bb !== null;
-        if (bb) {
-            this.ground.scale.set(bb.max[0] - bb.min[0] + 0.8, bb.max[2] - bb.min[2] + 0.8, 1);
-            this.ground.position.set((bb.min[0] + bb.max[0]) / 2, bb.min[1] - 0.04, (bb.min[2] + bb.max[2]) / 2);
+        // A plate under each model. The first plate stays in the scene (hidden when nothing is drawn); the others
+        // exist only while a layout of several models is shown.
+        while (this.grounds.length < layout.plates.length) {
+            const plate = new Mesh(this.plane, this.groundMaterial);
+            plate.rotation.x = -Math.PI / 2;
+            this.scene.add(plate);
+            this.grounds.push(plate);
         }
+        while (this.grounds.length > Math.max(1, layout.plates.length)) {
+            this.scene.remove(this.grounds.pop()!);
+        }
+        this.grounds.forEach((plate, i) => {
+            const bb = layout.plates[i];
+            plate.visible = bb !== undefined;
+            if (bb) {
+                plate.scale.set(bb.max[0] - bb.min[0] + 0.8, bb.max[2] - bb.min[2] + 0.8, 1);
+                plate.position.set((bb.min[0] + bb.max[0]) / 2, bb.min[1] - 0.04, (bb.min[2] + bb.max[2]) / 2);
+            }
+        });
 
         while (this.gpuObjects.length < layout.gpu.length) {
             const pair = { shell: new LineSegments(this.edges, this.gpuShellMaterial), fill: new Mesh(this.box, this.gpuFillMaterial) };
@@ -807,6 +823,12 @@ export class MemoryScene {
         return { blocks: this.blocks?.count ?? 0, faults: this.faultCount };
     }
 
+    /** Projects the labels again at the next frame: something over the canvas that they keep clear of changed its size. */
+    invalidateLabels(): void {
+        this.labelsDirty = true;
+        this.requestRender();
+    }
+
     /** Re-reads the canvas size at the next frame (the window was resized). */
     resize(): void {
         this.sizeDirty = true;
@@ -951,6 +973,7 @@ export class MemoryScene {
         this.blockCapacity = 0;
         this.pinCapacity = 0;
         this.gpuObjects.length = 0;
+        this.grounds.length = 0;
         this.scene.clear();
         this.labels = [];
         this.framed = [];

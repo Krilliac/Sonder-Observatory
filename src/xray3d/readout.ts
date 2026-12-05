@@ -11,6 +11,7 @@ import {
     FAULT_KEY,
     FAULT_KEY_UNKNOWN,
     FAULT_TEXT,
+    FAULT_TEXT_SEVERAL,
     FAULT_TEXT_UNKNOWN,
     faultTone,
     fmtAge,
@@ -73,6 +74,12 @@ export interface MemoryRow {
     lastChangeNs: number | null;
     /** Event to open for this row; "" when there is none. */
     evidenceId: string;
+    /**
+     * Only in "Show: All models" (`showModels` in showAll.ts): the model the row belongs to, the name it is shown by
+     * and its place among the models shown. The row's `id` then starts with the model's key, so it is unique among
+     * the models, and `index` counts through all of them.
+     */
+    model?: { key: string; label: string; slot: number };
 }
 
 /**
@@ -138,7 +145,7 @@ export function buildRows(model: Xray3dModel | null): MemoryRow[] {
     return [];
 }
 
-export type SortKey = "file" | "name" | "layer" | "group" | "type" | "bytes" | "ratio" | "faults" | "change";
+export type SortKey = "file" | "name" | "layer" | "group" | "type" | "bytes" | "ratio" | "faults" | "change" | "model";
 
 export interface SortState {
     key: SortKey;
@@ -158,6 +165,7 @@ const FIRST_DIR: Record<SortKey, SortState["dir"]> = {
     ratio: "asc",
     faults: "desc",
     change: "desc",
+    model: "asc",
 };
 
 /** The sort after a click on a column header: its first direction, or the other one when it is already the sort key. */
@@ -193,8 +201,9 @@ export function naturalCompare(a: string, b: string): number {
 }
 
 /**
- * A sorted copy. Ties keep file order in both directions; rows without a value (bytes of a layer cell, hard
- * faults that are not traced, no residency change in view) sort last in both, in file order among themselves.
+ * A sorted copy. Ties keep file order in both directions; rows without a value (the size, group and type of a
+ * layer cell, hard faults that are not traced, no residency change in view) sort last in both, in file order
+ * among themselves.
  */
 export function sortRows(rows: readonly MemoryRow[], sort: SortState): MemoryRow[] {
     const out = [...rows];
@@ -210,15 +219,24 @@ export function sortRows(rows: readonly MemoryRow[], sort: SortState): MemoryRow
         return sign * (a - b);
     };
     const text = (a: string, b: string): number => sign * naturalCompare(a, b);
+    // A layer cell (the row without a size) has no group and no type: its cells read "not reported".
+    const ofTensor = (a: MemoryRow, b: MemoryRow, of: (row: MemoryRow) => string): number => {
+        if (a.bytes === null || b.bytes === null) {
+            return a.bytes === b.bytes ? 0 : a.bytes === null ? 1 : -1;
+        }
+        return text(of(a), of(b));
+    };
     const by: Record<Exclude<SortKey, "file">, (a: MemoryRow, b: MemoryRow) => number> = {
         name: (a, b) => text(a.name, b.name),
         layer: (a, b) => sign * (a.layer - b.layer),
-        group: (a, b) => text(a.group, b.group),
-        type: (a, b) => text(a.type, b.type),
+        group: (a, b) => ofTensor(a, b, (row) => row.group),
+        type: (a, b) => ofTensor(a, b, (row) => row.type),
         bytes: (a, b) => numeric(a.bytes, b.bytes),
         ratio: (a, b) => sign * (a.ratio - b.ratio),
         faults: (a, b) => numeric(a.faults, b.faults),
         change: (a, b) => numeric(a.lastChangeNs, b.lastChangeNs),
+        // The models in the order they are shown; inside a model the file's order (the tie rule below).
+        model: (a, b) => sign * ((a.model?.slot ?? 0) - (b.model?.slot ?? 0)),
     };
     const compare = by[sort.key];
     out.sort((a, b) => compare(a, b) || a.index - b.index);
@@ -305,29 +323,35 @@ export function modelFacts(model: Xray3dModel): string[] {
  * how many tensors, the resident share X-ray last sampled, and how the
  * tensors spread over the five tones. With a `scale` of another mode than
  * Resident, one more sentence says what the blocks are coloured by and how
- * they spread over that mode's tones.
+ * they spread over that mode's tones. `listed` false leaves out the last
+ * sentence ("The table below lists every tensor."): several models are shown
+ * and the table is filtered to another one, so this model's rows are not in it.
+ * `name`: the model's name while several models are shown (`modelShortLabels`),
+ * in place of the file name and `mapping`, so the summary calls it what the rest
+ * of the page does; a model without rows then has "nothing to show", because
+ * the sentence is also said where there is no scene to draw in.
  */
-export function summaryText(model: Xray3dModel, rows: readonly MemoryRow[], synthetic: boolean, mapping = "", scale?: ColourScale): string {
-    const who = `${model.modelFile}${mapping} on ${model.node}${synthetic ? " (synthetic data)" : ""}`;
+export function summaryText(model: Xray3dModel, rows: readonly MemoryRow[], synthetic: boolean, mapping = "", scale?: ColourScale, listed = true, name: string | null = null): string {
+    const who = `${name ?? `${model.modelFile}${mapping}`} on ${model.node}${synthetic ? " (synthetic data)" : ""}`;
     if (model.unmapped) {
         return `${who}: unmapped at the replay cursor, so no tensors are drawn.`;
     }
     const resident = residentText(model);
     const share = resident ? `X-ray's last sample: ${resident}.` : "No residency sample at the replay cursor yet.";
     if (rows.length === 0) {
-        return `${who}: nothing to draw at the replay cursor. ${share}`;
+        return `${who}: nothing to ${name === null ? "draw" : "show"} at the replay cursor. ${share}`;
     }
     const counts = toneCounts(rows);
     const spread = TONES.map((tone, i) => `${counts[i]!} ${SUMMARY_TONE[tone]}`).join(", ");
     // In Resident the sentence above is what the colours show; in another mode one more sentence says what they show.
     const colour = scale && scale.by !== "resident" ? `${colourSummary(rows, scale)} ` : "";
     if (model.mode === "layers") {
-        return `${who}: per-layer residency only, ${plural(rows.length, "layer cell", "layer cells")}. ${share} Resident share by cell: ${spread}. ${colour}The table below lists every cell.`;
+        return `${who}: per-layer residency only, ${plural(rows.length, "layer cell", "layer cells")}. ${share} Resident share by cell: ${spread}. ${colour}${listed ? "The table below lists every cell." : ""}`.trimEnd();
     }
     const layers = model.layerCount > 0 ? ` in ${plural(model.layerCount, "layer", "layers")}` : "";
     const faulted = rows.filter((r) => r.faultedNow).length;
     const faults = faultsTraced(model) ? `${plural(faulted, "tensor", "tensors")} faulted since X-ray's latest sample.` : UNTRACED_SUMMARY;
-    return `${who}: ${plural(rows.length, "tensor", "tensors")}${layers}. ${share} Resident share by tensor: ${spread}. ${faults} ${colour}The table below lists every tensor.`;
+    return `${who}: ${plural(rows.length, "tensor", "tensors")}${layers}. ${share} Resident share by tensor: ${spread}. ${faults} ${colour}${listed ? "The table below lists every tensor." : ""}`.trimEnd();
 }
 
 /**
@@ -366,9 +390,14 @@ export const UNMAPPED_NOTE = "Model file unmapped: no tensors to draw.";
 /**
  * The note in the middle of the canvas, "" for none: the 3D context was lost; else, with no block drawn, that the
  * model is unmapped (its GPU columns may still stand beside the note) or that there is nothing at all to draw.
+ * `filtered`: the name of the model the table is filtered to while several models are shown (absent or null: no
+ * filter); the table then does not have the data of the other models, and the note says so.
  */
-export function canvasNoteText(scene: { contextLost: boolean; blocks: number; gpu: number; unmapped: boolean }): string {
+export function canvasNoteText(scene: { contextLost: boolean; blocks: number; gpu: number; unmapped: boolean; filtered?: string | null }): string {
     if (scene.contextLost) {
+        if (scene.filtered != null) {
+            return `The 3D context was lost. The table below is filtered to ${scene.filtered}; without the filter it has the same data. The scene returns when the browser restores the context.`;
+        }
         return "The 3D context was lost. The table below has the same data; the scene returns when the browser restores the context.";
     }
     if (scene.blocks > 0) {
@@ -383,9 +412,31 @@ export function canvasNoteText(scene: { contextLost: boolean; blocks: number; gp
 /** What a row that faulted since X-ray's latest sample is tagged with (hover label, selection readout, table). */
 export const FAULTING_NOW = "faulting now";
 
-/** The legend entry of the fault pin; the flash is named only while it is shown (not with reduced motion). */
-export function faultLegendText(reducedMotion: boolean): string {
-    return `Pin above a block: hard page faults since X-ray's latest sample at the cursor${reducedMotion ? "" : "; the block also flashes"}`;
+/**
+ * The legend entry of the fault pin; the flash is named only while it is shown (not with reduced motion). `of`:
+ * the names of the models whose blocks can have a pin, while several models are shown and not all of them can.
+ */
+export function faultLegendText(reducedMotion: boolean, of = ""): string {
+    return `Pin above a block${of === "" ? "" : ` of ${of}`}: hard page faults since X-ray's latest sample at the cursor${reducedMotion ? "" : "; the block also flashes"}`;
+}
+
+/**
+ * The tooltip of a row's "Hard faults" cell: why there is no total, or, beside the swatch (Hard faults), the tone
+ * in words, as the Resident cell's tooltip has it. `scale` is the scale of the row's own model.
+ */
+export function faultsTitleText(row: MemoryRow, scale: ColourScale): string {
+    if (row.faults === null) {
+        return row.faultsUnreported ? "X-ray's per-layer fault totals have no entry for this cell" : "Hard-fault tracing is off: X-ray reports no total for this row";
+    }
+    if (scale.by !== "faults") {
+        return "Cumulative hard faults";
+    }
+    return `Cumulative hard faults: ${faultToneText(row, scale)}${row.faults > 0 ? ` of ${scale.faultMax}` : ""}`;
+}
+
+/** A row's tone of Hard faults in words: against "the model's maximum", or "its model's" among several models. */
+function faultToneText(row: MemoryRow, scale: ColourScale): string {
+    return (row.model ? FAULT_TEXT_SEVERAL : FAULT_TEXT)[rowTone(row, scale)];
 }
 
 /** "12 (768.0 KiB)", "0", "not traced" or "not reported". */
@@ -401,7 +452,8 @@ export function faultsText(row: Pick<MemoryRow, "faults" | "faultBytes" | "fault
  * one) a tensor's lines state all three measures in every mode: the resident share, the hard faults and the last
  * residency change, the last as its range of `RECENCY_TEXT` and not as a running number, so the readout (a live
  * region) changes a few times per change and not with every sample. In Hard faults the fault line also says where
- * the total stands against the model's maximum. A layer cell has no change line.
+ * the total stands against the model's maximum. A layer cell has no change line. A row of "Show: All models"
+ * (`MemoryRow.model`) names its model in a first line, and `scale` is then that model's own.
  */
 export function rowFacts(row: MemoryRow, scale?: ColourScale): string[] {
     const what: string[] = [];
@@ -415,12 +467,16 @@ export function rowFacts(row: MemoryRow, scale?: ColourScale): string[] {
         what.push(row.layer >= 0 ? `layer ${row.layer}` : "outside the layers", `group ${row.group}`);
     }
     const lines: string[] = [];
+    if (row.model) {
+        // Several models are shown: whose tensor this is comes first.
+        lines.push(`model ${row.model.label}`);
+    }
     if (what.length > 0) {
         lines.push(what.join(" · "));
     }
     // The percentage is the tone's own (fmtResident), so the number and the words in the brackets never disagree.
     lines.push(`resident ${fmtResident(row.ratio)} (${TONE_TEXT[residencyTone(row.ratio)]})`);
-    const against = scale && scale.by === "faults" && row.faults !== null && row.faults > 0 ? `, ${FAULT_TEXT[faultTone(row.faults, scale.faultMax)]} of ${scale.faultMax}` : "";
+    const against = scale && scale.by === "faults" && row.faults !== null && row.faults > 0 ? `, ${(row.model ? FAULT_TEXT_SEVERAL : FAULT_TEXT)[faultTone(row.faults, scale.faultMax)]} of ${scale.faultMax}` : "";
     lines.push(`hard faults ${faultsText(row)}${against}${row.faultedNow ? ` · ${FAULTING_NOW}` : ""}`);
     if (scale && scale.perTensor) {
         const tone = recencyTone(row.lastChangeNs, scale.nowNs);
@@ -533,7 +589,7 @@ function tracingReason(tracing: string): string {
     return /[()]/.test(why) ? `Hard-fault tracing is ${state}, ${why}` : `Hard-fault tracing is ${state} (${why})`;
 }
 
-function lowerFirst(text: string): string {
+export function lowerFirst(text: string): string {
     return text === "" ? text : `${text[0]!.toLowerCase()}${text.slice(1)}`;
 }
 
@@ -622,7 +678,7 @@ export function colourKey(scale: ColourScale): ColourKey {
     return { label: "Block colour: resident share", title: "Resident", entries: order.map((tone) => ({ tone, text: TONE_KEY[TONES[tone]!] })), note: "" };
 }
 
-function capital(text: string): string {
+export function capital(text: string): string {
     return text === "" ? text : `${text[0]!.toUpperCase()}${text.slice(1)}`;
 }
 
@@ -648,6 +704,21 @@ export function colourLegend(scale: ColourScale): { lead: string; tones: ToneEnt
         };
     }
     return { lead: "", tones: order.map((tone) => ({ tone, text: capital(TONE_TEXT[TONES[tone]!]) })), note: "" };
+}
+
+/** The "Last change" cell of a row whose model reports no change times (a layer cell beside a model with a tensor list). */
+export const CHANGE_NOT_REPORTED = "not reported";
+
+/** The tooltip of that cell. */
+export const CHANGE_NOT_REPORTED_TITLE = "X-ray reports no residency changes for this row: its model has no per-tensor list in view";
+
+/**
+ * Whether the "Last change" column has a value for `row`, whose own model is on `scale`. Change times exist per
+ * tensor only: a layer cell has none, and a model that cannot be coloured by the last change (its scale is another
+ * mode's) has none either. "no change in view" is a value; for these rows nothing is known.
+ */
+export function changeReported(row: Pick<MemoryRow, "bytes">, scale: ColourScale): boolean {
+    return scale.by === "recency" && row.bytes !== null;
 }
 
 /** The value of the table's "Last change" column: "12 s ago" (rounded down, `fmtAge`), or that no change is in view. */
@@ -746,13 +817,22 @@ export function memoryNotices(model: Xray3dModel | null, webgl: boolean): Memory
 export interface ProjectedLabel {
     id: string;
     text: string;
-    kind: "row" | "cap" | "layer" | "gpu";
+    kind: "row" | "cap" | "layer" | "gpu" | "model";
     x: number;
     y: number;
     /** False when the anchor is behind the camera. */
     visible: boolean;
     /** Other anchors the label may use, in order of preference, when it does not fit at `x`, `y` (`LabelAnchor.alt`). */
     alt?: { x: number; y: number; visible: boolean }[];
+}
+
+/**
+ * What the labels on the page are made from: the panel writes them again only when this changes. The text is part
+ * of it: in a layout of several models an id names a slot ("model:0", "m0:row:attn"), not a model, so two models
+ * of one shape that change places leave every id and every position as it was and only the names differ.
+ */
+export function labelsStamp(labels: readonly ProjectedLabel[]): string {
+    return labels.map((l) => `${l.id}\u0001${Math.round(l.x)},${Math.round(l.y)}\u0001${l.text}`).join("\u0002");
 }
 
 /**
@@ -763,12 +843,13 @@ function labelWidth(label: Pick<ProjectedLabel, "kind" | "text">): number {
     return label.kind === "row" ? label.text.length * 6.7 + 2 : label.text.length * 7 + 10;
 }
 
-/** Where a label's box sits relative to its anchor: rows end at it, GPU names sit above it, the rest hang below it. */
+/** Where a label's box sits relative to its anchor: rows end at it, GPU names sit above it, a model's name ends at it and sits above it, the rest hang below it. */
 const LABEL_ANCHOR: Record<ProjectedLabel["kind"], { dx: number; dy: number }> = {
     row: { dx: -1, dy: -0.5 },
     cap: { dx: -0.5, dy: 0 },
     layer: { dx: -0.5, dy: 0 },
     gpu: { dx: -0.5, dy: -1 },
+    model: { dx: -1, dy: -1 },
 };
 
 /** Box of a label, with a width estimated from its length (no text is measured; the estimate only decides what to drop). */
@@ -787,11 +868,16 @@ export function labelBox(label: ProjectedLabel): { left: number; top: number; wi
  * text would cross the left or right edge is moved in along x instead of
  * dropped. A label that does not fit at its anchor is tried at its other
  * anchors (`alt`) in order before it is dropped. A label that moved is
- * returned as a copy carrying the `x` and `y` it was placed at.
+ * returned as a copy carrying the `x` and `y` it was placed at. A model's
+ * name (the views of several models) is moved in along x like a centred
+ * label, and down when it would cross the top edge, so the model furthest
+ * back keeps its name in a tight canvas. `avoid` are boxes over the canvas
+ * that no label may touch (the colour key while several models are shown): a
+ * label is kept clear of them as of a label placed before it.
  */
-export function cullLabels(labels: readonly ProjectedLabel[], width: number, height: number): ProjectedLabel[] {
+export function cullLabels(labels: readonly ProjectedLabel[], width: number, height: number, avoid: readonly ReturnType<typeof labelBox>[] = []): ProjectedLabel[] {
     const kept: ProjectedLabel[] = [];
-    const boxes: ReturnType<typeof labelBox>[] = [];
+    const boxes: ReturnType<typeof labelBox>[] = [...avoid];
     /** The label at this anchor, when it fits there. */
     const place = (source: ProjectedLabel): boolean => {
         if (!source.visible) {
@@ -799,13 +885,17 @@ export function cullLabels(labels: readonly ProjectedLabel[], width: number, hei
         }
         let label = source;
         let box = labelBox(label);
-        const centred = label.kind === "cap" || label.kind === "gpu";
+        const centred = label.kind === "cap" || label.kind === "gpu" || label.kind === "model";
         if (centred && label.x >= 0 && label.x <= width && box.width <= width) {
             const shift = Math.max(0, -box.left) - Math.max(0, box.left + box.width - width);
             if (shift !== 0) {
                 label = { ...label, x: label.x + shift };
                 box = labelBox(label);
             }
+        }
+        if (label.kind === "model" && box.top < 0 && label.y >= 0 && label.y <= height) {
+            label = { ...label, y: label.y - box.top };
+            box = labelBox(label);
         }
         if (box.left < 0 || box.top < 0 || box.left + box.width > width || box.top + box.height > height) {
             return false;
