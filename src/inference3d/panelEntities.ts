@@ -211,7 +211,8 @@ export function createTokenRidgeSection(): TokenRidgeSection {
         { class: "i3d-table-wrap", tabindex: 0, role: "region", "aria-label": "Token alternatives (text alternative)" },
         h(
             "table",
-            { class: "i3d-table i3d-ridge-table" },
+            // Its own class, not `i3d-table`: that name stays unique to the scene-entities table, as on main.
+            { class: "i3d-ridge-table" },
             caption,
             h(
                 "thead",
