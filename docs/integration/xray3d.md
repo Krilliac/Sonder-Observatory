@@ -255,7 +255,7 @@ one-model view but has nothing to show, so it does not count; the legend of
 | Inside a model | Its caps, rows, blocks and labels are those of its one-model layout, moved along z only. Nothing inside a model differs between the two views, with one exception in the labels: a layer number of a model that has another model in front of it has no second line to move to, because that line is where the next model's name stands and the number would read as that model's. Such a number is left out when it has no room |
 | Gap | Two models are `modelGap` apart: 4.5 units with two models, 6 with three and 7.5 with four. The gap grows because a name is text of one size on screen while the picture gets smaller with every model it has to hold, so the same distance would be too few pixels for the name. Each model has its name as a label in the gap behind it, ending above its back right corner (from the default view the back edge rises towards the right on screen, so a name that ends at its highest point is clear of the blocks), so every gap is labelled and so is the room behind the first model |
 | Names | The file name; " · mapping N" where two models of one producer share a name; the node, or on one node the producer instance, where two names would still read the same (`modelShortLabels`). No two models get the same name: names that still read the same (one `model_file` under two `model` names in one process) get the mapping number, and where there is none the model's key. A name longer than 48 characters is cut in the scene label only |
-| GPU columns | One set per process, not per model, because X-ray reports VRAM per process. A process is told by its node and its pid (`Xray3dView.processes`): the models of one process share one set, which stands right of the widest of them in the middle of their span on z, also when two X-ray instances are attached to that one pid. Models of another process have their own set, also when it is the same adapter. Where X-ray reports no pid for an instance, the instance stands for its process, and the legend, the GPU list and the hover label say "X-ray instance ... (process id not reported)" instead of "process". A process none of whose models has blocks gets no column |
+| GPU columns | One set per process, not per model, because X-ray reports VRAM per process. A process is told by its node and its pid (`Xray3dView.processes`): the models of one process share one set, which stands right of the widest of them in the middle of their span on z, also when two X-ray instances are attached to that one pid. Models of another process have their own set, also when it is the same adapter. Where no event at the cursor carries a pid for an instance (the pid is read from `xray.attached` and `xray.process.sample`), the instance stands for its process, and the legend, the GPU list and the hover label say "X-ray instance ... (process id not in view)" instead of "process"; "not in view" because a later event may carry it. A process none of whose models has blocks gets no column |
 | Plate | One plate under each model |
 | Camera | The fit holds every model, name and GPU column. "Reset view" returns to that fit. Going from one model to all, or to another set of models, frames the scene again |
 | A model without blocks | A mapped model with nothing to draw yet (no sample, no complete list and no layers) takes no room. The legend lists it with "nothing to draw at the replay cursor" and its notice stands above the scene |
@@ -281,8 +281,14 @@ What else follows the view:
   models that have rows listed, so a model shown that has nothing to list yet
   is not counted. The one-model table has no such column.
   A model in layers mode beside one with a tensor list puts layer cells and
-  tensors in one table ("Tensors and layers"); a layer cell has no group
-  or type there, and its Size reads "not reported". In Last change such a table has the "Last change" column,
+  tensors in one table ("Tensors and layers"); a layer cell has no size,
+  group or type, and each of those cells reads "not reported". With a filter
+  set ("Table rows"), the caption names the model, the count line counts one
+  model, and a filtered table without rows says "No tensors or layers of
+  <model> to list at the replay cursor." The "File order" button's title is
+  "Sort the table by model, and each model in the order of its file" here,
+  and "Sort the table in the order of the model file" in the one-model view.
+  In Last change such a table has the "Last change" column,
   and a layer cell reads "not reported" in it (X-ray has no change times for
   a layer cell); "no change in view" is said only of a tensor.
 - **"Colour by"** applies to every model shown, each on its own scale
@@ -336,10 +342,12 @@ What else follows the view:
     with a tensor of the same name. The selection does not follow such a
     re-map, since the new mapping has its own residency numbers, and the
     mapping number in the sentence is what tells the two apart. The one
-    sentence is also true when the mapping is shown without that row. A part
-    the producer did not report is left out: "of m.gguf (X-ray ...)" for
-    events without a mapping number (X-ray 0.1.0), where a re-map is not a
-    new model. A fallback to one model therefore never moves the selection
+    sentence is also true when the mapping is shown without that row. The
+    mapping number is left out where the events carry none: "of m.gguf
+    (X-ray ...)" for X-ray 0.1.0, where a re-map is not a new model. The
+    instance is always there: for a producer without an `instance_id` the
+    read model uses "<name>@<node_id>", so the sentence reads "(X-ray
+    sonder-xray@host)". A fallback to one model therefore never moves the selection
     to a tensor of the same name in another model.
   - Two things make it by name again: the user picking a model in the picker
     of "One model" (the mark goes to that model's row of that name, when it
@@ -358,14 +366,34 @@ What else follows the view:
   another" only where there is a scene and every model has blocks; without
   WebGL, and while the 3D context is lost, it says "listed together in the
   table", and with a model that has
-  nothing to draw "1 drawn (1 has nothing to draw)". The line beside the
+  nothing to draw "1 drawn (1 has nothing to draw)". What it says of the
+  table is what the table lists, so the table filter is an input of
+  `shownSummary`. With a filter set the first sentence reads "2 models at
+  the replay cursor, drawn one behind another; the table is filtered to
+  <model>." and, without a scene, "2 models at the replay cursor; the table
+  is filtered to <model>." (never "listed together in the table" above a
+  table of one model). Each model's "The table below lists every tensor."
+  (or "every cell") is then said only of the model the table is filtered
+  to. A block picked in the scene in a model the table is filtered away
+  from ends the filter, and the summary follows. Two more texts follow the
+  filter: without WebGL 2 the notice reads "The table below has the numbers
+  the 3D scene would show. It is filtered to <model>: choose "All" under
+  "Table rows" to list every model." in place of "The table below is the
+  whole view ...", and after a lost context the note in the canvas reads
+  "The table below is filtered to <model>; without the filter it has the
+  same data." The line beside the
   picker counts the same way ("2 models shown", or "1 of 2 models shown, 1
   with nothing to draw"). The GPU list is per process ("GPU memory per
   process") and names the models of each process; see "GPU columns" above for
   an X-ray that reports no pid.
 - **Scene labels** of several models also keep clear of the colour key
   (`cullLabels` is given the key's box): a label that would be under it moves
-  to its other anchor or is left out.
+  to its other anchor or is left out. The legend therefore lists the models
+  back to front by name without saying where each name stands. A scene label
+  whose text changes while its place stays the same is now written again
+  (`labelsStamp` includes the text, and the notices' stamp their lead-in);
+  this also holds in the one-model view, where such a label used to keep its
+  old text.
 
 State follows the cursor (`resolveShow`). When the models in view drop to one
 (a scrub to before a second model was mapped), the view falls back to one
@@ -933,7 +961,9 @@ npx playwright test e2e/xray3d.spec.ts
   change; no status line in a recording that never had a second model; the
   Resident tones in the legend and the sentence under the title; names that
   would collide; row ids that cannot be read two ways; what counts as shown
-  and as drawn; the table's count and caption for a model shown without rows.
+  and as drawn; the table's count and caption for a model shown without rows;
+  the summary, the no-WebGL notice, the lost-context note and the empty
+  table with the table filtered to one model.
 - `tests/xray3d/selection.test.ts`: the selection. A table of 25 cases
   (mode, models shown, selection, where it is found, what it remembers),
   the last four for a selection of one model whose mapping is away while the
@@ -946,7 +976,8 @@ npx playwright test e2e/xray3d.spec.ts
   ..." outcome only when no row shown is the selected one, the one-model
   rule of before the control, the id format per mode, the mapping known
   exactly while the selection is of one model); and the sentence by name,
-  with the mapping, and with a part the producer did not report left out.
+  with the mapping, without a mapping number, and for a producer without an
+  instance id (its name and node stand for the instance).
 - `tests/xray3d/layout.test.ts`: the size scale, group order, axes, terrace,
   the caps rule, 100 to 2,051 tensors, layers and empty modes, GPU columns,
   the frame of a scene without blocks, labels, the layout key, the camera fit
@@ -1021,7 +1052,11 @@ legend; the focus when the control leaves the page; a selection that stays
 with its model through the fallback and goes along with the picker; a re-map
 while all models are shown; a listed model that is unmapped; a lost 3D
 context while all models are shown (the summary says "listed together in the
-table" meanwhile); a selection made in One model on a tensor only one model
+table" meanwhile, and with the table filtered the summary and the note say
+that instead); the table filtered to one model with a scene (the summary,
+the caption, the count line, the "File order" title, and a block picked in
+the other model ending the filter) and without WebGL 2 (the summary and the
+notice); a selection made in One model on a tensor only one model
 has, after the picker moved to the other model, shown on its model in All
 models; a selection made during a fallback that survives a cursor with no
 model; three mappings of one file and one shape, where the names in the

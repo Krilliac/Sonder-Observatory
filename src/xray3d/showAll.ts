@@ -198,7 +198,10 @@ export interface MappingName {
     file: string;
     /** X-ray's number of the mapping; null when the events carry none (X-ray 0.1.0, older recordings). */
     mapping: number | null;
-    /** The X-ray instance that watches it; "" when the producer reported none. */
+    /**
+     * The X-ray instance that watches it (`Xray3dModel.instance`): the producer's `instance_id`, or
+     * "<name>@<node_id>" of the producer where it reports none. Never empty.
+     */
     instance: string;
 }
 
@@ -207,12 +210,12 @@ export function mappingNameOf(model: Pick<Xray3dModel, "modelFile" | "mapping" |
 }
 
 /**
- * "mapping 1 of m.gguf (X-ray xr-1)". A part the producer did not report is left out: "m.gguf (X-ray xr-1)"
- * without a mapping number, "mapping 1 of m.gguf" without an instance. No model's name on screen reads like this
- * (`modelShortLabels` writes "m.gguf · mapping 1").
+ * "mapping 1 of m.gguf (X-ray xr-1)". The mapping number is left out where the events carry none: "m.gguf (X-ray
+ * xr-1)". The instance is always there (for a producer without an instance id it reads "X-ray
+ * sonder-xray@host"). No model's name on screen reads like this (`modelShortLabels` writes "m.gguf · mapping 1").
  */
 export function mappingNameText(of: MappingName): string {
-    return `${of.mapping === null ? "" : `mapping ${of.mapping} of `}${of.file}${of.instance === "" ? "" : ` (X-ray ${of.instance})`}`;
+    return `${of.mapping === null ? "" : `mapping ${of.mapping} of `}${of.file} (X-ray ${of.instance})`;
 }
 
 /** What is selected: one row, by its own id and the model whose row last carried the mark. */
@@ -453,13 +456,27 @@ export function shownModelLines(by: Xray3dColourBy, shown: readonly ShownModel[]
 /**
  * The canvas's description while several models are shown: how many, then each model's own summary. "Drawn" is said
  * only where there is a scene (`webgl`), and only of the models that have something to draw.
+ *
+ * `only`: the model the table is filtered to (null: the table lists every model). What is said of the table is
+ * what the table lists: with a filter the first sentence says "the table is filtered to <name>" (and, without a
+ * scene, no longer "listed together in the table"), and "The table below lists every tensor." is said only of the
+ * model whose rows are in the table.
  */
-export function shownSummary(shown: readonly ShownModel[], synthetic: (model: Xray3dModel) => boolean, all: readonly Xray3dModel[], webgl = true): string {
-    const each = shown.map((s) => summaryText(s.model, s.rows, synthetic(s.model), xrayMappingSuffix(s.model, all), s.scale));
+export function shownSummary(
+    shown: readonly ShownModel[],
+    synthetic: (model: Xray3dModel) => boolean,
+    all: readonly Xray3dModel[],
+    webgl = true,
+    only: Pick<ShownModel, "model" | "label"> | null = null,
+): string {
+    const each = shown.map((s) => summaryText(s.model, s.rows, synthetic(s.model), xrayMappingSuffix(s.model, all), s.scale, only === null || only.model.key === s.model.key));
     const n = shown.length;
     const drawn = shown.filter((s) => s.rows.length > 0).length;
-    const how = !webgl ? "listed together in the table" : drawn === n ? "drawn one behind another" : `${drawn} drawn (${n - drawn} ${n - drawn === 1 ? "has" : "have"} nothing to draw)`;
-    return `${n} models at the replay cursor, ${how}. ${each.join(" ")}`;
+    const scene = !webgl ? "" : drawn === n ? "drawn one behind another" : `${drawn} drawn (${n - drawn} ${n - drawn === 1 ? "has" : "have"} nothing to draw)`;
+    const table = only === null ? (webgl ? "" : "listed together in the table") : `the table is filtered to ${only.label}`;
+    // ", drawn one behind another; the table is filtered to X" with both, "; the table is filtered to X" with a filter alone.
+    const how = scene !== "" && table !== "" ? `, ${scene}; ${table}` : scene !== "" ? `, ${scene}` : only === null ? `, ${table}` : `; ${table}`;
+    return `${n} models at the replay cursor${how}. ${each.join(" ")}`;
 }
 
 /**
@@ -510,6 +527,11 @@ export function shownTableOf(rows: readonly MemoryRow[], only: string | null): s
     return only ?? (n === 1 ? (rows[0]?.model?.label ?? "the model shown") : n === 0 ? "the models shown" : `the ${n} models shown`);
 }
 
+/** What stands in place of the table while several models are shown and it has no rows; `only`: the name of the model it is filtered to. */
+export function shownEmptyText(only: string | null): string {
+    return only === null ? "No tensors or layers to list at the replay cursor." : `No tensors or layers of ${only} to list at the replay cursor.`;
+}
+
 /** The line beside the table's title while several models are shown; `rows` are the rows listed (after the filter). "" for no rows. */
 export function shownCountText(rows: readonly MemoryRow[], models: number, sorted: boolean): string {
     if (rows.length === 0) {
@@ -522,9 +544,15 @@ export function shownCountText(rows: readonly MemoryRow[], models: number, sorte
     return `${what} of ${count(models, "model", "models")}${sorted ? "" : " · model and file order"}`;
 }
 
-/** The notices above the scene while several models are shown: each model's own (`memoryNotices`), led by its name. */
-export function shownNotices(shown: readonly ShownModel[], webgl: boolean): (MemoryNotice & { model?: string })[] {
-    const items: (MemoryNotice & { model?: string })[] = memoryNotices(null, webgl).filter((n) => n.id === "webgl");
+/**
+ * The notices above the scene while several models are shown: each model's own (`memoryNotices`), led by its name.
+ * `only`: the name of the model the table is filtered to (null: none). Without WebGL 2 the table is the view, and
+ * the notice does not call a filtered table the whole view.
+ */
+export function shownNotices(shown: readonly ShownModel[], webgl: boolean, only: string | null = null): (MemoryNotice & { model?: string })[] {
+    const items: (MemoryNotice & { model?: string })[] = memoryNotices(null, webgl)
+        .filter((n) => n.id === "webgl")
+        .map((n) => (only === null ? n : { ...n, text: `The table below has the numbers the 3D scene would show. It is filtered to ${only}: choose "All" under "Table rows" to list every model.` }));
     for (const s of shown) {
         for (const n of memoryNotices(s.model, true)) {
             items.push({ ...n, strong: `${s.label}: ${n.strong}`, model: s.model.key });
@@ -585,10 +613,14 @@ export function shownGpu(slots: readonly GpuSlot[], owners: readonly GpuOwner[])
     return out;
 }
 
-/** "process of A and B", or, where the process id is not reported, "X-ray instance of A and B (process id not reported)". */
+/**
+ * "process of A and B", or, where no event at the cursor carries the process id, "X-ray instance of A and B
+ * (process id not in view)". "Not in view" and not "not reported": the pid is read from `xray.attached` and
+ * `xray.process.sample`, and one of those may still come, or lie before a trimmed start.
+ */
 export function gpuOwnerText(owner: Pick<GpuOwner, "pid" | "models">): string {
     const models = owner.models.join(" and ");
-    return owner.pid !== null ? `process of ${models}` : `X-ray instance of ${models} (process id not reported)`;
+    return owner.pid !== null ? `process of ${models}` : `X-ray instance of ${models} (process id not in view)`;
 }
 
 /** The title of the GPU list while several models are shown: what one entry is the memory of. */
@@ -597,7 +629,7 @@ export function gpuListTitle(owners: readonly Pick<GpuOwner, "pid">[]): string {
     if (known === owners.length) {
         return "GPU memory per process";
     }
-    return known === 0 ? "GPU memory per X-ray instance (process id not reported)" : "GPU memory per process, or per X-ray instance where the process id is not reported";
+    return known === 0 ? "GPU memory per X-ray instance (process id not in view)" : "GPU memory per process, or per X-ray instance where the process id is not in view";
 }
 
 /** The legend's line about the GPU columns while several models are shown. */
@@ -607,7 +639,7 @@ export function gpuLegendText(owners: readonly Pick<GpuOwner, "pid">[]): string 
         return "Column beside a model: the VRAM of its process (fill) against the adapter's dedicated memory (outline); the models of one process share one set of columns";
     }
     if (known === 0) {
-        return "Column beside a model: the VRAM its X-ray instance reports (fill) against the adapter's dedicated memory (outline); one set of columns per X-ray instance (process id not reported)";
+        return "Column beside a model: the VRAM its X-ray instance reports (fill) against the adapter's dedicated memory (outline); one set of columns per X-ray instance (process id not in view)";
     }
-    return "Column beside a model: the VRAM of its process (fill) against the adapter's dedicated memory (outline); one set of columns per process, or per X-ray instance where the process id is not reported";
+    return "Column beside a model: the VRAM of its process (fill) against the adapter's dedicated memory (outline); one set of columns per process, or per X-ray instance where the process id is not in view";
 }

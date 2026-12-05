@@ -2595,6 +2595,24 @@ test.describe("3D Memory: Show", () => {
         await page.locator(`[data-row-button="${target.id}"]`).click();
         await expect(page.locator(".x3d-selection")).toContainText(`Selected blk.3.attn_q.weight · model ${at.names[1]!} ·`);
         await expect(inspectorEventId(page)).toHaveText(target.evidenceId);
+        // The table filtered to one model: the summary and the notice say so, and neither says the table lists every model.
+        const summary = page.locator("#x3d-summary");
+        const lists = async (): Promise<number> => ((await summary.textContent()) ?? "").split("The table below lists every tensor.").length - 1;
+        const notice = page.locator('#view-xray3d [data-notice="webgl"]');
+        await expect(summary).toContainText("2 models at the replay cursor, listed together in the table. ");
+        await expect.poll(lists).toBe(2);
+        await expect(notice).toHaveText("WebGL 2 is unavailable in this browser. The table below is the whole view: it lists every tensor with the numbers the 3D scene would show.");
+        await page.locator("#x3d-model").selectOption(at.keys[1]!);
+        await expect(page.locator(".x3d-table tbody tr")).toHaveCount(at.shown[1]!.rows.length);
+        await expect(summary).toContainText(`2 models at the replay cursor; the table is filtered to ${at.names[1]!}. `);
+        await expect(summary).not.toContainText("listed together in the table");
+        await expect.poll(lists).toBe(1);
+        await expect(notice).toHaveText(
+            `WebGL 2 is unavailable in this browser. The table below has the numbers the 3D scene would show. It is filtered to ${at.names[1]!}: choose "All" under "Table rows" to list every model.`,
+        );
+        await page.locator("#x3d-model").selectOption("");
+        await expect(summary).toContainText("2 models at the replay cursor, listed together in the table. ");
+        await expect(notice).toHaveText("WebGL 2 is unavailable in this browser. The table below is the whole view: it lists every tensor with the numbers the 3D scene would show.");
     });
 
     for (const theme of ["dark", "light"] as const) {
@@ -2708,10 +2726,10 @@ test.describe("3D Memory: Show", () => {
         await showAllModels(page, 2);
         expect(await hook(page, (h) => [h.gpuBox(0) !== null, h.gpuBox(1) !== null, h.gpuBox(2)])).toEqual([true, true, null]);
         await expect(page.locator(".x3d-gpu-item")).toHaveCount(2);
-        await expect(page.locator("#x3d-gpu-title")).toHaveText("GPU memory per X-ray instance (process id not reported)");
+        await expect(page.locator("#x3d-gpu-title")).toHaveText("GPU memory per X-ray instance (process id not in view)");
         await expect(page.locator(".x3d-gpu-item strong").first()).toContainText("X-ray instance of ");
-        await expect(page.locator(".x3d-gpu-item strong").first()).toContainText("(process id not reported)");
-        await expect(legend).toContainText("one set of columns per X-ray instance (process id not reported)");
+        await expect(page.locator(".x3d-gpu-item strong").first()).toContainText("(process id not in view)");
+        await expect(legend).toContainText("one set of columns per X-ray instance (process id not in view)");
         await expect(legend).not.toContainText("the models of one process");
     });
 
@@ -2750,11 +2768,14 @@ test.describe("3D Memory: Show", () => {
             expect([byId.get(r.id)![1], byId.get(r.id)![3]]).toEqual([changeText(r, tensors.scale), true]);
         }
         expect(tensors.rows.some((r) => changeText(r, tensors.scale) === "no change in view")).toBe(true);
-        // A layer cell has no size (X-ray's layer samples carry none): its Size cell says so in words, not with a dash.
-        const size = (await page.locator(".x3d-table thead th").allTextContents()).indexOf("Size");
-        expect(size).toBeGreaterThan(0);
-        await expect(page.locator(`.x3d-table tr[data-row="${cells.rows[0]!.id}"] > *`).nth(size)).toHaveText("not reported");
-        await expect(page.locator(`.x3d-table tr[data-row="${tensors.rows[0]!.id}"] > *`).nth(size)).not.toHaveText("not reported");
+        // A layer cell has no size, group or type (X-ray's layer samples carry none): each cell says so in the same words, none is a dash or blank.
+        const heads = await page.locator(".x3d-table thead th").allTextContents();
+        for (const column of ["Size", "Group", "Type"]) {
+            const at = heads.indexOf(column);
+            expect(at).toBeGreaterThan(0);
+            await expect(page.locator(`.x3d-table tr[data-row="${cells.rows[0]!.id}"] > *`).nth(at)).toHaveText("not reported");
+            await expect(page.locator(`.x3d-table tr[data-row="${tensors.rows[0]!.id}"] > *`).nth(at)).not.toHaveText("not reported");
+        }
         // The readout of a layer cell says nothing about a change either.
         await page.locator(`[data-row-button="${cells.rows[0]!.id}"]`).click();
         await expect(page.locator(".x3d-selection")).toContainText(`model ${cells.label}`);
@@ -2958,6 +2979,16 @@ test.describe("3D Memory: Show", () => {
         await expect(page.locator("#view-xray3d .x3d-canvas-note")).toHaveText("The 3D context was lost. The table below has the same data; the scene returns when the browser restores the context.");
         // Nothing is drawn while the context is away, and the description of the scene does not say so.
         await expect(page.locator("#x3d-summary")).toContainText("2 models at the replay cursor, listed together in the table. ");
+        // With the table filtered to one model, neither the note nor the summary says the table has every model's data.
+        await page.locator("#x3d-model").selectOption(at.keys[1]!);
+        await expect(page.locator(".x3d-table tbody tr")).toHaveCount(at.shown[1]!.rows.length);
+        await expect(page.locator("#x3d-summary")).toContainText(`2 models at the replay cursor; the table is filtered to ${at.names[1]!}. `);
+        await expect(page.locator("#view-xray3d .x3d-canvas-note")).toHaveText(
+            `The 3D context was lost. The table below is filtered to ${at.names[1]!}; without the filter it has the same data. The scene returns when the browser restores the context.`,
+        );
+        await page.locator("#x3d-model").selectOption("");
+        await expect(page.locator("#view-xray3d .x3d-canvas-note")).toHaveText("The 3D context was lost. The table below has the same data; the scene returns when the browser restores the context.");
+        await expect(page.locator("#x3d-summary")).toContainText("2 models at the replay cursor, listed together in the table. ");
         // The view is still all models: the table with its Model column, the legend's line per model, the readout.
         expect(await hook(page, (h) => [h.showMode(), h.modelsShown(), h.rowCount()])).toEqual(["all", 2, at.blocks]);
         expect(await page.locator(".x3d-table thead th").allTextContents()).toEqual(MODEL_COLUMNS);
@@ -2980,6 +3011,49 @@ test.describe("3D Memory: Show", () => {
         await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
         await expectModelsApart(page, at.keys, at.names);
         expect(await hook(page, (h) => h.selected())).toBe(target.id);
+    });
+
+    test("the table filtered to one model: the summary says what the table lists, and a block picked in another model ends the filter", async ({ page }) => {
+        const at = shownAtEnd(MAIN_AND_DRAFT);
+        const [main, draft] = at.shown as [(typeof at.shown)[number], (typeof at.shown)[number]];
+        await openRecording(page, MAIN_AND_DRAFT, "", "xray-main-and-draft.ndjson");
+        await showAllModels(page, 2);
+        const summary = page.locator("#x3d-summary");
+        /** How many models the summary says the table lists every tensor of. */
+        const lists = async (): Promise<number> => ((await summary.textContent()) ?? "").split("The table below lists every tensor.").length - 1;
+        await expect(summary).toContainText("2 models at the replay cursor, drawn one behind another. ");
+        await expect.poll(lists).toBe(2);
+        // The legend lists the models in their order; it does not say where their names stand (a name can be left out under the key).
+        const legend = page.getByRole("list", { name: "3D Memory legend" });
+        await expect(legend).toContainText(`Back to front: the models one behind another (${at.names.join("; ")})`);
+        // The "File order" button says what its order is here: by model first.
+        const fileOrder = page.locator("#view-xray3d button", { hasText: "File order" });
+        await expect(fileOrder).toHaveCount(1);
+        await expect(fileOrder).toHaveAttribute("title", "Sort the table by model, and each model in the order of its file");
+        const picker = page.locator("#x3d-model");
+        await picker.selectOption(draft.model.key);
+        await expect(page.locator(".x3d-table tbody tr")).toHaveCount(draft.rows.length);
+        // The summary says so, and only the model whose rows are in the table is said to be listed there.
+        await expect(summary).toContainText(`2 models at the replay cursor, drawn one behind another; the table is filtered to ${draft.label}. `);
+        await expect.poll(lists).toBe(1);
+        const said = (await summary.textContent()) ?? "";
+        expect(said.indexOf("The table below lists every tensor.")).toBeGreaterThan(said.indexOf(`${draft.model.modelFile} on `));
+        // The caption and the count line name what is listed.
+        await expect(page.locator(".x3d-table caption")).toContainText(`Tensors of ${draft.label} at the replay cursor.`);
+        await expect(page.locator(".x3d-table-count")).toContainText(`${draft.rows.length} tensors of 1 model`);
+        // A block of the main model picked in the scene: the table lists every model again, and the summary follows.
+        await page.locator("#view-xray3d canvas").scrollIntoViewIfNeeded();
+        const point = await page.evaluate((id) => window.__observatoryXray3d!.screenPoint(id), main.rows.find((r) => r.name === "blk.5.ffn_up.weight")!.id);
+        expect(point).not.toBeNull();
+        await page.mouse.click(point!.x, point!.y);
+        await expect(picker).toHaveValue("");
+        await expect(page.locator(".x3d-table tbody tr")).toHaveCount(at.blocks);
+        await expect(summary).toContainText("2 models at the replay cursor, drawn one behind another. ");
+        await expect.poll(lists).toBe(2);
+        // One model again: the button's order is the file's, as it always was there.
+        await showRadio(page, "One model").check();
+        await expect.poll(() => hook(page, (h) => h.showMode())).toBe("one");
+        await expect(fileOrder).toHaveAttribute("title", "Sort the table in the order of the model file");
     });
 
     test("route A: a selection made in One model whose tensor only one model has is shown on that model in All models, whatever the picker was on", async ({ page }) => {
@@ -3145,6 +3219,7 @@ test.describe("3D Memory: Show", () => {
         await openRecording(page, EVENTS);
         expect(await hook(page, (h) => h.selected())).toBeNull();
         await expect(page.locator(".x3d-selection")).toHaveText("Select a block in the scene or a row of the table to open its evidence event in the Inspector.");
+        await expect(page.locator("#view-xray3d button", { hasText: "File order" })).toHaveAttribute("title", "Sort the table in the order of the model file");
         await page.locator('[data-row-button="blk.11.attn_q.weight"]').click();
         expect(await hook(page, (h) => h.selected())).toBe("blk.11.attn_q.weight");
         await expect(page.locator(".x3d-selected-name")).toHaveText("Selected blk.11.attn_q.weight");

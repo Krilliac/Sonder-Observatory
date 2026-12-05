@@ -94,6 +94,7 @@ import {
     shownColourLegend,
     shownColourReasons,
     shownCountText,
+    shownEmptyText,
     shownFactsText,
     shownGpu,
     shownLede,
@@ -210,6 +211,10 @@ function cameraControls(onAction: (action: CameraAction) => void): HTMLElement {
 
 /** Models whose last drawn extent is remembered (a re-map is a new model, so a long live session sees many). */
 const EXTENTS_KEPT = 32;
+
+/** The `title` of the "File order" button: what the order is with one model shown, and with several. */
+const FILE_ORDER_TITLE = "Sort the table in the order of the model file";
+const FILE_ORDER_TITLE_ALL = "Sort the table by model, and each model in the order of its file";
 
 function isSynthetic(view: Xray3dView, model: Xray3dModel): boolean {
     return view.events.get(model.latestEventId)?.producer.synthetic === true;
@@ -473,7 +478,7 @@ export class Xray3dPanel {
         this.gpuSection = h("section", { class: "x3d-gpu", "aria-labelledby": "x3d-gpu-title", hidden: true }, this.gpuTitle, this.gpuList);
         this.tableTitle = h("h3", { id: "x3d-tensors-title", text: "Tensors" });
         this.tableCount = h("span", { class: "muted small x3d-table-count" });
-        this.fileOrder = h("button", { type: "button", class: "small", text: "File order", title: "Sort the table in the order of the model file" });
+        this.fileOrder = h("button", { type: "button", class: "small", text: "File order", title: FILE_ORDER_TITLE });
         this.motionNote = h("span", { class: "muted small x3d-motion" });
         this.lede = h("p", { class: "muted small x3d-lede", text: COLOUR_LEDE[this.scale.by] });
         this.table = new TensorTable({
@@ -1054,7 +1059,7 @@ export class Xray3dPanel {
 
     private renderNotices(): void {
         // Several models: each model's own notice, led by its name.
-        const items = this.showState.mode === "all" ? shownNotices(this.shown, this.webgl) : memoryNotices(this.model, this.webgl);
+        const items = this.showState.mode === "all" ? shownNotices(this.shown, this.webgl, this.activeFilter()?.label ?? null) : memoryNotices(this.model, this.webgl);
         const stamp = items.map((i) => `${i.id}|${i.strong}|${i.text}`).join("\u0001");
         if (stamp === this.noticeStamp) {
             return;
@@ -1069,6 +1074,8 @@ export class Xray3dPanel {
             blocks: this.layout.blocks.length,
             gpu: this.layout.gpu.length,
             unmapped: this.model?.unmapped ?? false,
+            // "All models": the model the table is filtered to; none in "One model".
+            filtered: this.activeFilter()?.label ?? null,
         });
         this.canvasNote.hidden = text === "";
         if (this.canvasNote.textContent !== text) {
@@ -1126,7 +1133,7 @@ export class Xray3dPanel {
             }
         }
         if (this.webgl && drawn.length > 0) {
-            item("x3d-sw-models", `Back to front: the models one behind another, each under its name (${drawn.map((s) => s.label).join("; ")})`);
+            item("x3d-sw-models", `Back to front: the models one behind another (${drawn.map((s) => s.label).join("; ")})`);
         }
         if (this.webgl && tensors.length > 0) {
             item("x3d-sw-size", "Block length, front to back: tensor size (16× the bytes = 2× the length); 1 MiB or less is the shortest, 1 GiB or more the longest");
@@ -1234,7 +1241,7 @@ export class Xray3dPanel {
 
     private renderSummary(): void {
         if (this.showState.mode === "all") {
-            const said = shownSummary(this.shown, (m) => isSynthetic(this.view, m), this.view.models, this.webgl && !this.contextLost);
+            const said = shownSummary(this.shown, (m) => isSynthetic(this.view, m), this.view.models, this.webgl && !this.contextLost, this.activeFilter());
             if (this.summary.textContent !== said) {
                 this.summary.textContent = said;
                 this.canvas.setAttribute("aria-label", `3D memory map of ${this.shown.length} models`);
@@ -1297,7 +1304,7 @@ export class Xray3dPanel {
      * The table while several models are shown: every model's rows (or the rows of the model the picker filters to)
      * with a "Model" column, in the order of the models and, inside a model, of its file. Each row's swatch is in its
      * own model's scale. Tensors and layer cells can stand in one table (a model in layers mode beside one with a
-     * tensor list): the columns are then the tensor table's, and a layer cell has no size, group or type.
+     * tensor list): the columns are then the tensor table's, and a layer cell's size, group and type read "not reported".
      */
     private renderTableAll(): void {
         const rows = this.tableRows();
@@ -1309,6 +1316,7 @@ export class Xray3dPanel {
         this.tableTitle.textContent = title;
         const sort = this.shownSort();
         this.fileOrder.hidden = sort.key === "file" || rows.length === 0;
+        this.setFileOrderTitle(FILE_ORDER_TITLE_ALL);
         this.table.render({
             structureKey: `${this.layout.key}|${only ? only.model.key : ""}`,
             mode,
@@ -1319,12 +1327,19 @@ export class Xray3dPanel {
             colourOf: (row) => this.scaleOf(row),
             modelColumn: true,
             caption: `${title} of ${shownTableOf(rows, only ? only.label : null)} at the replay cursor. Activate a row to open its evidence event in the Inspector; Up and Down move between rows.`,
-            emptyText: "No tensors or layers to list at the replay cursor.",
+            emptyText: shownEmptyText(only ? only.label : null),
         });
         if (this.tableObserver) {
             this.renderTableCount();
         } else {
             this.measureTable(true);
+        }
+    }
+
+    /** The "File order" button says what its order is: one file's, or with several models the models' and each file's. */
+    private setFileOrderTitle(title: string): void {
+        if (this.fileOrder.title !== title) {
+            this.fileOrder.title = title;
         }
     }
 
@@ -1339,6 +1354,7 @@ export class Xray3dPanel {
         const sort = this.shownSort();
         const sorted = sort.key !== "file";
         this.fileOrder.hidden = !sorted || n === 0;
+        this.setFileOrderTitle(FILE_ORDER_TITLE);
         const model = this.model;
         this.table.render({
             structureKey: this.layout.key,
@@ -1442,6 +1458,8 @@ export class Xray3dPanel {
             // A block of a model the table is filtered away from: the table lists every model again, so the row can be shown.
             this.filterKey = null;
             this.renderPicker();
+            // The summary says what the table lists.
+            this.renderSummary();
         }
         this.resolve();
         const row = this.selectedRow();

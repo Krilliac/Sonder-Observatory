@@ -12,7 +12,17 @@ import { xrayFixtureEvents } from "../../scripts/xray-fixture-events.mjs";
 import type { ObservatoryEvent } from "../../src/protocol/events";
 import { layoutModels, type MemoryLayout } from "../../src/xray3d/layout";
 import { buildXray3dView, type Xray3dModel } from "../../src/xray3d/model";
-import { CHANGE_NOT_REPORTED, CHANGE_NOT_REPORTED_TITLE, changeReported, changeText, COLOUR_LEDE, labelsStamp, type ProjectedLabel } from "../../src/xray3d/readout";
+import {
+    canvasNoteText,
+    CHANGE_NOT_REPORTED,
+    CHANGE_NOT_REPORTED_TITLE,
+    changeReported,
+    changeText,
+    COLOUR_LEDE,
+    labelsStamp,
+    summaryText,
+    type ProjectedLabel,
+} from "../../src/xray3d/readout";
 import {
     gpuLegendText,
     gpuListTitle,
@@ -24,9 +34,11 @@ import {
     modelsInView,
     resolveShow,
     shownCountText,
+    shownEmptyText,
     shownFactsText,
     shownGpu,
     shownLede,
+    shownNotices,
     shownResidentTones,
     shownRowId,
     shownRowParts,
@@ -126,19 +138,20 @@ describe("GPU columns: one set per process (node and pid), per X-ray instance on
         const at = columnsOf(merged(withPid(first, null), withPid(second, null)));
         expect(at.view.processes.map((p) => [p.key, p.pid])).toEqual(expect.arrayContaining([["instance:xr-5f3a9c1d2e44", null], ["instance:xr-0000000000b2", null]]));
         expect(at.layout.gpu).toHaveLength(2);
-        expect(gpuListTitle(at.owners)).toBe("GPU memory per X-ray instance (process id not reported)");
-        expect(gpuOwnerText(at.owners[0]!)).toBe(`X-ray instance of ${at.shown[0]!.label} (process id not reported)`);
+        // "Not in view", not "not reported": only the events at the cursor are read, and a later one may carry the pid.
+        expect(gpuListTitle(at.owners)).toBe("GPU memory per X-ray instance (process id not in view)");
+        expect(gpuOwnerText(at.owners[0]!)).toBe(`X-ray instance of ${at.shown[0]!.label} (process id not in view)`);
         expect(gpuLegendText(at.owners)).toBe(
-            "Column beside a model: the VRAM its X-ray instance reports (fill) against the adapter's dedicated memory (outline); one set of columns per X-ray instance (process id not reported)",
+            "Column beside a model: the VRAM its X-ray instance reports (fill) against the adapter's dedicated memory (outline); one set of columns per X-ray instance (process id not in view)",
         );
     });
 
     it("SYNTHETIC: one instance reports its pid and one does not: each is worded as what it is", () => {
         const at = columnsOf(merged(first, withPid(second, null)));
         expect(at.owners.map((o) => o.pid).sort()).toEqual([4242, null]);
-        expect(gpuListTitle(at.owners)).toBe("GPU memory per process, or per X-ray instance where the process id is not reported");
-        expect(at.owners.map(gpuOwnerText).sort()).toEqual(at.owners.map((o) => (o.pid === null ? `X-ray instance of ${o.models[0]!} (process id not reported)` : `process of ${o.models[0]!}`)).sort());
-        expect(gpuLegendText(at.owners)).toContain("one set of columns per process, or per X-ray instance where the process id is not reported");
+        expect(gpuListTitle(at.owners)).toBe("GPU memory per process, or per X-ray instance where the process id is not in view");
+        expect(at.owners.map(gpuOwnerText).sort()).toEqual(at.owners.map((o) => (o.pid === null ? `X-ray instance of ${o.models[0]!} (process id not in view)` : `process of ${o.models[0]!}`)).sort());
+        expect(gpuLegendText(at.owners)).toContain("one set of columns per process, or per X-ray instance where the process id is not in view");
     });
 
     it("a model whose instance has no process event in view is grouped by its instance", () => {
@@ -264,6 +277,72 @@ describe("what is counted as shown and as drawn", () => {
         expect(shownSummary(bothShown, () => false, both).startsWith("2 models at the replay cursor, drawn one behind another. ")).toBe(true);
         expect(shownSummary(bothShown, () => false, both, false).startsWith("2 models at the replay cursor, listed together in the table. ")).toBe(true);
         expect(shownSummary(shown, () => false, models).startsWith("2 models at the replay cursor, 1 drawn (1 has nothing to draw). ")).toBe(true);
+    });
+
+    it("the table filtered to one model: the summary says so, and says 'lists every tensor' only of the model whose rows are in the table", () => {
+        const listed = (text: string, what = "tensor"): number => text.split(`The table below lists every ${what}.`).length - 1;
+        const only = bothShown[1]!;
+        // No filter: as before.
+        expect(listed(shownSummary(bothShown, () => false, both))).toBe(2);
+        expect(shownSummary(bothShown, () => false, both, true, null)).toBe(shownSummary(bothShown, () => false, both));
+        // With a scene.
+        const drawn = shownSummary(bothShown, () => false, both, true, only);
+        expect(drawn.startsWith(`2 models at the replay cursor, drawn one behind another; the table is filtered to ${only.label}. `)).toBe(true);
+        expect(listed(drawn)).toBe(1);
+        expect(drawn.endsWith(`${summaryText(only.model, only.rows, false, " · mapping 2", only.scale)}`)).toBe(true);
+        expect(drawn).toContain(`${summaryText(bothShown[0]!.model, bothShown[0]!.rows, false, " · mapping 1", bothShown[0]!.scale, false)} `);
+        // Without one (no WebGL 2, or a lost context): never "listed together in the table" above a table of one model.
+        const flat = shownSummary(bothShown, () => false, both, false, only);
+        expect(flat.startsWith(`2 models at the replay cursor; the table is filtered to ${only.label}. `)).toBe(true);
+        expect(flat).not.toContain("listed together in the table");
+        expect(listed(flat)).toBe(1);
+        // Filtered to the first model: the sentence is the first model's, not the second's.
+        const first = shownSummary(bothShown, () => false, both, true, bothShown[0]!);
+        expect(listed(first)).toBe(1);
+        expect(first.endsWith("The table below lists every tensor.")).toBe(false);
+        // A model with nothing to draw beside the one the table is filtered to.
+        expect(shownSummary(shown, () => false, models, true, shown[0]!).startsWith(`2 models at the replay cursor, 1 drawn (1 has nothing to draw); the table is filtered to ${shown[0]!.label}. `)).toBe(true);
+        // A layers-mode model filtered away: "lists every cell" is not said of it.
+        const slabs = layersModel([1, 0.2], { key: "xr-b|old.gguf", instance: "xr-b", modelFile: "old.gguf" });
+        const mixed = [mappedModel("xr-a", 1, 2), slabs];
+        const mixedShown = showModels(mixed, modelShortLabels(mixed), "resident").shown;
+        expect(listed(shownSummary(mixedShown, () => false, mixed), "cell")).toBe(1);
+        expect(listed(shownSummary(mixedShown, () => false, mixed, true, mixedShown[0]!), "cell")).toBe(0);
+        expect(listed(shownSummary(mixedShown, () => false, mixed, true, mixedShown[1]!), "cell")).toBe(1);
+        expect(listed(shownSummary(mixedShown, () => false, mixed, true, mixedShown[1]!), "tensor")).toBe(0);
+    });
+
+    it("summaryText without its last sentence is the same text less 'The table below lists every tensor.'", () => {
+        const s = bothShown[0]!;
+        const full = summaryText(s.model, s.rows, false, "", s.scale);
+        expect(summaryText(s.model, s.rows, false, "", s.scale, true)).toBe(full);
+        expect(`${summaryText(s.model, s.rows, false, "", s.scale, false)} The table below lists every tensor.`).toBe(full);
+        const slabs = layersModel([1, 0.2]);
+        const cells = showModels([slabs], modelShortLabels([slabs]), "resident").shown[0]!;
+        expect(`${summaryText(cells.model, cells.rows, false, "", cells.scale, false)} The table below lists every cell.`).toBe(summaryText(cells.model, cells.rows, false, "", cells.scale));
+    });
+
+    it("the table filtered to one model: the no-WebGL notice, the lost-context note and the empty table say so", () => {
+        const only = bothShown[1]!.label;
+        const whole = "The table below is the whole view: it lists every tensor with the numbers the 3D scene would show.";
+        expect(shownNotices(bothShown, false)[0]).toMatchObject({ id: "webgl", text: whole });
+        expect(shownNotices(bothShown, false, null)[0]).toMatchObject({ id: "webgl", text: whole });
+        expect(shownNotices(bothShown, false, only)[0]).toMatchObject({
+            id: "webgl",
+            strong: "WebGL 2 is unavailable in this browser. ",
+            text: `The table below has the numbers the 3D scene would show. It is filtered to ${only}: choose "All" under "Table rows" to list every model.`,
+        });
+        expect(shownNotices(bothShown, true, only).some((n) => n.id === "webgl")).toBe(false);
+        const lost = { contextLost: true, blocks: 42, gpu: 0, unmapped: false };
+        expect(canvasNoteText(lost)).toBe("The 3D context was lost. The table below has the same data; the scene returns when the browser restores the context.");
+        expect(canvasNoteText({ ...lost, filtered: null })).toBe(canvasNoteText(lost));
+        expect(canvasNoteText({ ...lost, filtered: only })).toBe(
+            `The 3D context was lost. The table below is filtered to ${only}; without the filter it has the same data. The scene returns when the browser restores the context.`,
+        );
+        // The filter says nothing while the context is there.
+        expect(canvasNoteText({ ...lost, contextLost: false, filtered: only })).toBe("");
+        expect(shownEmptyText(null)).toBe("No tensors or layers to list at the replay cursor.");
+        expect(shownEmptyText(shown[1]!.label)).toBe(`No tensors or layers of ${shown[1]!.label} to list at the replay cursor.`);
     });
 
     it("the table's count and caption count the models that have rows, not the models shown", () => {

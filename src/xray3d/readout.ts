@@ -314,9 +314,11 @@ export function modelFacts(model: Xray3dModel): string[] {
  * how many tensors, the resident share X-ray last sampled, and how the
  * tensors spread over the five tones. With a `scale` of another mode than
  * Resident, one more sentence says what the blocks are coloured by and how
- * they spread over that mode's tones.
+ * they spread over that mode's tones. `listed` false leaves out the last
+ * sentence ("The table below lists every tensor."): several models are shown
+ * and the table is filtered to another one, so this model's rows are not in it.
  */
-export function summaryText(model: Xray3dModel, rows: readonly MemoryRow[], synthetic: boolean, mapping = "", scale?: ColourScale): string {
+export function summaryText(model: Xray3dModel, rows: readonly MemoryRow[], synthetic: boolean, mapping = "", scale?: ColourScale, listed = true): string {
     const who = `${model.modelFile}${mapping} on ${model.node}${synthetic ? " (synthetic data)" : ""}`;
     if (model.unmapped) {
         return `${who}: unmapped at the replay cursor, so no tensors are drawn.`;
@@ -331,12 +333,12 @@ export function summaryText(model: Xray3dModel, rows: readonly MemoryRow[], synt
     // In Resident the sentence above is what the colours show; in another mode one more sentence says what they show.
     const colour = scale && scale.by !== "resident" ? `${colourSummary(rows, scale)} ` : "";
     if (model.mode === "layers") {
-        return `${who}: per-layer residency only, ${plural(rows.length, "layer cell", "layer cells")}. ${share} Resident share by cell: ${spread}. ${colour}The table below lists every cell.`;
+        return `${who}: per-layer residency only, ${plural(rows.length, "layer cell", "layer cells")}. ${share} Resident share by cell: ${spread}. ${colour}${listed ? "The table below lists every cell." : ""}`.trimEnd();
     }
     const layers = model.layerCount > 0 ? ` in ${plural(model.layerCount, "layer", "layers")}` : "";
     const faulted = rows.filter((r) => r.faultedNow).length;
     const faults = faultsTraced(model) ? `${plural(faulted, "tensor", "tensors")} faulted since X-ray's latest sample.` : UNTRACED_SUMMARY;
-    return `${who}: ${plural(rows.length, "tensor", "tensors")}${layers}. ${share} Resident share by tensor: ${spread}. ${faults} ${colour}The table below lists every tensor.`;
+    return `${who}: ${plural(rows.length, "tensor", "tensors")}${layers}. ${share} Resident share by tensor: ${spread}. ${faults} ${colour}${listed ? "The table below lists every tensor." : ""}`.trimEnd();
 }
 
 /**
@@ -375,9 +377,14 @@ export const UNMAPPED_NOTE = "Model file unmapped: no tensors to draw.";
 /**
  * The note in the middle of the canvas, "" for none: the 3D context was lost; else, with no block drawn, that the
  * model is unmapped (its GPU columns may still stand beside the note) or that there is nothing at all to draw.
+ * `filtered`: the name of the model the table is filtered to while several models are shown (absent or null: no
+ * filter); the table then does not have the data of the other models, and the note says so.
  */
-export function canvasNoteText(scene: { contextLost: boolean; blocks: number; gpu: number; unmapped: boolean }): string {
+export function canvasNoteText(scene: { contextLost: boolean; blocks: number; gpu: number; unmapped: boolean; filtered?: string | null }): string {
     if (scene.contextLost) {
+        if (scene.filtered != null) {
+            return `The 3D context was lost. The table below is filtered to ${scene.filtered}; without the filter it has the same data. The scene returns when the browser restores the context.`;
+        }
         return "The 3D context was lost. The table below has the same data; the scene returns when the browser restores the context.";
     }
     if (scene.blocks > 0) {

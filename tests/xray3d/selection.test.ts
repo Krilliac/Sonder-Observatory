@@ -5,6 +5,9 @@
  * sequences and the properties are the design's; the models here are hand-written (no recording).
  */
 import { describe, expect, it } from "vitest";
+import { xrayFixtureEvents } from "../../scripts/xray-fixture-events.mjs";
+import type { ObservatoryEvent } from "../../src/protocol/events";
+import { buildXray3dView } from "../../src/xray3d/model";
 import {
     byName,
     mappingNameOf,
@@ -313,12 +316,23 @@ describe("selectionGoneText: what the readout says while the selection is not sh
         expect(selectionGoneText(null, "not-in-models", of)).toBe("The selected block of mapping 1 of m.gguf (X-ray xr-b) is not shown at the replay cursor.");
     });
 
-    it("a part the producer did not report is left out, and nothing is put in its place", () => {
+    it("the mapping number is left out where the events carry none, and nothing is put in its place", () => {
         expect(mappingNameText({ file: "m.gguf", mapping: 2, instance: "xr-b" })).toBe("mapping 2 of m.gguf (X-ray xr-b)");
         // X-ray 0.1.0 and older recordings carry no mapping number.
         expect(mappingNameText({ file: "m.gguf", mapping: null, instance: "xr-b" })).toBe("m.gguf (X-ray xr-b)");
-        expect(mappingNameText({ file: "m.gguf", mapping: 2, instance: "" })).toBe("mapping 2 of m.gguf");
-        expect(mappingNameText({ file: "m.gguf", mapping: null, instance: "" })).toBe("m.gguf");
         expect(selectionGoneText(tensor, "not-in-model", { file: "m.gguf", mapping: null, instance: "xr-b" })).toBe("The selected tensor (blk.0.attn_q.weight) of m.gguf (X-ray xr-b) is not shown at the replay cursor.");
+    });
+
+    it("SYNTHETIC: a producer without an instance id: the sentence has the producer's name and node, which stand for the instance", () => {
+        const events = (xrayFixtureEvents() as ObservatoryEvent[]).map((e): ObservatoryEvent => ({ ...e, producer: { ...e.producer, instance_id: null } }));
+        const producer = events[0]!.producer;
+        const model = buildXray3dView(events).models[0]!;
+        // The read model never has an empty instance: there is always something to say in the brackets.
+        expect(model.instance).toBe(`${producer.name}@${producer.node_id}`);
+        expect(model.mapping).toBe(1);
+        expect(mappingNameText(mappingNameOf(model))).toBe(`mapping 1 of ${model.modelFile} (X-ray ${producer.name}@${producer.node_id})`);
+        expect(selectionGoneText(tensor, "not-in-models", mappingNameOf(model))).toBe(
+            `The selected tensor (blk.0.attn_q.weight) of mapping 1 of ${model.modelFile} (X-ray ${producer.name}@${producer.node_id}) is not shown at the replay cursor.`,
+        );
     });
 });

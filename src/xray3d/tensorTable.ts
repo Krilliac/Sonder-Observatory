@@ -262,8 +262,9 @@ export class TensorTable {
                       // A layer cell among tensors (several models shown): X-ray's layer samples carry no size.
                       h("td", { class: "x3d-num", text: row.bytes === null ? "not reported" : fmtBytes(row.bytes) }),
                       h("td", { class: "x3d-num", text: row.layerText }),
-                      h("td", { text: row.group }),
-                      h("td", { text: row.type }),
+                      // Nor a group or a type: said in the same words, not left blank.
+                      h("td", { text: row.bytes === null ? "not reported" : row.group }),
+                      h("td", { text: row.bytes === null ? "not reported" : row.type }),
                   )
                 : h("tr", { "data-row": row.id }, model, name, residentCell, faultsCell);
         return {
