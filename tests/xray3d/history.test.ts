@@ -353,13 +353,30 @@ describe("historyBins", () => {
         }
     });
 
-    it("leaves the rows behind the merged ones as they were when one sample joins", () => {
+    it("changes only a few rows when one sample joins, up to groups of 8 or more", () => {
+        const key = (x: { from: number; to: number }): string => `${x.from}-${x.to}`;
+        let widest = 0;
+        for (let n = 241; n <= 2100; n += 1) {
+            const a = new Set(historyBins(n).map(key));
+            const b = historyBins(n + 1);
+            widest = Math.max(widest, ...b.map((x) => x.to - x.from + 1));
+            const changed = b.filter((x) => !a.has(key(x)));
+            // The rows of n + 1 that n did not have: the newest, the merge that made room and the groups it joined.
+            expect(changed.length, `rows that change from ${n} to ${n + 1}`).toBeLessThanOrEqual(12);
+            expect(b.length - changed.length, `rows kept from ${n} to ${n + 1}`).toBeGreaterThanOrEqual(HISTORY_ROWS - 12);
+            // The oldest merged rows change and the newest sample is new; nothing newer than the first changed row but the newest is.
+            const firstSingle = b.findIndex((x) => x.to === x.from);
+            const tail = b.slice(firstSingle, -1);
+            expect(tail.every((x) => a.has(key(x)) || x.from >= n - 2), `singles behind the merged rows, ${n} to ${n + 1}`).toBe(true);
+        }
+        expect(widest).toBeGreaterThanOrEqual(8);
+    });
+
+    it("keeps the singles behind the merge boundary when one sample joins, where there are several", () => {
         const lastMerged = (bins: { from: number; to: number }[]): number => bins.reduce((at, x, i) => (x.to > x.from ? i : at), -1);
-        // Cases where, behind the merged rows, more than the newest sample is a single row of its own.
         for (const n of [241, 242, 243, 300, 400]) {
             const a = historyBins(n);
             const b = historyBins(n + 1);
-            // The singles of n + 1 behind its merged rows, but for the newest one.
             const tail = b.slice(lastMerged(b) + 1, -1);
             expect(tail.length, `tail at ${n + 1}`).toBeGreaterThan(1);
             expect(tail.every((x) => a.some((y) => y.from === x.from && y.to === x.to)), `rows behind the merged ones, ${n} to ${n + 1}`).toBe(true);
@@ -455,7 +472,7 @@ describe("a merged row's fault count", () => {
         expect(merged.marks).toEqual(["faults", "unknown", "unknown"]);
         expect(cellFacts(merged, 0)).toContain("hard faults at least 3");
         expect(cellFacts(merged, 1)).toContain("hard faults not known");
-        expect(faultsListText(h, merged)).toBe("at least L0");
+        expect(faultsListText(h, merged)).toBe("L0, others not known");
     });
 });
 

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { xrayFixtureEvents } from "../../scripts/xray-fixture-events.mjs";
 import type { ObservatoryEvent } from "../../src/protocol/events";
-import { buildHistory, mergeSamples, type HistorySample, type ModelHistory } from "../../src/xray3d/history";
+import { buildHistory, mergeSamples, type HistoryRow, type HistorySample, type ModelHistory } from "../../src/xray3d/history";
 import { layoutHistory } from "../../src/xray3d/historyLayout";
 import * as words from "../../src/xray3d/historyWords";
 import { buildXray3dView } from "../../src/xray3d/model";
@@ -43,6 +43,16 @@ const STATES: State[] = [
     }),
 ];
 
+/** Merged rows with a sample whose hard-fault count is not known: the hedged sentences go through the same rules. */
+function hedgedRows(h: ModelHistory): HistoryRow[] {
+    const slots = h.slots;
+    const sample = (ordinal: number, faults: (number | null)[] | null): HistorySample => ({ eventId: `e${ordinal}`, faultsEventId: `f${ordinal}`, ns: ordinal * 10, ordinal, shares: new Array<number | null>(slots).fill(0.5), faults, tickFaults: null });
+    const unknown = new Array<number | null>(slots).fill(null);
+    const some = (n: number): (number | null)[] => Array.from({ length: slots }, (_, i) => (i === 0 ? n : 0));
+    const first = [mergeSamples([sample(0, unknown), sample(1, new Array<number | null>(slots).fill(0))], slots)];
+    return slots === 0 ? [] : [...first, mergeSamples([sample(0, unknown), sample(1, some(3))], slots), mergeSamples([sample(0, some(2)), sample(1, some(3))], slots)];
+}
+
 /** Every sentence a state says, as "where: text". */
 function sentences(s: State): { where: string; text: string }[] {
     const { h } = s;
@@ -59,7 +69,7 @@ function sentences(s: State): { where: string; text: string }[] {
     add("empty", words.tableEmpty("synthetic-xray-12l.gguf"));
     for (const label of layoutHistory(h).labels) add("scene label", label.text);
     for (const label of layoutHistory(h).labels) if (label.short) add("scene label short", label.short);
-    for (const row of h.rows) {
+    for (const row of [...h.rows, ...(h.traced ? hedgedRows(h) : [])]) {
         add("when", words.whenText(h, row));
         add("samples", words.samplesText(row));
         add("mean", words.meanText(row));
@@ -138,7 +148,7 @@ describe("a merged row says what its fault counts know", () => {
         expect(row.unknown).toEqual([1, 1]);
         expect(words.cellFacts(row, 0)).toContain("hard faults at least 5");
         expect(words.cellFacts(row, 1)).toContain("hard faults not known");
-        expect(words.faultsListText(h, row)).toBe("at least L0");
+        expect(words.faultsListText(h, row)).toBe("L0, others not known");
         // Nothing unknown: the count is exact.
         const exact = mergeSamples([sample(0, [3, 0]), sample(1, [2, 0])], 2);
         expect(words.cellFacts(exact, 0)).toContain("hard faults 5");

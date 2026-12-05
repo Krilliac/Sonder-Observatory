@@ -201,10 +201,9 @@
     margin-left: var(--space-3);
 }
 
-/* The motion note's line, kept while the note is empty in History (reduced motion), so that the canvas stays put. */
-.x3d-motion[data-reserved] {
-    flex-basis: 100%;
-    min-height: 1lh;
+/* The motion note's twin while History is shown: the same words in the same place, never seen, so the canvas stays put. */
+.x3d-note-twin {
+    visibility: hidden;
 }
 
 /* ------------------------------------------------------------ notices */

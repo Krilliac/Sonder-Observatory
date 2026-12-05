@@ -437,20 +437,43 @@ test("a pick in the History of a model with no link keeps the focus that was set
     await expect(chip).toHaveText("Focus: layer 7");
 });
 
-test("with reduced motion History has no motion note and the canvas does not move between the views", async ({ page }) => {
+test("with reduced motion History has no motion note", async ({ page }) => {
     await page.emulateMedia({ reducedMotion: "reduce" });
     await open(page, EVENTS_40);
     await drawn(page);
     const note = memory(page).locator(".x3d-motion");
     await expect(note).toHaveText("Reduced motion: a faulting block is marked but does not flash.");
-    const before = await canvasBox(page);
     await showHistory(page);
     await expect(note).toHaveText("");
-    expect(await canvasBox(page)).toEqual(before);
+    // The words stand once for a screen reader: the unseen twin that holds the note's place is hidden from it.
+    await expect(memory(page).locator(".x3d-note-twin")).toHaveAttribute("aria-hidden", "true");
     await viewRadio(page, "Map").check();
     await expect(note).toHaveText("Reduced motion: a faulting block is marked but does not flash.");
-    expect(await canvasBox(page)).toEqual(before);
+    await expect(memory(page).locator(".x3d-note-twin")).toBeHidden();
 });
+
+for (const font of ["system", "wide"] as const) {
+    for (const size of [{ width: 1440, height: 900 }, { width: 1024, height: 768 }, { width: 320, height: 800 }]) {
+        test(`with reduced motion the canvas top is the same in Map, History and Map at ${size.width}px in the ${font} font`, async ({ page }) => {
+            await page.emulateMedia({ reducedMotion: "reduce" });
+            if (font === "wide") {
+                await wideFont(page);
+            }
+            await page.setViewportSize(size);
+            await open(page, EVENTS_40);
+            await drawn(page);
+            await expect(memory(page).locator(".x3d-motion")).toHaveText("Reduced motion: a faulting block is marked but does not flash.");
+            const map = await canvasBox(page);
+            await showHistory(page);
+            await expect(memory(page).locator(".x3d-motion")).toHaveText("");
+            const history = await canvasBox(page);
+            await viewRadio(page, "Map").check();
+            await expect.poll(() => hist(page, (h) => h.view())).toBe("map");
+            const again = await canvasBox(page);
+            expect([history.y, again.y, history.height, again.height]).toEqual([map.y, map.y, map.height, map.height]);
+        });
+    }
+}
 
 test("History becoming unavailable while scrubbing says so under the canvas, and the canvas keeps its size", async ({ page }) => {
     // The first ten ticks send the table but no per-layer sample.
@@ -473,8 +496,13 @@ test("History becoming unavailable while scrubbing says so under the canvas, and
         return { under: line.top >= canvas.bottom, width: canvas.width, height: canvas.height };
     });
     expect(where).toEqual({ under: true, width: before.width, height: before.height });
+    // The canvas is where the Map has it at the same cursor (the facts line above it changes with the data, not the view).
+    const unavailable = await canvasBox(page);
+    await viewRadio(page, "Map").check();
+    await expect.poll(() => hist(page, (h) => h.view())).toBe("map");
+    expect(await canvasBox(page)).toEqual(unavailable);
     await scrubTo(page, 1000);
-    await expect.poll(() => hist(page, (h) => h.view())).toBe("history");
+    await showHistory(page);
     expect(await canvasBox(page)).toEqual(before);
 });
 

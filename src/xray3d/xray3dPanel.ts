@@ -254,6 +254,8 @@ function cameraControls(onAction: (action: CameraAction) => void): HTMLElement {
 }
 
 /** Models whose last drawn extent is remembered (a re-map is a new model, so a long live session sees many). */
+const MOTION_NOTE = "Reduced motion: a faulting block is marked but does not flash.";
+
 const EXTENTS_KEPT = 32;
 
 /** The `title` of the "File order" button with one model shown (`FILE_ORDER_TITLE_ALL` of showWords.ts with several). */
@@ -344,6 +346,7 @@ export class Xray3dPanel {
     private readonly tableCount: HTMLElement;
     private readonly fileOrder: HTMLButtonElement;
     private readonly motionNote: HTMLElement;
+    private readonly motionReserve: HTMLElement;
     private readonly table: TensorTable;
     private readonly historyTable: HistoryTable;
     /** Reports when the table or its scroll box changes size; null where the browser has no ResizeObserver (the table is then measured after each render). */
@@ -609,6 +612,7 @@ export class Xray3dPanel {
         this.tableCount = h("span", { class: "muted small x3d-table-count" });
         this.fileOrder = h("button", { type: "button", class: "small", text: "File order", title: FILE_ORDER_TITLE });
         this.motionNote = h("span", { class: "muted small x3d-motion" });
+        this.motionReserve = h("span", { class: "muted small x3d-note-twin", "aria-hidden": "true", hidden: true });
         this.lede = h("p", { class: "muted small x3d-lede", text: COLOUR_LEDE[this.scale.by] });
         this.table = new TensorTable({
             onActivate: (row) => this.select(row.id, "table"),
@@ -680,6 +684,7 @@ export class Xray3dPanel {
                 h("h2", { id: "x3d-title", text: "3D Memory" }),
                 this.lede,
                 this.motionNote,
+                this.motionReserve,
             ),
             this.hint,
             this.body,
@@ -782,11 +787,15 @@ export class Xray3dPanel {
     }
 
     private renderMotionNote(): void {
-        // Only the map flashes a faulting block, so only the map says it does not. The line stays (empty) under
-        // reduced motion, so that a switch of views moves nothing below it.
+        // Only the map flashes a faulting block, so only the map says it does not. In History the same words stand in
+        // an unseen twin (hidden from sight and from screen readers) that takes the note's box, so that a switch of
+        // views moves nothing below it at any width or font.
         const reduced = this.webgl && this.reducedMotion();
-        this.motionNote.toggleAttribute("data-reserved", reduced);
-        this.motionNote.textContent = reduced && this.viewNow === "map" ? "Reduced motion: a faulting block is marked but does not flash." : "";
+        const said = reduced && this.viewNow === "map";
+        this.motionNote.textContent = said ? MOTION_NOTE : "";
+        this.motionNote.hidden = !said;
+        this.motionReserve.textContent = reduced && !said ? MOTION_NOTE : "";
+        this.motionReserve.hidden = !(reduced && !said);
     }
 
     /** The tab became visible or hidden: the scene renders only while visible. Called per app render; no-op when unchanged. */

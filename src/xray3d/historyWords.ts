@@ -214,8 +214,8 @@ export function faultsListText(h: Pick<ModelHistory, "layerBucket" | "layerCount
     if (slots.length > 0) {
         const shown = slots.slice(0, 2).map((slot) => layerName(h, slot));
         const list = slots.length > 2 ? `${shown.join(", ")} and ${slots.length - 2} more` : shown.join(", ");
-        // Layers whose count in some sample is not known may have taken faults too: the list is then a lower bound.
-        return row.unknown.some((u) => u > 0) ? `at least ${list}` : list;
+        // A layer that is not listed may have taken faults in a sample whose count for it is not known.
+        return row.marks.some((m) => m === "unknown") ? `${list}, others not known` : list;
     }
     return row.marks.some((m) => m === "unknown") ? NOT_KNOWN_PER_LAYER : "none in the layers";
 }

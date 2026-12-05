@@ -729,7 +729,9 @@ line above the canvas; under reduced motion the motion note's line stays, empty)
   "unknown" (no tick, a legend line says so) after a sequence gap, a
   decrease, a layer-bucket change or without a previous sample; with
   `hard_faults` 0 it is a known 0. A merged row with an unknown sample says
-  "not known" where no known count is above 0, and "at least N" otherwise. Without hard-fault tracing there are no
+  "not known" where no known count is above 0, and "at least N" otherwise;
+  the table's Hard faults column lists the layers that took faults and adds
+  "others not known" when another layer's count is not known. Without hard-fault tracing there are no
   ticks and the legend says "not traced".
 - Table: one row per row of the surface, newest first (When, Samples, Mean
   resident, Lowest layer, Hard faults). It is the whole view without WebGL,
