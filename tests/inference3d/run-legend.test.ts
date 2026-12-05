@@ -1,6 +1,6 @@
 /**
- * The legend's line for the run numbers ("L0 · #2"): shown only where runs of one model name are drawn AND a
- * model is linked to a model file of 3D Memory (a pick of a plane can then set a focus). SYNTHETIC events.
+ * The legend's line for the run numbers ("L0 · #2"): shown only where runs of one model name are drawn AND that
+ * name's listed model is linked to a model file of 3D Memory (a pick of a plane can then set a focus). SYNTHETIC events.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RUN_LEGEND } from "../../src/focus/words";

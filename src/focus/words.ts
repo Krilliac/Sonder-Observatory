@@ -73,7 +73,7 @@ export function otherInstanceNote(other: { number: number | null }): string {
 
 /**
  * The legend's entry for the run numbers ("L0 · #2") of planes, shown only where runs of one model name are drawn
- * and a model is linked (so that a pick of a plane can set a focus at all).
+ * and that name's listed model is linked (`hasLinkedRuns`), so a pick of one of its runs can set a focus.
  */
 export const RUN_LEGEND = "#1, #2 …: separate loaded instances of one model name, each with its own planes; only the linked instance's planes set a focus";
 

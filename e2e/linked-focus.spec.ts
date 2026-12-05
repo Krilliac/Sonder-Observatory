@@ -553,7 +553,7 @@ for (const theme of ["dark", "light"] as const) {
         await showMemory();
         await page.evaluate(() => window.scrollTo(0, 0));
         await expect(chip(memory(page))).toHaveText("Focus: model (model file unmapped at the cursor)");
-        await expect(chip(memory(page))).toHaveAttribute("aria-label", new RegExp(LONG_NAME));
+        await expect(chip(memory(page))).toHaveAttribute("aria-label", new RegExp(LONG_NAME.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
         expect(await readoutFit(memory(page))).toEqual({ ...WHOLE, text: line });
         expect(await chipWhole(memory(page))).toBe(true);
         expect(await canvasBox(memory(page))).toEqual(beforeUnmapped);
