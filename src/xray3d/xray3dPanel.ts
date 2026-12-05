@@ -70,14 +70,22 @@ import {
     type SceneHit,
 } from "./scene";
 import {
+    byName,
     gpuLegendText,
     gpuListTitle,
     gpuOwners,
     gpuOwnerText,
+    mappingNameOf,
+    mappingNameText,
     modelParts,
+    modelsListed,
     modelShortLabels,
     modelsInView,
+    resolveSelection,
     resolveShow,
+    selectionGoneText,
+    selectionOf,
+    settleSelection,
     SHOW_LABEL,
     SHOW_MODES,
     SHOW_REASON_ID,
@@ -93,11 +101,14 @@ import {
     shownNotices,
     shownResidentTones,
     shownRowId,
-    shownRowParts,
     shownSummary,
+    shownTableOf,
     showModels,
     showReasonText,
     type GpuOwner,
+    type Selection,
+    type SelectionModel,
+    type SelectionOutcome,
     type ShownGpu,
     type ShownModel,
     type ShowState,
@@ -117,6 +128,8 @@ export interface Xray3dCallbacks {
 export interface Xray3dInput {
     /** Events at or before the replay cursor, in replay order. */
     visible: readonly ObservatoryEvent[];
+    /** `SessionStore.generation`: the same number for the same session however it grew, was trimmed or re-ordered; another number for another recording or session. */
+    session: number;
 }
 
 export interface Xray3dTestHook {
@@ -284,10 +297,10 @@ export class Xray3dPanel {
     private dirty = true;
     private view: Xray3dView = { present: false, models: [], gpu: [], processes: [], processOf: new Map(), events: new Map() };
     /**
-     * The first event of the recording last shown. Another first event is another recording: the choice of "Show"
-     * and what it remembers do not carry over to it.
+     * The session last shown (`Xray3dInput.session`). Another number is another recording: the choice of "Show" and
+     * what it remembers do not carry over to it. Null before the first update.
      */
-    private sessionFirst: ObservatoryEvent | null = null;
+    private session: number | null = null;
     /** "One model": the model shown. Null in "All models" (`shown` has them) and with no model at the cursor. */
     private model: Xray3dModel | null = null;
     /** The model the user picked; kept while absent, so it comes back when the cursor returns to it. */
@@ -334,19 +347,9 @@ export class Xray3dPanel {
     private keyBoxFor = "";
     /** "All models": the model the table is filtered to (the picker's choice there); null for all. Kept while that model is away. */
     private filterKey: string | null = null;
-    /**
-     * The row id of the selection as the one-model view names it (a tensor name, or `layer-slot:<n>`), and the key of
-     * the model it belongs to. A selection made in "One model" has no model (null), as before the "Show" switch: it
-     * is found by the id alone in whichever model is shown. A selection made in "All models" is of one model: "All
-     * models" finds the row by both, and "One model" shows it only while that model is the one shown. A keyless
-     * selection gets the key of the model last shown alone (`oneKey`) when all models are shown.
-     */
-    private selectedId: string | null = null;
-    private selectedModel: string | null = null;
-    /** The key of the model "One model" last showed; null when it showed none. */
-    private oneKey: string | null = null;
-    /** Set by a pick in the picker of "One model": the selection goes along to the model picked, when it has that row. */
-    private adoptSelection = false;
+    /** What is selected (`Selection`), and where it is among the rows shown: written by `resolve()` only. */
+    private selected: Selection | null = null;
+    private outcome: SelectionOutcome = { kind: "none" };
     /** How the selection reads when its row is no longer shown: the row's display name, never its id. */
     private selectedLabel: { name: string; what: "tensor" | "layer cell" } | null = null;
     private hover: SceneHit | null = null;
@@ -490,7 +493,8 @@ export class Xray3dPanel {
                 this.table.element.scrollTop = 0;
             } else {
                 this.userKey = this.picker.value;
-                this.adoptSelection = true;
+                // The user's own pick of a model: the selection is by name in it, as before the "Show" switch.
+                this.selected = byName(this.selected);
             }
             this.dirty = true;
             this.render();
@@ -534,7 +538,7 @@ export class Xray3dPanel {
             this.body,
         );
         this.element.addEventListener("keydown", (ev) => {
-            if (ev.key === "Escape" && this.selectedId !== null) {
+            if (ev.key === "Escape" && this.selected !== null) {
                 this.select(null, "table");
             }
         });
@@ -574,7 +578,7 @@ export class Xray3dPanel {
                 return row ? (this.scene?.screenBox(row.index) ?? null) : null;
             },
             gpuBox: (index) => this.scene?.gpuBox(index) ?? null,
-            selected: () => this.selectedRowId(),
+            selected: () => (this.selected === null ? null : this.showState.mode === "all" ? shownRowId(this.selected.model, this.selected.id) : this.selected.id),
             faulted: () => this.rows.filter((r) => r.faultedNow).map((r) => r.id),
             animating: () => this.scene?.animating ?? false,
             reducedMotion: () => this.reducedMotion(),
@@ -630,6 +634,10 @@ export class Xray3dPanel {
             this.hoverLabel.hidden = true;
         }
         this.renderCanvasNote();
+        if (this.showState.mode === "all") {
+            // "Drawn one behind another" is said only while there is a scene to draw them in.
+            this.renderSummary();
+        }
     }
 
     /**
@@ -637,28 +645,32 @@ export class Xray3dPanel {
      * while the last visible X-ray event and the number of visible X-ray
      * events are the same (`xray3dStamp`); the first visible event's identity
      * is part of the check so another recording with the same ids is seen.
+     * Another recording is told by `input.session` alone: a live session that
+     * was trimmed, or got an event that sorts first, is the same recording.
      */
     update(input: Xray3dInput): void {
         const stamp = xray3dStamp(input.visible);
         const first = input.visible[0] ?? null;
-        if (!this.dirty && stamp === this.stamp && first === this.firstVisible) {
+        const another = this.session !== null && input.session !== this.session;
+        if (!this.dirty && !another && stamp === this.stamp && first === this.firstVisible) {
             return;
         }
         this.stamp = stamp;
         this.firstVisible = first;
-        if (first !== null) {
-            if (this.sessionFirst !== null && first !== this.sessionFirst) {
-                // Another recording. The choice "All models" was made for the other one: here the view starts on
-                // one model, as a new tab does, and a recording with one model has no line about a second one.
-                this.showChosen = "one";
-                this.seenSeveral = false;
-                this.filterKey = null;
-            }
-            this.sessionFirst = first;
+        if (another) {
+            // Another recording. The choice "All models" was made for the other one: here the view starts on
+            // one model, as a new tab does, and a recording with one model has no line about a second one.
+            // The selection is by name again, as it always is in a recording with one model.
+            this.showChosen = "one";
+            this.seenSeveral = false;
+            this.filterKey = null;
+            this.selected = byName(this.selected);
         }
         try {
             this.view = buildXray3dView(input.visible);
             this.render();
+            // Only now is this the session shown: after a failure the next update is of another recording still.
+            this.session = input.session;
         } catch (error) {
             // Not shown: the same input is tried again at the next update instead of being skipped.
             this.dirty = true;
@@ -683,10 +695,6 @@ export class Xray3dPanel {
             const together = showModels(this.inView, modelShortLabels(view.models), this.colourChosen);
             this.shown = together.shown;
             this.model = null;
-            if (this.selectedId !== null && this.selectedModel === null && this.oneKey !== null) {
-                // A selection made in "One model": it is the row of the model that was shown there.
-                this.selectedModel = this.oneKey;
-            }
             this.rows = together.shown.flatMap((s) => s.rows);
             fallback = together.fallback;
             // The mode shown; the numbers a tone is fitted to are each model's own (`scaleOf`).
@@ -706,15 +714,6 @@ export class Xray3dPanel {
             this.owners = [];
             this.model = model;
             this.rows = buildRows(model);
-            this.oneKey = model?.key ?? null;
-            if (this.adoptSelection) {
-                this.adoptSelection = false;
-                // The user picked this model: a selection that is of another model (made while all models were
-                // shown) goes along when this model has a row of that id. A selection without a model needs nothing.
-                if (this.selectedModel !== null && model && this.rows.some((r) => r.id === this.selectedId)) {
-                    this.selectedModel = model.key;
-                }
-            }
             // The chosen mode where its data is, else Resident; the choice itself is kept and returns with the data.
             const colour = resolveColourBy(this.colourChosen, model, this.rows);
             fallback = colour.fallback;
@@ -734,6 +733,7 @@ export class Xray3dPanel {
         for (const row of this.rows) {
             this.rowsById.set(row.id, row);
         }
+        this.resolve();
         if (this.scene) {
             const tones = new Uint8Array(this.rows.length);
             const faulted: number[] = [];
@@ -775,23 +775,25 @@ export class Xray3dPanel {
         return (row.model ? this.shown[row.model.slot]?.scale : undefined) ?? this.scale;
     }
 
-    /** The id the selection has among the rows shown: with the model's key in front while several models are shown. */
-    private selectedRowId(): string | null {
-        if (this.selectedId === null) {
-            return null;
+    /** The models whose rows are drawn and listed, in drawn order: every model shown, or the one model shown, or none. */
+    private selectionModels(): SelectionModel[] {
+        if (this.showState.mode === "all") {
+            return this.shown.map((s) => ({ key: s.model.key, of: mappingNameOf(s.model), has: (id: string) => this.rowsById.has(shownRowId(s.model.key, id)) }));
         }
-        return this.showState.mode === "all" && this.selectedModel !== null ? shownRowId(this.selectedModel, this.selectedId) : this.selectedId;
+        return this.model ? [{ key: this.model.key, of: mappingNameOf(this.model), has: (id: string) => this.rowsById.has(id) }] : [];
     }
 
-    /** "One model": true when the selection is of a model other than the one shown (it was made while all models were shown). */
-    private selectionElsewhere(): boolean {
-        return this.showState.mode !== "all" && this.selectedModel !== null && this.selectedModel !== (this.model?.key ?? null);
+    /**
+     * Finds the selection among the rows shown and lets it remember where it was found. Called when the rows
+     * change (`render`) and when the selection is made (`select`), nowhere else.
+     */
+    private resolve(): void {
+        this.outcome = resolveSelection(this.selected, this.showState.mode, this.selectionModels());
+        this.selected = settleSelection(this.selected, this.outcome, this.showState.mode);
     }
 
     private selectedRow(): MemoryRow | undefined {
-        const id = this.selectedRowId();
-        // A tensor of the same name in the model shown is not the selected one.
-        return id !== null && !this.selectionElsewhere() ? this.rowsById.get(id) : undefined;
+        return this.outcome.kind === "row" ? this.rowsById.get(this.outcome.rowId) : undefined;
     }
 
     /** "All models": the model the table is filtered to, while it is among the models shown; else null (every model's rows). */
@@ -865,7 +867,7 @@ export class Xray3dPanel {
             return;
         }
         if (mode === "one" && this.showState.mode === "all") {
-            const carried = this.activeFilter()?.model.key ?? (this.selectedRow() ? this.selectedModel : null);
+            const carried = this.activeFilter()?.model.key ?? (this.outcome.kind === "row" ? this.outcome.model : null);
             if (carried !== null) {
                 this.userKey = carried;
             }
@@ -1232,7 +1234,7 @@ export class Xray3dPanel {
 
     private renderSummary(): void {
         if (this.showState.mode === "all") {
-            const said = shownSummary(this.shown, (m) => isSynthetic(this.view, m), this.view.models, this.webgl);
+            const said = shownSummary(this.shown, (m) => isSynthetic(this.view, m), this.view.models, this.webgl && !this.contextLost);
             if (this.summary.textContent !== said) {
                 this.summary.textContent = said;
                 this.canvas.setAttribute("aria-label", `3D memory map of ${this.shown.length} models`);
@@ -1312,11 +1314,11 @@ export class Xray3dPanel {
             mode,
             rows: sortRows(rows, sort),
             sort,
-            selectedId: this.selectedRowId(),
+            selectedId: this.outcome.kind === "row" ? this.outcome.rowId : null,
             colour: this.scale,
             colourOf: (row) => this.scaleOf(row),
             modelColumn: true,
-            caption: `${title} of ${only ? only.label : `the ${this.shown.length} models shown`} at the replay cursor. Activate a row to open its evidence event in the Inspector; Up and Down move between rows.`,
+            caption: `${title} of ${shownTableOf(rows, only ? only.label : null)} at the replay cursor. Activate a row to open its evidence event in the Inspector; Up and Down move between rows.`,
             emptyText: "No tensors or layers to list at the replay cursor.",
         });
         if (this.tableObserver) {
@@ -1343,8 +1345,8 @@ export class Xray3dPanel {
             mode: layers ? "layers" : "tensors",
             rows: sortRows(this.rows, sort),
             sort,
-            // The selection's id, as before; none while the selection is of another model (made in "All models").
-            selectedId: this.selectionElsewhere() ? null : this.selectedId,
+            // The row the selection is on; none while its row is not in the model shown.
+            selectedId: this.outcome.kind === "row" ? this.outcome.rowId : null,
             colour: this.scale,
             caption: `${layers ? "Layers" : "Tensors"} of ${model ? `${model.modelFile}${xrayMappingSuffix(model, this.view.models)}` : "the model"} at the replay cursor. Activate a row to open its evidence event in the Inspector; Up and Down move between rows.`,
             emptyText: !model
@@ -1365,7 +1367,7 @@ export class Xray3dPanel {
         let text: string;
         if (this.showState.mode === "all") {
             const rows = this.tableRows();
-            const said = shownCountText(rows, this.activeFilter() ? 1 : this.shown.length, this.shownSort().key !== "file");
+            const said = shownCountText(rows, modelsListed(rows), this.shownSort().key !== "file");
             text = said !== "" && this.tableOverflows && rows.some((r) => r.bytes !== null) ? `${said}${TABLE_SCROLL_CUE}` : said;
         } else {
             text = tableCountText(this.rows.length, this.layout.mode === "layers" ? "layers" : "tensors", this.shownSort().key !== "file", this.tableOverflows);
@@ -1390,15 +1392,23 @@ export class Xray3dPanel {
     }
 
     private renderSelection(): void {
+        const selected = this.selected;
         const row = this.selectedRow();
         const event = row && row.evidenceId !== "" ? this.view.events.get(row.evidenceId) : undefined;
-        const all = this.showState.mode === "all";
-        const stamp = this.selectedId === null ? "none" : !row ? `gone|${all}|${this.selectedId}` : `${row.id}|${rowFacts(row, this.scaleOf(row)).join("|")}|${event?.event_id ?? ""}`;
+        const gone = this.outcome.kind === "not-in-models" ? "not-in-models" : "not-in-model";
+        // A selection of one model says which mapping it is of while its row is away: a tensor of that name may be on screen.
+        const of = selected?.pinned ? selected.of : null;
+        const stamp =
+            selected === null || this.outcome.kind === "none"
+                ? "none"
+                : !row
+                  ? `gone|${gone}|${selected.id}|${of === null ? "" : mappingNameText(of)}`
+                  : `${row.id}|${rowFacts(row, this.scaleOf(row)).join("|")}|${event?.event_id ?? ""}`;
         if (stamp === this.selectionStamp) {
             return;
         }
         this.selectionStamp = stamp;
-        if (this.selectedId === null) {
+        if (selected === null || this.outcome.kind === "none") {
             this.selection.replaceChildren(h("p", { class: "muted small", text: "Select a block in the scene or a row of the table to open its evidence event in the Inspector." }));
             return;
         }
@@ -1406,9 +1416,7 @@ export class Xray3dPanel {
         clear.addEventListener("click", () => this.select(null, "table"));
         if (!row) {
             // By the name the row had when it was selected ("layer 3"), never by its internal id ("layer-slot:3").
-            const was = this.selectedLabel;
-            const where = all ? "models" : "model";
-            const text = was ? `The selected ${was.what} (${was.name}) is not in the ${where} shown at the replay cursor.` : `The selected block is not in the ${where} shown at the replay cursor.`;
+            const text = selectionGoneText(this.selectedLabel, gone, of);
             this.selection.replaceChildren(h("p", { class: "x3d-selection-actions" }, h("span", { class: "muted small x3d-selection-gone", text }), clear));
             return;
         }
@@ -1428,20 +1436,14 @@ export class Xray3dPanel {
     /** Selects a block or row (null clears) and opens its evidence event in the Inspector without moving the cursor. */
     select(id: string | null, from: "scene" | "table"): void {
         const picked = id !== null ? this.rowsById.get(id) : undefined;
-        if (picked?.model) {
-            // One selection across the models: the row's own id and its model, so it is found again in either view.
-            this.selectedId = shownRowParts(picked.id)?.id ?? picked.id;
-            this.selectedModel = picked.model.key;
-            if (from === "scene" && this.activeFilter() !== null && this.filterKey !== picked.model.key) {
-                // A block of a model the table is filtered away from: the table lists every model again, so the row can be shown.
-                this.filterKey = null;
-                this.renderPicker();
-            }
-        } else {
-            // "One model": the id alone, as before the "Show" switch.
-            this.selectedId = id;
-            this.selectedModel = null;
+        // The row's own id and the model it is a row of: of that model alone where all models are shown, by name otherwise.
+        this.selected = picked ? selectionOf(picked, this.model?.key ?? null, this.selectionModels()) : null;
+        if (picked?.model && from === "scene" && this.activeFilter() !== null && this.filterKey !== picked.model.key) {
+            // A block of a model the table is filtered away from: the table lists every model again, so the row can be shown.
+            this.filterKey = null;
+            this.renderPicker();
         }
+        this.resolve();
         const row = this.selectedRow();
         // A layer cell is the row without a size.
         this.selectedLabel = row ? { name: row.name, what: row.bytes === null ? "layer cell" : "tensor" } : null;

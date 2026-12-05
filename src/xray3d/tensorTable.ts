@@ -259,7 +259,8 @@ export class TensorTable {
                       changeCell,
                       residentCell,
                       faultsCell,
-                      h("td", { class: "x3d-num", text: row.bytes === null ? "—" : fmtBytes(row.bytes) }),
+                      // A layer cell among tensors (several models shown): X-ray's layer samples carry no size.
+                      h("td", { class: "x3d-num", text: row.bytes === null ? "not reported" : fmtBytes(row.bytes) }),
                       h("td", { class: "x3d-num", text: row.layerText }),
                       h("td", { text: row.group }),
                       h("td", { text: row.type }),

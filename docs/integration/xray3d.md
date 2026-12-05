@@ -222,9 +222,24 @@ before: the same table, legend and camera. Like "Colour by" it is a group of
 native radio buttons (Tab reaches it once, the arrow keys move the choice). The
 choice lives as long as the recording is the same: it is not kept across
 reloads, and it does not carry over to another recording opened in the same
-tab (the panel tells a recording by its first event). A recording that never
-has a second model in view therefore reads exactly as before the control
-existed, whatever was chosen in the recording before it.
+tab. The panel tells a recording by the session store's count of sessions
+(`SessionStore.generation`, passed in as `Xray3dInput.session`), and by
+nothing else. Opening a file, the fixture or the same file again, closing the
+session, and the first live producer over a file are each another recording.
+A live session that is trimmed at its retention cap, gets an event that sorts
+first, reconnects or gains a second producer is the same recording, so the
+choice, the table filter and the selection are kept. For another recording
+the view starts on "One model", the table filter is dropped and the selection
+is by name again (see "One selection" below). The panel takes a session as
+the one shown only after it has derived and rendered it: if the first update
+of another recording throws, the next update is still that of another
+recording. A recording that never has a
+second model in view therefore reads exactly as before the control existed,
+whatever was chosen in the recording before it.
+
+`src/renderer/viewTabs.ts` passes the number in the one call that feeds the
+panel (`xray3d.update({ visible, session: this.hooks.getStore().generation })`).
+The field is required, so a caller that leaves it out does not compile.
 
 A model is in view when it is listed at the cursor and its file is mapped
 (`modelsInView` in `showAll.ts`). An unmapped model stays in the picker of the
@@ -262,10 +277,12 @@ What else follows the view:
   selected row can be shown.
 - **The table** gains a "Model" column, first (the rows are grouped by it; it
   sorts in the order the models are drawn). The count line reads "168 tensors
-  of 2 models · model and file order". The one-model table has no such column.
+  of 2 models · model and file order"; it and the table's caption count the
+  models that have rows listed, so a model shown that has nothing to list yet
+  is not counted. The one-model table has no such column.
   A model in layers mode beside one with a tensor list puts layer cells and
-  tensors in one table ("Tensors and layers"); a layer cell has no size, group
-  or type there. In Last change such a table has the "Last change" column,
+  tensors in one table ("Tensors and layers"); a layer cell has no group
+  or type there, and its Size reads "not reported". In Last change such a table has the "Last change" column,
   and a layer cell reads "not reported" in it (X-ray has no change times for
   a layer cell); "no change in view" is said only of a tensor.
 - **"Colour by"** applies to every model shown, each on its own scale
@@ -293,19 +310,54 @@ What else follows the view:
   selected tensor as its first fact ("Selected blk.0.attn_q.weight · model
   m.gguf · mapping 2 · ..."), and the hover label has the model as its first
   line. Two tensors with the same name in two models are two rows. The
-  selection is kept when the view changes between one and all. A selection
-  made in "All models" belongs to its model: "One model" shows it only while
-  that model is the one shown, and otherwise says "The selected tensor (...)
-  is not in the model shown at the replay cursor", so a fallback to one model
-  never moves it to a tensor of the same name in another model. Picking
-  another model in the picker of "One model" takes it along when that model
-  has a row of that name. A selection made in "One model" has no model of its
-  own, as before the control existed; "All models" shows it in the model that
-  "One model" last showed.
+  selection is kept when the view changes between one and all. It is one
+  value (`Selection` in `showAll.ts`): the row's own id, the key of the model
+  whose row last carried the mark, whether it is of that model only
+  (`pinned`), and then which mapping that model is (`of`: the file, X-ray's
+  mapping number and the X-ray instance, copied from the model at the moment
+  the selection becomes of it). The model is only ever taken from a row that
+  was on screen (the row clicked, or the row the selection was found on),
+  never guessed.
+  - A selection made in "One model" is by name, as before the control
+    existed: the mark goes to the row of that name in whichever model is
+    shown. When all models are shown it goes to the model whose row last
+    carried the mark, while that row is drawn, and otherwise to the first
+    model in drawn order that has a row of that name. From then on it is of
+    that model.
+  - A selection made in "All models", or shown there once, is of one model.
+    It is marked only while that model's row is shown. While it is not, in
+    either view, the readout says which mapping the selection is of: "The
+    selected tensor (token_embd.weight) of mapping 1 of m.gguf (X-ray
+    xr-5f3a9c1d2e44) is not shown at the replay cursor." (`selectionGoneText`,
+    `mappingNameText`). It does not use the model's name on screen, because
+    that name is only as long as the models listed with it need: a file that
+    is unmapped and mapped again is another model (another mapping number)
+    that can stand on screen under exactly the name the first mapping had,
+    with a tensor of the same name. The selection does not follow such a
+    re-map, since the new mapping has its own residency numbers, and the
+    mapping number in the sentence is what tells the two apart. The one
+    sentence is also true when the mapping is shown without that row. A part
+    the producer did not report is left out: "of m.gguf (X-ray ...)" for
+    events without a mapping number (X-ray 0.1.0), where a re-map is not a
+    new model. A fallback to one model therefore never moves the selection
+    to a tensor of the same name in another model.
+  - Two things make it by name again: the user picking a model in the picker
+    of "One model" (the mark goes to that model's row of that name, when it
+    has one), and another recording.
+  - A cursor with no model in view, or without X-ray events, changes nothing
+    about the selection; it is marked again when its row returns.
+  One function decides where the selection is (`resolveSelection`, called
+  when the rows change and when a selection is made), and the "not in ..."
+  sentence is its last case: by name it is reached only when no row shown has
+  that name, and for a selection of one model only when that model's row is
+  not shown. The sentence without a mapping ("The selected tensor (...) is
+  not in the model shown at the replay cursor", "models" while all are
+  shown) is the by-name one and reads as it did before the control existed.
 - **The summary** (the canvas's description) says how many models are in
   view and then gives each model's own summary. It says "drawn one behind
   another" only where there is a scene and every model has blocks; without
-  WebGL it says "listed together in the table", and with a model that has
+  WebGL, and while the 3D context is lost, it says "listed together in the
+  table", and with a model that has
   nothing to draw "1 drawn (1 has nothing to draw)". The line beside the
   picker counts the same way ("2 models shown", or "1 of 2 models shown, 1
   with nothing to draw"). The GPU list is per process ("GPU memory per
@@ -881,7 +933,20 @@ npx playwright test e2e/xray3d.spec.ts
   change; no status line in a recording that never had a second model; the
   Resident tones in the legend and the sentence under the title; names that
   would collide; row ids that cannot be read two ways; what counts as shown
-  and as drawn.
+  and as drawn; the table's count and caption for a model shown without rows.
+- `tests/xray3d/selection.test.ts`: the selection. A table of 25 cases
+  (mode, models shown, selection, where it is found, what it remembers),
+  the last four for a selection of one model whose mapping is away while the
+  file mapped again is shown, or whose mapping is shown without the row; the
+  routes that failed review (a pick of a model without the row, then all
+  models; a cursor with no model, then all models; a selection of one model
+  under a fallback, then the picker; another recording); a re-map that
+  leaves the new mapping with the name the first had; eight properties
+  over every list of up to three models with every set of rows (the "not in
+  ..." outcome only when no row shown is the selected one, the one-model
+  rule of before the control, the id format per mode, the mapping known
+  exactly while the selection is of one model); and the sentence by name,
+  with the mapping, and with a part the producer did not report left out.
 - `tests/xray3d/layout.test.ts`: the size scale, group order, axes, terrace,
   the caps rule, 100 to 2,051 tensors, layers and empty modes, GPU columns,
   the frame of a scene without blocks, labels, the layout key, the camera fit
@@ -954,8 +1019,28 @@ cell); a one-model recording opened after "All models" was chosen in another
 recording (no control, no status line); the Resident tones listed in the
 legend; the focus when the control leaves the page; a selection that stays
 with its model through the fallback and goes along with the picker; a re-map
-while all models are shown; a listed model that is unmapped; and a lost 3D
-context while all models are shown. Screenshots are named
+while all models are shown; a listed model that is unmapped; a lost 3D
+context while all models are shown (the summary says "listed together in the
+table" meanwhile); a selection made in One model on a tensor only one model
+has, after the picker moved to the other model, shown on its model in All
+models; a selection made during a fallback that survives a cursor with no
+model; three mappings of one file and one shape, where the names in the
+scene change although no label moves; a re-map of a file that keeps its
+name on screen, where the readout says which mapping the selection is of in
+words that name no model in the scene or the table; another recording after
+a selection made in All models; and select, readout, picker and Escape in a
+recording that only ever shows one model. `test.describe("3D Memory: Show on
+a live session")` has the live trim: the real `SessionStore` with a cap of
+200 events and the real panel, trimmed by an append, keep "All models", the
+table filter and the selection, and another session starts on "One model".
+It also has another session whose first update throws (one event that fails
+when its attributes are read): the next update still treats it as another
+recording.
+Its page control is `e2e/xray3d-live-harness.entry.ts`, which the spec builds
+itself with vite's `build({ configFile: false, build: { write: false, lib:
+{ entry, formats: ["iife"] } } })` and injects with `page.addScriptTag` and
+`page.addStyleTag`, as `e2e/topology-pagination.spec.ts` does with its
+harness; no root config names it. Screenshots are named
 `xray3d-all-...`. All recordings are synthetic (one or more
 `xrayFixtureEvents` sessions merged by time) and are labelled so in the tab.
 

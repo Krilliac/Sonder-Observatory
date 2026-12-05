@@ -19,9 +19,11 @@ import {
     gpuOwners,
     gpuOwnerText,
     modelParts,
+    modelsListed,
     modelShortLabels,
     modelsInView,
     resolveShow,
+    shownCountText,
     shownFactsText,
     shownGpu,
     shownLede,
@@ -29,6 +31,7 @@ import {
     shownRowId,
     shownRowParts,
     shownSummary,
+    shownTableOf,
     showModels,
 } from "../../src/xray3d/showAll";
 import { layersModel, mappedModel, tensor, tensorModel, withPid } from "./support";
@@ -261,5 +264,21 @@ describe("what is counted as shown and as drawn", () => {
         expect(shownSummary(bothShown, () => false, both).startsWith("2 models at the replay cursor, drawn one behind another. ")).toBe(true);
         expect(shownSummary(bothShown, () => false, both, false).startsWith("2 models at the replay cursor, listed together in the table. ")).toBe(true);
         expect(shownSummary(shown, () => false, models).startsWith("2 models at the replay cursor, 1 drawn (1 has nothing to draw). ")).toBe(true);
+    });
+
+    it("the table's count and caption count the models that have rows, not the models shown", () => {
+        const rows = shown.flatMap((s) => s.rows);
+        expect(rows.length).toBeGreaterThan(0);
+        expect(modelsListed(rows)).toBe(1);
+        expect(shownCountText(rows, modelsListed(rows), false).endsWith(" of 1 model · model and file order")).toBe(true);
+        expect(shownTableOf(rows, null)).toBe(shown[0]!.label);
+        const both = bothShown.flatMap((s) => s.rows);
+        expect(modelsListed(both)).toBe(2);
+        expect(shownTableOf(both, null)).toBe("the 2 models shown");
+        // Filtered to one model: its label, with or without rows.
+        expect(shownTableOf(bothShown[1]!.rows, bothShown[1]!.label)).toBe(bothShown[1]!.label);
+        expect(shownTableOf([], shown[1]!.label)).toBe(shown[1]!.label);
+        expect(modelsListed([])).toBe(0);
+        expect(shownTableOf([], null)).toBe("the models shown");
     });
 });

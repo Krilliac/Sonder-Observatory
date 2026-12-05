@@ -188,6 +188,146 @@ export function shownRowParts(rowId: string): { key: string; id: string } | null
     return { key: rowId.slice(colon + 1, slash), id: rowId.slice(slash + 1) };
 }
 
+/**
+ * Which mapping of which file a model is, as its producer reported it. Unlike a model's name on screen, which is
+ * as short as the models listed with it allow, this does not depend on what else is listed: a file that is mapped
+ * again is another mapping under the same name.
+ */
+export interface MappingName {
+    /** The model file (`Xray3dModel.modelFile`). */
+    file: string;
+    /** X-ray's number of the mapping; null when the events carry none (X-ray 0.1.0, older recordings). */
+    mapping: number | null;
+    /** The X-ray instance that watches it; "" when the producer reported none. */
+    instance: string;
+}
+
+export function mappingNameOf(model: Pick<Xray3dModel, "modelFile" | "mapping" | "instance">): MappingName {
+    return { file: model.modelFile, mapping: model.mapping, instance: model.instance };
+}
+
+/**
+ * "mapping 1 of m.gguf (X-ray xr-1)". A part the producer did not report is left out: "m.gguf (X-ray xr-1)"
+ * without a mapping number, "mapping 1 of m.gguf" without an instance. No model's name on screen reads like this
+ * (`modelShortLabels` writes "m.gguf · mapping 1").
+ */
+export function mappingNameText(of: MappingName): string {
+    return `${of.mapping === null ? "" : `mapping ${of.mapping} of `}${of.file}${of.instance === "" ? "" : ` (X-ray ${of.instance})`}`;
+}
+
+/** What is selected: one row, by its own id and the model whose row last carried the mark. */
+export interface Selection {
+    /** The row's own id as the one-model view names it (a tensor name, or `layer-slot:<n>`). Never a `shownRowId`. */
+    readonly id: string;
+    /**
+     * The key of the model whose row last carried the mark. Only ever taken from a row that was on screen:
+     * the row clicked (`selectionOf`) or the row the selection resolved to (`settleSelection`). Never guessed.
+     */
+    readonly model: string;
+    /**
+     * False: by name, as before the "Show" switch. The mark goes to the row of that id in whichever model is shown.
+     * True: of `model` only. A row of the same id in another model is another tensor.
+     * Set true only while all models are shown; set false only by `byName`.
+     */
+    readonly pinned: boolean;
+    /**
+     * Which mapping `model` is, taken from that model at the moment the selection became of it (`pinned`); null
+     * exactly while the selection is by name. It is what the readout says while the row is away, so the sentence
+     * does not depend on a model that may no longer be listed.
+     */
+    readonly of: MappingName | null;
+}
+
+/** A model whose rows are drawn and listed at the cursor. */
+export interface SelectionModel {
+    key: string;
+    /** Which mapping this model is. */
+    of: MappingName;
+    /** Whether this model has a row with this own id among the rows drawn and listed. */
+    has(id: string): boolean;
+}
+
+export type SelectionOutcome =
+    | { kind: "none" }
+    /** `rowId` is the id the row has among the rows shown: the own id in "one", `shownRowId(model, id)` in "all". */
+    | { kind: "row"; model: string; rowId: string; of: MappingName }
+    | { kind: "not-in-model" } // "one": "... is not in the model shown at the replay cursor."
+    | { kind: "not-in-models" }; // "all": "... is not in the models shown at the replay cursor."
+
+/**
+ * Where the selection is among the rows shown. `models`: the models whose rows are drawn and listed, in drawn
+ * order. In "all" every model shown; in "one" the one model shown, or none. `mode` decides the format of the row
+ * id and which sentence a missing row gets; the search is the same in both.
+ *
+ * A "not in ..." outcome means: by name, no row of any of `models` has that id; of one model, that model is not
+ * among `models` or has no row of that id. So the sentence is never said while the selected row is on screen.
+ * A selection of one model does not follow a re-map: the file mapped again is another model (another key) with
+ * its own residency numbers, and `selectionGoneText` says which mapping the selection is of.
+ */
+export function resolveSelection(selection: Selection | null, mode: Xray3dShow, models: readonly SelectionModel[]): SelectionOutcome {
+    if (selection === null) {
+        return { kind: "none" };
+    }
+    const own = models.find((m) => m.key === selection.model);
+    const found = own?.has(selection.id) ? own : selection.pinned ? undefined : models.find((m) => m.has(selection.id));
+    if (found) {
+        return { kind: "row", model: found.key, rowId: mode === "all" ? shownRowId(found.key, selection.id) : selection.id, of: found.of };
+    }
+    return { kind: mode === "all" ? "not-in-models" : "not-in-model" };
+}
+
+/**
+ * After a resolve: the selection remembers the model it was marked in, and is of that model once all models showed
+ * it. Becoming of a model, it takes which mapping that model is (`of`) from the model it was found in.
+ */
+export function settleSelection(selection: Selection | null, outcome: SelectionOutcome, mode: Xray3dShow): Selection | null {
+    if (selection === null || outcome.kind !== "row") {
+        return selection;
+    }
+    const pinned = selection.pinned || mode === "all";
+    // A selection that is of a model already resolves to that model only, so it is returned as it is.
+    return outcome.model === selection.model && pinned === selection.pinned ? selection : { id: selection.id, model: outcome.model, pinned, of: pinned ? outcome.of : null };
+}
+
+/**
+ * The selection a click on `row` makes. `shownAlone`: the key of the model "One model" shows (null in "all").
+ * `models`: the models shown, as for `resolveSelection`; a row of several models shown is of the one among them
+ * that it names, and takes which mapping it is of from there. Null (nothing selected) for a row of no model shown.
+ */
+export function selectionOf(row: Pick<MemoryRow, "id" | "model">, shownAlone: string | null, models: readonly SelectionModel[]): Selection | null {
+    if (row.model) {
+        const key = row.model.key;
+        const of = models.find((m) => m.key === key)?.of;
+        return of ? { id: shownRowParts(row.id)?.id ?? row.id, model: key, pinned: true, of } : null;
+    }
+    return shownAlone === null ? null : { id: row.id, model: shownAlone, pinned: false, of: null };
+}
+
+/** The user's own pick of a model in "One model", or another recording: the selection is by name again. */
+export function byName(selection: Selection | null): Selection | null {
+    return selection !== null && selection.pinned ? { id: selection.id, model: selection.model, pinned: false, of: null } : selection;
+}
+
+/**
+ * What the readout says while the selection's row is not shown. `was`: the name the row had when it was selected
+ * ("layer 3"), never its id. `of`: which mapping a selection of one model is of (`Selection.of`), null for a
+ * selection by name.
+ *
+ * By name: "The selected tensor (X) is not in the model shown at the replay cursor." ("models" while all are
+ * shown), as before the "Show" switch; no row on screen has that name then.
+ * Of one model: "The selected tensor (X) of mapping 1 of m.gguf (X-ray xr-1) is not shown at the replay cursor."
+ * It says which mapping, not the model's name on screen, because a tensor of that name of another model, or of the
+ * same file mapped again under the same name, may be on screen and is not the selected one. The one sentence is
+ * true both when that mapping is not shown and when it is shown without that row.
+ */
+export function selectionGoneText(was: { name: string; what: string } | null, kind: "not-in-model" | "not-in-models", of: MappingName | null): string {
+    const what = was ? `The selected ${was.what} (${was.name})` : "The selected block";
+    if (of !== null) {
+        return `${what} of ${mappingNameText(of)} is not shown at the replay cursor.`;
+    }
+    return `${what} is not in the ${kind === "not-in-models" ? "models" : "model"} shown at the replay cursor.`;
+}
+
 function distinct(reasons: readonly string[]): string {
     return [...new Set(reasons)].map((r, i) => (i === 0 ? r : lowerFirst(r))).join("; ");
 }
@@ -354,6 +494,20 @@ export function shownResidentTones(shown: readonly ShownModel[]): { lead: string
         lead: `Resident tones (${names.join("; ")}): the same five colours, by the share that is resident in RAM`,
         entries: colourLegend(colourScale("resident", null, [])).tones,
     };
+}
+
+/** How many models the rows listed are of. A model shown that has no row is not one of them. */
+export function modelsListed(rows: readonly MemoryRow[]): number {
+    return new Set(rows.map((r) => r.model?.key ?? "")).size;
+}
+
+/**
+ * Whose rows the table lists while several models are shown, for its caption: the model the table is filtered to
+ * (`only`, its label), else the one model that has rows, else how many models have rows.
+ */
+export function shownTableOf(rows: readonly MemoryRow[], only: string | null): string {
+    const n = modelsListed(rows);
+    return only ?? (n === 1 ? (rows[0]?.model?.label ?? "the model shown") : n === 0 ? "the models shown" : `the ${n} models shown`);
 }
 
 /** The line beside the table's title while several models are shown; `rows` are the rows listed (after the filter). "" for no rows. */
