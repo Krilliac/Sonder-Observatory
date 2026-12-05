@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { xrayFixtureEvents } from "../../scripts/xray-fixture-events.mjs";
 import type { ObservatoryEvent } from "../../src/protocol/events";
-import { buildHistory, historyBins, historyColumn, HISTORY_ROWS, mergeSamples, type HistorySample } from "../../src/xray3d/history";
+import { buildHistory, historyBins, historyParseCount, historyColumn, HISTORY_ROWS, mergeSamples, type HistorySample } from "../../src/xray3d/history";
+import { cellFacts, faultsListText, hoverCell, selectedCell } from "../../src/xray3d/historyWords";
 import { buildXray3dView } from "../../src/xray3d/model";
 
 // SYNTHETIC: the events are the synthetic X-ray session of scripts/xray-fixture-events.mjs, or written out here.
@@ -305,14 +306,16 @@ describe("historyBins", () => {
         expect(sizes(240).every((w) => w === 1)).toBe(true);
     });
 
-    it("merges the oldest pair at 241, every pair at 480 and a group of four at 481", () => {
+    it("merges the oldest pair at 241 and keeps the newest sample a row of its own at every count", () => {
         const a = sizes(241);
         expect(a).toHaveLength(240);
         expect([count(a, 2), count(a, 1)]).toEqual([1, 239]);
         expect(a[0]).toBe(2);
+        // 480: one group of four, 237 pairs and two singles (not 240 pairs: the newest sample is alone).
         const b = sizes(480);
         expect(b).toHaveLength(240);
-        expect(b.every((w) => w === 2)).toBe(true);
+        expect([count(b, 4), count(b, 2), count(b, 1)]).toEqual([1, 237, 2]);
+        expect(b[0]).toBe(4);
         const c = sizes(481);
         expect(c).toHaveLength(240);
         expect([count(c, 4), count(c, 2), count(c, 1)]).toEqual([1, 238, 1]);
@@ -320,8 +323,8 @@ describe("historyBins", () => {
         expect(c[239]).toBe(1);
     });
 
-    it("covers every ordinal once, aligned to its width, with widths that never grow towards the front", () => {
-        for (const n of [1, 2, 239, 240, 241, 242, 300, 479, 480, 481, 482, 700, 959, 960, 961, 10_000]) {
+    it("covers every ordinal once, aligned to its width, at most 240 rows, widths never growing towards the front, the newest alone", () => {
+        for (const n of [1, 2, 239, 240, 241, 242, 300, 479, 480, 481, 482, 700, 959, 960, 961, 2048, 10_000]) {
             const bins = historyBins(n);
             expect(bins.length, `rows at ${n}`).toBeLessThanOrEqual(HISTORY_ROWS);
             let next = 0;
@@ -337,19 +340,29 @@ describe("historyBins", () => {
                 }
             }
             expect(next).toBe(n);
-            // The newest sample is in the front row (alone at 241 and 481, with the sample before it at 480).
-            expect(bins[bins.length - 1]!.to).toBe(n - 1);
+            expect(bins[bins.length - 1], `front row at ${n}`).toEqual({ from: n - 1, to: n - 1 });
+        }
+    });
+
+    it("has a single front row at 240, 241, 480, 481, 482, 960, 2048 and 10,000 samples", () => {
+        for (const n of [240, 241, 480, 481, 482, 960, 2048, 10_000]) {
+            const widths = sizes(n);
+            expect(widths[widths.length - 1], `front width at ${n}`).toBe(1);
+            expect(widths.length).toBeLessThanOrEqual(240);
+            expect(widths.reduce((a, b) => a + b, 0)).toBe(n);
         }
     });
 
     it("leaves the rows behind the merged ones as they were when one sample joins", () => {
-        for (const n of [240, 241, 300, 479, 480, 481, 1000]) {
+        const lastMerged = (bins: { from: number; to: number }[]): number => bins.reduce((at, x, i) => (x.to > x.from ? i : at), -1);
+        // Cases where, behind the merged rows, more than the newest sample is a single row of its own.
+        for (const n of [241, 242, 243, 300, 400]) {
             const a = historyBins(n);
             const b = historyBins(n + 1);
-            // Every single row of n that is still single in n + 1, besides the new one, is the same row.
-            const firstSingle = b.findIndex((x) => x.to === x.from);
-            const tail = b.slice(firstSingle, b.length - 1);
-            expect(tail.every((x) => a.some((y) => y.from === x.from && y.to === x.to))).toBe(true);
+            // The singles of n + 1 behind its merged rows, but for the newest one.
+            const tail = b.slice(lastMerged(b) + 1, -1);
+            expect(tail.length, `tail at ${n + 1}`).toBeGreaterThan(1);
+            expect(tail.every((x) => a.some((y) => y.from === x.from && y.to === x.to)), `rows behind the merged ones, ${n} to ${n + 1}`).toBe(true);
         }
     });
 
@@ -407,5 +420,58 @@ describe("historyColumn", () => {
         expect(historyColumn(h, 1.5)).toBeNull();
         expect(historyColumn({ layerBucket: 1, layerCount: 0, slots: 3 }, 3)).toBeNull();
         expect(historyColumn({ layerBucket: 1, layerCount: 0, slots: 0 }, 0)).toBeNull();
+    });
+});
+
+describe("a merged row's fault count", () => {
+    /** `count` ticks; the first faults sample reports 3 hard faults (so its tick is not known), the others none. */
+    const session = (count: number): ObservatoryEvent[] =>
+        Array.from({ length: count }, (_, i) => [residency([1, 1, 1], 2 * i, 10 + 2 * i), faults([5, 0, 2], i === 0 ? 3 : 0, 2 * i + 1, 11 + 2 * i)]).flat();
+
+    it("says 'not known' for the row that averages an unknown first sample with a known 0, at 241 samples", () => {
+        const h = buildHistory(session(241), MODEL);
+        const row = h.rows[0]!;
+        expect(row.width).toBe(2);
+        expect(row.marks).toEqual(["unknown", "unknown", "unknown"]);
+        // The second sample of the pair is a known 0 in every layer; the first is unknown.
+        expect(row.faults).toEqual([0, 0, 0]);
+        expect(row.unknown).toEqual([1, 1, 1]);
+        expect(cellFacts(row, 0)).toContain("hard faults not known");
+        expect(selectedCell(h, row, 0).facts).toContain("hard faults not known");
+        expect(hoverCell(h, row, 0).lines).toContain("hard faults not known");
+        expect(faultsListText(h, row)).toBe("not known per layer");
+        expect(cellFacts(h.rows[1]!, 0)).toContain("hard faults 0");
+    });
+
+    it("says 'at least N' for a row with faults and an unknown sample", () => {
+        const events = [residency([1, 1, 1], 0, 10), faults([1, 0, 0], 4, 1, 11), residency([1, 1, 1], 2, 12), faults([4, 0, 0], 3, 3, 13), residency([1, 1, 1], 4, 14), faults([4, 0, 0], 0, 5, 15)];
+        const h = buildHistory(events, MODEL);
+        // The first sample's count is not known, the second took 3 in L0.
+        const merged = mergeSamples(
+            [0, 1].map((i) => ({ eventId: `e${i}`, faultsEventId: `f${i}`, ns: i, ordinal: i, shares: [1, 1, 1], faults: i === 0 ? [null, null, null] : [3, 0, 0], tickFaults: null })),
+            3,
+        );
+        expect(h.rows[1]!.faults).toEqual([3, 0, 0]);
+        expect(merged.marks).toEqual(["faults", "unknown", "unknown"]);
+        expect(cellFacts(merged, 0)).toContain("hard faults at least 3");
+        expect(cellFacts(merged, 1)).toContain("hard faults not known");
+        expect(faultsListText(h, merged)).toBe("at least L0");
+    });
+});
+
+describe("parsing", () => {
+    it("reads an event once: a second build over the same events parses nothing new", () => {
+        const events = xrayFixtureEvents({ ticks: 60 }) as ObservatoryEvent[];
+        const model = buildXray3dView(events).models[0]!;
+        const before = historyParseCount();
+        const first = buildHistory(events, model);
+        const parsed = historyParseCount() - before;
+        expect(parsed).toBe(120);
+        const again = buildHistory(events, model);
+        expect(historyParseCount() - before).toBe(parsed);
+        // A prefix of the same events parses nothing new either (scrubbing back).
+        buildHistory(events.slice(0, 200), model);
+        expect(historyParseCount() - before).toBe(parsed);
+        expect(again.rows).toEqual(first.rows);
     });
 });

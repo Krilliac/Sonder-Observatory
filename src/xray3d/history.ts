@@ -58,6 +58,8 @@ export interface HistoryRow {
     shares: (number | null)[];
     /** Per slot: the sum of the known per-tick fault counts; null when no tick of the row has a known count. */
     faults: (number | null)[];
+    /** Per slot: how many samples of the row have no known count (so `faults` is a lower bound where this is above 0). */
+    unknown: number[];
     marks: FaultMark[];
 }
 
@@ -99,16 +101,28 @@ function bucketOf(v: unknown): number {
 
 /**
  * The rows of `n` samples as inclusive ordinal ranges, oldest first. One row per sample while there are at most
- * `cap`; then adjacent rows of the smallest width that start on an ordinal that is a multiple of twice that width
- * are merged, oldest first, stopping as soon as the count is `cap`, and the same again at double the width. 241
- * samples: one pair and 239 singles; 480: 240 pairs; 481: a group of four, 238 pairs and a single. Widths never
- * grow towards the newest sample, which is always a row of its own, and a sample that joins or leaves at the
- * newest end leaves every row behind the merged ones as it was.
+ * `cap`; then the newest sample stays a row of its own and the ones before it are merged: adjacent rows of the
+ * smallest width that start on an ordinal that is a multiple of twice that width, oldest first, stopping as soon as
+ * the count is `cap`, and the same again at double the width. 241 samples: one pair and 239 singles; 480: a group
+ * of four, 237 pairs and two singles. Widths never grow towards the newest sample, and a sample that joins at the
+ * newest end leaves every row behind the merged ones as it was. (A `cap` below 2 has no room for a row of its own
+ * for the newest sample; the newest is then merged like the others.)
  */
 export function historyBins(n: number, cap = HISTORY_ROWS): { from: number; to: number }[] {
     const count = Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 0;
-    let bins = Array.from({ length: count }, (_, i) => ({ from: i, to: i }));
     const limit = Math.max(1, Math.trunc(cap));
+    if (count <= limit) {
+        return Array.from({ length: count }, (_, i) => ({ from: i, to: i }));
+    }
+    if (limit < 2) {
+        return mergedBins(count, limit);
+    }
+    return [...mergedBins(count - 1, limit - 1), { from: count - 1, to: count - 1 }];
+}
+
+/** `count` samples merged oldest-first into at most `limit` aligned rows of power-of-two widths. */
+function mergedBins(count: number, limit: number): { from: number; to: number }[] {
+    let bins = Array.from({ length: count }, (_, i) => ({ from: i, to: i }));
     let width = 1;
     while (bins.length > limit && width < count) {
         const merged: { from: number; to: number }[] = [];
@@ -141,6 +155,7 @@ export function mergeSamples(samples: readonly HistorySample[], slots: number): 
     const last = samples[samples.length - 1]!;
     const shares: (number | null)[] = [];
     const faults: (number | null)[] = [];
+    const unknownCounts: number[] = [];
     const marks: FaultMark[] = [];
     for (let slot = 0; slot < slots; slot += 1) {
         let sum = 0;
@@ -148,7 +163,7 @@ export function mergeSamples(samples: readonly HistorySample[], slots: number): 
         let count = 0;
         let known = 0;
         let some = false;
-        let unknown = false;
+        let unknown = 0;
         let traced = false;
         for (const s of samples) {
             const share = s.shares[slot];
@@ -157,13 +172,13 @@ export function mergeSamples(samples: readonly HistorySample[], slots: number): 
                 reported += 1;
             }
             if (s.faults === null) {
-                unknown = true;
+                unknown += 1;
                 continue;
             }
             traced = true;
             const delta = s.faults[slot];
             if (delta === undefined || delta === null) {
-                unknown = true;
+                unknown += 1;
             } else {
                 count += delta;
                 known += 1;
@@ -172,7 +187,8 @@ export function mergeSamples(samples: readonly HistorySample[], slots: number): 
         }
         shares.push(reported > 0 ? sum / reported : null);
         faults.push(known > 0 ? count : null);
-        marks.push(!traced ? "untraced" : some ? "faults" : unknown ? "unknown" : "none");
+        unknownCounts.push(traced ? unknown : 0);
+        marks.push(!traced ? "untraced" : some ? "faults" : unknown > 0 ? "unknown" : "none");
     }
     const newest = [...samples].reverse();
     return {
@@ -185,6 +201,7 @@ export function mergeSamples(samples: readonly HistorySample[], slots: number): 
         faultEventIds: newest.flatMap((s) => (s.faultsEventId === null ? [] : [s.faultsEventId])),
         shares,
         faults,
+        unknown: unknownCounts,
         marks,
     };
 }
@@ -214,6 +231,52 @@ export function historySlotLayers(h: Pick<ModelHistory, "layerBucket" | "layerCo
     const from = slot * bucket;
     const to = Math.min(h.layerCount > 0 ? h.layerCount - 1 : from + bucket - 1, from + bucket - 1);
     return { from, to: Math.max(from, to) };
+}
+
+/** What one residency or faults event says, read once: events are not changed, so this is kept per event object. */
+interface Parsed {
+    key: string;
+    residency: boolean;
+    shares: (number | null)[];
+    bucket: number;
+    layerCount: number;
+    totals: (number | null)[];
+    tick: number | null;
+}
+
+const parsedEvents = new WeakMap<ObservatoryEvent, Parsed>();
+let parseCount = 0;
+
+/** How many events `buildHistory` has read so far (a test hook: a second build over the same events reads none). */
+export function historyParseCount(): number {
+    return parseCount;
+}
+
+function parse(e: ObservatoryEvent): Parsed {
+    const cached = parsedEvents.get(e);
+    if (cached !== undefined) {
+        return cached;
+    }
+    parseCount += 1;
+    const a = e.attributes as Record<string, unknown>;
+    const residency = e.event_type === "xray.residency.sample";
+    const count = num(a.layer_count);
+    const parsed: Parsed = {
+        key: xrayModelKey(e, a),
+        residency,
+        shares: residency
+            ? (Array.isArray(a.layers) ? a.layers : []).map((x) => {
+                  const n = num(x);
+                  return n === null ? null : Math.min(1, Math.max(0, n));
+              })
+            : [],
+        bucket: bucketOf(a.layer_bucket),
+        layerCount: count !== null && count > 0 ? Math.trunc(count) : 0,
+        totals: residency ? [] : (entries(a.layers_total) ?? []),
+        tick: residency ? null : num(a.hard_faults),
+    };
+    parsedEvents.set(e, parsed);
+    return parsed;
 }
 
 interface Raw {
@@ -256,8 +319,9 @@ export function buildHistory(events: readonly ObservatoryEvent[], model: Pick<Xr
     let prev: PrevFaults | null = null;
     let faultSamples = 0;
     // Missing samples per sequence stream: a step other than +1 of `sequence` between two events of one stream.
-    const lastSeq = new Map<string, number>();
-    const gaps = new Map<string, number>();
+    const streams = new Map<string, { seq: number; gaps: number }>();
+    let lastKey = "";
+    let lastState: { seq: number; gaps: number } | undefined;
     let memo: { name: string; node: string; instance: string; stream: string; key: string } | null = null;
     const streamOf = (e: ObservatoryEvent): string => {
         const p = e.producer;
@@ -276,30 +340,30 @@ export function buildHistory(events: readonly ObservatoryEvent[], model: Pick<Xr
             continue;
         }
         const stream = streamOf(e);
-        const before = lastSeq.get(stream);
-        if (before !== undefined && e.sequence !== before + 1) {
-            gaps.set(stream, (gaps.get(stream) ?? 0) + 1);
+        // One lookup per event, and none while a run of events comes from the same stream (as the samples do).
+        let state: { seq: number; gaps: number } | undefined = lastState !== undefined && lastKey === stream ? lastState : streams.get(stream);
+        if (state === undefined) {
+            state = { seq: e.sequence, gaps: 0 };
+            streams.set(stream, state);
+        } else if (e.sequence !== state.seq + 1) {
+            state.gaps += 1;
         }
-        lastSeq.set(stream, e.sequence);
+        state.seq = e.sequence;
+        lastKey = stream;
+        lastState = state;
         if (e.event_type !== "xray.residency.sample" && e.event_type !== "xray.faults.sample") {
             continue;
         }
-        const a = e.attributes as Record<string, unknown>;
-        if (xrayModelKey(e, a) !== model.key) {
+        const p = parse(e);
+        if (p.key !== model.key) {
             continue;
         }
-        if (e.event_type === "xray.residency.sample") {
-            const layers = Array.isArray(a.layers) ? a.layers : [];
-            const shares = layers.map((x) => {
-                const n = num(x);
-                return n === null ? null : Math.min(1, Math.max(0, n));
-            });
-            const count = num(a.layer_count);
+        if (p.residency) {
             const raw: Raw = {
                 event: e,
-                sample: { eventId: e.event_id, faultsEventId: null, ns: e.mono_ns, ordinal: 0, shares, faults: null, tickFaults: null },
-                bucket: bucketOf(a.layer_bucket),
-                layerCount: count !== null && count > 0 ? Math.trunc(count) : 0,
+                sample: { eventId: e.event_id, faultsEventId: null, ns: e.mono_ns, ordinal: 0, shares: p.shares, faults: null, tickFaults: null },
+                bucket: p.bucket,
+                layerCount: p.layerCount,
                 paired: false,
             };
             raws.push(raw);
@@ -307,13 +371,13 @@ export function buildHistory(events: readonly ObservatoryEvent[], model: Pick<Xr
             continue;
         }
         faultSamples += 1;
-        const totals = entries(a.layers_total) ?? [];
-        const bucket = bucketOf(a.layer_bucket);
-        const gapsHere = gaps.get(stream) ?? 0;
+        const totals = p.totals;
+        const bucket = p.bucket;
+        const gapsHere = state.gaps;
         const chained: PrevFaults | null = prev !== null && prev.stream === stream && prev.gaps === gapsHere && prev.bucket === bucket ? prev : null;
         const target: Raw | null = pending !== null && !pending.paired ? pending : null;
         if (target !== null) {
-            const tick = num(a.hard_faults);
+            const tick = p.tick;
             const slots = target.sample.shares.length;
             const deltas: (number | null)[] = [];
             for (let slot = 0; slot < slots; slot += 1) {

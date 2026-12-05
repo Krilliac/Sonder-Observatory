@@ -704,8 +704,9 @@ key or a tensor name contains), and `modelKey()` is null.
 
 ### History
 
-A "View" radio group (Map, History) stands above "Show" and "Colour by". The
-Map is everything above; History draws one model's residency over the replay
+A "View" radio group (Map, History) stands after "Colour by", on its line while
+they fit (so the bar keeps its height); the words about the view being
+unavailable stand under the canvas. The Map is everything above; History draws one model's residency over the replay
 time in the same canvas. It needs one model in view (under "All models" the
 option is disabled and says so) and at least one `xray.residency.sample` of
 that model at the replay cursor; otherwise History is disabled with its
@@ -713,19 +714,22 @@ reason and the Map stays. The choice is kept per page and returns when its data
 does. Switching views changes visibility only: the Map's scene is not rebuilt
 (`sceneStats().layouts` and `allocations` are unchanged) and the canvas does not
 move (the History sentence for "Colour by" is the legend's first line, not a
-line above the canvas).
+line above the canvas; under reduced motion the motion note's line stays, empty).
 
 - Left to right the layers (one column per layer cell when X-ray buckets
   layers), front to back X-ray's samples, newest at the front. Height and
   colour are the resident share of that layer in that sample; a layer a sample
-  reports no value for has no cell. At most 240 rows: oldest samples are
+  reports no value for has no cell. At most 240 rows: the oldest samples are
   merged in aligned power-of-two groups (averages, listed as such in the
-  legend), the newest stay single where the count allows.
+  legend). The front row is always the newest sample alone: 241 samples are
+  one pair and 239 singles; 480 are one group of four, 237 pairs and two
+  singles.
 - Hard faults: a purple tick on a cell where the layer's cumulative
   `layers_total` rose since the previous `xray.faults.sample`. A delta is
   "unknown" (no tick, a legend line says so) after a sequence gap, a
   decrease, a layer-bucket change or without a previous sample; with
-  `hard_faults` 0 it is a known 0. Without hard-fault tracing there are no
+  `hard_faults` 0 it is a known 0. A merged row with an unknown sample says
+  "not known" where no known count is above 0, and "at least N" otherwise. Without hard-fault tracing there are no
   ticks and the legend says "not traced".
 - Table: one row per row of the surface, newest first (When, Samples, Mean
   resident, Lowest layer, Hard faults). It is the whole view without WebGL,

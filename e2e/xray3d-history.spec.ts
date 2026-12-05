@@ -26,7 +26,7 @@ interface HistoryHook {
     widths(): number[];
     rows(): number;
     samples(): number;
-    ticks(): number;
+    marks(): number;
     cellPoint(row: number, slot: number): { x: number; y: number } | null;
     selected(): { eventId: string; slot: number | null } | null;
     linkedSlot(): number | null;
@@ -171,7 +171,7 @@ for (const theme of ["dark", "light"] as const) {
         await showHistory(page);
         await drawn(page);
         expect(await hist(page, (h) => [h.rows(), h.samples(), h.widths().every((w) => w === 1)])).toEqual([40, 40, true]);
-        expect(await hist(page, (h) => h.ticks())).toBe(faultedCells(EVENTS_40));
+        expect(await hist(page, (h) => h.marks())).toBe(faultedCells(EVENTS_40));
         expect(faultedCells(EVENTS_40)).toBeGreaterThan(0);
         // The table is the same surface in words: one row per row.
         await expect(memory(page).locator(".x3d-history-table tbody tr")).toHaveCount(40);
@@ -259,7 +259,7 @@ test("with hard-fault tracing off there are no ticks and the legend says so", as
     await open(page, xrayFixtureEvents({ ticks: 30, hardFaultTracing: false }) as ObservatoryEvent[]);
     await showHistory(page);
     await drawn(page);
-    expect(await hist(page, (h) => h.ticks())).toBe(0);
+    expect(await hist(page, (h) => h.marks())).toBe(0);
     await expect(memory(page).locator('[data-legend="untraced"]')).toContainText("not traced");
     await expect(memory(page).locator(".x3d-history-table tbody tr").first().locator("td").last()).toHaveText("not traced");
 });
@@ -408,3 +408,73 @@ test("at 1440x900 in the system font the full forms of the labels and the legend
     expect(lines.map((l) => l.text)).toContain("Front to back: X-ray's samples, the newest at the front");
     expect(lines.filter((l) => !l.whole)).toEqual([]);
 });
+
+test("a pick in the History of a model with no link keeps the focus that was set while it was linked", async ({ page }) => {
+    // The load of "synthetic-llama" comes 60% into the session: before it the model file names a model that is not loaded.
+    const xray = EVENTS_40;
+    const at = Math.floor(xray.length * 0.6);
+    const then = xray[at]!;
+    const load: ObservatoryEvent = { ...linkedRecording(xray)[0]!, mono_ns: then.mono_ns, wall_time: then.wall_time, sequence: 9999 };
+    await open(page, [...xray.slice(0, at), load, ...xray.slice(at)]);
+    await showHistory(page);
+    await drawn(page);
+    await memory(page).locator("canvas").scrollIntoViewIfNeeded();
+    const chip = memory(page).getByTestId("focus-chip");
+    await expect.poll(() => hist(page, (h) => h.cellPoint(39, 7) !== null)).toBe(true);
+    const linked = await hist(page, (h) => h.cellPoint(39, 7));
+    await page.mouse.click(linked!.x, linked!.y);
+    await expect(chip).toHaveText("Focus: layer 7");
+    // Back before the load: no link, so no chip here; a cell picked now sets nothing and clears nothing.
+    await scrubTo(page, 400);
+    await expect(memory(page).getByTestId("focus-readout")).toHaveText("Model link: none. No load of synthetic-llama on this node.");
+    await memory(page).locator("canvas").scrollIntoViewIfNeeded();
+    await expect.poll(() => hist(page, (h) => [h.view(), h.rows() > 5])).toEqual(["history", true]);
+    await expect.poll(() => hist(page, (h) => h.cellPoint(h.rows() - 1, 2) !== null)).toBe(true);
+    const point = await hist(page, (h) => h.cellPoint(h.rows() - 1, 2));
+    await page.mouse.click(point!.x, point!.y);
+    expect(await hist(page, (h) => h.selected()?.slot)).toBe(2);
+    await scrubTo(page, 1000);
+    await expect(chip).toHaveText("Focus: layer 7");
+});
+
+test("with reduced motion History has no motion note and the canvas does not move between the views", async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await open(page, EVENTS_40);
+    await drawn(page);
+    const note = memory(page).locator(".x3d-motion");
+    await expect(note).toHaveText("Reduced motion: a faulting block is marked but does not flash.");
+    const before = await canvasBox(page);
+    await showHistory(page);
+    await expect(note).toHaveText("");
+    expect(await canvasBox(page)).toEqual(before);
+    await viewRadio(page, "Map").check();
+    await expect(note).toHaveText("Reduced motion: a faulting block is marked but does not flash.");
+    expect(await canvasBox(page)).toEqual(before);
+});
+
+test("History becoming unavailable while scrubbing says so under the canvas, and the canvas keeps its size", async ({ page }) => {
+    // The first ten ticks send the table but no per-layer sample.
+    const all = EVENTS_40;
+    const cut = ofType(all, "xray.residency.sample")[10]!.mono_ns;
+    const events = all.filter((e) => !((e.event_type === "xray.residency.sample" || e.event_type === "xray.faults.sample") && e.mono_ns < cut));
+    await open(page, events);
+    await showHistory(page);
+    await drawn(page);
+    const before = await canvasBox(page);
+    await scrubTo(page, 40);
+    const status = memory(page).locator(".x3d-view-status");
+    await expect(status).toHaveText("History is not available at the replay cursor, so the map is shown.");
+    await expect.poll(() => hist(page, (h) => h.view())).toBe("map");
+    // The line is under the canvas (and its legend and summary), so it moves nothing above it. (The facts line of the
+    // model, which says more once samples exist, is a change of the data and not of the view.)
+    const where = await page.evaluate(() => {
+        const canvas = document.querySelector("#view-xray3d .x3d-canvas-wrap")!.getBoundingClientRect();
+        const line = document.querySelector("#view-xray3d .x3d-view-status")!.getBoundingClientRect();
+        return { under: line.top >= canvas.bottom, width: canvas.width, height: canvas.height };
+    });
+    expect(where).toEqual({ under: true, width: before.width, height: before.height });
+    await scrubTo(page, 1000);
+    await expect.poll(() => hist(page, (h) => h.view())).toBe("history");
+    expect(await canvasBox(page)).toEqual(before);
+});
+

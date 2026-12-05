@@ -13,8 +13,8 @@ export interface Xray3dHistoryHook {
     widths(): number[];
     rows(): number;
     samples(): number;
-    /** Ticks drawn: one above each cell whose layer took hard faults. */
-    ticks(): number;
+    /** Marks drawn: one on each cell whose layer took hard faults. */
+    marks(): number;
     /** Client coordinates of the middle of a cell's top face; row 0 is the oldest. */
     cellPoint(row: number, slot: number): { x: number; y: number } | null;
     /** The selected sample's newest event id and slot (null for a whole row); null for no selection. */
@@ -33,14 +33,4 @@ declare global {
     interface Window {
         __observatoryXray3dHistory?: Xray3dHistoryHook;
     }
-}
-
-/** What the hook reads off the panel: the same members, named without the History view's own marks. */
-export interface HistoryHookSource extends Omit<Xray3dHistoryHook, "ticks"> {
-    marks(): number;
-}
-
-export function historyHook(source: HistoryHookSource): Xray3dHistoryHook {
-    const { marks, ...rest } = source;
-    return { ...rest, ticks: marks };
 }

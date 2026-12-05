@@ -25,8 +25,8 @@ import { fmtBytes, xrayMappingSuffix, xrayMappingTitle, type XrayGpuAdapter } fr
 import "../xray/xray.css";
 import { layoutKey, layoutModel, layoutModels, layoutModelsKey, type Bounds, type MemoryLayout } from "./layout";
 import { buildHistory, historySlotLayers, type ModelHistory, type Xray3dView3d } from "./history";
-import { historyHook } from "./historyHook";
 import { layoutHistory, type HistoryLayout } from "./historyLayout";
+import type { Xray3dHistoryHook } from "./historyHook";
 import { HistoryTable, rowId } from "./historyTable";
 import {
     allLayersText,
@@ -551,8 +551,6 @@ export class Xray3dPanel {
             this.colourReasons,
             this.colourStatus,
             this.viewGroup,
-            this.viewReason,
-            this.viewStatus,
         );
         this.camera = cameraControls((action) => {
             if (action === "reset") {
@@ -661,6 +659,9 @@ export class Xray3dPanel {
             this.selection,
             this.legend,
             this.summary,
+            // The words about the view's availability stand under the canvas, so that they coming or going moves nothing above it.
+            this.viewReason,
+            this.viewStatus,
             this.gpuSection,
             h(
                 "section",
@@ -716,7 +717,7 @@ export class Xray3dPanel {
         document.addEventListener("visibilitychange", this.onVisibilityChange);
         window.addEventListener("resize", this.onWindowResize);
         this.renderMotionNote();
-        window.__observatoryXray3dHistory = historyHook({
+        const historyHook: Xray3dHistoryHook = {
             view: () => this.viewNow,
             widths: () => (this.viewNow === "history" ? (this.hist?.rows.map((r) => r.width) ?? []) : []),
             rows: () => (this.viewNow === "history" ? (this.hist?.rows.length ?? 0) : 0),
@@ -728,7 +729,8 @@ export class Xray3dPanel {
             tones: () => this.scene?.historyTones ?? [],
             stats: () => (this.scene ? this.scene.historyStats : null),
             labels: () => Array.from(this.labels.querySelectorAll(".x3d-label"), (el) => el.textContent ?? ""),
-        });
+        };
+        window.__observatoryXray3dHistory = historyHook;
         window.__observatoryXray3d = {
             webgl: this.webgl,
             mode: () => (!this.view.present ? "hint" : this.layout.mode),
@@ -780,7 +782,11 @@ export class Xray3dPanel {
     }
 
     private renderMotionNote(): void {
-        this.motionNote.textContent = this.webgl && this.reducedMotion() ? "Reduced motion: a faulting block is marked but does not flash." : "";
+        // Only the map flashes a faulting block, so only the map says it does not. The line stays (empty) under
+        // reduced motion, so that a switch of views moves nothing below it.
+        const reduced = this.webgl && this.reducedMotion();
+        this.motionNote.toggleAttribute("data-reserved", reduced);
+        this.motionNote.textContent = reduced && this.viewNow === "map" ? "Reduced motion: a faulting block is marked but does not flash." : "";
     }
 
     /** The tab became visible or hidden: the scene renders only while visible. Called per app render; no-op when unchanged. */
@@ -1252,6 +1258,7 @@ export class Xray3dPanel {
         this.keyStamp = "";
         this.labelStamp = "";
         this.scene?.invalidateLabels();
+        this.renderMotionNote();
         const map = this.viewInputs.get("map");
         const history = this.viewInputs.get("history");
         const label = history?.parentElement;

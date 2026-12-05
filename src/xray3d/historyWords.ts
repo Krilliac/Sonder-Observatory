@@ -92,7 +92,7 @@ export interface HistoryLegendItem {
 }
 
 export const UNTRACED_LEGEND = "Hard faults: not traced, so there are no ticks. Start sonder-xray elevated with --hard-faults to mark them.";
-export const UNKNOWN_LEGEND = "No tick where hard faults per layer are not known: the oldest sample in view, and the first after missing samples";
+export const UNKNOWN_LEGEND = "No tick where a layer's hard faults are not known: the oldest sample, after missing samples, a changed layer bucket or a falling total, and the newest until its faults arrive";
 
 /**
  * The legend of the scene: what each direction, height, colour and mark means. `scene` is false without WebGL (no
@@ -213,7 +213,9 @@ export function faultsListText(h: Pick<ModelHistory, "layerBucket" | "layerCount
     const slots = row.marks.flatMap((m, slot) => (m === "faults" ? [slot] : []));
     if (slots.length > 0) {
         const shown = slots.slice(0, 2).map((slot) => layerName(h, slot));
-        return slots.length > 2 ? `${shown.join(", ")} and ${slots.length - 2} more` : shown.join(", ");
+        const list = slots.length > 2 ? `${shown.join(", ")} and ${slots.length - 2} more` : shown.join(", ");
+        // Layers whose count in some sample is not known may have taken faults too: the list is then a lower bound.
+        return row.unknown.some((u) => u > 0) ? `at least ${list}` : list;
     }
     return row.marks.some((m) => m === "unknown") ? NOT_KNOWN_PER_LAYER : "none in the layers";
 }
@@ -224,20 +226,21 @@ export const SELECT_PROMPT = "Select a cell in the scene or a row of the table t
 export const SELECTION_GONE = "The selected sample is no longer in view at the replay cursor.";
 
 /** What a cell says about hard faults, as a fact of the selection and the hover label. */
-export function cellFaultsText(mark: HistoryRow["marks"][number], count: number | null): string {
+export function cellFaultsText(mark: HistoryRow["marks"][number], count: number | null, unknown = 0): string {
     if (mark === "untraced") {
         return `hard faults ${NOT_TRACED}`;
     }
-    if (count === null) {
+    if (count === null || (unknown > 0 && count === 0)) {
         return "hard faults not known";
     }
-    return `hard faults ${count}`;
+    // A merged row with a sample whose count is not known: the known ones are a lower bound, never the count.
+    return unknown > 0 ? `hard faults at least ${count}` : `hard faults ${count}`;
 }
 
 export function cellFacts(row: HistoryRow, slot: number): string[] {
     const share = row.shares[slot];
     const facts = [share === null || share === undefined ? `resident ${NOT_REPORTED}` : `resident ${fmtResident(share)}`];
-    facts.push(cellFaultsText(row.marks[slot] ?? "unknown", row.faults[slot] ?? null));
+    facts.push(cellFaultsText(row.marks[slot] ?? "unknown", row.faults[slot] ?? null, row.unknown[slot] ?? 0));
     return facts;
 }
 

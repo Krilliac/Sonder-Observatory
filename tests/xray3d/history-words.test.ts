@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { xrayFixtureEvents } from "../../scripts/xray-fixture-events.mjs";
 import type { ObservatoryEvent } from "../../src/protocol/events";
-import { buildHistory, type ModelHistory } from "../../src/xray3d/history";
+import { buildHistory, mergeSamples, type HistorySample, type ModelHistory } from "../../src/xray3d/history";
 import { layoutHistory } from "../../src/xray3d/historyLayout";
 import * as words from "../../src/xray3d/historyWords";
 import { buildXray3dView } from "../../src/xray3d/model";
@@ -124,5 +124,54 @@ describe("the words of the History view", () => {
         const s = STATES.find((x) => x.name === "bucket of four")!;
         expect(words.layerName(s.h, 1)).toBe("L4-7");
         expect(words.historyLegend(s.h, true, "").map((t) => t.text)).toContain("Left to right: one column per layer cell (4 layers each), in order");
+    });
+});
+
+describe("a merged row says what its fault counts know", () => {
+    const sample = (ordinal: number, faults: (number | null)[] | null): HistorySample => ({ eventId: `e${ordinal}`, faultsEventId: `f${ordinal}`, ns: ordinal * 10, ordinal, shares: [0.5, 0.5], faults, tickFaults: null });
+    const h = { layerBucket: 1, layerCount: 2, traced: true, rows: [] as ModelHistory["rows"] };
+
+    it("reads 'at least N' for a row of faults and an unknown sample", () => {
+        const row = mergeSamples([sample(0, [3, 0]), sample(1, [null, null]), sample(2, [2, 0])], 2);
+        expect(row.marks).toEqual(["faults", "unknown"]);
+        expect(row.faults).toEqual([5, 0]);
+        expect(row.unknown).toEqual([1, 1]);
+        expect(words.cellFacts(row, 0)).toContain("hard faults at least 5");
+        expect(words.cellFacts(row, 1)).toContain("hard faults not known");
+        expect(words.faultsListText(h, row)).toBe("at least L0");
+        // Nothing unknown: the count is exact.
+        const exact = mergeSamples([sample(0, [3, 0]), sample(1, [2, 0])], 2);
+        expect(words.cellFacts(exact, 0)).toContain("hard faults 5");
+        expect(words.faultsListText(h, exact)).toBe("L0");
+    });
+
+    it("words the three unknown cases and a bucket change and the newest sample in the legend, short", () => {
+        expect(words.UNKNOWN_LEGEND).toMatch(/oldest sample/);
+        expect(words.UNKNOWN_LEGEND).toMatch(/missing samples/);
+        expect(words.UNKNOWN_LEGEND).toMatch(/bucket/);
+        expect(words.UNKNOWN_LEGEND).toMatch(/falling total/);
+        expect(words.UNKNOWN_LEGEND).toMatch(/newest/);
+        expect(words.UNKNOWN_LEGEND.length).toBeLessThan(180);
+    });
+});
+
+describe("the front row is the newest sample", () => {
+    it("shows a newest sample whose L0 is 0 as 0% in the front cell, the hover and the selection, at 480 samples", () => {
+        const events = xrayFixtureEvents({ ticks: 480 }) as ObservatoryEvent[];
+        const last = events.map((e) => e.event_type).lastIndexOf("xray.residency.sample");
+        const edited = events.map((e, i) => (i === last ? ({ ...e, attributes: { ...e.attributes, layers: [0, ...(e.attributes.layers as number[]).slice(1)] } } as ObservatoryEvent) : e));
+        const model = buildXray3dView(edited).models[0]!;
+        const h = buildHistory(edited, model);
+        const front = h.rows[h.rows.length - 1]!;
+        expect(front.width).toBe(1);
+        expect(front.shares[0]).toBe(0);
+        expect(front.eventIds).toEqual([edited[last]!.event_id]);
+        const layout = layoutHistory(h);
+        const cell = layout.cells.find((c) => c.row === h.rows.length - 1 && c.slot === 0);
+        expect(cell, "a cell for L0 of the front row").toBeDefined();
+        expect(words.cellFacts(front, 0)[0]).toBe("resident 0%");
+        expect(words.hoverCell(h, front, 0)).toMatchObject({ name: "L0 · newest" });
+        expect(words.hoverCell(h, front, 0).lines[0]).toBe("resident 0%");
+        expect(words.selectedCell(h, front, 0).facts[0]).toBe("resident 0%");
     });
 });
