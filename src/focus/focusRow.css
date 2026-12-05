@@ -1,0 +1,56 @@
+/*
+ * The row of the linked focus above the scene of 3D Inference and of 3D Memory (src/focus/focusRow.ts): the readout
+ * line of the model link and, at the right, the chip that shows the shared focus and clears it. One rule for both
+ * tabs; the tabs' own stylesheets add only their spacing.
+ *
+ * Always two readout lines high, whatever it holds, so the scene below does not move when the chip comes, goes or
+ * changes. What gives when the text needs more room is decided by measuring the row (focusRow.ts), not here: the
+ * chip's compact form, then the middle of the model name. The clamp below is the last resort, for a view too narrow
+ * for even the fixed words of the line; it ends the line in an ellipsis, and the line's `title` has all of it.
+ */
+.focus-row {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: var(--space-4);
+    height: 3rem;
+    min-width: 0;
+    overflow: hidden;
+}
+
+/* Without a line to show (a recording with no other side) it takes no room. */
+.focus-row:not(:has(> .focus-readout:not([hidden]))) {
+    display: none;
+}
+
+.focus-readout {
+    flex: 1 1 0;
+    min-width: 0;
+    margin: 0;
+    line-height: 1.35;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+}
+
+/*
+ * The chip wraps onto a second line before it takes more than this share of the row; how the row is shared is all
+ * this sets. That nothing is cut is measured (focusRow.ts), whatever the fonts.
+ */
+.focus-chip {
+    flex: none;
+    max-width: 44%;
+    max-height: 100%;
+    white-space: normal;
+    text-align: left;
+    line-height: 1.2;
+}
+
+/* `button { display: inline-flex }` of the page would otherwise show a [hidden] chip. */
+.focus-chip[hidden],
+.focus-readout[hidden] {
+    display: none;
+}

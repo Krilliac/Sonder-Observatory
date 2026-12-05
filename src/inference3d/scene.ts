@@ -33,7 +33,8 @@ import {
     type Object3D,
 } from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import { streamLabel } from "./derive";
+import { instanceMark } from "../focus/words";
+import { layerOrder, layerRunNumbers, streamLabel } from "./derive";
 import { tupleKey } from "../query/identity";
 import { TOKEN_RIDGE_ROWS, type LayerEntity, type PipelineCore, type RequestEntity, type StageId, type TokenRidgeRow } from "./model";
 import { ridgeRowTone, TOKEN_RIDGE_COLUMNS, tokenRidgeRowId } from "./tokenRidge";
@@ -93,21 +94,37 @@ export function layoutScene(model: PipelineCore): SceneLayout {
         if (s.id === "layers") {
             // One plane per layer entity: each producer stream keeps its own run of
             // layer planes (in layer order, one gap between streams), so layers that
-            // two streams both report are not merged into one plane.
+            // two streams both report are not merged into one plane. Within a stream,
+            // the layers of each model the events name are a run of their own.
             const streams = [...new Set(model.layers.map((l) => l.stream))].sort();
             stageX.layers = x;
             let slot = 0;
-            streams.forEach((stream, si) => {
-                if (si > 0) {
-                    slot += 1;
+            let runs = 0;
+            const runNumbers = layerRunNumbers(model.layers);
+            for (const stream of streams) {
+                // In the order of the stage rail (`layerOrder`), so that the runs stand the same way in both.
+                const ofStream = model.layers.filter((l) => l.stream === stream).sort(layerOrder);
+                const names = new Set(ofStream.map((l) => l.model ?? ""));
+                // One run per model: by its name and, where two instances of a name have planes, its instance.
+                const runOf = (l: LayerEntity): string => (l.model === null ? "" : `${l.model}\u0000${l.modelInstanceId ?? ""}`);
+                for (const run of new Set(ofStream.map(runOf))) {
+                    if (runs > 0) {
+                        slot += 1;
+                    }
+                    runs += 1;
+                    const own = ofStream.filter((l) => runOf(l) === run);
+                    const name = own[0]!.model ?? "";
+                    for (const l of own) {
+                        const number = runNumbers.get(l.id);
+                        const ofName = names.size > 1 && name !== "" ? ` · ${name}` : "";
+                        // Two instances of one name: each run says which it is.
+                        const ofModel = number === undefined ? ofName : `${ofName === "" ? " ·" : ofName} ${instanceMark(number)}`;
+                        const label = streams.length > 1 ? `L${l.layer}${ofModel} · ${streamLabel(stream)}` : `L${l.layer}${ofModel}`;
+                        planes.push({ id: l.id, stage: "layers", x: x + slot * LAYER_GAP, label, layer: l.layer, stream });
+                        slot += 1;
+                    }
                 }
-                const own = model.layers.filter((l) => l.stream === stream).sort((a, b) => a.layer - b.layer);
-                for (const l of own) {
-                    const label = streams.length > 1 ? `L${l.layer} · ${streamLabel(stream)}` : `L${l.layer}`;
-                    planes.push({ id: l.id, stage: "layers", x: x + slot * LAYER_GAP, label, layer: l.layer, stream });
-                    slot += 1;
-                }
-            });
+            }
             x += Math.max(0, slot - 1) * LAYER_GAP + STAGE_GAP;
             continue;
         }
@@ -395,6 +412,8 @@ type GeometryKind = "plane" | "planeEdges" | "line" | "box" | "boxEdges" | "sphe
 
 const tmp = new Vector3();
 const UNIT_X = new Vector3(1, 0, 0);
+/** How far each of the two frames of the linked plane reaches past the plane, in scene units. */
+const LINK_FRAME_GROW: readonly number[] = [0.3, 0.7];
 
 /** Opacity steps of shared materials: ages fade in buckets so entities of one colour share a material. */
 const OPACITY_STEPS = 16;
@@ -484,6 +503,12 @@ export class InferenceScene {
     private labels: { id: string; text: string; kind: ProjectedLabel["kind"]; at: Vector3; stream?: string }[] = [];
     private selectionMarker: LineSegments | null = null;
     private selectionDirty = false;
+    /** The plane the linked focus is on (`setLinked`); its two frames; where the planes stand and how tall they are. */
+    private linked: string | null = null;
+    private linkMarkers: LineSegments[] = [];
+    private linkDirty = false;
+    private readonly planeX = new Map<string, number>();
+    private planeHeight = 0;
     private palette: ScenePalette;
     private readonly options: SceneOptions;
     private reducedMotion: boolean;
@@ -731,6 +756,9 @@ export class InferenceScene {
             if (this.selectionDirty) {
                 this.drawSelection();
             }
+            if (this.linkDirty) {
+                this.drawLinked();
+            }
             if (this.sweepDue) {
                 this.arm();
             }
@@ -886,6 +914,7 @@ export class InferenceScene {
         this.seen.clear();
         this.pickables.length = 0;
         this.positions.clear();
+        this.planeX.clear();
         this.rowMarkers.clear();
         this.ridgeBars.length = 0;
         this.ridgeFront = null;
@@ -897,6 +926,7 @@ export class InferenceScene {
         const now = model.nowNs ?? 0;
         const planeHeight = Math.max(4.5, layout.height + 1.2);
         const halfH = planeHeight / 2;
+        this.planeHeight = planeHeight;
 
         // Node bands (behind the lanes).
         for (const b of layout.bands) {
@@ -938,7 +968,12 @@ export class InferenceScene {
             fill.rotation.y = Math.PI / 2;
             fill.scale.set(PLANE_DEPTH, planeHeight, 1);
             fill.position.set(plane.x, 0, 0);
+            // A structure plane (a layer known from the model's layer count alone) is its outline only: the fill
+            // is not drawn, and stays as the surface a click on the plane hits.
+            const structure = layer?.structure === true;
+            fill.visible = !structure;
             this.pickable(fill, plane.id, 0);
+            this.planeX.set(plane.id, plane.x);
             // The outline's opacity is animated per plane, so each plane keeps a material of its own.
             const edgeMaterial = this.material(`edge|${plane.id}`, () => new LineBasicMaterial({ transparent: true, opacity: 0.5 }));
             edgeMaterial.color.set(color);
@@ -947,7 +982,8 @@ export class InferenceScene {
             edges.scale.set(PLANE_DEPTH, planeHeight, 1);
             edges.position.set(plane.x, 0, 0);
             const rate = isLayer ? (layer?.ratePerSec ?? 0) : (stageRate.get(plane.id) ?? 0);
-            this.pulsing.push({ material: edgeMaterial, hz: pulseHz(rate), base: rate > 0 ? 0.75 : 0.4 });
+            // Nothing is timed on a structure plane, so its outline never pulses.
+            this.pulsing.push({ material: edgeMaterial, hz: structure ? 0 : pulseHz(rate), base: rate > 0 ? 0.75 : 0.4 });
             this.positions.set(plane.id, new Vector3(plane.x, halfH, 0));
             this.labels.push({
                 id: plane.id,
@@ -1189,6 +1225,7 @@ export class InferenceScene {
         this.sweepDue = true;
 
         this.drawSelection();
+        this.drawLinked();
         const framedAt = `${block.x0}`;
         if (viewChanged) {
             // A view switch is a jump cut to that view's framing.
@@ -1259,6 +1296,68 @@ export class InferenceScene {
             this.arm();
         }
         this.requestRender();
+    }
+
+    /**
+     * Marks the plane the linked focus is on (null: none) with two frames around the whole plane. Like the
+     * selection it changes no pipeline object: the camera, the planes and the selection stay as they are.
+     */
+    setLinked(id: string | null): void {
+        if (id === this.linked) {
+            return;
+        }
+        this.linked = id;
+        this.linkDirty = true;
+        if (!this.canWork()) {
+            // Drawn on activation (or with the next model).
+            return;
+        }
+        this.drawLinked();
+        if (this.sweepDue) {
+            this.arm();
+        }
+        this.requestRender();
+    }
+
+    /** The plane the linked focus is marked on, when that plane is drawn; null otherwise. */
+    get linkedPlane(): string | null {
+        return this.linked !== null && this.linkMarkers.length > 0 ? this.linked : null;
+    }
+
+    /**
+     * Two frames, one inside the other, a little outside the plane's own outline: a shape no other mark of the
+     * scene has (the selection is a small cube at the plane's top), in the theme's text colour.
+     */
+    private drawLinked(): void {
+        this.linkDirty = false;
+        const x = this.linked !== null ? this.planeX.get(this.linked) : undefined;
+        if (x === undefined) {
+            if (this.linkMarkers.length > 0) {
+                for (const marker of this.linkMarkers) {
+                    this.root.remove(marker);
+                }
+                this.linkMarkers = [];
+                this.sweepDue = true;
+            }
+            return;
+        }
+        const material = this.lineMaterial(this.palette.text, 1);
+        LINK_FRAME_GROW.forEach((grow, i) => {
+            let marker = this.linkMarkers[i];
+            if (!marker) {
+                marker = new LineSegments(this.geometry("planeEdges"), material);
+                marker.userData.linkFrame = true;
+                marker.rotation.y = Math.PI / 2;
+                this.linkMarkers[i] = marker;
+                this.root.add(marker);
+            }
+            if (marker.material !== material) {
+                marker.material = material;
+                this.sweepDue = true;
+            }
+            marker.position.set(x, 0, 0);
+            marker.scale.set(PLANE_DEPTH + grow, this.planeHeight + grow, 1);
+        });
     }
 
     private drawSelection(): void {
@@ -1550,6 +1649,8 @@ export class InferenceScene {
         this.selectionCaps = [];
         this.ridge = null;
         this.selectionMarker = null;
+        this.linkMarkers = [];
+        this.planeX.clear();
         this.pulsing = [];
         for (const g of this.geometries.values()) {
             g.dispose();

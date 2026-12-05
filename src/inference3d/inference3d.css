@@ -658,6 +658,13 @@
     background: var(--semantic-activation);
 }
 
+/* Two thin planes side by side: the runs of one model name. */
+.i3d-sw-run {
+    border-radius: 1px;
+    width: 8px;
+    background: repeating-linear-gradient(90deg, var(--semantic-activation) 0 2px, transparent 2px 4px);
+}
+
 .i3d-sw-op {
     border-radius: 2px;
     background: var(--semantic-attention);
@@ -783,4 +790,32 @@
 .i3d-fallback-table th[scope="row"] {
     position: static;
     font-family: var(--font-family-mono);
+}
+
+/* ------------------------------------------------------------ linked focus */
+
+/* The row of the readout line and the chip: its rule is src/focus/focusRow.css, shared with 3D Memory. */
+.i3d-link-row {
+    margin-bottom: var(--space-2);
+}
+
+.i3d-linked {
+    margin-left: var(--space-2);
+}
+
+/* A layer plane drawn from the model's layer count alone: an outline with no fill. */
+.i3d-sw-structure {
+    border-radius: 1px;
+    width: 8px;
+    border: 1px solid var(--semantic-activation);
+    background: transparent;
+}
+
+/* The linked plane: two frames, one inside the other, in the text colour. */
+.i3d-sw-linked {
+    border-radius: 0;
+    border: 1px solid var(--color-text);
+    outline: 1px solid var(--color-text);
+    outline-offset: 2px;
+    background: transparent;
 }

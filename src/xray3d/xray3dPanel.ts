@@ -15,6 +15,9 @@
  *
  * It reads the visible X-ray events and the linked Inference load and timing events.
  */
+import { loadedModels, sameFocus, type Focus, type LoadedModel } from "../focus/focus";
+import { FocusRow } from "../focus/focusRow";
+import { FOCUS_CLEARED, focusWords, LINKED_MARK, type FocusWords } from "../focus/words";
 import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
 import { fmtBytes, xrayMappingSuffix, xrayMappingTitle, type XrayGpuAdapter } from "../xray/model";
@@ -39,8 +42,11 @@ import {
     faultLegendText,
     faultsTraced,
     FILE_ORDER,
+    focusOfMemoryPick,
     hasPlacementColumn,
     labelsStamp,
+    memoryFocusPlace,
+    memoryLinkState,
     memoryNotices,
     modelFacts,
     modelOptionLabels,
@@ -56,6 +62,8 @@ import {
     UNTRACED_TEXT,
     XRAY3D_HINT,
     type ColourScale,
+    type LinkedSide,
+    type MemoryFocusPlace,
     type MemoryRow,
     type ProjectedLabel,
     type SortState,
@@ -111,6 +119,11 @@ export interface Xray3dCallbacks {
     onInspect(event: ObservatoryEvent): void;
     /** Evidence ids of the selection, for highlighting in the timeline and the event table (empty = none). */
     onEvidence(ids: string[]): void;
+    /**
+     * Sets the focus shared with 3D Inference (null clears it in both tabs). Called for the user's own pick of a
+     * block, a row or a model here and for the chip; never for a focus this panel was given.
+     */
+    onFocus?(focus: Focus | null): void;
 }
 
 export interface Xray3dInput {
@@ -118,6 +131,18 @@ export interface Xray3dInput {
     visible: readonly ObservatoryEvent[];
     /** `SessionStore.generation`: the same number for the same session however it grew, was trimmed or re-ordered; another number for another recording or session. */
     session: number;
+    /** The focus shared with 3D Inference (`FocusLink` of the app shell); absent or null for none. */
+    focus?: Focus | null;
+    /** `FocusLink.revision` of that focus: part of what makes an update new. Absent: the focus itself is compared. */
+    focusRevision?: number;
+}
+
+/** Read-only hook for e2e tests of the linked focus (its own global: e2e specs redeclare `__observatoryXray3d` by shape). */
+export interface Xray3dFocusHook {
+    /** Row ids of the rows of the linked layer, in block order; empty when no layer is outlined. */
+    linkedRows(): string[];
+    /** Positions of the blocks the scene frames for the linked layer (empty without WebGL). */
+    linkedBlocks(): number[];
 }
 
 export interface Xray3dTestHook {
@@ -163,6 +188,7 @@ declare global {
     interface Window {
         /** Read-only hook for e2e tests of the 3D Memory tab. */
         __observatoryXray3d?: Xray3dTestHook;
+        __observatoryXray3dFocus?: Xray3dFocusHook;
     }
 }
 
@@ -268,6 +294,15 @@ export class Xray3dPanel {
     private readonly legend: HTMLElement;
     private readonly summary: HTMLElement;
     private readonly selection: HTMLElement;
+    /**
+     * The shared focus and the model link, in one row above the scene (`linkRow`): the readout line of the model
+     * link, the chip that shows the focus and clears it, and a live region that says when it was cleared.
+     */
+    private readonly focusRow: FocusRow;
+    private readonly focusChip: HTMLButtonElement;
+    private readonly linkLine: HTMLElement;
+    private readonly linkRow: HTMLElement;
+    private readonly focusStatus: HTMLElement;
     private readonly gpuSection: HTMLElement;
     private readonly gpuList: HTMLElement;
     private readonly tableTitle: HTMLElement;
@@ -363,6 +398,17 @@ export class Xray3dPanel {
     private noticeStamp = "";
     private gpuStamp = "";
     private selectionStamp = "";
+    /** The focus last given (`Xray3dInput.focus`) and the revision it came with (null: none came with one). */
+    private focus: Focus | null = null;
+    private focusRevision: number | null = null;
+    /** The models Sonder Inference has loaded at the cursor (`loadedModels`), read with the view. */
+    private loaded: LoadedModel[] = [];
+    /** Where the focus is among the rows shown (`memoryFocusPlace`), the ids of its rows and its words; written by `placeFocus` only. */
+    private focusPlace: MemoryFocusPlace = { target: null, model: null, blocks: [] };
+    private focusRows: ReadonlySet<string> = new Set();
+    private focusText: FocusWords = focusWords({ tab: "memory", focus: null, target: null, link: { kind: "hidden" }, outlined: false });
+    /** True from the receipt of a focus set in 3D Inference until the table has scrolled to its layer. */
+    private focusReveal = false;
 
     private readonly onMotionChange = (): void => {
         this.scene?.setReducedMotion(this.reducedMotion());
@@ -475,6 +521,16 @@ export class Xray3dPanel {
         this.legend = h("ul", { class: "legend x3d-legend", "aria-label": "3D Memory legend" });
         this.summary = h("p", { id: "x3d-summary", class: "muted small x3d-summary" });
         this.selection = h("div", { class: "x3d-selection", "aria-live": "polite" });
+        // The row and its fit are shared with 3D Inference (src/focus/focusRow.ts).
+        this.focusRow = new FocusRow("x3d");
+        // The one control that clears the shared focus (Escape clears this tab's own selection only).
+        this.focusChip = this.focusRow.chip;
+        this.focusChip.addEventListener("click", () => this.clearFocus());
+        // Focusable from script only: the keyboard lands here when the chip it was on goes away.
+        this.linkLine = this.focusRow.readout;
+        // Visually hidden and out of the flow: it moves nothing, and is read out when the chip clears the focus.
+        this.focusStatus = this.focusRow.status;
+        this.linkRow = this.focusRow.element;
         this.gpuList = h("ul", { class: "x3d-gpu-list" });
         this.gpuTitle = h("h3", { id: "x3d-gpu-title", text: "GPU memory of the process" });
         this.gpuSection = h("section", { class: "x3d-gpu", "aria-labelledby": "x3d-gpu-title", hidden: true }, this.gpuTitle, this.gpuList);
@@ -502,6 +558,11 @@ export class Xray3dPanel {
                 this.userKey = this.picker.value;
                 // The user's own pick of a model: the selection is by name in it, as before the "Show" switch.
                 this.selected = byName(this.selected);
+                // And the shared focus is that model as a whole, or nothing when no Sonder Inference model is linked to it.
+                const picked = this.view.models.find((m) => m.key === this.userKey);
+                if (picked) {
+                    this.cb.onFocus?.(focusOfMemoryPick(this.sideOf(picked), null, this.loaded));
+                }
             }
             this.dirty = true;
             this.render();
@@ -518,6 +579,9 @@ export class Xray3dPanel {
                 this.camera,
             ),
             this.notices,
+            // Directly above the scene, one row high whatever it holds: the readout line of the link and, beside
+            // it, the chip. In sight without scrolling, and the scene does not move when the chip comes or goes.
+            this.linkRow,
             this.canvasWrap,
             // Directly under the canvas: a click in the scene shows its result without scrolling.
             this.selection,
@@ -598,6 +662,10 @@ export class Xray3dPanel {
             showMode: () => this.showState.mode,
             modelsShown: () => (this.showState.mode === "all" ? this.shown.length : this.model ? 1 : 0),
         };
+        window.__observatoryXray3dFocus = {
+            linkedRows: () => this.rows.filter((r) => this.focusRows.has(r.id)).map((r) => r.id),
+            linkedBlocks: () => this.scene?.linkedBlocks ?? [],
+        };
     }
 
     /**
@@ -643,6 +711,8 @@ export class Xray3dPanel {
         }
         this.renderCanvasNote();
         if (this.showState.mode === "all") this.renderSummary();
+        // Without the canvas no frame is drawn around the linked layer, so the legend does not explain one.
+        this.placeFocus();
         this.renderLegend();
     }
 
@@ -658,7 +728,22 @@ export class Xray3dPanel {
         const stamp = xray3dStamp(input.visible);
         const first = input.visible[0] ?? null;
         const another = this.session !== null && input.session !== this.session;
+        // The focus is part of what makes an update new: by its revision where the caller gives one.
+        const focus = input.focus ?? null;
+        const revision = input.focusRevision ?? null;
+        const focusChanged = revision !== null ? revision !== this.focusRevision || !sameFocus(focus, this.focus) : !sameFocus(focus, this.focus);
+        // A focus set in 3D Inference is received once: the view goes to its model and the table to its layer.
+        const received = focusChanged && focus !== null && focus.from === "inference";
+        this.focus = focus;
+        this.focusRevision = revision;
         if (!this.dirty && !another && stamp === this.stamp && first === this.firstVisible) {
+            if (focusChanged) {
+                // Only the focus changed: the events are not read again.
+                if (received) {
+                    this.receiveFocus();
+                }
+                this.render();
+            }
             return;
         }
         this.stamp = stamp;
@@ -674,6 +759,10 @@ export class Xray3dPanel {
         }
         try {
             this.view = buildXray3dView(input.visible);
+            this.loaded = this.view.present ? loadedModels(input.visible) : [];
+            if (received) {
+                this.receiveFocus();
+            }
             this.render();
             // Only now is this the session shown: after a failure the next update is of another recording still.
             this.session = input.session;
@@ -681,6 +770,89 @@ export class Xray3dPanel {
             // Not shown: the same input is tried again at the next update instead of being skipped.
             this.dirty = true;
             throw error;
+        }
+    }
+
+    /** A model file and the synthetic flag of its X-ray producer, for the link rules (`memoryLink`). */
+    private sideOf(model: Xray3dModel): LinkedSide {
+        return { model, synthetic: isSynthetic(this.view, model) };
+    }
+
+    /**
+     * A focus set in 3D Inference arrived. In "One model" the view shows the model file linked to it; in "All
+     * models" a table filter on another model is removed, as for a block picked in the scene. The table then
+     * scrolls to the layer (`render`). This tab's selection, the Inspector and the camera's own state are not
+     * touched; a model file that is not in view changes nothing here, and the chip says so.
+     */
+    private receiveFocus(): void {
+        const view = this.view;
+        if (!view.present || this.focus === null) {
+            return;
+        }
+        const inView = modelsInView(view.models);
+        const all = resolveShow(this.showChosen, inView.length, this.seenSeveral || inView.length > 1).mode === "all";
+        const shown = all ? inView : [chooseModel(view.models, this.userKey)].filter((m): m is Xray3dModel => m !== null);
+        const place = memoryFocusPlace(this.focus, this.loaded, view.models.map((m) => this.sideOf(m)), all ? shown : view.models, false, { blocks: [], columns: [], models: [] });
+        const target = place.model;
+        this.focusReveal = true;
+        if (target === null) {
+            return;
+        }
+        if (all) {
+            if (this.filterKey !== null && this.filterKey !== target.key) {
+                this.filterKey = null;
+            }
+        } else if (shown[0]?.key !== target.key) {
+            this.userKey = target.key;
+        }
+    }
+
+    /**
+     * Finds the focus among the rows shown and makes its words (`focusWords`): the blocks the scene frames, the
+     * rows that say "linked", the chip and the readout line. Called when the rows or the focus change.
+     */
+    private placeFocus(): void {
+        const all = this.showState.mode === "all";
+        const shown = all ? this.shown.map((s) => s.model) : this.model ? [this.model] : [];
+        const present = this.view.present;
+        const place = present
+            ? memoryFocusPlace(this.focus, this.loaded, this.view.models.map((m) => this.sideOf(m)), shown, all, this.layout)
+            : { target: null, model: null, blocks: [] };
+        this.focusPlace = place;
+        const ids = new Set<string>();
+        for (const at of place.blocks) {
+            const row = this.rows[this.layout.blocks[at]?.index ?? -1];
+            if (row) {
+                ids.add(row.id);
+            }
+        }
+        this.focusRows = ids;
+        this.focusText = focusWords({
+            tab: "memory",
+            focus: present ? this.focus : null,
+            target: place.target,
+            link: present ? memoryLinkState(shown.map((m) => this.sideOf(m)), this.loaded) : { kind: "hidden" },
+            outlined: place.blocks.length > 0 && this.webgl && !this.contextLost,
+            several: all,
+        });
+        const words = this.focusText;
+        if (words.chip !== "" && this.focusStatus.textContent !== "") {
+            // A focus again: the next clear is announced anew.
+            this.focusStatus.textContent = "";
+        }
+        // The chip and the readout line, fitted to the row by measure: neither is cut, the row keeps its height.
+        this.focusRow.show(words);
+    }
+
+    /** The chip was activated: the focus is cleared in both tabs, and the keyboard stays in this tab. */
+    private clearFocus(): void {
+        const held = document.activeElement === this.focusChip;
+        this.cb.onFocus?.(null);
+        // The line the keyboard goes to names the model link, which stands: the clear itself is announced.
+        this.focusStatus.textContent = FOCUS_CLEARED;
+        // The chip is hidden now; a hidden control cannot keep the keyboard, which would fall to the page.
+        if (held || document.activeElement === document.body) {
+            (this.linkLine.hidden ? this.element : this.linkLine).focus({ preventScroll: true });
         }
     }
 
@@ -743,6 +915,7 @@ export class Xray3dPanel {
             this.rowsById.set(row.id, row);
         }
         this.resolve();
+        this.placeFocus();
         if (this.scene) {
             const tones = new Uint8Array(this.rows.length);
             const faulted: number[] = [];
@@ -766,6 +939,7 @@ export class Xray3dPanel {
             const state: MemoryState = { tones, faulted, gpuBlocks, disagreements, quietTone, gpuFill: all ? this.gpuShown.map((g) => gpuShare(g.adapter)) : gpu.map(gpuShare) };
             this.scene.show(this.layout, state);
             this.scene.setSelected(this.selectedRow()?.index ?? null);
+            this.scene.setLinked(this.focusPlace.blocks);
         }
         if (!view.present) {
             this.hoverLabel.hidden = true;
@@ -786,6 +960,11 @@ export class Xray3dPanel {
         this.renderSummary();
         this.renderGpu();
         this.renderTable();
+        if (this.focusReveal) {
+            // Once per focus received: the table scrolls to the first listed row of the layer. Only the table moves.
+            this.focusReveal = false;
+            this.table.revealLinked();
+        }
         this.renderSelection();
         this.renderHover();
     }
@@ -1079,7 +1258,7 @@ export class Xray3dPanel {
     private words(): ShownWords {
         const sorted = this.shownSort().key !== "file";
         const reducedMotion = this.reducedMotion();
-        const key = `${this.shownStates}|${this.contextLost}|${this.filterKey ?? ""}|${sorted}|${reducedMotion}`;
+        const key = `${this.shownStates}|${this.contextLost}|${this.filterKey ?? ""}|${sorted}|${reducedMotion}|${this.focusText.legend}`;
         if (this.wordsCache === null || key !== this.wordsKey) {
             this.wordsKey = key;
             this.wordsCache = shownWords({
@@ -1095,6 +1274,7 @@ export class Xray3dPanel {
                 gpuShown: this.gpuShown,
                 layout: this.layout,
                 reducedMotion,
+                linkedLegend: this.focusText.legend,
             });
         }
         return this.wordsCache;
@@ -1172,7 +1352,7 @@ export class Xray3dPanel {
         const words = colourLegend(this.scale);
         const coloured = layout.mode !== "empty";
         const placement = this.webgl && !this.contextLost ? placementLegend(this.rows) : [];
-        const stamp = `${this.webgl}|${layout.mode}|${rows}|${layout.gpu.length}|${reduced}|${this.model?.layerBucket ?? 1}|${traced}|${words.lead}|${words.note}|${words.tones.map((t) => `${t.tone}:${t.text}`).join("|")}|${placement.map((p) => p.text).join("|")}`;
+        const stamp = `${this.webgl}|${layout.mode}|${rows}|${layout.gpu.length}|${reduced}|${this.model?.layerBucket ?? 1}|${traced}|${words.lead}|${words.note}|${words.tones.map((t) => `${t.tone}:${t.text}`).join("|")}|${placement.map((p) => p.text).join("|")}|${this.focusText.legend}`;
         if (stamp === this.legendStamp) {
             return;
         }
@@ -1214,6 +1394,9 @@ export class Xray3dPanel {
         }
         if (this.webgl && layout.blocks.length > 0) {
             items.push(...placement.map((p) => item(p.what, p.text)));
+            if (this.focusText.legend !== "") {
+                items.push(item("x3d-sw-linked", this.focusText.legend));
+            }
             items.push(item("x3d-sw-selected", "Outline: the selected block"));
         }
         this.legend.hidden = items.length === 0;
@@ -1302,6 +1485,7 @@ export class Xray3dPanel {
             changeSample: words.changeSample,
             placementText: words.placementText,
             modelColumn: true,
+            linked: { ids: this.focusRows, text: LINKED_MARK },
             ...(words.nameHead === null ? {} : { nameHead: words.nameHead }),
             caption: words.caption,
             emptyText: words.empty,
@@ -1341,6 +1525,7 @@ export class Xray3dPanel {
             // The row the selection is on; none while its row is not in the model shown.
             selectedId: this.outcome.kind === "row" ? this.outcome.rowId : null,
             colour: this.scale,
+            linked: { ids: this.focusRows, text: LINKED_MARK },
             caption: `${layers ? "Layers" : "Tensors"} of ${model ? `${model.modelFile}${xrayMappingSuffix(model, this.view.models)}` : "the model"} at the replay cursor. Activate a row to open its evidence event in the Inspector; Up and Down move between rows.`,
             emptyText: !model
                 ? "No model file is mapped at the replay cursor."
@@ -1453,6 +1638,14 @@ export class Xray3dPanel {
         if (event) {
             this.cb.onInspect(event);
         }
+        // The user's own pick in a linked model file sets the shared focus: that model and the row's layer. A pick
+        // in a model file that is not linked leaves the focus as it is (in "All models" it may be on another model
+        // shown); choosing such a model in the picker is what clears it. Escape does not touch it either.
+        const owner = picked ? (picked.model ? this.shown.find((s) => s.model.key === picked.model!.key)?.model : this.model) : null;
+        const focus = picked && owner ? focusOfMemoryPick(this.sideOf(owner), picked, this.loaded) : null;
+        if (focus !== null) {
+            this.cb.onFocus?.(focus);
+        }
     }
 
     // -------------------------------------------------------------- hover + labels
@@ -1559,11 +1752,15 @@ export class Xray3dPanel {
         document.removeEventListener("visibilitychange", this.onVisibilityChange);
         window.removeEventListener("resize", this.onWindowResize);
         this.tableObserver?.disconnect();
+        this.focusRow.dispose();
         this.active = false;
         this.scene?.dispose();
         this.scene = null;
         if (window.__observatoryXray3d) {
             delete window.__observatoryXray3d;
+        }
+        if (window.__observatoryXray3dFocus) {
+            delete window.__observatoryXray3dFocus;
         }
     }
 }

@@ -4,8 +4,10 @@
  * model is shown and which scene labels fit. Pure (no DOM, no three.js) and
  * unit-tested. It only words what the read model (model.ts) carries.
  */
+import { linkedBlocks, matchFocus, memoryLayerTarget, namesakes, type Focus, type FocusMatch, type FocusModel } from "../focus/focus";
+import type { FocusLinkState, FocusTarget } from "../focus/words";
 import { fmtBytes, residencyTone, xrayMappingSuffix } from "../xray/model";
-import { slotLayers } from "./layout";
+import { slotLayers, type MemoryLayout } from "./layout";
 import type { Xray3dModel } from "./model";
 import { placementAt, tensorPlacement, type PlacementAt, type XrayLayerExecution } from "./placement";
 import {
@@ -1142,4 +1144,132 @@ export function cullLabels(labels: readonly ProjectedLabel[], width: number, hei
         }
     }
     return kept;
+}
+
+// ------------------------------------------------------------------ linked focus (pure)
+
+/** A model file of 3D Memory with the synthetic flag of its X-ray producer (the panel reads it off the model's newest event). */
+export interface LinkedSide {
+    model: Xray3dModel;
+    synthetic: boolean;
+}
+
+/** The Sonder Inference model a model file names, as X-ray reports it; null when X-ray names none (`si_model`). */
+export function memoryFocusModel(side: LinkedSide): FocusModel | null {
+    const m = side.model;
+    return m.siModel ? { node: m.node, synthetic: side.synthetic, instance: m.siInstanceId ?? null, modelInstanceId: m.modelInstanceId ?? null, name: m.siModel } : null;
+}
+
+/** Which of the loaded models of Sonder Inference a model file links to (`matchFocus`): index -1 and no match without a link. */
+export function memoryLink(side: LinkedSide, loaded: readonly FocusModel[]): { index: number; match: FocusMatch } {
+    const named = memoryFocusModel(side);
+    return named ? matchFocus(named, loaded) : { index: -1, match: null };
+}
+
+/** The readout line's state for the model files shown: one in "One model", every model shown in "All models". */
+export function memoryLinkState(shown: readonly LinkedSide[], loaded: readonly FocusModel[]): FocusLinkState {
+    if (shown.length === 0) {
+        return { kind: "hidden" };
+    }
+    const names: string[] = [];
+    let byName = false;
+    let ambiguous: FocusLinkState | null = null;
+    let unloaded: string | null = null;
+    for (const side of shown) {
+        const named = memoryFocusModel(side);
+        if (!named) {
+            continue;
+        }
+        const link = matchFocus(named, loaded);
+        if (link.index >= 0 && link.match !== null) {
+            const name = loaded[link.index]!.name;
+            if (!names.includes(name)) {
+                names.push(name);
+            }
+            byName = byName || link.match === "name";
+        } else if (link.match === "ambiguous") {
+            ambiguous ??= { kind: "ambiguous", name: named.name, count: namesakes(named, loaded) };
+        } else {
+            unloaded ??= named.name;
+        }
+    }
+    if (names.length > 0) {
+        return { kind: "linked", names, byName };
+    }
+    return ambiguous ?? { kind: "none", siModel: unloaded };
+}
+
+/** Where a focus is in 3D Memory: the model file it is on (when one is shown), the blocks of its layer and the target the words are made from. */
+export interface MemoryFocusPlace {
+    target: FocusTarget | null;
+    /** The model file shown that the focus is on; null when none of the models shown is linked to the focus's model. */
+    model: Xray3dModel | null;
+    /** Positions in `layout.blocks` of the blocks in the layer's column; empty unless `target.kind` is "layer". */
+    blocks: number[];
+}
+
+/**
+ * Finds a focus in the view. `listed`: every model file in view (the picker's); `shown`: the ones the view shows
+ * (one, or every model of "All models"), a subset of `listed`. `several` says the layout is of several models
+ * (`layoutModels`), where a model's blocks are told by its key.
+ *
+ * The layer is outlined in the model file linked to the focus's model only. A layer that model file does not
+ * have, a model file that is unmapped and a model that is not shown at the cursor give no blocks and say why.
+ */
+export function memoryFocusPlace(
+    focus: Focus | null,
+    loaded: readonly FocusModel[],
+    listed: readonly LinkedSide[],
+    shown: readonly Xray3dModel[],
+    several: boolean,
+    layout: Pick<MemoryLayout, "blocks" | "columns" | "models">,
+): MemoryFocusPlace {
+    if (focus === null) {
+        return { target: null, model: null, blocks: [] };
+    }
+    const at = matchFocus(focus.model, loaded).index;
+    const linked = at < 0 ? [] : listed.filter((side) => memoryLink(side, loaded).index === at).map((side) => side.model);
+    const model = shown.find((m) => linked.includes(m) && !m.unmapped) ?? shown.find((m) => linked.includes(m)) ?? null;
+    if (model === null) {
+        return { target: { kind: linked.length > 0 && linked.every((m) => m.unmapped) ? "unmapped" : "away" }, model: null, blocks: [] };
+    }
+    if (model.unmapped) {
+        return { target: { kind: "unmapped" }, model, blocks: [] };
+    }
+    if (focus.layer === null) {
+        return { target: { kind: "model" }, model, blocks: [] };
+    }
+    // "Not in this model" only against the layer count X-ray reports for the file.
+    if (model.layerCount > 0 && focus.layer >= model.layerCount) {
+        return { target: { kind: "no-layer", layers: model.layerCount }, model, blocks: [] };
+    }
+    const cell = memoryLayerTarget(model, focus.layer);
+    const blocks = cell ? linkedBlocks(layout, several ? model.key : null, cell.from) : [];
+    if (cell === null || blocks.length === 0) {
+        // The file may well have the layer: its tensor list is not in view, or nothing is drawn for the layer.
+        return { target: { kind: "no-place" }, model, blocks: [] };
+    }
+    // Two mapped model files shown can link to the one model: the first is framed, and the chip says so.
+    const files = shown.filter((m) => linked.includes(m) && !m.unmapped).length;
+    return { target: files > 1 ? { kind: "layer", from: cell.from, to: cell.to, files } : { kind: "layer", from: cell.from, to: cell.to }, model, blocks };
+}
+
+/**
+ * The focus a pick in 3D Memory sets. A row of a linked model file: the Sonder Inference model it links to, and
+ * the row's layer (a tensor inside the blocks, or a layer cell: its first layer); the model as a whole for a
+ * tensor outside the blocks, and for `row` null (the user's own pick of a model). A model file that is not
+ * linked: null. The panel clears the focus with it for a model chosen in the picker, and leaves the focus as it
+ * is for a row picked in such a file.
+ */
+export function focusOfMemoryPick(side: LinkedSide, row: Pick<MemoryRow, "layer"> | null, loaded: readonly FocusModel[]): Focus | null {
+    const link = memoryLink(side, loaded);
+    const model = link.index >= 0 && link.match !== null ? loaded[link.index] : undefined;
+    if (!model) {
+        return null;
+    }
+    return {
+        model: { node: model.node, synthetic: model.synthetic, instance: model.instance, modelInstanceId: model.modelInstanceId, name: model.name },
+        layer: row !== null && row.layer >= 0 ? row.layer : null,
+        from: "memory",
+    };
 }

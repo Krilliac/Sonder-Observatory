@@ -1022,6 +1022,61 @@ synthetic banner).
   faults; that table has no minimum width, fits its box at both sizes and
   never shows the cue.
 
+## Linked focus
+
+3D Memory and 3D Inference share one focus: a Sonder Inference model and, optionally, one of its layers
+(`src/focus/focus.ts`; the app shell owns it, `src/renderer/viewTabs.ts`). Each tab reads both sides from the
+events at the replay cursor, so the link works when the other tab has not been opened.
+
+- **When a model file is linked.** X-ray names a Sonder Inference model for it (`si_model`), and exactly one
+  model loaded on the same node with the same synthetic flag matches (`matchFocus`). Where both sides give a
+  producer instance (`si_instance_id`) it decides, and the model instance IDs are then not compared: the same
+  producer with another model instance ID is a reload of the name and still that model (the rule of
+  `resolveLoads`). Without a producer instance on a side the model instance IDs decide where both have one.
+  Otherwise the link is by the name alone. Two loaded models of that name and no ID to decide: no link. The
+  readout line above the scene always says which case holds, with the kind of link first: "Model link: by
+  name, synthetic-llama in 3D Inference.", "Model link: by instance, ...", "Model link: none. 2 models are
+  named ...".
+- **Two things, two words.** "Model link" is the standing link between a model file and a loaded model; it
+  does not change when the focus is set or cleared. "Focus" is the shared focus: the chip ("Focus: layer 12"),
+  the words "in focus" on table rows and in the legend.
+- **Setting it here.** Selecting a block or a table row of a linked model file sets the focus to that model and
+  the row's layer (a layer cell: its first layer; a tensor outside the layers: the model as a whole). Choosing
+  a linked model file in the picker ("One model") sets the model as a whole. A row picked in a model file that
+  is not linked leaves the focus as it is.
+- **Receiving it.** A layer set in 3D Inference gets two frames, one inside the other, around all of its blocks
+  (in "layers" mode around the layer cell that contains it; the chip then reads "Focus: layers 12–15"). Its
+  table rows carry the words "in focus", the table scrolls to the first of them, and the legend names the frame.
+  In "One model" the view goes to the linked model file; in "All models" a table filter on another model is
+  removed. The camera, this tab's selection and the Inspector are not touched.
+- **When nothing can be framed** the chip stays and says why. "not in this model: it has 12 layers" only for a
+  layer at or beyond the layer count X-ray reports for the file (`layer_count`); "no blocks for it in view"
+  when the file may have the layer and nothing is drawn for it (its tensor list has not arrived); unmapped at
+  the cursor. Two model files shown that link to the one model: the first is framed and the chip says so.
+  When the model is not loaded at the cursor (the cursor is before its load) the chip is the short "Focus:
+  layer 3 · not at cursor", without the model's name; its accessible name and its title say it in full
+  ("Focus: layer 3 of synthetic-llama (model not shown at the cursor)"), and the readout line reads "Model
+  link: none. No load of synthetic-llama on this node.". A model file for which X-ray names no model reads
+  "Model link: none. X-ray names no model for this model file.".
+  A chip with a reason shows "model" in place of the model's name for a whole-model focus ("Focus: model (model
+  file unmapped at the cursor)"); its accessible name and its title carry the name.
+- **The chip** ("Focus: layer 12") is at the right of the readout line, in a row directly above the scene
+  that is always two text lines high: it is in sight without scrolling and the scene does not move when it
+  comes, goes or changes. The readout line wraps onto the second line and a long chip wraps too; at
+  1024x768 and 1440x1000 neither is cut, also with the longest chip, and with the cursor before the load of
+  a model with a name of 33 characters. In a very narrow view (320 px with a name of 33 characters), or
+  with a longer name, the line ends in an ellipsis after two lines: the kind of link is its first words and
+  stays, and its tooltip has all of it.
+- **Clearing.** One rule in both tabs: a pick sets a focus when it can and never clears one. Three things
+  clear the focus: the chip (in both tabs), choosing a model file that is not linked in the picker of "One
+  model", and another recording. Escape clears this tab's selection only. When the chip clears it, "Focus
+  cleared" is announced through a polite live region (visually hidden, so nothing moves) and the keyboard
+  goes to the readout line, which still names the model link.
+
+Every sentence comes from `focusWords` (`src/focus/words.ts`). Tests: `tests/focus`,
+`tests/xray3d/linked-layer.test.ts`, the linked-focus rule of `tests/xray3d/words-grid.ts`, and
+`e2e/linked-focus.spec.ts`.
+
 ## Accessibility and fallback
 
 - The canvas has `role="img"`, a name with the model file and a description

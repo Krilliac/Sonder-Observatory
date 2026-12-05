@@ -4,6 +4,7 @@
  */
 import type { ComparePanel } from "../compare/panel";
 import { findingsSignature, FindingsController, renderFindingsPanel, runDiagnostics } from "../diagnostics";
+import { FocusLink, type Focus } from "../focus/focus";
 import type { Inference3DPanel } from "../inference3d/inference3dPanel";
 import type { HealthBackend, HealthScheduler } from "../ingest/live/health";
 import type { ObservatoryEvent } from "../protocol/events";
@@ -68,6 +69,15 @@ export class ViewTabsController {
     private xray3dPainted = "";
     /** The one warning element of the 3D Memory tab, reused for every failed update. */
     private xray3dWarning: HTMLElement | null = null;
+    /**
+     * The focus the 3D Inference and 3D Memory tabs share: a model and, optionally, one of its layers. Either tab
+     * sets it for the user's own pick and both are handed it at their next update, so a hidden (or not yet
+     * loaded) tab applies it when it is shown. It belongs to one recording: another one starts without it.
+     * Made when first read (`link`).
+     */
+    private focusLink: FocusLink | null = null;
+    /** `SessionStore.generation` the focus was last kept for; null before the first render. */
+    private focusGeneration: number | null = null;
 
     constructor(panels: readonly ObservatoryPanel[], hooks: ViewTabsHooks) {
         this.panels = panels;
@@ -85,6 +95,7 @@ export class ViewTabsController {
                 return new Inference3DPanel({
                     onInspect: (event) => this.hooks.selectEvent(event),
                     onEvidence: (ids) => this.hooks.setHighlighted(ids),
+                    onFocus: (focus) => this.setFocus(focus),
                 });
             },
             () => this.hooks.onRender(),
@@ -95,6 +106,7 @@ export class ViewTabsController {
                 return new Xray3dPanel({
                     onInspect: (event) => this.hooks.selectEvent(event),
                     onEvidence: (ids) => this.hooks.setHighlighted(ids),
+                    onFocus: (focus) => this.setFocus(focus),
                 });
             },
             () => this.hooks.onRender(),
@@ -111,6 +123,20 @@ export class ViewTabsController {
             },
             relativeTime: (event) => fmtRelNs(this.hooks.getCursor().relativeTime(event)),
         });
+    }
+
+    private link(): FocusLink {
+        return (this.focusLink ??= new FocusLink());
+    }
+
+    /** A tab set or cleared the shared focus: the tab on screen shows it with the next render. */
+    private setFocus(focus: Focus | null): void {
+        const link = this.link();
+        const before = link.revision;
+        link.set(focus);
+        if (link.revision !== before) {
+            this.hooks.onRender();
+        }
     }
 
     mountTopology(): void {
@@ -138,6 +164,12 @@ export class ViewTabsController {
             byId(`view-${v.id}`).hidden = !active;
         }
         byId("extra-panels").hidden = view !== "overview";
+        // Another recording or session: the focus was of a model of the one before.
+        const generation = this.hooks.getStore().generation;
+        if (generation !== this.focusGeneration) {
+            this.focusGeneration = generation;
+            this.link().set(null);
+        }
         this.renderDiagnostics();
         this.renderTopology();
         this.renderCompare(visible);
@@ -235,6 +267,7 @@ export class ViewTabsController {
                 follow: this.hooks.isFollow(),
                 healthStamp: health.stamp,
                 relativeTime: (ns) => fmtRelNs(ns - cursor.originNs),
+                focus: this.link().get(),
             });
             this.inference3dWarning?.remove();
         } catch (error) {
@@ -273,7 +306,7 @@ export class ViewTabsController {
         }
         xray3d.setActive(true);
         try {
-            xray3d.update({ visible, session: this.hooks.getStore().generation });
+            xray3d.update({ visible, session: this.hooks.getStore().generation, focus: this.link().get(), focusRevision: this.link().revision });
             this.xray3dWarning?.remove();
         } catch (error) {
             const warning = (this.xray3dWarning ??= h("p", { class: "warning" }));

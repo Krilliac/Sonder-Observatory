@@ -2,6 +2,8 @@
  * HUD, side-rail, capabilities, notices, legend, camera-control, and projected
  * label DOM renderers for the 3D Inference tab.
  */
+import { instanceMark, LINKED_MARK, RUN_LEGEND, STRUCTURE_LEGEND, STRUCTURE_SHORT, structureClause } from "../focus/words";
+import { hasLinkedRuns, layerRunNumbers } from "./derive";
 import { h } from "../renderer/dom";
 import type { PanelAvailability, PipelineModel, ProbabilityBasis, ProducerCapabilities } from "./model";
 import type { PipelineCore } from "./model";
@@ -172,10 +174,15 @@ export function renderStageRail(
     model: PipelineModel | null,
     selected: string | null,
     onSelect: (id: string) => void,
+    linked: string | null = null,
 ): void {
     if (!model) {
         return;
     }
+    // The planes of several named models stand in one list: each then says whose it is.
+    const severalModels = new Set(model.layers.map((l) => l.model ?? "")).size > 1;
+    // Two instances of one name have a run of planes each: each plane then says which run it is of.
+    const runNumbers = layerRunNumbers(model.layers);
     const items: HTMLElement[] = [];
     for (const s of model.stages) {
         const def = STAGES.find((d) => d.id === s.id)!;
@@ -196,15 +203,23 @@ export function renderStageRail(
         if (s.id === "layers") {
             const layers = h("ol", { class: "i3d-layers", "aria-label": "Layers" });
             for (const l of model.layers) {
+                const number = runNumbers.get(l.id);
+                const ofName = severalModels && l.model !== null ? ` · ${l.model}` : "";
+                const of = number === undefined ? ofName : `${ofName === "" ? " ·" : ofName} ${instanceMark(number)}`;
                 const b = h("button", {
                     type: "button",
                     class: "i3d-layer-btn",
                     "data-entity": l.id,
                     "aria-pressed": selected === l.id ? "true" : "false",
-                    text: `L${l.layer} · ${l.events} ev · ${fmtRate(l.ratePerSec)}`,
+                    text: l.structure ? `L${l.layer}${of} · ${STRUCTURE_SHORT}` : `L${l.layer}${of} · ${l.events} ev · ${fmtRate(l.ratePerSec)}`,
                 });
                 b.addEventListener("click", () => onSelect(l.id));
-                layers.append(h("li", {}, b));
+                // The layer the linked focus is on says so in words, beside its button.
+                layers.append(
+                    l.id === linked
+                        ? h("li", { "data-linked": "true" }, b, h("span", { class: "tag i3d-linked", text: LINKED_MARK }))
+                        : h("li", {}, b),
+                );
             }
             li.append(layers);
         }
@@ -381,7 +396,7 @@ export function renderProbabilities(container: HTMLElement, model: PipelineModel
  * own legend, read from `model` alone. With the words of the "Token alternatives" view it leaves out the entry for
  * the bars beside Output, which that view does not draw, and adds that view's entries as they are given.
  */
-export function renderLegend(container: HTMLElement, model: PipelineCore, ridge: RidgeWords | null = null): void {
+export function renderLegend(container: HTMLElement, model: PipelineCore, ridge: RidgeWords | null = null, linkedText = ""): void {
     const item = (swatch: string, text: string) => h("li", {}, h("span", { class: `swatch i3d-sw ${swatch}`, "aria-hidden": "true" }), text);
     const stageNames = model.stages.map((s) => s.label).join(" → ");
     const pipelineOnly = (swatch: string, text: string) => (ridge === null ? item(swatch, text) : null);
@@ -399,12 +414,15 @@ export function renderLegend(container: HTMLElement, model: PipelineCore, ridge:
             item("i3d-sw-pulse", "Plane outline pulse: stage event rate over the last 5 s (steady when idle or with reduced motion)"),
             item("i3d-sw-age", "Opacity: age since the request finished (fades over 60 s)"),
             item("i3d-sw-kv", "Box: logical KV pool per producer; fill = blocks in use / total (amber high, red critical)"),
-            model.hasLayers ? item("i3d-sw-layer", "Thin planes L0…Ln: backend.layer.* events; brightness = activation RMS when reported") : null,
+            model.layers.some((l) => !l.structure) ? item("i3d-sw-layer", "Thin planes L0…Ln: backend.layer.* events; brightness = activation RMS when reported") : null,
+            hasLinkedRuns(model) ? item("i3d-sw-run", RUN_LEGEND) : null,
+            model.layers.some((l) => l.structure) ? item("i3d-sw-structure", STRUCTURE_LEGEND) : null,
             model.operators.length > 0 ? item("i3d-sw-op", "Cube above a layer: backend.operator.* (purple attention, cyan MLP, grey other)") : null,
             model.tokens.some((t) => t.alternatives)
                 ? pipelineOnly("i3d-sw-prob", "Bars beside Output: top alternatives of the newest token that has a candidates event (length = probability)")
                 : null,
             ...(ridge?.legend ?? []).map((entry) => item(entry.swatch, entry.text)),
+            linkedText !== "" ? item("i3d-sw-linked", linkedText) : null,
             item("i3d-sw-selected", "Outline cube: the selected entity"),
         ),
     );
@@ -417,7 +435,7 @@ export function renderPipelineSummary(summaryEl: HTMLElement, canvasEl: HTMLCanv
         `${model.lanes.length} lane(s) on ${model.nodes.length} node(s); ${active} request(s) in flight, ` +
         model.stages.map((s) => `${s.label} ${s.requests}`).join(", ") +
         `; ${model.chunks.length} recent output event(s); ${model.kvPools.length} KV pool(s)` +
-        (model.hasLayers ? `; ${model.layers.length} layer plane(s)` : "; layer internals not reported") +
+        (model.hasLayers ? `; ${model.layers.length} layer plane(s)${structureClause(model.layers.filter((l) => l.structure).length)}` : "; layer internals not reported") +
         ridgeClause +
         (model.omittedFinished > 0 ? `; ${model.omittedFinished} older finished request(s) not drawn` : "") +
         ". The table below lists every entity.";
