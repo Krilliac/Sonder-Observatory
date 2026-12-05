@@ -21,6 +21,8 @@ import {
     renderSelectionPanel,
     renderTokenRidge,
     ridgeReadoutRow,
+    ridgeViewDraws,
+    ridgeViewEntityRows,
     type EntityRow,
     type TokenRidgeSection,
 } from "./panelEntities";
@@ -380,21 +382,16 @@ export class Inference3DPanel {
     }
 
     /**
-     * Rows of "Scene entities" and of the test hook: every entity the scene draws. That is the pipeline's rows,
-     * and in the "Token alternatives" view also the ridge's rows that the pipeline's rows do not list.
+     * Rows of "Scene entities" and of the test hook: every entity the scene draws. That is the pipeline's rows;
+     * in the "Token alternatives" view, the rows of what that view draws (`ridgeViewEntityRows`): no token that is
+     * only the pipeline's, and the ridge's rows.
      */
     private listedRows(): ReadonlyMap<string, EntityRow> {
         const ridge = this.ridgeShown;
         if (!ridge || ridge.view !== "ridge") {
             return this.rows;
         }
-        const listed = new Map(this.rows);
-        for (const [id, row] of ridge.entities) {
-            if (!listed.has(id)) {
-                listed.set(id, row);
-            }
-        }
-        return listed;
+        return ridgeViewEntityRows(this.rows, ridge.entities);
     }
 
     /**
@@ -422,7 +419,8 @@ export class Inference3DPanel {
             return null;
         }
         const ridge = this.ridgeShown;
-        return this.rows.has(id) || (ridge !== null && ridge.view === "ridge" && ridge.entities.has(id)) ? id : null;
+        const drawn = ridge !== null && ridge.view === "ridge" ? ridgeViewDraws(id, this.rows, ridge.entities) : this.rows.has(id);
+        return drawn ? id : null;
     }
 
     /** Pushes the token alternatives to their own places: the "Token alternatives" section and the camera row's button. */

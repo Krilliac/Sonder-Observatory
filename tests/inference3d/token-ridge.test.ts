@@ -10,7 +10,15 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { derivePipeline } from "../../src/inference3d/derive";
 import { ollamaPoolFixture, tokenRidgeFixture } from "../../src/inference3d/fixtures";
 import { MAX_RIDGE_REQUESTS, TOKEN_RIDGE_ROWS, type PipelineModel, type TokenRidgeRow } from "../../src/inference3d/model";
-import { buildEntityRows, buildRidgeEntityRows, createTokenRidgeSection, renderTokenRidge, ridgeReadoutRow } from "../../src/inference3d/panelEntities";
+import {
+    buildEntityRows,
+    buildRidgeEntityRows,
+    createTokenRidgeSection,
+    renderTokenRidge,
+    ridgeReadoutRow,
+    ridgeViewDraws,
+    ridgeViewEntityRows,
+} from "../../src/inference3d/panelEntities";
 import { renderLegend } from "../../src/inference3d/panelViews";
 import {
     chooseTokenRidge,
@@ -579,8 +587,8 @@ describe("token ridge: which request is shown", () => {
         expect(facts).toEqual({ events: 2, readable: 2, newestOutputIndex: null, outputEventsAfter: 0 });
         const words = wordsOf(m, "ridge");
         expect(words.note).toContain("Events without a request id: 2 candidates events at the cursor; 2 rows shown, newest first (at most 32).");
-        expect(words.caption).toContain("candidates events of one producer stream and session that carry no request id");
-        expect(words.legend[0]!.text).toContain("one row of bars per candidates event of events without a request id");
+        expect(words.caption).toContain("candidates events of one producer stream and session that carry no request id, one candidates event per row");
+        expect(words.legend[0]!.text).toContain("rows of bars for events without a request id, one candidates event per row, the 2 newest rows");
         expect(words.sceneLabel).toBe("Token alternatives · events without a request id");
         rec.push("inference.token.generated", { index: 1, unit: "token", count: 1, probability: 0.4 });
         expect(wordsOf(derivePipeline(rec.events)).note).toContain("1 output event of this stream and session arrived after its newest candidates event.");
@@ -1209,5 +1217,169 @@ describe("token ridge: table, entity rows and legend (text equivalents)", () => 
         wide.token("r1", 1, { probabilities: [0.3, 0.2, 0.15, 0.1, 0.08, 0.06, 0.04], sampled: 5 });
         const wideModel = derivePipeline(wide.events);
         expect(legendText(wideModel, wordsOf(wideModel, "ridge"))).not.toContain("cap and an outline");
+    });
+
+    /**
+     * A stream without request ids: three tokens with a candidates event each, then the candidates of the newest
+     * token (same session and index) again with a longer list. That token is also the pipeline's bars token.
+     */
+    function requestlessRepeated() {
+        const rec = new Recording().start();
+        const send = (index: number, probabilities: number[]) =>
+            rec.push("inference.sampling.candidates", {
+                index,
+                sampled_token_id: 1000 + index * 10,
+                candidates: probabilities.map((probability, c) => ({ token_id: 1000 + index * 10 + c, probability })),
+            });
+        const tokens: ObservatoryEvent[] = [];
+        for (let index = 0; index < 3; index += 1) {
+            tokens.push(rec.push("inference.token.generated", { index, unit: "token", count: 1, probability: 0.5, token_id: 1000 + index * 10 }));
+            send(index, [0.5, 0.2]);
+        }
+        const newer = send(2, [0.5, 0.25, 0.125, 0.0625]);
+        const model = derivePipeline(rec.events);
+        return { rec, model, rows: model.tokenRidge, id: `tok:${tokens[2]!.event_id}`, newer };
+    }
+
+    it("no request id, a token's candidates sent again: the token has one row, and it shows the newer event", () => {
+        const { model, rows, id, newer } = requestlessRepeated();
+        expect(rows.map(tokenRidgeRowId)).toEqual([...new Set(rows.map(tokenRidgeRowId))]);
+        expect(rows).toHaveLength(3);
+        expect(rows.filter((r) => tokenRidgeRowId(r) === id)).toHaveLength(1);
+        expect(rows.at(-1)!).toMatchObject({ requestId: "", index: 2, candidatesEventId: newer.event_id, probabilities: [0.5, 0.25, 0.125, 0.0625], sampledRank: 0 });
+        // The count of candidates events stays the number sent; the rows are one per token.
+        expect(model.tokenRidgeFacts.get(model.tokenRidgeKey!)).toMatchObject({ events: 4, readable: 4 });
+        expect(wordsOf(model).note).toContain("Events without a request id: 4 candidates events at the cursor; 3 rows shown, newest first (at most 32).");
+        // Four events and three rows: the legend and the caption say what a row is, not that every event has one.
+        const words = wordsOf(model, "ridge");
+        expect(words.legend[0]!.text).toContain("rows of bars for events without a request id, one candidates event per row, the 3 newest rows (at most 32)");
+        expect(words.legend[0]!.text).not.toContain("per candidates event");
+        expect(words.caption).toContain("one candidates event per row, newest row first, at most 32 rows");
+        expect(new Set(rows.map((r) => r.candidatesEventId)).size).toBe(rows.length);
+    });
+
+    it("no request id, a token's candidates sent again: the readout's count and its list come from the same event", () => {
+        const { rec, rows, id, newer } = requestlessRepeated();
+        const pipeline = buildEntityRows(derivePipeline(rec.events), rec.events, (ns) => `${ns}`);
+        const entities = buildRidgeEntityRows(rows, new Map());
+        const shown = rows.find((r) => r.candidatesEventId === newer.event_id)!;
+        const detail = `${ridgeCandidatesText(shown)} · ${sampledRankText(shown)}`;
+        expect(detail).toContain("token 1023");
+        // The pipeline's row has the newer event's count; the list after it is the newer event's too.
+        expect(pipeline.get(id)!.measures).toBe("4 alternatives");
+        expect(ridgeReadoutRow(id, pipeline, rows, entities)!.measures).toBe(`4 alternatives: ${detail}`);
+        expect(entities.get(id)!.measures).toBe(`4 alternatives: ${detail}`);
+    });
+
+    it("no request id, a token's candidates sent again: the table has one row for the token and marks one row as selected", () => {
+        const { model, id } = requestlessRepeated();
+        const parts = table(model, id);
+        const trs = parts.body.tags("TR");
+        expect(trs.filter((tr) => tr.getAttribute("data-ridge-row") === id)).toHaveLength(1);
+        expect(trs.filter((tr) => tr.className === "selected")).toHaveLength(1);
+        expect(parts.body.findAll((el) => el.getAttribute("aria-pressed") === "true")).toHaveLength(1);
+        expect(cells(parts)[0]).toEqual(["#2", "token 1020", "0.500", "rank 1 of 4"]);
+        // Without a request id a row is a candidates event, and the first column's head says so, like the note.
+        const heads = () => parts.section.tags("TH").filter((th) => th.getAttribute("scope") === "col").map((th) => th.textContent);
+        expect(heads()).toEqual(["Candidates event", "Sampled token", "Top probability", "Rank of the sampled token"]);
+        // The same section showing a request's rows again.
+        table(mixed().model, null, () => {}, parts);
+        expect(heads()).toEqual(["Token", "Sampled token", "Top probability", "Rank of the sampled token"]);
+    });
+
+    it("lists in the Token alternatives view only what that view draws: no token that is only the pipeline's", () => {
+        // r1 is in flight and started first, so its rows are shown. The pipeline's two token entities are r2's:
+        // its newest token with a candidates event (the bars beside Output) and its newest token.
+        const rec = new Recording().start().request("r1").request("r2");
+        for (let i = 0; i < 3; i += 1) {
+            rec.token("r1", i);
+        }
+        const bars = rec.token("r2", 0).token;
+        const latest = rec.tokenOnly("r2", 1);
+        const model = derivePipeline(rec.events);
+        const pipeline = buildEntityRows(model, rec.events, (ns) => `${ns}`);
+        const rows = chooseTokenRidge(model, null).rows;
+        expect(rows.map((r) => r.requestId)).toEqual(["r1", "r1", "r1"]);
+        const entities = buildRidgeEntityRows(rows, new Map());
+        const tokensOf = (map: ReadonlyMap<string, { kind: string }>) => [...map].filter(([, row]) => row.kind === "token").map(([id]) => id);
+        expect(tokensOf(pipeline).sort()).toEqual([`tok:${bars.event_id}`, `tok:${latest.event_id}`].sort());
+
+        const listed = ridgeViewEntityRows(pipeline, entities);
+        // The tokens listed are the three rows drawn; the pipeline's own two are not drawn in this view.
+        expect(tokensOf(listed)).toEqual(rows.map(tokenRidgeRowId));
+        expect(ridgeViewDraws(`tok:${bars.event_id}`, pipeline, entities)).toBe(false);
+        expect(ridgeViewDraws(`tok:${latest.event_id}`, pipeline, entities)).toBe(false);
+        // Everything else is listed as in the pipeline view, in the same order and with the same rows.
+        const others = (map: ReadonlyMap<string, { kind: string }>) => [...map].filter(([, row]) => row.kind !== "token");
+        expect(others(listed)).toEqual(others(pipeline));
+        expect(others(listed).length).toBeGreaterThan(2);
+        expect(others(pipeline).every(([id]) => ridgeViewDraws(id, pipeline, entities))).toBe(true);
+
+        // A token both list keeps the pipeline's row (its measures without the candidates).
+        const own = chooseTokenRidge(model, `tok:${bars.event_id}`).rows;
+        expect(own.map((r) => r.requestId)).toEqual(["r2"]);
+        const ownListed = ridgeViewEntityRows(pipeline, buildRidgeEntityRows(own, new Map()));
+        expect(ownListed.get(`tok:${bars.event_id}`)).toBe(pipeline.get(`tok:${bars.event_id}`));
+        expect(tokensOf(ownListed)).toEqual([`tok:${bars.event_id}`]);
+    });
+
+    it("two rows under one id (the read model makes none): the entity row and the readout describe the same row", () => {
+        const { rec, rows, id } = requestlessRepeated();
+        const pipeline = buildEntityRows(derivePipeline(rec.events), rec.events, (ns) => `${ns}`);
+        const newest = rows.at(-1)!;
+        expect(tokenRidgeRowId(newest)).toBe(id);
+        const twice: TokenRidgeRow[] = [{ ...newest, candidatesEventId: "an-older-event", probabilities: [0.9], labels: ["token 1"], sampledRank: null }, newest];
+        const entities = buildRidgeEntityRows(twice, new Map());
+        const detail = `${ridgeCandidatesText(newest)} · ${sampledRankText(newest)}`;
+        expect(entities.get(id)!.measures).toBe(`4 alternatives: ${detail}`);
+        expect(ridgeReadoutRow(id, pipeline, twice, entities)!.measures).toBe(`${pipeline.get(id)!.measures}: ${detail}`);
+        expect(ridgeReadoutRow(id, new Map(), twice, entities)).toBe(entities.get(id));
+    });
+
+    it("no request id and no index: nothing says two candidates events are one token, so each is its own row with its own id", () => {
+        const rec = new Recording().start();
+        rec.push("inference.token.generated", { unit: "token", count: 1, probability: 0.5 });
+        const first = rec.push("inference.sampling.candidates", { candidates: [{ probability: 0.7 }, { probability: 0.2 }] });
+        rec.push("inference.token.generated", { unit: "token", count: 1, probability: 0.4 });
+        const second = rec.push("inference.sampling.candidates", { candidates: [{ probability: 0.7 }, { probability: 0.2 }] });
+        const rows = derivePipeline(rec.events).tokenRidge;
+        expect(rows.map((r) => ({ index: r.index, eventId: r.eventId, candidatesEventId: r.candidatesEventId, probability: r.probability }))).toEqual([
+            { index: null, eventId: first.event_id, candidatesEventId: first.event_id, probability: null },
+            { index: null, eventId: second.event_id, candidatesEventId: second.event_id, probability: null },
+        ]);
+        expect(new Set(rows.map(tokenRidgeRowId)).size).toBe(2);
+    });
+
+    it("no request id: a token event at the same index between two candidates events makes the second one a new token (a known limit)", () => {
+        // That is how a second generation whose indexes start again is told apart. It also means: candidates
+        // first, then the token event, then the candidates again gives two rows for what was one token.
+        const rec = new Recording().start();
+        const first = rec.push("inference.sampling.candidates", { index: 0, candidates: [{ probability: 0.7 }, { probability: 0.2 }] });
+        const token = rec.push("inference.token.generated", { index: 0, unit: "token", count: 1, probability: 0.7 });
+        rec.push("inference.sampling.candidates", { index: 0, candidates: [{ probability: 0.6 }, { probability: 0.3 }] });
+        const rows = derivePipeline(rec.events).tokenRidge;
+        expect(rows.map((r) => r.eventId)).toEqual([first.event_id, token.event_id]);
+        expect(rows.map((r) => r.probabilities)).toEqual([
+            [0.7, 0.2],
+            [0.6, 0.3],
+        ]);
+    });
+
+    it("no request id: candidates sent again after the token panel dropped the token make a second row with its own id (a known limit)", () => {
+        // The token panel keeps the last 40 to 80 token entities (MAX_TOKENS); a dropped token is a new entity when
+        // an event names its session and index again. So the words never say that a repeat always takes the row.
+        const rec = new Recording().start();
+        const token = rec.push("inference.token.generated", { index: 0, unit: "token", count: 1, probability: 0.5 });
+        rec.push("inference.sampling.candidates", { index: 0, candidates: [{ probability: 0.7 }] });
+        for (let index = 1; index <= 85; index += 1) {
+            rec.push("inference.token.generated", { index, unit: "token", count: 1, probability: 0.5 });
+        }
+        const again = rec.push("inference.sampling.candidates", { index: 0, candidates: [{ probability: 0.6 }, { probability: 0.2 }] });
+        const model = derivePipeline(rec.events);
+        expect(model.tokenRidge.map((r) => [r.index, r.eventId, r.probabilities.length])).toEqual([
+            [0, token.event_id, 1],
+            [0, again.event_id, 2],
+        ]);
+        expect(wordsOf(model, "ridge").legend[0]!.text).toContain("one candidates event per row, the 2 newest rows (at most 32)");
     });
 });

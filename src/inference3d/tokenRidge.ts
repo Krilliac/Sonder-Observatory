@@ -3,7 +3,8 @@
  * token each, with its candidates), which request's rows the view shows, the
  * one rule for which view is drawn (`ridgeView`), and every sentence the
  * ridge adds to the page (`ridgeWords`). Pure: no DOM, no three.js. The only
- * state is a cache of built rows per source object, which changes no result.
+ * state is two caches (built rows per source object, rows by id per rows
+ * array), which change no result.
  *
  * Panels, the legend, the canvas summary and the scene receive finished
  * strings from `ridgeWords`; none of them words the ridge itself.
@@ -85,6 +86,27 @@ export function buildTokenRidgeRow(
         probabilityBasis: token.probabilityBasis,
         capturePolicy,
     };
+}
+
+/** Rows by entity id, per rows array. A ridge's rows array is never changed after it is built. */
+const rowsById = new WeakMap<readonly TokenRidgeRow[], ReadonlyMap<string, TokenRidgeRow>>();
+
+/**
+ * The rows of a ridge by entity id, oldest first: the one lookup from an entity id to its row, used for the
+ * entity rows and for the selection readout alike. The read model gives every row of a ridge its own id; were two
+ * rows ever to share one, every caller would still be given the same row (the newer one).
+ */
+export function ridgeRowsById(rows: readonly TokenRidgeRow[]): ReadonlyMap<string, TokenRidgeRow> {
+    let known = rowsById.get(rows);
+    if (!known) {
+        const map = new Map<string, TokenRidgeRow>();
+        for (const row of rows) {
+            map.set(tokenRidgeRowId(row), row);
+        }
+        known = map;
+        rowsById.set(rows, known);
+    }
+    return known;
 }
 
 /** Rows already built for a source. A source belongs to one derived model, so its rows never change. */
@@ -253,6 +275,8 @@ export interface RidgeWords {
     note: string;
     /** The table's caption. */
     caption: string;
+    /** Head of the table's first column: what one row is. */
+    rowHead: string;
     /** Legend entries of the "Token alternatives" view; empty in any other view. */
     legend: RidgeLegendItem[];
     /** Clause for the canvas summary (starts with "; "); empty unless the view is `ridge`. */
@@ -276,12 +300,17 @@ export function ridgeWords(input: RidgeWordsInput): RidgeWords {
     const { view, rows, requestless, events, readable } = input;
     const count = rows.length;
     const group = requestless ? "events without a request id" : `request ${input.requestId}`;
+    // Without a request id the words claim what holds for every such ridge: a row shows one candidates event. They
+    // do not claim a row for every candidates event, or that the rows are the newest events, because a later event
+    // for the same token takes the earlier one's row (the row keeps its place).
     const caption = requestless
-        ? `The newest candidates events of one producer stream and session that carry no request id, newest first, at most ${TOKEN_RIDGE_ROWS}; select one to inspect its evidence`
+        ? `Rows for the candidates events of one producer stream and session that carry no request id, one candidates event per row, newest row first, at most ${TOKEN_RIDGE_ROWS} rows; select one to inspect its evidence`
         : `The newest tokens of one request that have a candidates event, newest first, at most ${TOKEN_RIDGE_ROWS}; select one to inspect its evidence`;
+    // Without a request id a row is a candidates event (the newest one of its token), and the words say so.
+    const rowHead = requestless ? "Candidates event" : "Token";
     const button = { hidden: view === "none" || count <= 1, pressed: view === "ridge" };
     if (count === 0) {
-        return { note: "", caption, legend: [], summary: "", sceneLabel: "", button, sectionHidden: true };
+        return { note: "", caption, rowHead, legend: [], summary: "", sceneLabel: "", button, sectionHidden: true };
     }
     const ridge = view === "ridge";
     const countText =
@@ -333,8 +362,11 @@ export function ridgeWords(input: RidgeWordsInput): RidgeWords {
         legend.push({
             swatch: "i3d-sw-ridge",
             text:
-                `Token alternatives view: one row of bars per ${requestless ? "candidates event" : "token with a candidates event"} of ${group}, ` +
-                `the ${count} newest (at most ${TOKEN_RIDGE_ROWS}), the newest in front and older rows behind it` +
+                (requestless
+                    ? `Token alternatives view: rows of bars for ${group}, one candidates event per row, ` +
+                      `the ${count} newest rows (at most ${TOKEN_RIDGE_ROWS}), the newest row in front and older rows behind it`
+                    : `Token alternatives view: one row of bars per token with a candidates event of ${group}, ` +
+                      `the ${count} newest (at most ${TOKEN_RIDGE_ROWS}), the newest in front and older rows behind it`) +
                 (input.toned ? ", tinted toward the panel colour with age" : "") +
                 `; across a row up to ${TOKEN_RIDGE_COLUMNS} candidates, most probable on the left; bar height = probability.` +
                 (lag ? ` ${lag}` : "") +
@@ -351,6 +383,7 @@ export function ridgeWords(input: RidgeWordsInput): RidgeWords {
     return {
         note,
         caption,
+        rowHead,
         legend,
         summary: ridge ? `; token alternatives view: ${plural(count, "row", "rows")} of ${group}` : "",
         sceneLabel: ridge ? `Token alternatives · ${group}` : "",

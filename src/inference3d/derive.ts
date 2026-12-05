@@ -304,10 +304,16 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         ridgeGroups.delete(key);
         ridgeGroups.set(key, group);
         if (requestId === "") {
-            // No request id: one entry per candidates event, with its own copy of the token as it is now. The
-            // token panel's requestless tokens are keyed by session and index, so a later generation that starts
-            // again at index 0 writes into the same token object; the copy keeps this event's row as it was.
-            group.entries.set(e.event_id, { token: { ...token }, capturePolicy });
+            // No request id: one entry per token, keyed by the event the token entity is named after (its token
+            // event, or its first candidates event while no token event has given a probability), with its own
+            // copy of the token as it is now. A later candidates event for the same token (same session and
+            // index, no token event at that index in between) has the same key and replaces the entry in place,
+            // as it does with a request id: one token, one row, one entity id, showing the newer event. The token
+            // panel's requestless tokens are keyed by session and index, so a later generation that starts again
+            // at index 0 writes into the same token object: its token event renames the entity, which gives the
+            // next entry a new key, and the copy keeps the earlier generation's row as it was. Without an index
+            // every event is its own token (`tokenFor`), so every candidates event keeps its own entry.
+            group.entries.set(token.eventId, { token: { ...token }, capturePolicy });
         } else {
             group.entries.set(String(int(e.attributes.index) ?? e.event_id), { token, capturePolicy });
         }

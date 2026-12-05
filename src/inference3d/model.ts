@@ -238,7 +238,8 @@ export type SampledRankGap = "outside-top-k" | "capture-off" | "ids-missing";
 
 /**
  * One sampled token of the token alternatives ridge: a token that has an `inference.sampling.candidates` event.
- * Plain data, built by `derivePipeline`; rows are never shared between requests.
+ * Plain data, built by `tokenRidgeRows` (./tokenRidge) from a source that `derivePipeline` keeps; rows are never
+ * shared between requests, and no two rows of a ridge have the same `eventId`.
  */
 export interface TokenRidgeRow {
     /** The events' `request_id`; "" when they carry none. */

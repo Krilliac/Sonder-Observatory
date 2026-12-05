@@ -30,11 +30,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Vector2, type Mesh, type MeshStandardMaterial, type Object3D, type PerspectiveCamera, type WebGLRenderer } from "three";
 import { derivePipeline, MAX_TOKENS } from "../../src/inference3d/derive";
 import { deepSyntheticFixture, ollamaPoolFixture, tokenRidgeFixture } from "../../src/inference3d/fixtures";
-import type { PipelineModel, TokenCandidates } from "../../src/inference3d/model";
+import type { PipelineModel, TokenCandidates, TokenRidgeRow } from "../../src/inference3d/model";
 import { buildEntityRows, buildRidgeEntityRows, renderFallbackTable, renderSelectionPanel, ridgeReadoutRow } from "../../src/inference3d/panelEntities";
 import { renderLegend, renderPipelineSummary } from "../../src/inference3d/panelViews";
 import { InferenceScene, layoutScene, PLANE_DEPTH, type RidgeViewInput, type ScenePalette } from "../../src/inference3d/scene";
-import { chooseTokenRidge, ridgeCandidatesText, ridgeWords, ridgeWordsInput, sampledRankText, tokenRidgeRowId } from "../../src/inference3d/tokenRidge";
+import { chooseTokenRidge, ridgeCandidatesText, ridgeWords, ridgeWordsInput, sampledRankText, tokenRidgeRowId, tokenRidgeRows } from "../../src/inference3d/tokenRidge";
 import { SCHEMA_ID, type ObservatoryEvent } from "../../src/protocol/events";
 
 // ------------------------------------------------------------- the oracles
@@ -484,6 +484,21 @@ function fixtures(): Fixture[] {
     repeated.candidates("r1", 1, 5).tokenOnly("r1", 5).candidates("r1", 3, 1);
     out.push({ name: "repeated candidates events", events: repeated.events });
 
+    // No request id, and candidates events sent again for tokens 3 and 1, and twice for the newest token.
+    const requestlessRepeated = new Recording().start();
+    for (let i = 0; i < 4; i += 1) {
+        requestlessRepeated.token(null, i);
+    }
+    requestlessRepeated.candidates(null, 3, 5).candidates(null, 1, 2).tokenOnly(null, 4).candidates(null, 4, 2).candidates(null, 4, 4);
+    out.push({ name: "a requestless stream with repeated candidates events", events: requestlessRepeated.events });
+
+    // No request id and no index: nothing ties a candidates event to a token event or to another candidates event.
+    const requestlessIndexless = new Recording().start();
+    for (let i = 0; i < 4; i += 1) {
+        requestlessIndexless.tokenOnly(null, null).candidates(null, null);
+    }
+    out.push({ name: "a requestless stream without token indexes", events: requestlessIndexless.events });
+
     const indexless = new Recording().start().request("r1");
     for (let i = 0; i < 4; i += 1) {
         indexless.candidates("r1", null).tokenOnly("r1", null);
@@ -670,6 +685,33 @@ describe("pipeline view parity with the view before the ridge", () => {
             }
         }
         expect(checked).toBeGreaterThan(3);
+    });
+
+    it("no two rows of a ridge share an entity id: every fixture, cursor, kept source and selection", () => {
+        let ridges = 0;
+        for (const fixture of all) {
+            for (const nowNs of cursors(fixture.events)) {
+                const model = derivePipeline(
+                    fixture.events.filter((e) => e.mono_ns <= nowNs),
+                    { nowNs },
+                );
+                const shown = new Set<readonly TokenRidgeRow[]>([
+                    model.tokenRidge,
+                    ...[...model.tokenRidgeSources.values()].map(tokenRidgeRows),
+                    ...selections(model).map((selected) => chooseTokenRidge(model, selected).rows),
+                ]);
+                for (const rows of shown) {
+                    const ids = rows.map(tokenRidgeRowId);
+                    if (new Set(ids).size !== ids.length) {
+                        expect.fail(`${fixture.name} @ ${nowNs}: rows share an id: ${ids.join(" ")}`);
+                    }
+                    // So the entity rows are one per row, and the readout's row is the entity's row.
+                    expect(buildRidgeEntityRows(rows, new Map()).size).toBe(rows.length);
+                    ridges += rows.length > 1 ? 1 : 0;
+                }
+            }
+        }
+        expect(ridges).toBeGreaterThan(all.length);
     });
 
     it("D1 as the cursor advances: a selected token keeps its readout while it is a row of the shown ridge, after the pipeline's rows stopped listing it", () => {

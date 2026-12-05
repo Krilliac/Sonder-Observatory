@@ -184,11 +184,26 @@ draw.
   A token without a candidates event (stride, or the per-request cap) is
   left out. It is not drawn as an empty row.
 - Candidates without a request id are grouped by producer stream and
-  session, one row per candidates event. They are keyed by the event, not by
-  token index: an index names a token only within a request, and a second
-  generation in the same session starts again at 0. The words then say
-  "events without a request id" and "candidates event" where they would say
-  "request" and "token".
+  session, one row per token. A token is known there by its session, its
+  index and the token event it stands on. A later candidates event for the
+  same session and index replaces the token's row in place, as it does with
+  a request id, so one token has one row and one entity id, and the row
+  shows the newer event. A token event with that index that carries a
+  probability, between the two candidates events, starts a new token
+  instead: an index names a token only
+  within a request, and that is how a second generation in the same
+  session, whose indexes start again at 0, keeps its own rows. Events
+  without an `index` cannot be tied to one another, so each candidates
+  event without one is a row of its own, with its own id. No two rows of a
+  ridge share an entity id; `pipeline-parity.test.ts` checks that for every
+  fixture, cursor and kept request. The words then say "events without a
+  request id" where they would say "request", and the first column of the
+  table is headed "Candidates event" instead of "Token". The legend entry
+  and the caption say "one candidates event per row" and "the newest rows":
+  every row shows one candidates event, but not every candidates event has
+  a row, and a row that took a later event keeps its place, so the rows are
+  not called the newest events. The note counts every candidates event next
+  to the rows shown.
 - Counts: the note gives the number of candidates events of the request at
   the cursor, how many of them had no readable candidate, and the rows shown
   ("at most 32"). The counts are read off the events and kept for every
@@ -238,8 +253,9 @@ draw.
   replaced. The section is the path without WebGL 2 and while the context is
   lost. It does not describe the bars beside Output of the pipeline view,
   which may be another request's token. Its heading, note and scrolling
-  region are created once; an update replaces the table body, the caption
-  and the note text, so the scroll position is kept. It is hidden when there
+  region are created once; an update replaces the table body, the caption,
+  the first column's head and the note text, so the scroll position is
+  kept. It is hidden when there
   are no candidates events at the cursor. The reason is then in the "Top
   alternatives" part of the token panel and in "Capabilities", as before.
 - Picking: every row drawn in the Token alternatives view is a token entity
@@ -248,6 +264,10 @@ draw.
   The selection readout names its candidates. "Scene entities" lists the
   ridge's rows only while the Token alternatives view draws them; in the
   pipeline view it lists what it did before (at most two token entities).
+  In the Token alternatives view it lists what that view draws: a token of
+  the pipeline's that is not a row of the shown ridge is left out, because
+  the bars beside Output are not drawn there, and the scene marks no
+  selection for it. Its readout stays while it is selected.
   Ridge bars have the pick priority of output points, so of a bar and a
   point under the pointer the nearer one is picked.
 - Read model: `derivePipeline` keeps the candidates per request
@@ -268,7 +288,22 @@ draw.
   event carried, so the probability and the text of the sampled token from
   the later token event are missing, and the row's event is the candidates
   event. Sonder Inference sends the token event first and a request id, so
-  it is not affected; `token-ridge.test.ts` pins the behaviour. In a live
+  it is not affected; `token-ridge.test.ts` pins the behaviour. If such a
+  stream then sends that token's candidates again, the token event in
+  between makes it a new token and there are two rows, each with its own
+  id. The same happens when enough newer token entities separate the two
+  candidates events for the token panel to have dropped the token (it keeps
+  the last 40 to 80, `MAX_TOKENS`). `token-ridge.test.ts` pins both. The
+  legend entry of
+  the Token alternatives view does not mention candidates events without a
+  readable candidate; the note does. "Newest" means last arrived
+  everywhere, so a producer that sends candidates out of token order gets
+  its rows, and its front row, in arrival order. A selected request that
+  the scene no longer keeps still decides which rows the section shows
+  while its candidates are kept. No unit test builds `Inference3DPanel`:
+  its wiring (`select`, `render`, `applyRidge`, `listedRows`,
+  `sceneSelection`, `entityRow`) is covered by `e2e/inference3d.spec.ts`
+  only, and the functions it calls by the unit tests. In a live
   stream, when the shown request ends and the next request has a single
   candidates event, the Token alternatives view returns to the pipeline
   view until that request's second row arrives. The button is hidden for

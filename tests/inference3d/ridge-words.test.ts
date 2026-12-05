@@ -12,7 +12,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { MAX_RIDGE_REQUESTS, TOKEN_RIDGE_ROWS, type TokenRidgeRow } from "../../src/inference3d/model";
-import { ridgeWords, TOKEN_RIDGE_COLUMNS, type RidgeView, type RidgeWords, type RidgeWordsInput } from "../../src/inference3d/tokenRidge";
+import { ridgeWords, TOKEN_RIDGE_COLUMNS, tokenRidgeRowId, type RidgeView, type RidgeWords, type RidgeWordsInput } from "../../src/inference3d/tokenRidge";
 
 type Selection = RidgeWordsInput["selection"];
 
@@ -89,7 +89,7 @@ const GRID: Case[] = (() => {
                                                 cases.push({
                                                     input,
                                                     words,
-                                                    all: [words.note, words.caption, words.summary, words.sceneLabel, ...words.legend.map((l) => l.text)],
+                                                    all: [words.note, words.caption, words.rowHead, words.summary, words.sceneLabel, ...words.legend.map((l) => l.text)],
                                                     name: JSON.stringify({ view, count, requestless, events, readable, front, reached, after, toned, selection, unnamed, wide }),
                                                 });
                                             }
@@ -124,6 +124,23 @@ const SELECTION = /The (?:selected (?:request|runtime turn) sel-1 has|candidates
 describe("ridgeWords: invariants over the state grid", () => {
     it("covers the grid", () => {
         expect(GRID).toHaveLength(3 * 3 * 2 * 3 * 2 * 5 * 3 * 2 * 4 * 2 * 2);
+    });
+
+    it("no two rows of a case share an entity id", () => {
+        everyCase(({ input }) => {
+            const ids = input.rows.map(tokenRidgeRowId);
+            if (new Set(ids).size !== ids.length) {
+                expect.fail(`rows share an id: ${ids.join(" ")}`);
+            }
+        });
+    });
+
+    it("the first column's head says what a row is: a token of a request, or a candidates event without a request id", () => {
+        everyCase(({ input, words }) => {
+            if (words.rowHead !== (input.requestless ? "Candidates event" : "Token")) {
+                expect.fail(`rowHead is ${words.rowHead}`);
+            }
+        });
     });
 
     it("I1: outside the ridge view there is no legend entry, summary clause or scene label", () => {
@@ -213,6 +230,30 @@ describe("ridgeWords: invariants over the state grid", () => {
         });
     });
 
+    it("a group without a request id: nothing claims a row for every candidates event, or that the rows are the newest events", () => {
+        // A later candidates event for the same token takes the earlier one's row, so there can be fewer rows than
+        // candidates events below the cap. What is always true: every row shows one candidates event.
+        let fewerRows = 0;
+        everyCase(({ input, words, all }) => {
+            if (!input.requestless) {
+                return;
+            }
+            fewerRows += input.rows.length < Math.min(input.readable, TOKEN_RIDGE_ROWS) ? 1 : 0;
+            for (const text of all) {
+                if (/rows? (?:of bars )?per candidates event|newest candidates events/.test(text.replace(SELECTION, ""))) {
+                    expect.fail(`a row per candidates event is claimed: ${text}`);
+                }
+            }
+            if (!words.caption.includes("one candidates event per row, newest row first")) {
+                expect.fail(`caption: ${words.caption}`);
+            }
+            if (input.view === "ridge" && !words.legend[0]!.text.includes(`one candidates event per row, the ${input.rows.length} newest rows (at most ${TOKEN_RIDGE_ROWS})`)) {
+                expect.fail(`legend: ${words.legend[0]!.text}`);
+            }
+        });
+        expect(fewerRows).toBeGreaterThan(100);
+    });
+
     it("I7: the selection sentence is there exactly when a selected request's rows are not the ones shown", () => {
         everyCase(({ input, words }) => {
             const inNote = SELECTION.exec(words.note);
@@ -284,6 +325,7 @@ describe("ridgeWords: the exact wording", () => {
         expect(ridgeWords(base)).toEqual({
             note: `${COUNT} The scene's Token alternatives button shows these rows close up. ${SELECT}`,
             caption: CAPTION,
+            rowHead: "Token",
             legend: [],
             summary: "",
             sceneLabel: "",
@@ -296,6 +338,7 @@ describe("ridgeWords: the exact wording", () => {
         expect(ridgeWords({ ...base, view: "ridge" })).toEqual({
             note: `${COUNT} The scene shows these rows, the newest in front. ${SELECT}`,
             caption: CAPTION,
+            rowHead: "Token",
             legend: [
                 {
                     swatch: "i3d-sw-ridge",
@@ -318,6 +361,7 @@ describe("ridgeWords: the exact wording", () => {
         expect(ridgeWords({ ...base, view: "none" })).toEqual({
             note: `${COUNT} ${SELECT}`,
             caption: CAPTION,
+            rowHead: "Token",
             legend: [],
             summary: "",
             sceneLabel: "",
@@ -346,11 +390,13 @@ describe("ridgeWords: the exact wording", () => {
                 "Events without a request id: 4 candidates events (1 without a readable candidate) at the cursor; 3 rows shown, newest first (at most 32). " +
                 `${lag} The scene shows these rows, the newest in front. The scene draws the 5 most probable candidates of each row. ` +
                 `Candidates are labelled by rank (#1 is the most probable). No bar is marked as sampled. ${SELECT}`,
-            caption: "The newest candidates events of one producer stream and session that carry no request id, newest first, at most 32; select one to inspect its evidence",
+            caption:
+                "Rows for the candidates events of one producer stream and session that carry no request id, one candidates event per row, newest row first, at most 32 rows; select one to inspect its evidence",
+            rowHead: "Candidates event",
             legend: [
                 {
                     swatch: "i3d-sw-ridge",
-                    text: `Token alternatives view: one row of bars per candidates event of events without a request id, the 3 newest (at most 32), the newest in front and older rows behind it; across a row up to 5 candidates, most probable on the left; bar height = probability. ${lag}`,
+                    text: `Token alternatives view: rows of bars for events without a request id, one candidates event per row, the 3 newest rows (at most 32), the newest row in front and older rows behind it; across a row up to 5 candidates, most probable on the left; bar height = probability. ${lag}`,
                 },
                 { swatch: "i3d-sw-rowsel", text: "Frame around one row with a block at each end: the selected row" },
             ],
@@ -359,6 +405,26 @@ describe("ridgeWords: the exact wording", () => {
             button: { hidden: false, pressed: true },
             sectionHidden: false,
         });
+    });
+
+    it("no request id and a token's candidates sent again: 3 rows for 4 candidates events, and each sentence is true of that", () => {
+        const words = ridgeWords({ ...base, view: "ridge", requestId: "", requestless: true, events: 4, readable: 4 });
+        expect(base.rows).toHaveLength(3);
+        expect(words.note).toBe(
+            `Events without a request id: 4 candidates events at the cursor; 3 rows shown, newest first (at most 32). The scene shows these rows, the newest in front. ${SELECT}`,
+        );
+        // Not "one row per candidates event": there are four of them and three rows.
+        expect(words.legend[0]!.text).toBe(
+            "Token alternatives view: rows of bars for events without a request id, one candidates event per row, the 3 newest rows (at most 32), the newest row in front and older rows behind it, tinted toward the panel colour with age; across a row up to 5 candidates, most probable on the left; bar height = probability.",
+        );
+        // Not "the newest candidates events": the older event of the repeated token is among the newest and has no row.
+        expect(words.caption).toBe(
+            "Rows for the candidates events of one producer stream and session that carry no request id, one candidates event per row, newest row first, at most 32 rows; select one to inspect its evidence",
+        );
+        expect(words.rowHead).toBe("Candidates event");
+        expect(words.summary).toBe("; token alternatives view: 3 rows of events without a request id");
+        expect(words.sceneLabel).toBe("Token alternatives · events without a request id");
+        expect(words.legend.at(-1)!.text).toBe("Frame around one row with a block at each end: the selected row");
     });
 
     it("lag, index form: how far the output has reached against the newest token shown", () => {
@@ -402,6 +468,7 @@ describe("ridgeWords: the exact wording", () => {
             expect(ridgeWords({ ...base, view, rows: [], events: 0, readable: 0 })).toEqual({
                 note: "",
                 caption: CAPTION,
+                rowHead: "Token",
                 legend: [],
                 summary: "",
                 sceneLabel: "",

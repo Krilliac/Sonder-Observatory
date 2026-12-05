@@ -10,7 +10,7 @@ import type { KvPhysical, KvPool, PipelineModel } from "./model";
 import { STAGES } from "./model";
 import { fmtBytes, fmtMs, fmtProbabilityBasis, fmtRate } from "./panelViews";
 import type { TokenRidgeRow } from "./model";
-import { ridgeRowDetail, sampledRankText, sampledTokenText, tokenRidgeRowId, type RidgeWords } from "./tokenRidge";
+import { ridgeRowDetail, ridgeRowsById, sampledRankText, sampledTokenText, tokenRidgeRowId, type RidgeWords } from "./tokenRidge";
 
 export interface EntityRow {
     id: string;
@@ -152,8 +152,8 @@ export function buildEntityRows(
  */
 export function buildRidgeEntityRows(rows: readonly TokenRidgeRow[], requestLabels: ReadonlyMap<string, string>): Map<string, EntityRow> {
     const out = new Map<string, EntityRow>();
-    for (const row of rows) {
-        const id = tokenRidgeRowId(row);
+    // Through `ridgeRowsById`, like `ridgeReadoutRow`: an id means the same row in both.
+    for (const [id, row] of ridgeRowsById(rows)) {
         // The token panel's format for a token row's state.
         const probState = row.probability !== null ? `p ${row.probability.toFixed(3)}` : "no probability";
         const basisLabel = fmtProbabilityBasis(row.probabilityBasis);
@@ -186,8 +186,40 @@ export function ridgeReadoutRow(
         return undefined;
     }
     const known = pipelineRows.get(id);
-    const row = ridgeRows.find((r) => tokenRidgeRowId(r) === id);
+    const row = ridgeRowsById(ridgeRows).get(id);
     return known && row ? { ...known, measures: `${known.measures}: ${ridgeRowDetail(row)}` } : ridgeEntity;
+}
+
+/**
+ * Whether the "Token alternatives" view draws an entity. It draws what the pipeline view draws except the bars
+ * beside Output, so a token is drawn only as a row of the shown ridge.
+ */
+export function ridgeViewDraws(id: string, pipelineRows: ReadonlyMap<string, EntityRow>, ridgeEntities: ReadonlyMap<string, EntityRow>): boolean {
+    if (ridgeEntities.has(id)) {
+        return true;
+    }
+    const row = pipelineRows.get(id);
+    return row !== undefined && row.kind !== "token";
+}
+
+/**
+ * Rows of "Scene entities" in the "Token alternatives" view: every entity that view draws (`ridgeViewDraws`).
+ * The pipeline's rows without the tokens the view does not draw, then the ridge's rows that the pipeline's rows
+ * do not list. A token that both list keeps the pipeline's row.
+ */
+export function ridgeViewEntityRows(pipelineRows: ReadonlyMap<string, EntityRow>, ridgeEntities: ReadonlyMap<string, EntityRow>): Map<string, EntityRow> {
+    const listed = new Map<string, EntityRow>();
+    for (const [id, row] of pipelineRows) {
+        if (ridgeViewDraws(id, pipelineRows, ridgeEntities)) {
+            listed.set(id, row);
+        }
+    }
+    for (const [id, row] of ridgeEntities) {
+        if (!listed.has(id)) {
+            listed.set(id, row);
+        }
+    }
+    return listed;
 }
 
 /** The parts of the "Token alternatives" section that are kept between renders. */
@@ -198,6 +230,8 @@ export interface TokenRidgeSection {
     region: HTMLElement;
     /** The table's caption (for assistive technology); its text is set on every render. */
     caption: HTMLElement;
+    /** Head of the first column; its text is set on every render. */
+    rowHead: HTMLElement;
     body: HTMLElement;
 }
 
@@ -206,6 +240,8 @@ export function createTokenRidgeSection(): TokenRidgeSection {
     const note = h("p", { class: "muted small i3d-ridge-note", "data-testid": "ridge-note" });
     const body = h("tbody");
     const caption = h("caption", { class: "sr-only" });
+    // What a row is depends on the ridge shown, so this head arrives with the words (`ridgeWords`).
+    const rowHead = h("th", { scope: "col", text: "Token" });
     const region = h(
         "div",
         { class: "i3d-table-wrap", tabindex: 0, role: "region", "aria-label": "Token alternatives (text alternative)" },
@@ -217,7 +253,7 @@ export function createTokenRidgeSection(): TokenRidgeSection {
             h(
                 "thead",
                 {},
-                h("tr", {}, ...["Token", "Sampled token", "Top probability", "Rank of the sampled token"].map((t) => h("th", { scope: "col", text: t }))),
+                h("tr", {}, rowHead, ...["Sampled token", "Top probability", "Rank of the sampled token"].map((t) => h("th", { scope: "col", text: t }))),
             ),
             body,
         ),
@@ -229,13 +265,13 @@ export function createTokenRidgeSection(): TokenRidgeSection {
         note,
         region,
     );
-    return { section, note, region, caption, body };
+    return { section, note, region, caption, rowHead, body };
 }
 
 /**
  * Fills the "Token alternatives" section: the shown ridge as a table, one row each, newest first. It is the text
  * equivalent of the ridge (also without WebGL) and its keyboard path: a row's button selects that row. Only the
- * note, the caption and the table body are replaced; the note and the caption arrive finished in `words`
+ * note, the caption, the first column's head and the table body are replaced; the three texts arrive finished in `words`
  * (`ridgeWords` in ./tokenRidge), and nothing here words the ridge. The cells are per-row texts. A focused row
  * button keeps the focus: the new button for the same row is focused after the body is replaced.
  */
@@ -252,6 +288,9 @@ export function renderTokenRidge(
     }
     if (parts.note.textContent !== words.note) {
         parts.note.textContent = words.note;
+    }
+    if (parts.rowHead.textContent !== words.rowHead) {
+        parts.rowHead.textContent = words.rowHead;
     }
     if (words.sectionHidden) {
         parts.body.replaceChildren();
