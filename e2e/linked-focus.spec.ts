@@ -4,7 +4,7 @@ import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page, type TestInfo } from "@playwright/test";
 import { xrayFixtureEvents } from "../scripts/xray-fixture-events.mjs";
 import type { ObservatoryEvent } from "../src/protocol/events";
-import { inspectorEventId, shot } from "./helpers";
+import { inspectorEventId, shot, wideFont } from "./helpers";
 
 /**
  * Linked focus between the 3D Inference and the 3D Memory tabs (src/focus). The recording is the SYNTHETIC X-ray
@@ -904,31 +904,6 @@ for (const theme of ["dark", "light"] as const) {
         expect(await readoutFit(inference(page))).toEqual({ ...WHOLE, text: line });
         expect(await chipWhole(inference(page))).toBe(true);
         expect(await canvasBox(inference(page))).toEqual(before);
-    });
-}
-
-/**
- * A font far wider than the system UI fonts of Windows and macOS, on every text of the page from before the first
- * layout: a monospace face (Consolas on Windows, DejaVu Sans Mono on Linux) is as wide as DejaVu Sans, the face a
- * Linux machine without Inter or Segoe UI falls back to, or wider. With it every OS lays the row out as such a
- * Linux machine does, and the fit tests check the rule and not the fonts of the machine they run on.
- */
-async function wideFont(page: Page): Promise<void> {
-    await page.addInitScript(() => {
-        const style = document.createElement("style");
-        style.textContent = `*, *::before, *::after { font-family: "DejaVu Sans Mono", monospace !important; }`;
-        // An init script runs before the document has its <html>: the style goes in as soon as it does.
-        const add = (): void => void document.documentElement.append(style);
-        if (document.documentElement) {
-            add();
-        } else {
-            new MutationObserver((_, observer) => {
-                if (document.documentElement) {
-                    observer.disconnect();
-                    add();
-                }
-            }).observe(document, { childList: true });
-        }
     });
 }
 

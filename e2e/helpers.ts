@@ -93,3 +93,28 @@ export async function shot(page: Page, testInfo: TestInfo, name: string): Promis
     await testInfo.attach(name, { path: file, contentType: "image/png" });
     return file;
 }
+
+/**
+ * A font far wider than the system UI fonts of Windows and macOS, on every text of the page from before the first
+ * layout: a monospace face (Consolas on Windows, DejaVu Sans Mono on Linux) is as wide as DejaVu Sans, the face a
+ * Linux machine without Inter or Segoe UI falls back to, or wider. With it every OS lays the row out as such a
+ * Linux machine does, and the fit tests check the rule and not the fonts of the machine they run on.
+ */
+export async function wideFont(page: Page): Promise<void> {
+    await page.addInitScript(() => {
+        const style = document.createElement("style");
+        style.textContent = `*, *::before, *::after { font-family: "DejaVu Sans Mono", monospace !important; }`;
+        // An init script runs before the document has its <html>: the style goes in as soon as it does.
+        const add = (): void => void document.documentElement.append(style);
+        if (document.documentElement) {
+            add();
+        } else {
+            new MutationObserver((_, observer) => {
+                if (document.documentElement) {
+                    observer.disconnect();
+                    add();
+                }
+            }).observe(document, { childList: true });
+        }
+    });
+}

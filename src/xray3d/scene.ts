@@ -18,6 +18,7 @@ import {
     Color,
     EdgesGeometry,
     Float32BufferAttribute,
+    Group,
     InstancedMesh,
     LineBasicMaterial,
     LineSegments,
@@ -35,6 +36,8 @@ import {
     type Material,
 } from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { historyFramePoints, type HistoryLayout } from "./historyLayout";
+import { HistoryScene, type HistoryState } from "./historyScene";
 import { fitCamera, framePoints, pickBox, VIEW_DIRECTION, type BlockSlot, type Box, type MemoryLayout, type Vec3 } from "./layout";
 import type { ProjectedLabel } from "./readout";
 import { FAULT_TOKEN, TONES, toneColors, type ResidencyTone } from "./tones";
@@ -105,7 +108,10 @@ export interface MemoryState {
     quietTone?: number | null;
 }
 
-export type SceneHit = { kind: "block"; index: number } | { kind: "gpu"; index: number };
+export type SceneHit = { kind: "block"; index: number } | { kind: "gpu"; index: number } | { kind: "cell"; row: number; slot: number };
+
+/** Which of the two views of the scene is drawn: the map of blocks, or the History surface (`MemoryScene.setView`). */
+export type SceneView = "map" | "history";
 
 export type CameraNudge = "left" | "right" | "up" | "down" | "in" | "out";
 
@@ -113,6 +119,8 @@ export interface MemorySceneOptions {
     reducedMotion: boolean;
     /** A click: the block under it, or null for empty space. */
     onPick(index: number | null): void;
+    /** A click in the History view: the cell under it, or null for empty space. */
+    onPickCell?(cell: { row: number; slot: number } | null): void;
     /** The pointer is over `hit` at these client coordinates; null when it is over nothing or has left. */
     onHover(hit: SceneHit | null, clientX: number, clientY: number): void;
     /** New label positions (only when the camera, the size or the layout changed), with the canvas size in CSS pixels. */
@@ -180,6 +188,13 @@ function shadedBox(): BoxGeometry {
     return geometry;
 }
 
+function sameHit(a: SceneHit, b: SceneHit): boolean {
+    if (a.kind === "cell" || b.kind === "cell") {
+        return a.kind === "cell" && b.kind === "cell" && a.row === b.row && a.slot === b.slot;
+    }
+    return a.kind === b.kind && a.index === b.index;
+}
+
 function capacityFor(count: number): number {
     return Math.max(64, 2 ** Math.ceil(Math.log2(Math.max(1, count))));
 }
@@ -212,6 +227,8 @@ export class MemoryScene {
     private readonly renderer: WebGLRenderer;
     private readonly canvas: HTMLCanvasElement;
     private readonly scene = new Scene();
+    /** Everything of the map (blocks, plates, GPU columns, marks, selection and frames): hidden as a whole in the History view. */
+    private readonly mapRoot = new Group();
     private readonly camera = new PerspectiveCamera(CAMERA_FOV, 1, 0.1, 400);
     private readonly controls: OrbitControls;
     private readonly raycaster = new Raycaster();
@@ -273,6 +290,14 @@ export class MemoryScene {
     private layout: MemoryLayout | null = null;
     /** What the camera frames: the corners and label anchors of the layout shown (computed once per layout). */
     private framed: Vec3[] = [];
+    /** The map's own frame points and labels, kept while the History view is shown. */
+    private mapFramed: Vec3[] = [];
+    private mapLabels: MemoryScene["labels"] = [];
+    private view: SceneView = "map";
+    private history: HistoryScene | null = null;
+    private palette: MemoryPalette;
+    /** The History surface framed last (a model and a slot count): it is framed again only when this changes, or when the view is switched to. */
+    private historyFramedFor = "";
     private state: MemoryState = { tones: [], faulted: [], gpuFill: [] };
     private faultKey = "";
     private faultCount = 0;
@@ -322,9 +347,15 @@ export class MemoryScene {
         }
         const hit = this.hitAt(ev.clientX, ev.clientY);
         if (hit === null) {
-            this.options.onPick(null);
+            if (this.view === "history") {
+                this.options.onPickCell?.(null);
+            } else {
+                this.options.onPick(null);
+            }
         } else if (hit.kind === "block") {
             this.options.onPick(hit.index);
+        } else if (hit.kind === "cell") {
+            this.options.onPickCell?.({ row: hit.row, slot: hit.slot });
         }
     };
     private readonly onPointerMove = (ev: PointerEvent): void => {
@@ -371,6 +402,7 @@ export class MemoryScene {
         this.canvas = renderer.domElement;
         this.options = options;
         this.reducedMotion = options.reducedMotion;
+        this.palette = palette;
         renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
 
         this.ground.rotation.x = -Math.PI / 2;
@@ -379,7 +411,8 @@ export class MemoryScene {
         this.selectEdges.visible = false;
         this.selectEdges.renderOrder = 2;
         this.hoverHull.visible = false;
-        this.scene.add(this.ground, this.selectHull, this.selectEdges, this.hoverHull);
+        this.scene.add(this.mapRoot);
+        this.mapRoot.add(this.ground, this.selectHull, this.selectEdges, this.hoverHull);
         this.applyPalette(palette);
 
         this.controls = new OrbitControls(this.camera, this.canvas);
@@ -430,6 +463,8 @@ export class MemoryScene {
         this.groundMaterial.color.set(palette.ground);
         this.gpuShellMaterial.color.set(palette.gpuShell);
         this.gpuFillMaterial.color.set(palette.gpuFill);
+        this.palette = palette;
+        this.history?.applyPalette(palette, this.toneColor);
     }
 
     /** The tone index last written to each block's instance colour, in block order (-1: none yet). For tests. */
@@ -491,19 +526,118 @@ export class MemoryScene {
         this.requestRender();
     }
 
+
+    // -------------------------------------------------------------- the History view
+
+    /** The view drawn. */
+    get currentView(): SceneView {
+        return this.view;
+    }
+
+    /**
+     * Draws the map or the History surface. The map's meshes are only hidden: its layout, its instance buffers and
+     * its counters stay as they are, so coming back writes nothing (`stats` of the map do not move). The camera is
+     * framed on the view switched to.
+     */
+    setView(view: SceneView): void {
+        if (this.disposed || view === this.view) {
+            return;
+        }
+        this.view = view;
+        this.mapRoot.visible = view === "map";
+        this.history?.setVisible(view === "history");
+        this.setHover(null, 0, 0);
+        this.framed = view === "map" ? this.mapFramed : this.history?.current ? historyFramePoints(this.history.current) : [];
+        this.labels = view === "map" ? this.mapLabels : this.historyLabels();
+        this.userMoved = false;
+        this.syncLoop();
+        this.frameCamera();
+    }
+
+    private historyLabels(): MemoryScene["labels"] {
+        const layout = this.history?.current;
+        return layout ? layout.labels.map((l) => ({ id: l.id, text: l.text, ...(l.short !== undefined ? { short: l.short } : {}), kind: l.kind, at: new Vector3(l.x, l.y, l.z), alt: (l.alt ?? []).map((p) => new Vector3(p[0], p[1], p[2])) })) : [];
+    }
+
+    /**
+     * Shows a History layout and its state while the History view is drawn. The same layout object again touches no
+     * instance matrix and makes nothing; another one rewrites them. The camera is framed again only for another
+     * model or slot count (the surface has a fixed extent), never for a history that grows or is scrubbed.
+     */
+    showHistory(layout: HistoryLayout, state: HistoryState): void {
+        if (this.disposed) {
+            return;
+        }
+        if (!this.history) {
+            this.history = new HistoryScene(this.box, this.edges);
+            this.scene.add(this.history.root);
+            this.history.applyPalette(this.palette, this.toneColor);
+            this.history.setVisible(this.view === "history");
+        }
+        const moved = this.history.show(layout, state);
+        if (moved) {
+            this.setHover(null, 0, 0);
+            this.labels = this.historyLabels();
+            this.framed = historyFramePoints(layout);
+            this.labelsDirty = true;
+            const framedFor = `${layout.modelKey}|${layout.slots}`;
+            if (this.view === "history" && framedFor !== this.historyFramedFor) {
+                this.userMoved = false;
+                this.frameCamera();
+            }
+            this.historyFramedFor = framedFor;
+        }
+        this.requestRender();
+    }
+
+    /** Counters of the History view's instance buffers, layouts and colour writes (zeros before it was first shown). */
+    get historyStats(): { allocations: number; layouts: number; colorWrites: number } {
+        return this.history ? { ...this.history.stats } : { allocations: 0, layouts: 0, colorWrites: 0 };
+    }
+
+    /** The tone index each History cell was drawn in, in cell order. */
+    get historyTones(): number[] {
+        return this.history?.cellTones ?? [];
+    }
+
+    /** Marks drawn in the History view: one above each cell whose layer took hard faults. */
+    get historyMarks(): number {
+        return this.history?.tickCount ?? 0;
+    }
+
+    /** The column the History view frames as the linked layer's (tests). */
+    get historyLinkedSlot(): number | null {
+        return this.history?.linkedFrameSlot ?? null;
+    }
+
+    /** Client coordinates of the middle of a History cell's top face (tests; reads the canvas rect). */
+    cellScreenPoint(row: number, slot: number): { x: number; y: number } | null {
+        const b = this.history?.boxOf(row, slot);
+        if (!b) {
+            return null;
+        }
+        this.camera.updateMatrixWorld();
+        tmp.set(b.x, b.y + b.sy / 2, b.z).project(this.camera);
+        if (tmp.z > 1 || tmp.z < -1) {
+            return null;
+        }
+        const rect = this.canvas.getBoundingClientRect();
+        return { x: rect.left + ((tmp.x + 1) / 2) * rect.width, y: rect.top + ((1 - tmp.y) / 2) * rect.height };
+    }
+
     private instanced(material: Material, capacity: number): InstancedMesh {
         const mesh = new InstancedMesh(this.box, material, capacity);
         mesh.count = 0;
         // One draw call either way; culling would need the bounding sphere recomputed after every layout.
         mesh.frustumCulled = false;
-        this.scene.add(mesh);
+        this.mapRoot.add(mesh);
         this.stats.allocations += 1;
         return mesh;
     }
 
     private release(mesh: InstancedMesh | null): void {
         if (mesh) {
-            this.scene.remove(mesh);
+            this.mapRoot.remove(mesh);
             // Frees the instance matrix and colour buffers; the shared geometry and material stay.
             mesh.dispose();
         }
@@ -549,11 +683,11 @@ export class MemoryScene {
         while (this.grounds.length < layout.plates.length) {
             const plate = new Mesh(this.plane, this.groundMaterial);
             plate.rotation.x = -Math.PI / 2;
-            this.scene.add(plate);
+            this.mapRoot.add(plate);
             this.grounds.push(plate);
         }
         while (this.grounds.length > Math.max(1, layout.plates.length)) {
-            this.scene.remove(this.grounds.pop()!);
+            this.mapRoot.remove(this.grounds.pop()!);
         }
         this.grounds.forEach((plate, i) => {
             const bb = layout.plates[i];
@@ -566,12 +700,12 @@ export class MemoryScene {
 
         while (this.gpuObjects.length < layout.gpu.length) {
             const pair = { shell: new LineSegments(this.edges, this.gpuShellMaterial), fill: new Mesh(this.box, this.gpuFillMaterial) };
-            this.scene.add(pair.shell, pair.fill);
+            this.mapRoot.add(pair.shell, pair.fill);
             this.gpuObjects.push(pair);
         }
         while (this.gpuObjects.length > layout.gpu.length) {
             const pair = this.gpuObjects.pop()!;
-            this.scene.remove(pair.shell, pair.fill);
+            this.mapRoot.remove(pair.shell, pair.fill);
         }
         layout.gpu.forEach((g, i) => {
             const shell = this.gpuObjects[i]!.shell;
@@ -579,8 +713,12 @@ export class MemoryScene {
             shell.scale.set(g.sx, g.sy, g.sz);
         });
 
-        this.framed = framePoints(layout);
-        this.labels = layout.labels.map((l) => ({ id: l.id, text: l.text, ...(l.short !== undefined ? { short: l.short } : {}), kind: l.kind, at: new Vector3(l.x, l.y, l.z), alt: (l.alt ?? []).map((p) => new Vector3(p[0], p[1], p[2])) }));
+        this.mapFramed = framePoints(layout);
+        this.mapLabels = layout.labels.map((l) => ({ id: l.id, text: l.text, ...(l.short !== undefined ? { short: l.short } : {}), kind: l.kind, at: new Vector3(l.x, l.y, l.z), alt: (l.alt ?? []).map((p) => new Vector3(p[0], p[1], p[2])) }));
+        if (this.view === "map") {
+            this.framed = this.mapFramed;
+            this.labels = this.mapLabels;
+        }
         this.labelsDirty = true;
 
         // The indices of the old layout mean nothing in the new one; the panel selects again after `show`.
@@ -908,7 +1046,7 @@ export class MemoryScene {
                 frame.renderOrder = 2;
                 frame.userData.linkFrame = true;
                 this.linkFrames[i] = frame;
-                this.scene.add(frame);
+                this.mapRoot.add(frame);
             }
             frame.visible = true;
             frame.position.set((min[0]! + max[0]!) / 2, (min[1]! + max[1]!) / 2, (min[2]! + max[2]!) / 2);
@@ -934,11 +1072,11 @@ export class MemoryScene {
         if (!hit || !this.layout) {
             return undefined;
         }
-        return hit.kind === "block" ? this.layout.blocks[hit.index] : this.layout.gpu[hit.index];
+        return hit.kind === "block" ? this.layout.blocks[hit.index] : hit.kind === "gpu" ? this.layout.gpu[hit.index] : undefined;
     }
 
     private setHover(hit: SceneHit | null, clientX: number, clientY: number): void {
-        const same = hit === this.hover || (hit !== null && this.hover !== null && hit.kind === this.hover.kind && hit.index === this.hover.index);
+        const same = hit === this.hover || (hit !== null && this.hover !== null && sameHit(hit, this.hover));
         if (!same) {
             this.hover = hit;
             const b = hit?.kind === "block" ? this.boxOf(hit) : undefined;
@@ -947,7 +1085,8 @@ export class MemoryScene {
                 this.hoverHull.position.set(b.x, b.y, b.z);
                 this.hoverHull.scale.set(b.sx + 0.09, b.sy + 0.09, b.sz + 0.09);
             }
-            this.canvas.style.cursor = hit?.kind === "block" ? "pointer" : "";
+            this.history?.setHover(hit?.kind === "cell" ? hit : null);
+            this.canvas.style.cursor = hit?.kind === "block" || hit?.kind === "cell" ? "pointer" : "";
             this.requestRender();
         }
         if (hit !== null || !same) {
@@ -966,7 +1105,7 @@ export class MemoryScene {
     /** What is under a client point: the nearest block or GPU column, or null. */
     hitAt(clientX: number, clientY: number): SceneHit | null {
         const layout = this.layout;
-        if (!layout) {
+        if (this.view === "history" ? this.history?.current == null : !layout) {
             return null;
         }
         // Per click or hover frame, never per rendered frame: the rect is read fresh so a scrolled page picks correctly.
@@ -981,6 +1120,13 @@ export class MemoryScene {
         const d = this.raycaster.ray.direction;
         const origin: Vec3 = [o.x, o.y, o.z];
         const direction: Vec3 = [d.x, d.y, d.z];
+        if (this.view === "history") {
+            const cell = this.history!.hit(origin, direction);
+            return cell ? { kind: "cell", row: cell.row, slot: cell.slot } : null;
+        }
+        if (!layout) {
+            return null;
+        }
         const block = pickBox(origin, direction, layout.blocks);
         const gpu = pickBox(origin, direction, layout.gpu);
         if (block && (!gpu || block.distance <= gpu.distance)) {
@@ -1220,7 +1366,8 @@ export class MemoryScene {
 
     /** The render loop runs only while something animates on its own: the flash of a faulting block. */
     private syncLoop(): void {
-        const want = this.canWork() && !this.reducedMotion && this.faultCount > 0;
+        // Only the map flashes; nothing of the History view animates.
+        const want = this.canWork() && !this.reducedMotion && this.faultCount > 0 && this.view === "map";
         if (want && this.raf === 0) {
             if (this.frame !== 0) {
                 // The loop draws the next frame; a single frame on top of it would draw twice.
@@ -1302,6 +1449,8 @@ export class MemoryScene {
         this.release(this.pins);
         this.release(this.flashes);
         this.release(this.marks);
+        this.history?.dispose();
+        this.history = null;
         this.blocks = null;
         this.outlines = null;
         this.pins = null;
