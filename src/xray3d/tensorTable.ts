@@ -28,6 +28,7 @@ import {
     CHANGE_NOT_REPORTED_TITLE,
     changeReported,
     changeText,
+    changeTitleText,
     FAULTING_NOW,
     faultsText,
     faultsTitleText,
@@ -37,7 +38,7 @@ import {
     type SortKey,
     type SortState,
 } from "./readout";
-import { fmtResident, RECENCY_TEXT, TONE_TEXT, TONES, type ResidencyTone } from "./tones";
+import { fmtResident, TONE_TEXT, TONES, type ResidencyTone } from "./tones";
 
 export type TableMode = "tensors" | "layers";
 
@@ -108,6 +109,8 @@ export interface TensorTableCallbacks {
 }
 
 export interface TensorTableInput {
+    /** Sample named in last-change tooltips while several models are shown. */
+    changeSample?: string;
     /** Changes when the set of rows changes (not when their values do): the rows are rebuilt. */
     structureKey: string;
     mode: TableMode;
@@ -292,7 +295,7 @@ export class TensorTable {
         };
     }
 
-    private patchRow(els: RowEls, row: MemoryRow, selected: boolean, colour: ColourScale): void {
+    private patchRow(els: RowEls, row: MemoryRow, selected: boolean, colour: ColourScale, changeSample?: string): void {
         const shown = els.shown;
         // The swatch stands first in the cell of the measure the blocks are coloured by (a row has the "Last change"
         // cell whenever the blocks are coloured by it: `render` builds the rows again for that mode).
@@ -340,11 +343,7 @@ export class TensorTable {
                 els.change.textContent = change;
                 shown.change = change;
             }
-            const changeTitle = !reported
-                ? CHANGE_NOT_REPORTED_TITLE
-                : row.lastChangeNs === null
-                  ? "No residency change of this tensor is in view"
-                  : `Last residency change, before X-ray's latest sample: ${RECENCY_TEXT[index]}`;
+            const changeTitle = reported ? changeTitleText(row, index, changeSample) : CHANGE_NOT_REPORTED_TITLE;
             if (changeTitle !== shown.changeTitle) {
                 els.change.title = changeTitle;
                 shown.changeTitle = changeTitle;
@@ -443,7 +442,7 @@ export class TensorTable {
         for (const row of rows) {
             const els = this.els.get(row.id);
             if (els) {
-                this.patchRow(els, row, row.id === input.selectedId, input.colourOf?.(row) ?? input.colour);
+                this.patchRow(els, row, row.id === input.selectedId, input.colourOf?.(row) ?? input.colour, input.changeSample);
             }
         }
 

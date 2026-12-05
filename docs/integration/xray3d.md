@@ -409,9 +409,10 @@ What else follows the view:
   rows, "1 listed in the table (1 has nothing to list)" when some have, and
   nothing about the table when none has (the table then says "No tensors or
   layers to list at the replay cursor."). A model without rows reads
-  "<model> on <node>: nothing to show at the replay cursor." What it says of the
-  table is what the table lists, so the table filter is an input of
-  `shownSummary`. With a filter set the first sentence reads "2 models at
+  "<model> on <node>: nothing to show at the replay cursor." The summary omits
+  " on <node>" only when the label already has a node added to tell twins apart.
+  What it says of the table is what the table lists, so the table filter is an
+  input of `shownSummary`. With a filter set the first sentence reads "2 models at
   the replay cursor, drawn one behind another; the table is filtered to
   <model>." and, without a scene, "2 models at the replay cursor; the table
   is filtered to <model>." (never "listed together in the table" above a
@@ -455,8 +456,9 @@ What else follows the view:
   in the grid; the selection sentences are in `selection.test.ts`; the "Show"
   status line is in `show-all.test.ts`. Not in the grid or a test of their
   own in this view: the picker's two fixed labels ("Table rows", "All"), the
-  change and resident tooltips of a table cell, and the GPU hover's owner
-  line. Its input is the state: the models shown with their rows and scales,
+  resident tooltip of a table cell, and the GPU hover's owner line. The
+  change tooltip is checked for one and several models in `show-words.test.ts`.
+  The inputs to `shownWords` are the models shown with their rows and scales,
   the mode shown, the scene ("webgl", "none", "lost"), the table filter, the
   sort, the GPU owners and the layout. Six rules hold for all of that text
   together in every state (`tests/xray3d/words-grid.ts`):
@@ -471,9 +473,8 @@ What else follows the view:
   5. A model has one name everywhere (summary, filter phrase, legend,
      notices, the table's Model cell, the scene), no two models share one,
      and a sentence that lists models lists exactly the ones it is true of.
-     One exception, in the scene only: a label longer than 47 characters is
-     cut at its end, so two long names that differ only at the end read the
-     same there (see "Limits").
+     Long scene labels keep both ends. If shortened names coincide, a
+     number in the omitted middle keeps them distinct (see "Limits").
   6. No number, and no "none" or "no change", for what a model does not
      report.
 - **Scene labels** of several models also keep clear of the colour key
@@ -956,20 +957,13 @@ synthetic banner).
   none for others (an X-ray upgraded between two mappings in one recording)
   are not covered by a test: the names and the selection's mapping sentence
   are checked with all mappings numbered and with none numbered.
-- The screenshots of "All models" in `test-results/shots` were not judged
-  again after the wording changes of 2026-12-04; no layout changed, and the
-  1024x768 overlap assertions still pass.
-- A model's name in the scene is cut to 47 characters and "…". The part that
-  tells two mappings of one file apart (the mapping, the node) is at the end
-  of the name, so two such models whose file name is 47 characters or longer
-  carry the same label in the scene; the label has no tooltip. The legend,
-  the table, the summary and the hover label keep the full names. The grid
-  has no name that long.
-- With several X-ray instances, "measured from X-ray's latest sample" (the
-  "Last change" legend, the pin line, the change tooltip) means each model's
-  own latest sample. Tensors of two models that changed at the same moment
-  can therefore stand in different tones when the two were last sampled at
-  different times. The words do not say "its model's".
+- The updated All-view wording still needs a browser check of the screenshots
+  in `test-results/shots` and the 1024×768 overlap assertions.
+- Scene labels fit within 48 UTF-16 code units and have no tooltip. The
+  legend, table, summary and hover label give the full names.
+- Last change is relative to each model's latest sample. Two tensors that
+  changed at the same moment can have different tones if their models were
+  sampled at different times.
 - Inherited from the one-model view: a model with a residency sample that
   carries no layers gets the notice "No residency sample at the replay cursor
   yet" beside a summary that quotes that sample; and a model whose X-ray
@@ -982,12 +976,8 @@ synthetic banner).
   and models with different row groups. The legend's "Rows, back to front"
   line for models with different groups has no test; it was read correct in
   review for three states.
-- Smaller: without WebGL, in a mode other than Resident with one model in the
-  Resident tones, the legend's second run of five swatches has no heading;
-  the summary can read "m.gguf · host-b on host-b" when the name already
-  carries the node; the canvas's name counts models that have nothing to
-  show; "Select a block in the scene or a row of the table" is also said
-  without WebGL (inherited).
+- Without WebGL the selection prompt still says "Select a block in the scene
+  or a row of the table" (inherited).
 - A model's name in the scene is placed by the same width estimate as the
   other labels. A long name above a narrow model can cost that model's GPU
   column its label; the legend, the hover label and the GPU list still name

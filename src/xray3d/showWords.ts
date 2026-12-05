@@ -11,7 +11,7 @@
 import type { XrayGpuAdapter } from "../xray/model";
 import type { MemoryLayout } from "./layout";
 import type { Xray3dModel } from "./model";
-import { canvasNoteText, faultLegendText, faultsTraced, UNTRACED_TEXT, type ColourKey, type MemoryNotice, type MemoryRow } from "./readout";
+import { canvasNoteText, COLOUR_LABEL, faultLegendText, faultsTraced, latestSample, UNTRACED_TEXT, type ColourKey, type MemoryNotice, type MemoryRow } from "./readout";
 import {
     gpuLegendText,
     gpuListTitle,
@@ -74,6 +74,8 @@ export interface LegendEntry {
 
 /** The words of the table of several models. */
 export interface ShownTableWords {
+    /** The sample a tensor's last-change tooltip measures from, even with a table filter. */
+    changeSample: string;
     /** The rows listed: every model's, or the rows of the model the table is filtered to. */
     rows: readonly MemoryRow[];
     mode: "tensors" | "layers";
@@ -158,6 +160,10 @@ function legendOf(input: ShownWordsInput): LegendEntry[] {
     }
     if (input.scene === "none") {
         // Without the canvas there is no key in its frame: the tones (the table uses them) are listed here.
+        if (residentTones) {
+            const names = drawn.filter((s) => s.scale.by === by).map((s) => s.label);
+            sentence("mode-tones", `${COLOUR_LABEL[by]} tones (${names.join("; ")})`);
+        }
         for (const t of words.tones) {
             item(`xray-${TONES[t.tone]!}`, t.text);
         }
@@ -174,7 +180,7 @@ function legendOf(input: ShownWordsInput): LegendEntry[] {
         item("x3d-sw-axis", `Left to right in ${where}: embeddings, then the layers in order, then output`);
         item("x3d-sw-rows", sameRows ? `Rows of ${where}, back to front: ${rowsOf[0] ?? ""}` : `Rows, back to front: ${tensors.map((s, i) => `${s.label}: ${rowsOf[i] ?? ""}`).join("; ")}`);
         if (pinned.length > 0) {
-            item("x3d-sw-fault", faultLegendText(input.reducedMotion, pinned.length === drawn.length ? "" : names(pinned)));
+            item("x3d-sw-fault", faultLegendText(input.reducedMotion, pinned.length === drawn.length ? "" : names(pinned), shown.length > 1));
         }
     }
     if (scene) {
@@ -209,6 +215,7 @@ function tableOf(input: ShownWordsInput): ShownTableWords {
     return {
         rows,
         mode,
+        changeSample: latestSample(input.shown.length > 1),
         title,
         caption: `${title} of ${shownTableOf(rows, only ? only.label : null)} at the replay cursor. Activate a row to open its evidence event in the Inspector; Up and Down move between rows.`,
         count: shownCountText(rows, modelsListed(rows), input.sorted),
@@ -221,6 +228,9 @@ function tableOf(input: ShownWordsInput): ShownTableWords {
 /** Every sentence of the view of several models in the state `input`. */
 export function shownWords(input: ShownWordsInput): ShownWords {
     const { shown, by, only } = input;
+    const drawn = input.layout.models.filter((slot) => slot.count > 0).length;
+    const empty = shown.length - drawn;
+    const map = `3D memory map of ${drawn} ${drawn === 1 ? "model" : "models"}`;
     // Whose GPU memory is listed: every process of a model shown that reports an adapter.
     const reporting = input.owners.filter((o) => o.gpu.length > 0);
     return {
@@ -228,7 +238,7 @@ export function shownWords(input: ShownWordsInput): ShownWords {
         colourReasons: shownColourReasons(shown),
         facts: shownFactsText(shown),
         notices: shownNotices(shown, input.scene !== "none", only ? only.label : null),
-        canvasLabel: `3D memory map of ${shown.length} models`,
+        canvasLabel: input.scene !== "webgl" ? "3D memory map" : empty === 0 ? map : `${map}. ${empty} ${empty === 1 ? "model has" : "models have"} nothing to draw.`,
         // Without WebGL 2 there is no canvas to put a note in, and nothing is said of drawing.
         canvasNote:
             input.scene === "none"

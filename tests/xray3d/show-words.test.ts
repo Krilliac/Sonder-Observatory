@@ -6,7 +6,7 @@
  * grid of thousands of states costs a few milliseconds per rule.
  */
 import { describe, expect, it } from "vitest";
-import { faultsTitleText, rowFacts, type MemoryRow } from "../../src/xray3d/readout";
+import { changeTitleText, faultsTitleText, rowFacts, rowTone, type MemoryRow } from "../../src/xray3d/readout";
 import { buildCase, buildGrid, RULES, type Case, type Said, type Spec } from "./words-grid";
 
 const grid = buildGrid();
@@ -106,12 +106,21 @@ describe("the rules see a sentence that breaks them", () => {
         expect(refused("what is said of the scene", noScene)).toEqual([]);
         expect(refused("what is said of the scene", saying(noScene, { where: "notice", text: "Nothing is drawn until X-ray reports one." })).length).toBe(1);
         expect(refused("what is said of the scene", saying(state({ modes: ["T", "N"] }), { where: "legend", text: "Back to front: the models one behind another (m.gguf · xr-a)" })).length).toBe(1);
+        const partial = state({ modes: ["T", "N"] });
+        expect(refused("what is said of the scene", { ...partial, words: { ...partial.words, canvasLabel: "3D memory map of 2 models" } })).toHaveLength(1);
     });
 
     it("the names", () => {
         expect(refused("a model has one name", mixed)).toEqual([]);
         expect(refused("a model has one name", saying(mixed, { where: "notice layers", text: "m.gguf on host: Per-tensor detail needs Sonder X-ray 0.2.0 or newer.", of: first.model.key })).length).toBe(1);
         expect(refused("a model has one name", saying(mixed, { where: "legend", text: "Left to right in m.gguf: embeddings, then the layers in order, then output" })).length).toBe(1);
+        const twins = state({ modes: ["T", "T", "N", "N"], names: "mappings" });
+        const sceneNames = twins.said.filter((t) => t.where === "scene name").map((t) => t.text);
+        expect(sceneNames).toHaveLength(2);
+        expect(sceneNames[0]).toMatch(/….* · mapping 1$/);
+        expect(sceneNames[1]).toMatch(/….* · mapping 2$/);
+        const same = twins.said.map((t) => (t.where === "scene name" ? { ...t, text: sceneNames[0]! } : t));
+        expect(refused("a model has one name", { ...twins, said: same })).toHaveLength(1);
     });
 
     it("a number for what is not reported", () => {
@@ -124,6 +133,42 @@ describe("the rules see a sentence that breaks them", () => {
 describe("the sentences the review found untrue, whole", () => {
     const A = "m.gguf · xr-a";
     const B = "m.gguf · xr-b";
+
+    it("names the sample of the tensor's model, including when the table is filtered to one model", () => {
+        const c = state({ modes: ["T", "T"], chosen: "recency", filter: "first" });
+        expect(c.words.legend.find((e) => e.what === "colour")?.text).toBe("Colour: time since the tensor's resident share last changed by 5 points or more, measured from its model's latest sample");
+        const changed = c.words.table.rows.find((r) => r.lastChangeNs !== null)!;
+        const tone = rowTone(changed, c.only!.scale);
+        expect(changeTitleText(changed, tone, c.words.table.changeSample)).toBe("Last residency change, before its model's latest sample: 1–10 min");
+        expect(changeTitleText(changed, tone)).toBe("Last residency change, before X-ray's latest sample: 1–10 min");
+    });
+
+    it("puts the model names immediately before each group of swatches in the mixed no-WebGL legend", () => {
+        for (const chosen of ["recency", "faults"] as const) {
+            const c = state({ modes: ["L", "T", "T", "N"], names: "files", chosen, faults: "first", scene: "none" });
+            const first = c.words.legend.findIndex((e) => e.what === "resident-tones");
+            const groups = c.words.legend.slice(first, first + 12);
+            const [a, b, third] = c.shown.map((s) => s.label);
+            const resident = chosen === "recency" ? a : `${b}; ${third}`;
+            const mode = chosen === "recency" ? `Last change tones (${b}; ${third})` : `Hard faults tones (${a})`;
+            expect(groups.map((e) => e.kind)).toEqual(["text", ...Array(5).fill("resident"), "text", ...Array(5).fill("swatch")]);
+            expect(groups[0]?.text).toBe(`Resident tones (${resident}): the same five colours, by the share that is resident in RAM`);
+            expect(groups[6]?.text).toBe(mode);
+        }
+        expect(state({ modes: ["T", "T"], chosen: "recency", scene: "none" }).words.legend.some((e) => e.what === "mode-tones")).toBe(false);
+    });
+
+    it("names the node once in a summary of twins on different nodes", () => {
+        const summary = state({ modes: ["T", "T"], names: "nodes" }).words.summary;
+        expect(summary).toContain("m.gguf · host (synthetic data): 21 tensors");
+        expect(summary).toContain("m.gguf · host-2 (synthetic data): 21 tensors");
+    });
+
+    it("counts the models with blocks in the canvas name, independently of the table filter", () => {
+        expect(state({ modes: ["T", "L"] }).words.canvasLabel).toBe("3D memory map of 2 models");
+        expect(state({ modes: ["T", "N"], filter: "empty" }).words.canvasLabel).toBe("3D memory map of 1 model. 1 model has nothing to draw.");
+        expect(state({ modes: ["N", "N"] }).words.canvasLabel).toBe("3D memory map of 0 models. 2 models have nothing to draw.");
+    });
 
     it("without a scene, a model without rows is not 'listed together in the table'", () => {
         const c = state({ modes: ["T", "N"], scene: "none" });
@@ -167,12 +212,12 @@ describe("the sentences the review found untrue, whole", () => {
         expect(texts(c, "x3d-sw-axis")).toEqual([`Left to right in ${B}: embeddings, then the layers in order, then output`, `Left to right in ${A}: one slab per layer, in order`]);
         expect(texts(c, "x3d-sw-rows")).toEqual([`Rows of ${B}, back to front: attn, ffn, norm`]);
         expect(texts(c, "x3d-sw-size")).toEqual([`Block length in ${B}, front to back: tensor size (16× the bytes = 2× the length); 1 MiB or less is the shortest, 1 GiB or more the longest`]);
-        expect(texts(c, "x3d-sw-fault")).toEqual([`Pin above a block of ${B}: hard page faults since X-ray's latest sample at the cursor; the block also flashes`]);
+        expect(texts(c, "x3d-sw-fault")).toEqual([`Pin above a block of ${B}: hard page faults since its model's latest sample at the cursor; the block also flashes`]);
         expect(texts(c, "x3d-sw-models")).toEqual([`Back to front: the models one behind another (${A}; ${B})`]);
         const both = state({ modes: ["T", "T"] });
         expect(texts(both, "x3d-sw-axis")).toEqual(["Left to right in each model: embeddings, then the layers in order, then output"]);
         expect(texts(both, "x3d-sw-rows")).toEqual(["Rows of each model, back to front: attn, ffn, norm"]);
-        expect(texts(both, "x3d-sw-fault")).toEqual(["Pin above a block: hard page faults since X-ray's latest sample at the cursor; the block also flashes"]);
+        expect(texts(both, "x3d-sw-fault")).toEqual(["Pin above a block: hard page faults since its model's latest sample at the cursor; the block also flashes"]);
         // One model drawn: nothing stands behind another, and the axes are that model's.
         const one = state({ modes: ["T", "N"] });
         expect(texts(one, "x3d-sw-models")).toEqual([]);

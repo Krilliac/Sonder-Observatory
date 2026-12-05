@@ -37,9 +37,25 @@ import {
     type SortKey,
 } from "../../src/xray3d/readout";
 import { FAULT_TOKEN } from "../../src/xray3d/tones";
+import { modelShortLabels, showModels, shownSummary } from "../../src/xray3d/showAll";
 import { GIB, KIB, layersModel, MIB, tensor, tensorModel } from "./support";
 
 const read = (rel: string): string => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");
+
+describe("All models label wiring", () => {
+    it("computes the listed models' names once and shares that map with the rows and words", () => {
+        // The panel owns the map across render() and words(), so this checks that wiring without a DOM stand-in.
+        const source = read("../../src/xray3d/xray3dPanel.ts").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+        expect(source.match(/\bmodelShortLabels\s*\(/g)).toHaveLength(1);
+        const render = source.slice(source.indexOf("private render(): void {"), source.indexOf("private scaleOf("));
+        const assignment = /this\.(\w+)\s*=\s*modelShortLabels\(view\.models\);/.exec(render);
+        expect(assignment, "render computes the map for the current listed models").not.toBeNull();
+        const shared = `this.${assignment![1]!}`;
+        expect(render).toContain(`showModels(this.inView, ${shared}, this.colourChosen)`);
+        const words = source.slice(source.indexOf("private words(): ShownWords {"), source.indexOf("private renderNotices(): void {"));
+        expect(words).toContain(`labels: ${shared},`);
+    });
+});
 
 describe("XRAY3D_HINT", () => {
     it("is the flat Memory panel's hint, word for word", () => {
@@ -357,6 +373,31 @@ describe("the words of the view", () => {
         // Layers mode has no tensor count; an unmapped model has no resident share.
         expect(modelFacts(layersModel([1, 1]))).toEqual(["llama", "2 layers", "resident 2.0 GiB of 4.0 GiB (50%)"]);
         expect(modelFacts(layersModel([1, 1], { unmapped: true }))).toEqual(["llama", "2 layers"]);
+    });
+
+    it.each([
+        ["weights · host · q4.gguf", "host"],
+        ["weights · east · rack · q4.gguf", "east · rack"],
+        ["m.gguf · host", "host"],
+        ["m.gguf · host-b", "host"],
+    ])("keeps the node location for the file name %s", (modelFile, node) => {
+        const model = tensorModel([], { modelFile, node });
+        expect(summaryText(model, [], false)).toBe(`${modelFile} on ${node}: nothing to draw at the replay cursor. No residency sample at the replay cursor yet.`);
+        expect(summaryText(model, [], false, " · mapping 1")).toBe(`${modelFile} · mapping 1 on ${node}: nothing to draw at the replay cursor. No residency sample at the replay cursor yet.`);
+        const shown = showModels([model], modelShortLabels([model]), "resident").shown;
+        expect(shownSummary(shown, () => false)).toContain(`${modelFile} on ${node}: nothing to show at the replay cursor.`);
+    });
+
+    it("keeps the node once when modelShortLabels adds it to a twin's label", () => {
+        const models = [tensorModel([], { key: "xr-a|m.gguf", instance: "xr-a", node: "host" }), tensorModel([], { key: "xr-b|m.gguf", instance: "xr-b", node: "east · rack" })];
+        const labels = modelShortLabels(models);
+        expect([...labels.values()]).toEqual(["m.gguf · host", "m.gguf · east · rack"]);
+        const shown = showModels(models, labels, "resident").shown;
+        const summary = shownSummary(shown, () => false);
+        for (const model of models) {
+            expect(summary).toContain(`m.gguf · ${model.node}: nothing to show at the replay cursor.`);
+            expect(summary).not.toContain(`m.gguf · ${model.node} on ${model.node}`);
+        }
     });
 
     it("summary, tensors mode: the model, the tensor count, the resident share and the spread over the tones", () => {

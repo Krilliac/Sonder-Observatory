@@ -2570,7 +2570,7 @@ test.describe("3D Memory: Show", () => {
         await expect(legend.locator('li[data-legend="model"]')).toHaveText(shownModelLines("faults", at.shown));
         await expect(legend).toContainText(`${unlit.label}: ${unlit.rows.length} tensors, in the Resident tones (Hard faults: needs X-ray started with --hard-faults)`);
         await expect(legend.locator('li[data-legend="untraced"]')).toHaveText(`Hard faults: not traced for ${unlit.label}. Start its sonder-xray elevated with --hard-faults to mark faulting blocks.`);
-        await expect(legend.locator("li").filter({ hasText: "Pin above a block" })).toHaveText([`Pin above a block of ${coloured.label}: hard page faults since X-ray's latest sample at the cursor; the block also flashes`]);
+        await expect(legend.locator("li").filter({ hasText: "Pin above a block" })).toHaveText([`Pin above a block of ${coloured.label}: hard page faults since its model's latest sample at the cursor; the block also flashes`]);
         await expect(legend).not.toContainText("each model's own");
         // Nothing is drawn from fault data the model does not have: its blocks keep their resident tones.
         expect(await drawnTones(page)).toEqual(at.shown.flatMap((s) => s.rows.map((r) => rowTone(r, s.scale))));
@@ -2697,6 +2697,7 @@ test.describe("3D Memory: Show", () => {
         expect(await hook(page, (h) => [h.webgl, h.blockCount()])).toEqual([true, listed.rows.length]);
         const said = shownSummary(at.shown, () => true);
         expect(said.startsWith("2 models at the replay cursor, 1 drawn (1 has nothing to draw). ")).toBe(true);
+        await expect(page.locator("#view-xray3d canvas")).toHaveAccessibleName("3D memory map of 1 model. 1 model has nothing to draw.");
         await expect(page.locator("#x3d-summary")).toHaveText(said);
         const legend = page.getByRole("list", { name: "3D Memory legend" });
         // One model has blocks: nothing stands behind another, and no axis is "each model's".
@@ -2877,8 +2878,12 @@ test.describe("3D Memory: Show", () => {
             expect(byId.get(r.id)).toEqual([r.id, "not reported", "X-ray reports no residency changes for this row: its model has no per-tensor list in view", false]);
         }
         // A tensor has its own value, and the swatch beside it.
+        expect(tensors.rows.some((r) => r.lastChangeNs !== null)).toBe(true);
         for (const r of tensors.rows) {
             expect([byId.get(r.id)![1], byId.get(r.id)![3]]).toEqual([changeText(r, tensors.scale), true]);
+            if (r.lastChangeNs !== null) {
+                expect(byId.get(r.id)![2]).toContain("before its model's latest sample:");
+            }
         }
         expect(tensors.rows.some((r) => changeText(r, tensors.scale) === "no change in view")).toBe(true);
         // A layer cell has no size, group or type (X-ray's layer samples carry none): each cell says so in the same words, none is a dash or blank.

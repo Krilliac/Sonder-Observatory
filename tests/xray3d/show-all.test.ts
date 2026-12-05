@@ -20,6 +20,7 @@ import {
     MODEL_GAP_STEP,
     MODEL_LABEL_MAX,
     modelGap,
+    sceneModelLabels,
     type Bounds,
     type MemoryLayout,
     type ModelPart,
@@ -68,6 +69,67 @@ function family(count: number): Xray3dModel[] {
 function boxOf(b: Bounds): { x: number; y: number; z: number; sx: number; sy: number; sz: number } {
     return { x: (b.min[0] + b.max[0]) / 2, y: (b.min[1] + b.max[1]) / 2, z: (b.min[2] + b.max[2]) / 2, sx: b.max[0] - b.min[0], sy: b.max[1] - b.min[1], sz: b.max[2] - b.min[2] };
 }
+
+describe("sceneModelLabels: distinct names within the scene's length limit", () => {
+    it("leaves short names and names exactly at the limit unchanged", () => {
+        const names = ["m.gguf · mapping 1", "a".repeat(MODEL_LABEL_MAX)];
+        expect(sceneModelLabels(names)).toEqual(names);
+    });
+
+    it("keeps the start and distinguishing mapping and node ends of long twins", () => {
+        const file = `${"long-model-file-".repeat(8)}.gguf`;
+        const names = [`${file} · mapping 1 · host-a`, `${file} · mapping 2 · host-b`];
+        const labels = sceneModelLabels(names);
+        expect(new Set(labels).size).toBe(names.length);
+        labels.forEach((label, i) => {
+            expect(label.startsWith("long-model-file-")).toBe(true);
+            expect(label.endsWith(i === 0 ? "mapping 1 · host-a" : "mapping 2 · host-b")).toBe(true);
+            expect(label).toContain("…");
+            expect(label.length).toBeLessThanOrEqual(MODEL_LABEL_MAX);
+        });
+    });
+
+    it("tells apart differences hidden in the middle and reserves literal short names", () => {
+        const names = ["a", "b"].map((middle) => `${"p".repeat(35)}${middle}${"q".repeat(35)}`);
+        const literal = sceneModelLabels([names[0]!])[0]!;
+        const labels = sceneModelLabels([...names, literal]);
+        expect(labels[2]).toBe(literal);
+        expect(new Set(labels).size).toBe(labels.length);
+        for (const label of labels) {
+            expect(label.endsWith("q".repeat(20))).toBe(true);
+            expect(label.length).toBeLessThanOrEqual(MODEL_LABEL_MAX);
+        }
+    });
+
+    it("assigns each colliding full name the same label when input order is reversed", () => {
+        const names = ["a", "b"].map((middle) => `${"p".repeat(35)}${middle}${"q".repeat(35)}`);
+        const forward = sceneModelLabels(names);
+        const reversed = sceneModelLabels([...names].reverse());
+        expect(new Set(forward).size).toBe(names.length);
+        expect(reversed).toEqual([...forward].reverse());
+    });
+
+    it("keeps surrogate pairs intact when a numbered collision cuts through both pairs", () => {
+        const names = ["a", "b"].map((middle) => `${"a".repeat(22)}🪐${middle.repeat(40)}🧠${"z".repeat(21)}`);
+        const labels = sceneModelLabels(names);
+        expect(labels[0]).toBe(`${"a".repeat(22)}🪐…🧠${"z".repeat(21)}`);
+        expect(labels[1]).toBe(`${"a".repeat(22)}…1…${"z".repeat(21)}`);
+        for (const label of labels) {
+            expect(label.length).toBeLessThanOrEqual(MODEL_LABEL_MAX);
+            expect(Array.from(label).every((character) => character.length === 2 || !/[\uD800-\uDFFF]/.test(character))).toBe(true);
+        }
+    });
+
+    it("never leaves half of an astral character at either cut boundary", () => {
+        const name = `${"a".repeat(23)}🪐${"middle".repeat(10)}🧠${"z".repeat(22)}`;
+        expect(sceneModelLabels([name])).toEqual([`${"a".repeat(23)}…${"z".repeat(22)}`]);
+        const astral = sceneModelLabels([`${"🪐".repeat(40)} · mapping 1`])[0]!;
+        expect(astral).toContain("🪐");
+        expect(astral.endsWith(" · mapping 1")).toBe(true);
+        expect(astral.length).toBeLessThanOrEqual(MODEL_LABEL_MAX);
+        expect(Array.from(astral).every((character) => character.length === 2 || !/[\uD800-\uDFFF]/.test(character))).toBe(true);
+    });
+});
 
 describe("resolveShow: the control follows the number of models in view", () => {
     it("has two options, One model first, and One model is what a new tab shows", () => {
@@ -275,7 +337,19 @@ describe("layoutModels: the models one behind another", () => {
         const layout = layoutModels([{ model: family(1)[0]!, label: long, process: "xr-a" }, { model: family(2)[1]!, label: "b.gguf", process: "xr-a" }], NO_GPU);
         const text = layout.labels.find((l) => l.id === "model:0")!.text;
         expect(text).toHaveLength(MODEL_LABEL_MAX);
-        expect(text.endsWith("…")).toBe(true);
+        expect(text).toBe(`${long.slice(0, 24)}…${long.slice(-23)}`);
+    });
+
+    it("two mappings of a long file have distinct scene labels with their mapping suffixes", () => {
+        const modelFile = `${"long-file-name-".repeat(7)}.gguf`;
+        const models = [1, 2].map((mapping) => mappedModel("xr-a", mapping, 4, { modelFile, model: "twins" }));
+        const labels = layoutModels(parts(models), NO_GPU).labels.filter((label) => label.kind === "model").map((label) => label.text);
+        expect(labels).toHaveLength(2);
+        expect(new Set(labels).size).toBe(2);
+        labels.forEach((label, i) => {
+            expect(label.endsWith(` · mapping ${i + 1}`)).toBe(true);
+            expect(label.length).toBeLessThanOrEqual(MODEL_LABEL_MAX);
+        });
     });
 
     it("a model without blocks takes no room and has no name in the scene; the others stand as they would without it", () => {
@@ -286,6 +360,20 @@ describe("layoutModels: the models one behind another", () => {
         expect(withIt.models.map((m) => [m.count, m.bounds === null])).toEqual([[without.models[0]!.count, false], [0, true], [without.models[1]!.count, false]]);
         expect(withIt.blocks).toEqual(without.blocks);
         expect(withIt.labels.filter((l) => l.kind === "model").map((l) => l.id)).toEqual(["model:0", "model:2"]);
+    });
+
+    it("an undrawn model with a colliding name does not rename a drawn model", () => {
+        const [waitingName, visibleName] = ["a", "b"].map((middle) => `${"p".repeat(35)}${middle}${"q".repeat(35)}`);
+        const waiting: ModelPart = {
+            model: tensorModel([], { key: "xr-a#9", mode: "none" }),
+            label: waitingName!,
+            process: "xr-a",
+        };
+        const visible: ModelPart = { model: family(1)[0]!, label: visibleName!, process: "xr-a" };
+        const alone = layoutModels([visible], NO_GPU).labels.filter((label) => label.kind === "model").map((label) => label.text);
+        const withWaiting = layoutModels([waiting, visible], NO_GPU).labels.filter((label) => label.kind === "model").map((label) => label.text);
+        expect(alone).toHaveLength(1);
+        expect(withWaiting).toEqual(alone);
     });
 
     it("layers-mode and tensors-mode models stand in one layout; with no tensors model the mode is layers, with no block it is empty", () => {

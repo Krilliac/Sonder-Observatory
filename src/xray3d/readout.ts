@@ -330,9 +330,13 @@ export function modelFacts(model: Xray3dModel): string[] {
  * in place of the file name and `mapping`, so the summary calls it what the rest
  * of the page does; a model without rows then has "nothing to show", because
  * the sentence is also said where there is no scene to draw in.
+ * `nameHasNode`: `modelShortLabels` added a node qualifier to `name`, so the
+ * location is already shown. File-name contents alone never establish this.
  */
-export function summaryText(model: Xray3dModel, rows: readonly MemoryRow[], synthetic: boolean, mapping = "", scale?: ColourScale, listed = true, name: string | null = null): string {
-    const who = `${name ?? `${model.modelFile}${mapping}`} on ${model.node}${synthetic ? " (synthetic data)" : ""}`;
+export function summaryText(model: Xray3dModel, rows: readonly MemoryRow[], synthetic: boolean, mapping = "", scale?: ColourScale, listed = true, name: string | null = null, nameHasNode = false): string {
+    const label = name ?? `${model.modelFile}${mapping}`;
+    const location = name !== null && nameHasNode ? "" : ` on ${model.node}`;
+    const who = `${label}${location}${synthetic ? " (synthetic data)" : ""}`;
     if (model.unmapped) {
         return `${who}: unmapped at the replay cursor, so no tensors are drawn.`;
     }
@@ -412,12 +416,16 @@ export function canvasNoteText(scene: { contextLost: boolean; blocks: number; gp
 /** What a row that faulted since X-ray's latest sample is tagged with (hover label, selection readout, table). */
 export const FAULTING_NOW = "faulting now";
 
+export function latestSample(several: boolean): string {
+    return several ? "its model's latest sample" : "X-ray's latest sample";
+}
+
 /**
  * The legend entry of the fault pin; the flash is named only while it is shown (not with reduced motion). `of`:
  * the names of the models whose blocks can have a pin, while several models are shown and not all of them can.
  */
-export function faultLegendText(reducedMotion: boolean, of = ""): string {
-    return `Pin above a block${of === "" ? "" : ` of ${of}`}: hard page faults since X-ray's latest sample at the cursor${reducedMotion ? "" : "; the block also flashes"}`;
+export function faultLegendText(reducedMotion: boolean, of = "", several = false): string {
+    return `Pin above a block${of === "" ? "" : ` of ${of}`}: hard page faults since ${latestSample(several)} at the cursor${reducedMotion ? "" : "; the block also flashes"}`;
 }
 
 /**
@@ -687,7 +695,7 @@ export function capital(text: string): string {
  * tones name it themselves); `tones` are the five tones in words, in the key's order, for the legend without WebGL
  * (there is no canvas, so no key in its frame); `note` is an extra line ("" for none).
  */
-export function colourLegend(scale: ColourScale): { lead: string; tones: ToneEntry[]; note: string } {
+export function colourLegend(scale: ColourScale, several = false): { lead: string; tones: ToneEntry[]; note: string } {
     const order = KEY_ORDER[scale.by];
     if (scale.by === "faults") {
         return {
@@ -698,7 +706,7 @@ export function colourLegend(scale: ColourScale): { lead: string; tones: ToneEnt
     }
     if (scale.by === "recency") {
         return {
-            lead: "Colour: time since the tensor's resident share last changed by 5 points or more, measured from X-ray's latest sample",
+            lead: `Colour: time since the tensor's resident share last changed by 5 points or more, measured from ${latestSample(several)}`,
             tones: order.map((tone) => ({ tone, text: capital(RECENCY_TEXT[tone]) })),
             note: "",
         };
@@ -719,6 +727,11 @@ export const CHANGE_NOT_REPORTED_TITLE = "X-ray reports no residency changes for
  */
 export function changeReported(row: Pick<MemoryRow, "bytes">, scale: ColourScale): boolean {
     return scale.by === "recency" && row.bytes !== null;
+}
+
+/** Tooltip for a reported change time, relative to the sample named by the current view. */
+export function changeTitleText(row: MemoryRow, tone: ToneIndex, sample = latestSample(false)): string {
+    return row.lastChangeNs === null ? "No residency change of this tensor is in view" : `Last residency change, before ${sample}: ${RECENCY_TEXT[tone]}`;
 }
 
 /** The value of the table's "Last change" column: "12 s ago" (rounded down, `fmtAge`), or that no change is in view. */

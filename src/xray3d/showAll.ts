@@ -114,6 +114,11 @@ function apart(labels: readonly string[], add: (index: number) => string): strin
     return labels.map((l, i) => ((count.get(l) ?? 0) > 1 ? `${l}${add(i)}` : l));
 }
 
+/** Short names and the model keys whose names include an added node qualifier. */
+export interface ModelShortLabels extends Map<string, string> {
+    readonly nodeQualified: ReadonlySet<string>;
+}
+
 /**
  * A short name per listed model, by model key, for the gap labels of the scene, the table's Model column, the
  * legend and the readout: the file, " · mapping N" where two models of one producer share a name (as the picker
@@ -124,14 +129,16 @@ function apart(labels: readonly string[], add: (index: number) => string): strin
  * names in one process, which the picker tells apart by neither) get the mapping number, and where there is none,
  * or it does not help, the model's key.
  */
-export function modelShortLabels(models: readonly Xray3dModel[]): Map<string, string> {
+export function modelShortLabels(models: readonly Xray3dModel[]): ModelShortLabels {
     const base = models.map((m) => `${m.modelFile}${xrayMappingSuffix(m, models)}`);
+    const nodeQualified = new Set<string>();
     let labels = models.map((m, i) => {
         const twins = models.filter((_, j) => j !== i && base[j] === base[i]);
         if (twins.length === 0) {
             return base[i]!;
         }
         if (twins.every((t) => t.node !== m.node)) {
+            nodeQualified.add(m.key);
             return `${base[i]!} · ${m.node}`;
         }
         // A twin in the same instance is not told apart by the instance: left to the mapping number below.
@@ -142,7 +149,7 @@ export function modelShortLabels(models: readonly Xray3dModel[]): Map<string, st
         return m.mapping !== null && xrayMappingSuffix(m, models) === "" ? ` · mapping ${m.mapping}` : "";
     });
     labels = apart(labels, (i) => ` · ${models[i]!.key}`);
-    const out = new Map<string, string>();
+    const out = Object.assign(new Map<string, string>(), { nodeQualified });
     models.forEach((m, i) => out.set(m.key, labels[i]!));
     return out;
 }
@@ -152,6 +159,8 @@ export interface ShownModel {
     model: Xray3dModel;
     /** Its short name (`modelShortLabels`). */
     label: string;
+    /** Whether `modelShortLabels` added the node to its name. */
+    nodeQualified: boolean;
     /** Its rows: `index` is the block index in the whole scene, `id` starts with the model's key, `model` names it. */
     rows: MemoryRow[];
     /** Its own scale: the mode shown, or Resident when the mode shown has no data for this model. */
@@ -360,13 +369,13 @@ export function shownColourUnavailable(by: Xray3dColourBy, models: readonly { mo
  * total. A model the chosen mode has no data for is drawn in the Resident tones and carries the reason; when no
  * model has the data, Resident is shown for all and `fallback` says so, as in the one-model view.
  */
-export function showModels(models: readonly Xray3dModel[], labels: ReadonlyMap<string, string>, chosen: Xray3dColourBy): ShownModels {
+export function showModels(models: readonly Xray3dModel[], labels: ReadonlyMap<string, string> & { readonly nodeQualified?: ReadonlySet<string> }, chosen: Xray3dColourBy): ShownModels {
     let first = 0;
     const parts = models.map((model, slot) => {
         const label = labels.get(model.key) ?? model.modelFile;
         const rows = buildRows(model).map((r): MemoryRow => ({ ...r, index: first + r.index, id: shownRowId(model.key, r.id), model: { key: model.key, label, slot } }));
         first += rows.length;
-        return { model, label, rows };
+        return { model, label, nodeQualified: labels.nodeQualified?.has(model.key) ?? false, rows };
     });
     const none = shownColourUnavailable(chosen, parts);
     const by = none === null ? chosen : "resident";
@@ -456,7 +465,7 @@ export function shownColourLegend(by: Xray3dColourBy, shown: readonly ShownModel
             note: coloured.length > 0 && coloured.every((s) => s.scale.faultMax === 0) ? "No hard faults recorded" : "",
         };
     }
-    return colourLegend({ by, faultMax: 0, faultsUnknown: 0, nowNs: 0, perTensor: true });
+    return colourLegend({ by, faultMax: 0, faultsUnknown: 0, nowNs: 0, perTensor: true }, shown.length > 1);
 }
 
 function count(n: number, one: string, many: string): string {
@@ -497,7 +506,7 @@ export function shownModelLines(by: Xray3dColourBy, shown: readonly ShownModel[]
  * of the table, and "The table below lists every tensor." is said only of the model whose rows are in the table.
  */
 export function shownSummary(shown: readonly ShownModel[], synthetic: (model: Xray3dModel) => boolean, webgl = true, only: Pick<ShownModel, "model" | "label"> | null = null): string {
-    const each = shown.map((s) => summaryText(s.model, s.rows, synthetic(s.model), "", s.scale, only === null || only.model.key === s.model.key, s.label));
+    const each = shown.map((s) => summaryText(s.model, s.rows, synthetic(s.model), "", s.scale, only === null || only.model.key === s.model.key, s.label, s.nodeQualified));
     const n = shown.length;
     const drawn = shown.filter((s) => s.rows.length > 0).length;
     const without = `${n - drawn} ${n - drawn === 1 ? "has" : "have"} nothing to`;
