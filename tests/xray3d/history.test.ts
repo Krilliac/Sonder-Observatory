@@ -473,6 +473,14 @@ describe("a merged row's fault count", () => {
         expect(cellFacts(merged, 0)).toContain("hard faults at least 3");
         expect(cellFacts(merged, 1)).toContain("hard faults not known");
         expect(faultsListText(h, merged)).toBe("L0, others not known");
+        // Only the listed layer has an unknown sample; every other layer is a known 0, so nothing is hedged.
+        const listedOnly = mergeSamples(
+            [0, 1].map((i) => ({ eventId: `g${i}`, faultsEventId: `k${i}`, ns: i, ordinal: i, shares: [1, 1, 1], faults: i === 0 ? [null, 0, 0] : [3, 0, 0], tickFaults: null })),
+            3,
+        );
+        expect(listedOnly.marks).toEqual(["faults", "none", "none"]);
+        expect(cellFacts(listedOnly, 0)).toContain("hard faults at least 3");
+        expect(faultsListText(h, listedOnly)).toBe("L0");
     });
 });
 

@@ -714,7 +714,8 @@ reason and the Map stays. The choice is kept per page and returns when its data
 does. Switching views changes visibility only: the Map's scene is not rebuilt
 (`sceneStats().layouts` and `allocations` are unchanged) and the canvas does not
 move (the History sentence for "Colour by" is the legend's first line, not a
-line above the canvas; under reduced motion the motion note's line stays, empty).
+line above the canvas; under reduced motion the motion note is empty in History,
+and a hidden, `aria-hidden` copy of its text keeps the note's height).
 
 - Left to right the layers (one column per layer cell when X-ray buckets
   layers), front to back X-ray's samples, newest at the front. Height and

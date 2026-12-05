@@ -253,9 +253,9 @@ function cameraControls(onAction: (action: CameraAction) => void): HTMLElement {
     return group;
 }
 
-/** Models whose last drawn extent is remembered (a re-map is a new model, so a long live session sees many). */
 const MOTION_NOTE = "Reduced motion: a faulting block is marked but does not flash.";
 
+/** Models whose last drawn extent is remembered (a re-map is a new model, so a long live session sees many). */
 const EXTENTS_KEPT = 32;
 
 /** The `title` of the "File order" button with one model shown (`FILE_ORDER_TITLE_ALL` of showWords.ts with several). */
