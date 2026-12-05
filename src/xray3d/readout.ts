@@ -73,6 +73,12 @@ export interface MemoryRow {
     lastChangeNs: number | null;
     /** Event to open for this row; "" when there is none. */
     evidenceId: string;
+    /**
+     * Only in "Show: All models" (`showModels` in showAll.ts): the model the row belongs to, the name it is shown by
+     * and its place among the models shown. The row's `id` then starts with the model's key, so it is unique among
+     * the models, and `index` counts through all of them.
+     */
+    model?: { key: string; label: string; slot: number };
 }
 
 /**
@@ -138,7 +144,7 @@ export function buildRows(model: Xray3dModel | null): MemoryRow[] {
     return [];
 }
 
-export type SortKey = "file" | "name" | "layer" | "group" | "type" | "bytes" | "ratio" | "faults" | "change";
+export type SortKey = "file" | "name" | "layer" | "group" | "type" | "bytes" | "ratio" | "faults" | "change" | "model";
 
 export interface SortState {
     key: SortKey;
@@ -158,6 +164,7 @@ const FIRST_DIR: Record<SortKey, SortState["dir"]> = {
     ratio: "asc",
     faults: "desc",
     change: "desc",
+    model: "asc",
 };
 
 /** The sort after a click on a column header: its first direction, or the other one when it is already the sort key. */
@@ -219,6 +226,8 @@ export function sortRows(rows: readonly MemoryRow[], sort: SortState): MemoryRow
         ratio: (a, b) => sign * (a.ratio - b.ratio),
         faults: (a, b) => numeric(a.faults, b.faults),
         change: (a, b) => numeric(a.lastChangeNs, b.lastChangeNs),
+        // The models in the order they are shown; inside a model the file's order (the tie rule below).
+        model: (a, b) => sign * ((a.model?.slot ?? 0) - (b.model?.slot ?? 0)),
     };
     const compare = by[sort.key];
     out.sort((a, b) => compare(a, b) || a.index - b.index);
@@ -401,7 +410,8 @@ export function faultsText(row: Pick<MemoryRow, "faults" | "faultBytes" | "fault
  * one) a tensor's lines state all three measures in every mode: the resident share, the hard faults and the last
  * residency change, the last as its range of `RECENCY_TEXT` and not as a running number, so the readout (a live
  * region) changes a few times per change and not with every sample. In Hard faults the fault line also says where
- * the total stands against the model's maximum. A layer cell has no change line.
+ * the total stands against the model's maximum. A layer cell has no change line. A row of "Show: All models"
+ * (`MemoryRow.model`) names its model in a first line, and `scale` is then that model's own.
  */
 export function rowFacts(row: MemoryRow, scale?: ColourScale): string[] {
     const what: string[] = [];
@@ -415,6 +425,10 @@ export function rowFacts(row: MemoryRow, scale?: ColourScale): string[] {
         what.push(row.layer >= 0 ? `layer ${row.layer}` : "outside the layers", `group ${row.group}`);
     }
     const lines: string[] = [];
+    if (row.model) {
+        // Several models are shown: whose tensor this is comes first.
+        lines.push(`model ${row.model.label}`);
+    }
     if (what.length > 0) {
         lines.push(what.join(" · "));
     }
@@ -533,7 +547,7 @@ function tracingReason(tracing: string): string {
     return /[()]/.test(why) ? `Hard-fault tracing is ${state}, ${why}` : `Hard-fault tracing is ${state} (${why})`;
 }
 
-function lowerFirst(text: string): string {
+export function lowerFirst(text: string): string {
     return text === "" ? text : `${text[0]!.toLowerCase()}${text.slice(1)}`;
 }
 
@@ -746,7 +760,7 @@ export function memoryNotices(model: Xray3dModel | null, webgl: boolean): Memory
 export interface ProjectedLabel {
     id: string;
     text: string;
-    kind: "row" | "cap" | "layer" | "gpu";
+    kind: "row" | "cap" | "layer" | "gpu" | "model";
     x: number;
     y: number;
     /** False when the anchor is behind the camera. */
@@ -763,12 +777,13 @@ function labelWidth(label: Pick<ProjectedLabel, "kind" | "text">): number {
     return label.kind === "row" ? label.text.length * 6.7 + 2 : label.text.length * 7 + 10;
 }
 
-/** Where a label's box sits relative to its anchor: rows end at it, GPU names sit above it, the rest hang below it. */
+/** Where a label's box sits relative to its anchor: rows end at it, GPU names sit above it, a model's name ends at it and sits above it, the rest hang below it. */
 const LABEL_ANCHOR: Record<ProjectedLabel["kind"], { dx: number; dy: number }> = {
     row: { dx: -1, dy: -0.5 },
     cap: { dx: -0.5, dy: 0 },
     layer: { dx: -0.5, dy: 0 },
     gpu: { dx: -0.5, dy: -1 },
+    model: { dx: -1, dy: -1 },
 };
 
 /** Box of a label, with a width estimated from its length (no text is measured; the estimate only decides what to drop). */
@@ -787,11 +802,16 @@ export function labelBox(label: ProjectedLabel): { left: number; top: number; wi
  * text would cross the left or right edge is moved in along x instead of
  * dropped. A label that does not fit at its anchor is tried at its other
  * anchors (`alt`) in order before it is dropped. A label that moved is
- * returned as a copy carrying the `x` and `y` it was placed at.
+ * returned as a copy carrying the `x` and `y` it was placed at. A model's
+ * name (the views of several models) is moved in along x like a centred
+ * label, and down when it would cross the top edge, so the model furthest
+ * back keeps its name in a tight canvas. `avoid` are boxes over the canvas
+ * that no label may touch (the colour key while several models are shown): a
+ * label is kept clear of them as of a label placed before it.
  */
-export function cullLabels(labels: readonly ProjectedLabel[], width: number, height: number): ProjectedLabel[] {
+export function cullLabels(labels: readonly ProjectedLabel[], width: number, height: number, avoid: readonly ReturnType<typeof labelBox>[] = []): ProjectedLabel[] {
     const kept: ProjectedLabel[] = [];
-    const boxes: ReturnType<typeof labelBox>[] = [];
+    const boxes: ReturnType<typeof labelBox>[] = [...avoid];
     /** The label at this anchor, when it fits there. */
     const place = (source: ProjectedLabel): boolean => {
         if (!source.visible) {
@@ -799,13 +819,17 @@ export function cullLabels(labels: readonly ProjectedLabel[], width: number, hei
         }
         let label = source;
         let box = labelBox(label);
-        const centred = label.kind === "cap" || label.kind === "gpu";
+        const centred = label.kind === "cap" || label.kind === "gpu" || label.kind === "model";
         if (centred && label.x >= 0 && label.x <= width && box.width <= width) {
             const shift = Math.max(0, -box.left) - Math.max(0, box.left + box.width - width);
             if (shift !== 0) {
                 label = { ...label, x: label.x + shift };
                 box = labelBox(label);
             }
+        }
+        if (label.kind === "model" && box.top < 0 && label.y >= 0 && label.y <= height) {
+            label = { ...label, y: label.y - box.top };
+            box = labelBox(label);
         }
         if (box.left < 0 || box.top < 0 || box.left + box.width > width || box.top + box.height > height) {
             return false;

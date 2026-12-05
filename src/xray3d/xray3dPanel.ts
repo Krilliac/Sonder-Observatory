@@ -6,7 +6,8 @@
  * resident in RAM at the replay cursor, or, by the "Colour by" switch, by its
  * cumulative hard faults or by the time since its residency last changed. The
  * scene is drawn by scene.ts from the layout of layout.ts; this module owns
- * the DOM around it: the model picker, the "Colour by" switch, the camera
+ * the DOM around it: the model picker, the "Show" switch (one model, or all
+ * of them one behind another), the "Colour by" switch, the camera
  * buttons, the colour key inside the canvas frame, the
  * hover label, the selection readout under the canvas, the legend, the GPU
  * list and the tensor table (the text alternative of the canvas and the whole
@@ -20,7 +21,7 @@ import { h } from "../renderer/dom";
 import { fmtBytes, xrayMappingSuffix, xrayMappingTitle, type XrayGpuAdapter } from "../xray/model";
 // The tone classes (.xray-cold ... .xray-full) of the flat Memory panel colour the legend and the table here too.
 import "../xray/xray.css";
-import { layoutKey, layoutModel, type Bounds, type MemoryLayout } from "./layout";
+import { layoutKey, layoutModel, layoutModels, layoutModelsKey, type Bounds, type MemoryLayout } from "./layout";
 import { buildXray3dView, xray3dStamp, type Xray3dModel, type Xray3dView } from "./model";
 import {
     buildRows,
@@ -48,6 +49,7 @@ import {
     rowTone,
     sortRows,
     summaryText,
+    TABLE_SCROLL_CUE,
     tableCountText,
     UNTRACED_TEXT,
     XRAY3D_HINT,
@@ -66,7 +68,31 @@ import {
     type MemoryState,
     type SceneHit,
 } from "./scene";
-import { TensorTable } from "./tensorTable";
+import {
+    modelShortLabels,
+    modelsInView,
+    resolveShow,
+    SHOW_LABEL,
+    SHOW_MODES,
+    SHOW_REASON_ID,
+    SHOW_STATUS_ID,
+    shownColourKey,
+    shownColourLegend,
+    shownColourReasons,
+    shownCountText,
+    shownGpu,
+    shownModelLines,
+    shownNotices,
+    shownRowId,
+    shownSummary,
+    showModels,
+    showReasonText,
+    type ShownGpu,
+    type ShownModel,
+    type ShowState,
+    type Xray3dShow,
+} from "./showAll";
+import { TensorTable, type TableMode } from "./tensorTable";
 import { COLOUR_MODES, fmtPercent, TONES, type Xray3dColourBy } from "./tones";
 import "./xray3d.css";
 
@@ -114,6 +140,10 @@ export interface Xray3dTestHook {
     colourBy(): Xray3dColourBy;
     /** The tone index (a position in TONES) the scene last drew each block in, in block order (empty without WebGL). */
     blockTones(): number[];
+    /** What "Show" shows at the cursor: the user's choice, or "one" while all models cannot be shown (fewer than two in view, or more than four). */
+    showMode(): Xray3dShow;
+    /** How many models the view shows: the models laid out one behind another in "all", else 1 (0 with no model at the cursor). */
+    modelsShown(): number;
 }
 
 declare global {
@@ -190,6 +220,15 @@ export class Xray3dPanel {
     private readonly unmappedTag: HTMLElement;
     private readonly facts: HTMLElement;
     private readonly lede: HTMLElement;
+    /** "Show": the radio group (on the page only while more than one model is in view) and the radio button of each option. */
+    private readonly showGroup: HTMLElement;
+    private readonly showInputs = new Map<Xray3dShow, HTMLInputElement>();
+    /** Under the control: why "All models" is disabled. Not a live region. */
+    private readonly showReason: HTMLElement;
+    /** Says once that "All models" cannot be shown at the cursor and one model is; empty otherwise. */
+    private readonly showStatus: HTMLElement;
+    private readonly pickerText: HTMLElement;
+    private readonly gpuTitle: HTMLElement;
     /** The radio button of each mode of "Colour by". */
     private readonly colourInputs = new Map<Xray3dColourBy, HTMLInputElement>();
     /** Under the control, for everyone and always while an option is disabled: one line per disabled option saying why. Not a live region. */
@@ -232,7 +271,8 @@ export class Xray3dPanel {
     private stamp: string | null = null;
     private firstVisible: ObservatoryEvent | null = null;
     private dirty = true;
-    private view: Xray3dView = { present: false, models: [], gpu: [], events: new Map() };
+    private view: Xray3dView = { present: false, models: [], gpu: [], gpuByInstance: new Map(), events: new Map() };
+    /** "One model": the model shown. Null in "All models" (`shown` has them) and with no model at the cursor. */
     private model: Xray3dModel | null = null;
     /** The model the user picked; kept while absent, so it comes back when the cursor returns to it. */
     private userKey: string | null = null;
@@ -256,7 +296,25 @@ export class Xray3dPanel {
     private scale: ColourScale = colourScale("resident", null, []);
     private colourStamp = "";
     private keyStamp = "";
+    /** The user's choice of "Show". Kept as long as the panel lives (not across reloads), also while it cannot be shown. */
+    private showChosen: Xray3dShow = "one";
+    /** What "Show" is at the cursor (`resolveShow`). */
+    private showState: ShowState = resolveShow("one", 0);
+    private showStamp = "";
+    /** The models in view at the cursor, in the fixed order they are drawn in (`modelsInView`). */
+    private inView: Xray3dModel[] = [];
+    /** "All models": the models shown together, with their rows and scales. Empty in "One model". */
+    private shown: ShownModel[] = [];
+    /** "All models": per GPU column of the layout, its adapter and process. */
+    private gpuShown: ShownGpu[] = [];
+    /** "All models": the model the table is filtered to (the picker's choice there); null for all. Kept while that model is away. */
+    private filterKey: string | null = null;
+    /**
+     * The row id of the selection as the one-model view names it (a tensor name, or `layer-slot:<n>`), and the key of
+     * the model it was selected in. "All models" finds the row by both; "One model" by the id alone, as before.
+     */
     private selectedId: string | null = null;
+    private selectedModel: string | null = null;
     /** How the selection reads when its row is no longer shown: the row's display name, never its id. */
     private selectedLabel: { name: string; what: "tensor" | "layer cell" } | null = null;
     private hover: SceneHit | null = null;
@@ -286,7 +344,8 @@ export class Xray3dPanel {
         this.motion = window.matchMedia?.("(prefers-reduced-motion: reduce)") ?? null;
         this.hint = h("p", { class: "muted x3d-hint", "data-testid": "x3d-hint", text: XRAY3D_HINT, hidden: true });
         this.picker = h("select", { id: "x3d-model" });
-        this.pickerLabel = h("label", { class: "x3d-picker", hidden: true }, h("span", { text: "Model" }), this.picker);
+        this.pickerText = h("span", { text: "Model" });
+        this.pickerLabel = h("label", { class: "x3d-picker", hidden: true }, this.pickerText, this.picker);
         this.modelName = h("strong", { class: "x3d-model-name" });
         this.syntheticTag = h("span", { class: "tag tag-synthetic", hidden: true, text: "synthetic" });
         this.unmappedTag = h("span", { class: "tag x3d-unmapped", hidden: true, text: "unmapped" });
@@ -306,11 +365,33 @@ export class Xray3dPanel {
             input.addEventListener("click", choose);
             return h("label", { class: "x3d-colour-option", "data-colour": by }, input, COLOUR_LABEL[by]);
         });
+        // "Show": native radio buttons too. The group is on the page only while more than one model is in view, so a
+        // recording with one model has no such control.
+        const showOptions = SHOW_MODES.map((mode) => {
+            const input = h("input", { type: "radio", name: "x3d-show", value: mode, checked: mode === this.showChosen });
+            this.showInputs.set(mode, input);
+            // "click" also covers a click on "One model" while it stands in for "All models" (it is checked already).
+            const choose = (): void => {
+                if (input.checked) {
+                    this.setShow(mode);
+                }
+            };
+            input.addEventListener("change", choose);
+            input.addEventListener("click", choose);
+            return h("label", { class: "x3d-show-option", "data-show": mode }, input, SHOW_LABEL[mode]);
+        });
+        this.showGroup = h("div", { class: "x3d-show", role: "radiogroup", "aria-labelledby": "x3d-show-label", hidden: true }, h("span", { id: "x3d-show-label", class: "x3d-colour-label", text: "Show" }), ...showOptions);
+        this.showReason = h("p", { id: SHOW_REASON_ID, class: "muted small x3d-show-reason" });
+        this.showStatus = h("p", { id: SHOW_STATUS_ID, class: "muted small x3d-show-status", role: "status" });
         this.colourReasons = h("p", { class: "muted small x3d-colour-reasons" });
         this.colourStatus = h("p", { id: COLOUR_STATUS_ID, class: "muted small x3d-colour-status", role: "status" });
         const colour = h(
             "div",
             { class: "x3d-colour" },
+            // The view's two switches, one line each, each followed by its own lines: what is shown, then what the colour means.
+            this.showGroup,
+            this.showReason,
+            this.showStatus,
             h("div", { class: "x3d-colour-by", role: "radiogroup", "aria-labelledby": "x3d-colour-label" }, h("span", { id: "x3d-colour-label", class: "x3d-colour-label", text: "Colour by" }), ...colourOptions),
             this.colourReasons,
             this.colourStatus,
@@ -352,7 +433,8 @@ export class Xray3dPanel {
         this.summary = h("p", { id: "x3d-summary", class: "muted small x3d-summary" });
         this.selection = h("div", { class: "x3d-selection", "aria-live": "polite" });
         this.gpuList = h("ul", { class: "x3d-gpu-list" });
-        this.gpuSection = h("section", { class: "x3d-gpu", "aria-labelledby": "x3d-gpu-title", hidden: true }, h("h3", { id: "x3d-gpu-title", text: "GPU memory of the process" }), this.gpuList);
+        this.gpuTitle = h("h3", { id: "x3d-gpu-title", text: "GPU memory of the process" });
+        this.gpuSection = h("section", { class: "x3d-gpu", "aria-labelledby": "x3d-gpu-title", hidden: true }, this.gpuTitle, this.gpuList);
         this.tableTitle = h("h3", { id: "x3d-tensors-title", text: "Tensors" });
         this.tableCount = h("span", { class: "muted small x3d-table-count" });
         this.fileOrder = h("button", { type: "button", class: "small", text: "File order", title: "Sort the table in the order of the model file" });
@@ -369,7 +451,13 @@ export class Xray3dPanel {
         }
         this.fileOrder.addEventListener("click", () => this.setSort(FILE_ORDER));
         this.picker.addEventListener("change", () => {
-            this.userKey = this.picker.value;
+            if (this.showState.mode === "all") {
+                // A filter of the table only: the scene keeps every model. The table starts at the model's first row.
+                this.filterKey = this.picker.value === "" ? null : this.picker.value;
+                this.table.element.scrollTop = 0;
+            } else {
+                this.userKey = this.picker.value;
+            }
             this.dirty = true;
             this.render();
         });
@@ -452,7 +540,7 @@ export class Xray3dPanel {
                 return row ? (this.scene?.screenBox(row.index) ?? null) : null;
             },
             gpuBox: (index) => this.scene?.gpuBox(index) ?? null,
-            selected: () => this.selectedId,
+            selected: () => this.selectedRowId(),
             faulted: () => this.rows.filter((r) => r.faultedNow).map((r) => r.id),
             animating: () => this.scene?.animating ?? false,
             reducedMotion: () => this.reducedMotion(),
@@ -461,6 +549,8 @@ export class Xray3dPanel {
             palette: () => (this.palette ? { ...this.palette, tones: { ...this.palette.tones } } : null),
             colourBy: () => this.scale.by,
             blockTones: () => this.scene?.blockTones ?? [],
+            showMode: () => this.showState.mode,
+            modelsShown: () => (this.showState.mode === "all" ? this.shown.length : this.model ? 1 : 0),
         };
     }
 
@@ -536,37 +626,61 @@ export class Xray3dPanel {
         const view = this.view;
         this.hint.hidden = view.present;
         this.body.hidden = !view.present;
-        const model = view.present ? chooseModel(view.models, this.userKey) : null;
-        this.model = model;
-        this.rows = buildRows(model);
+        // "Show" follows the cursor: all models while two to four are in view and the user chose so, else one.
+        this.inView = view.present ? modelsInView(view.models) : [];
+        this.showState = resolveShow(this.showChosen, this.inView.length);
+        const all = this.showState.mode === "all";
+        const gpu = view.present ? view.gpu : [];
+        let fallback: string;
+        if (all) {
+            // Every model in view, one behind another: each with its own rows and its own scale.
+            const together = showModels(this.inView, modelShortLabels(view.models), this.colourChosen);
+            this.shown = together.shown;
+            this.model = null;
+            this.rows = together.shown.flatMap((s) => s.rows);
+            fallback = together.fallback;
+            // The mode shown; the numbers a tone is fitted to are each model's own (`scaleOf`).
+            this.scale = { by: together.by, faultMax: 0, faultsUnknown: 0, nowNs: 0, perTensor: together.shown.some((s) => s.rows.length > 0 && s.model.mode === "tensors") };
+            const parts = together.shown.map((s) => ({ model: s.model, label: s.label }));
+            if (layoutModelsKey(parts, view.gpuByInstance) !== this.layout.key) {
+                this.layout = layoutModels(parts, view.gpuByInstance);
+            }
+            this.gpuShown = shownGpu(this.layout.gpu, together.shown, view.gpuByInstance);
+        } else {
+            const model = view.present ? chooseModel(view.models, this.userKey) : null;
+            this.shown = [];
+            this.gpuShown = [];
+            this.model = model;
+            this.rows = buildRows(model);
+            // The chosen mode where its data is, else Resident; the choice itself is kept and returns with the data.
+            const colour = resolveColourBy(this.colourChosen, model, this.rows);
+            fallback = colour.fallback;
+            this.scale = colourScale(colour.by, model, this.rows);
+            if (layoutKey(model, gpu) !== this.layout.key) {
+                this.layout = layoutModel(model, gpu, model ? (this.extents.get(model.key) ?? null) : null);
+                if (model && this.layout.blockBounds) {
+                    this.extents.delete(model.key);
+                    this.extents.set(model.key, this.layout.blockBounds);
+                    if (this.extents.size > EXTENTS_KEPT) {
+                        this.extents.delete(this.extents.keys().next().value!);
+                    }
+                }
+            }
+        }
         this.rowsById.clear();
         for (const row of this.rows) {
             this.rowsById.set(row.id, row);
-        }
-        // The chosen mode where its data is, else Resident; the choice itself is kept and returns with the data.
-        const colour = resolveColourBy(this.colourChosen, model, this.rows);
-        this.scale = colourScale(colour.by, model, this.rows);
-        const gpu = view.present ? view.gpu : [];
-        if (layoutKey(model, gpu) !== this.layout.key) {
-            this.layout = layoutModel(model, gpu, model ? (this.extents.get(model.key) ?? null) : null);
-            if (model && this.layout.blockBounds) {
-                this.extents.delete(model.key);
-                this.extents.set(model.key, this.layout.blockBounds);
-                if (this.extents.size > EXTENTS_KEPT) {
-                    this.extents.delete(this.extents.keys().next().value!);
-                }
-            }
         }
         if (this.scene) {
             const tones = new Uint8Array(this.rows.length);
             const faulted: number[] = [];
             for (const row of this.rows) {
-                tones[row.index] = rowTone(row, this.scale);
+                tones[row.index] = rowTone(row, this.scaleOf(row));
                 if (row.faultedNow) {
                     faulted.push(row.index);
                 }
             }
-            const state: MemoryState = { tones, faulted, gpuFill: gpu.map(gpuShare) };
+            const state: MemoryState = { tones, faulted, gpuFill: all ? this.gpuShown.map((g) => gpuShare(g.adapter)) : gpu.map(gpuShare) };
             this.scene.show(this.layout, state);
             this.scene.setSelected(this.selectedRow()?.index ?? null);
         }
@@ -576,7 +690,8 @@ export class Xray3dPanel {
         }
         this.renderPicker();
         this.renderBar();
-        this.renderColour(colour.fallback);
+        this.renderShow();
+        this.renderColour(fallback);
         this.renderKey();
         this.renderNotices();
         this.renderCanvasNote();
@@ -588,26 +703,62 @@ export class Xray3dPanel {
         this.renderHover();
     }
 
-    private selectedRow(): MemoryRow | undefined {
-        return this.selectedId !== null ? this.rowsById.get(this.selectedId) : undefined;
+    /** The scale a row's tone is fitted to: its own model's while several models are shown, else the model's. */
+    private scaleOf(row: MemoryRow): ColourScale {
+        return (row.model ? this.shown[row.model.slot]?.scale : undefined) ?? this.scale;
     }
 
+    /** The id the selection has among the rows shown: with the model's key in front while several models are shown. */
+    private selectedRowId(): string | null {
+        if (this.selectedId === null) {
+            return null;
+        }
+        return this.showState.mode === "all" && this.selectedModel !== null ? shownRowId(this.selectedModel, this.selectedId) : this.selectedId;
+    }
+
+    private selectedRow(): MemoryRow | undefined {
+        const id = this.selectedRowId();
+        return id !== null ? this.rowsById.get(id) : undefined;
+    }
+
+    /** "All models": the model the table is filtered to, while it is among the models shown; else null (every model's rows). */
+    private activeFilter(): ShownModel | null {
+        return this.filterKey === null ? null : (this.shown.find((s) => s.model.key === this.filterKey) ?? null);
+    }
+
+    /** The rows the table lists: all of them, or in "All models" with a filter only that model's. */
+    private tableRows(): MemoryRow[] {
+        const only = this.activeFilter();
+        return only ? only.rows : this.rows;
+    }
+
+    /**
+     * The picker. In "One model" it chooses the model shown, among all listed models. In "All models" it is a filter
+     * of the table: "All" and each model shown, by the short names the scene and the table's Model column use; the
+     * scene keeps every model whatever is chosen.
+     */
     private renderPicker(): void {
         const models = this.view.models;
-        const labels = modelOptionLabels(models);
-        const stamp = models.map((m, i) => `${m.key}\u0001${labels[i]!}`).join("\u0002");
+        const all = this.showState.mode === "all";
+        const labels = all ? this.shown.map((s) => s.label) : modelOptionLabels(models);
+        const listed = all ? this.shown.map((s) => s.model) : models;
+        const stamp = `${all ? "all" : "one"}\u0002${listed.map((m, i) => `${m.key}\u0001${labels[i]!}`).join("\u0002")}`;
         if (stamp !== this.pickerStamp) {
             // Rebuilt only when the list changes, so an open dropdown is not replaced under the user.
             this.pickerStamp = stamp;
             // An entry with " · mapping N" says what the number is (the labels, and so the stamp, carry the suffix).
-            this.picker.replaceChildren(...models.map((m, i) => h("option", { value: m.key, text: labels[i]!, title: xrayMappingTitle(m, models) })));
+            const options = listed.map((m, i) => h("option", { value: m.key, text: labels[i]!, title: xrayMappingTitle(m, models) }));
+            this.picker.replaceChildren(...(all ? [h("option", { value: "", text: "All" }), ...options] : options));
+            this.pickerText.textContent = all ? "Table rows" : "Model";
         }
         this.pickerLabel.hidden = models.length < 2;
-        if (this.model && this.picker.value !== this.model.key) {
-            this.picker.value = this.model.key;
+        const value = all ? (this.activeFilter()?.model.key ?? "") : this.model ? this.model.key : null;
+        if (value !== null && this.picker.value !== value) {
+            this.picker.value = value;
         }
         // The closed picker shows the chosen entry: the same title there.
-        const title = this.model ? xrayMappingTitle(this.model, models) : undefined;
+        const chosen = all ? (this.activeFilter()?.model ?? null) : this.model;
+        const title = chosen ? xrayMappingTitle(chosen, models) : undefined;
         if (title === undefined) {
             this.picker.removeAttribute("title");
         } else if (this.picker.title !== title) {
@@ -618,13 +769,90 @@ export class Xray3dPanel {
     private renderBar(): void {
         const model = this.model;
         const several = this.view.models.length > 1;
+        const all = this.showState.mode === "all";
         this.modelName.hidden = several || !model;
         this.modelName.textContent = model ? `${model.modelFile} · ${model.node}` : "";
-        this.syntheticTag.hidden = !(model && isSynthetic(this.view, model));
+        this.syntheticTag.hidden = all ? !this.shown.some((s) => isSynthetic(this.view, s.model)) : !(model && isSynthetic(this.view, model));
         this.unmappedTag.hidden = !(model && model.unmapped);
-        const facts = model ? modelFacts(model).join(" · ") : "";
+        // Several models: how many are drawn. The same whatever the table is filtered to, so the filter moves nothing
+        // above the canvas; each model's own facts are in the legend and the summary.
+        const facts = all ? `${this.shown.length} models shown` : model ? modelFacts(model).join(" · ") : "";
         if (this.facts.textContent !== facts) {
             this.facts.textContent = facts;
+        }
+    }
+
+    /**
+     * The user picked an option of "Show": everything is drawn again from the events already read. Going back to one
+     * model, the view shows the model the table was filtered to, else the model of the selection, so what the user
+     * was looking at stays on screen.
+     */
+    private setShow(mode: Xray3dShow): void {
+        if (mode === this.showChosen) {
+            return;
+        }
+        if (mode === "one" && this.showState.mode === "all") {
+            const carried = this.activeFilter()?.model.key ?? (this.selectedRow() ? this.selectedModel : null);
+            if (carried !== null) {
+                this.userKey = carried;
+            }
+            if (this.sort.key === "model") {
+                // The "Model" column goes with the view: a sort by it has nothing to return to.
+                this.sort = FILE_ORDER;
+            }
+        }
+        this.showChosen = mode;
+        this.dirty = true;
+        this.render();
+    }
+
+    /**
+     * The "Show" control at the cursor: on the page only while more than one model is in view; "All models" disabled
+     * with its reason (the line under the controls, which the radio button names as its description, and the
+     * `title`) while more than four are; and the status line while the choice "All models" cannot be shown. As for
+     * "Colour by", the status line gives the reason itself, so the option has no second line meanwhile. Written only
+     * when one of these changed, so the status line (`role="status"`) is announced once per change.
+     */
+    private renderShow(): void {
+        const state = this.showState;
+        const stamp = `${state.present}\u0001${state.mode}\u0001${state.disabled ?? ""}\u0001${state.fallback}`;
+        if (stamp === this.showStamp) {
+            return;
+        }
+        this.showStamp = stamp;
+        this.showGroup.hidden = !state.present;
+        const one = this.showInputs.get("one");
+        const allInput = this.showInputs.get("all");
+        const label = allInput?.parentElement;
+        if (!one || !allInput || !label) {
+            return;
+        }
+        // A disabled control cannot keep the focus: it moves to the option that is shown instead.
+        const refocus = state.disabled !== null && document.activeElement === allInput;
+        allInput.disabled = state.disabled !== null;
+        one.checked = state.mode === "one";
+        allInput.checked = state.mode === "all";
+        label.classList.toggle("disabled", state.disabled !== null);
+        let line = "";
+        if (state.disabled === null) {
+            allInput.removeAttribute("title");
+            allInput.removeAttribute("aria-describedby");
+            label.removeAttribute("title");
+        } else {
+            const said = state.fallback !== "";
+            allInput.setAttribute("aria-describedby", said ? SHOW_STATUS_ID : SHOW_REASON_ID);
+            allInput.title = state.disabled;
+            label.title = state.disabled;
+            line = said || !state.present ? "" : showReasonText(state.disabled);
+        }
+        if (this.showReason.textContent !== line) {
+            this.showReason.textContent = line;
+        }
+        if (refocus) {
+            one.focus();
+        }
+        if (this.showStatus.textContent !== state.fallback) {
+            this.showStatus.textContent = state.fallback;
         }
     }
 
@@ -647,6 +875,10 @@ export class Xray3dPanel {
      * is away (its mode's data is not in view).
      */
     private shownSort(): SortState {
+        if (this.sort.key === "model" && this.showState.mode !== "all") {
+            // As for "Last change": the "Model" column is away while one model is shown.
+            return FILE_ORDER;
+        }
         return this.sort.key === "change" && !(this.scale.by === "recency" && this.scale.perTensor) ? FILE_ORDER : this.sort;
     }
 
@@ -660,7 +892,8 @@ export class Xray3dPanel {
      */
     private renderColour(fallback: string): void {
         const by = this.scale.by;
-        const reasons = COLOUR_MODES.map((mode) => colourUnavailable(mode, this.model, this.rows));
+        // Several models: a mode is disabled only when none of them has its data.
+        const reasons = this.showState.mode === "all" ? shownColourReasons(this.shown) : COLOUR_MODES.map((mode) => colourUnavailable(mode, this.model, this.rows));
         const stamp = `${by}\u0001${reasons.map((r) => r ?? "").join("\u0001")}\u0001${fallback}`;
         if (stamp === this.colourStamp) {
             return;
@@ -711,8 +944,8 @@ export class Xray3dPanel {
 
     /** The key inside the canvas frame in the mode shown: its name, heading, five entries (swatch and text) and note. */
     private renderKey(): void {
-        const key = colourKey(this.scale);
-        const stamp = `${this.scale.by}\u0001${key.title}\u0001${key.note}\u0001${key.entries.map((e) => `${e.tone}:${e.text}`).join("\u0001")}`;
+        const key = this.showState.mode === "all" ? shownColourKey(this.scale.by, this.shown) : colourKey(this.scale);
+        const stamp = `${this.scale.by}\u0001${key.label}\u0001${key.title}\u0001${key.note}\u0001${key.entries.map((e) => `${e.tone}:${e.text}`).join("\u0001")}`;
         if (stamp === this.keyStamp) {
             return;
         }
@@ -732,11 +965,16 @@ export class Xray3dPanel {
         });
         this.keyNote.textContent = key.note;
         this.keyNote.hidden = key.note === "";
+        if (this.showState.mode === "all") {
+            // The labels of several models keep clear of the key (`placeLabels`), and the key has another size now.
+            this.scene?.invalidateLabels();
+        }
     }
 
     private renderNotices(): void {
-        const items = memoryNotices(this.model, this.webgl);
-        const stamp = items.map((i) => `${i.id}|${i.text}`).join("\u0001");
+        // Several models: each model's own notice, led by its name.
+        const items = this.showState.mode === "all" ? shownNotices(this.shown, this.webgl) : memoryNotices(this.model, this.webgl);
+        const stamp = items.map((i) => `${i.id}|${i.strong}|${i.text}`).join("\u0001");
         if (stamp === this.noticeStamp) {
             return;
         }
@@ -757,7 +995,90 @@ export class Xray3dPanel {
         }
     }
 
+    /**
+     * The legend while several models are shown: what the colour is, one line per model (its name, how much of it is
+     * drawn and whatever differs: layers mode, its own largest hard-fault total, the Resident tones with the reason),
+     * the tones without WebGL, and what the scene's parts mean. With or without the canvas the model lines are there,
+     * so the legend carries the view when there is no scene.
+     */
+    private renderLegendAll(): void {
+        const layout = this.layout;
+        const shown = this.shown;
+        const by = this.scale.by;
+        const words = shownColourLegend(by, shown);
+        const coloured = layout.mode !== "empty";
+        this.key.hidden = !coloured;
+        const names = modelShortLabels(this.view.models);
+        const unmapped = this.view.models.filter((m) => m.unmapped).map((m) => names.get(m.key) ?? m.modelFile);
+        const drawn = shown.filter((s) => s.rows.length > 0);
+        const tensors = drawn.filter((s) => s.model.mode === "tensors");
+        const cells = drawn.filter((s) => s.model.mode === "layers");
+        const untraced = drawn.filter((s) => !faultsTraced(s.model));
+        const rowsOf = layout.models.filter((m) => m.mode === "tensors").map((m) => m.rows.join(", "));
+        const sameRows = rowsOf.every((r) => r === rowsOf[0]);
+        // Each entry: "text" (a sentence, with what it is about) or "swatch" (with the swatch's class), and its words.
+        const texts: [string, string, string][] = [];
+        const item = (swatch: string, text: string): void => void texts.push(["swatch", swatch, text]);
+        const sentence = (what: string, text: string): void => void texts.push(["text", what, text]);
+        if (coloured && words.lead !== "") {
+            sentence("colour", words.lead);
+        }
+        for (const line of shownModelLines(by, shown, unmapped)) {
+            sentence("model", line);
+        }
+        if (!this.webgl) {
+            // Without the canvas there is no key in its frame: the tones (the table uses them) are listed here.
+            for (const t of words.tones) {
+                item(`xray-${TONES[t.tone]!}`, t.text);
+            }
+            if (coloured && words.note !== "") {
+                sentence("colour-note", words.note);
+            }
+        }
+        if (this.webgl && drawn.length > 0) {
+            item("x3d-sw-models", `Back to front: the models one behind another, each under its name (${drawn.map((s) => s.label).join("; ")})`);
+        }
+        if (this.webgl && tensors.length > 0) {
+            item("x3d-sw-size", "Block length, front to back: tensor size (16× the bytes = 2× the length); 1 MiB or less is the shortest, 1 GiB or more the longest");
+            item("x3d-sw-axis", "Left to right in each model: embeddings, then the layers in order, then output");
+            item("x3d-sw-rows", sameRows ? `Rows of each model, back to front: ${rowsOf[0] ?? ""}` : `Rows, back to front: ${tensors.map((s, i) => `${s.label}: ${rowsOf[i] ?? ""}`).join("; ")}`);
+            if (untraced.length < drawn.length) {
+                item("x3d-sw-fault", faultLegendText(this.reducedMotion()));
+            }
+        }
+        if (this.webgl && cells.length > 0) {
+            item("x3d-sw-axis", `Left to right in ${cells.map((s) => s.label).join(" and ")}: one slab per layer cell, in order`);
+        }
+        if (drawn.length > 0 && untraced.length === drawn.length) {
+            // Said with or without WebGL, as for one model. No swatch: nothing is drawn for it.
+            sentence("untraced", UNTRACED_TEXT);
+        } else if (untraced.length > 0) {
+            sentence("untraced", `Hard faults: not traced for ${untraced.map((s) => s.label).join(" and ")}. Start that sonder-xray elevated with --hard-faults to mark faulting blocks.`);
+        }
+        if (this.webgl && layout.gpu.length > 0) {
+            item("x3d-sw-gpu", "Column beside a model: the VRAM of its process (fill) against the adapter's dedicated memory (outline); the models of one process share one set of columns");
+        }
+        if (this.webgl && layout.blocks.length > 0) {
+            item("x3d-sw-selected", "Outline: the selected block");
+        }
+        const stamp = `all\u0002${texts.map((t) => t.join("\u0001")).join("\u0002")}`;
+        if (stamp === this.legendStamp) {
+            return;
+        }
+        this.legendStamp = stamp;
+        this.legend.hidden = texts.length === 0;
+        this.legend.replaceChildren(
+            ...texts.map(([kind, what, text]) =>
+                kind === "text" ? h("li", { class: "x3d-legend-text", "data-legend": what, text }) : h("li", {}, h("span", { class: `swatch x3d-sw ${what}`, "aria-hidden": "true" }), text),
+            ),
+        );
+    }
+
     private renderLegend(): void {
+        if (this.showState.mode === "all") {
+            this.renderLegendAll();
+            return;
+        }
         const layout = this.layout;
         const reduced = this.reducedMotion();
         const rows = layout.rows.map((r) => r.group).join(", ");
@@ -818,6 +1139,14 @@ export class Xray3dPanel {
     }
 
     private renderSummary(): void {
+        if (this.showState.mode === "all") {
+            const said = shownSummary(this.shown, (m) => isSynthetic(this.view, m), this.view.models);
+            if (this.summary.textContent !== said) {
+                this.summary.textContent = said;
+                this.canvas.setAttribute("aria-label", `3D memory map of ${this.shown.length} models`);
+            }
+            return;
+        }
         const model = this.model;
         // " · mapping N" where another listed model has the same name, as in the picker.
         const mapping = model ? xrayMappingSuffix(model, this.view.models) : "";
@@ -828,29 +1157,85 @@ export class Xray3dPanel {
         }
     }
 
+    /**
+     * The GPU list. One model: the adapters of the session, as before. Several models: one entry per adapter and
+     * process (VRAM is per process), each naming the models of its process, for every process with a model shown.
+     */
     private renderGpu(): void {
-        const gpu = this.view.gpu;
-        this.gpuSection.hidden = gpu.length === 0;
-        const stamp = gpu.map((g) => `${g.luid}|${g.name}|${g.processDedicated}|${g.dedicatedTotal}|${g.processShared}`).join("\u0001");
+        const all = this.showState.mode === "all";
+        const entries: { g: XrayGpuAdapter; of: string }[] = [];
+        if (all) {
+            for (const instance of new Set(this.shown.map((s) => s.model.instance))) {
+                const models = this.shown.filter((s) => s.model.instance === instance).map((s) => s.label);
+                for (const g of this.view.gpuByInstance.get(instance) ?? []) {
+                    entries.push({ g, of: `process of ${models.join(" and ")}` });
+                }
+            }
+        } else {
+            entries.push(...this.view.gpu.map((g) => ({ g, of: "" })));
+        }
+        this.gpuSection.hidden = entries.length === 0;
+        const stamp = `${all}\u0001${entries.map(({ g, of }) => `${g.luid}|${g.name}|${g.processDedicated}|${g.dedicatedTotal}|${g.processShared}|${of}`).join("\u0001")}`;
         if (stamp === this.gpuStamp) {
             return;
         }
         this.gpuStamp = stamp;
+        this.gpuTitle.textContent = all ? "GPU memory per process" : "GPU memory of the process";
         this.gpuList.replaceChildren(
-            ...gpu.map((g) => {
+            ...entries.map(({ g, of }) => {
                 const share = gpuShare(g);
                 const vram = gpuVramText(g);
+                const name = of === "" ? g.name : `${g.name}, ${of}`;
                 const fill = h("span", { class: "x3d-meter-fill", style: `width:${share === null ? 0 : Math.round(share * 1000) / 10}%` });
                 const meter =
                     share === null
                         ? null
-                        : h("span", { class: "x3d-meter", role: "meter", "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": Math.round(share * 100), "aria-label": `${g.name}: ${vram}` }, fill);
-                return h("li", { class: "x3d-gpu-item", "data-luid": g.luid }, h("strong", { text: g.name }), meter, h("span", { class: "muted", text: `${vram} · shared ${fmtBytes(g.processShared)}` }));
+                        : h("span", { class: "x3d-meter", role: "meter", "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": Math.round(share * 100), "aria-label": `${name}: ${vram}` }, fill);
+                return h("li", { class: "x3d-gpu-item", "data-luid": g.luid }, h("strong", { text: name }), meter, h("span", { class: "muted", text: `${vram} · shared ${fmtBytes(g.processShared)}` }));
             }),
         );
     }
 
+    /**
+     * The table while several models are shown: every model's rows (or the rows of the model the picker filters to)
+     * with a "Model" column, in the order of the models and, inside a model, of its file. Each row's swatch is in its
+     * own model's scale. Tensors and layer cells can stand in one table (a model in layers mode beside one with a
+     * tensor list): the columns are then the tensor table's, and a layer cell has no size, group or type.
+     */
+    private renderTableAll(): void {
+        const rows = this.tableRows();
+        const only = this.activeFilter();
+        const cells = rows.some((r) => r.bytes === null);
+        const tensors = rows.some((r) => r.bytes !== null);
+        const mode: TableMode = cells && !tensors ? "layers" : "tensors";
+        const title = cells && tensors ? "Tensors and layers" : mode === "layers" ? "Layers" : "Tensors";
+        this.tableTitle.textContent = title;
+        const sort = this.shownSort();
+        this.fileOrder.hidden = sort.key === "file" || rows.length === 0;
+        this.table.render({
+            structureKey: `${this.layout.key}|${only ? only.model.key : ""}`,
+            mode,
+            rows: sortRows(rows, sort),
+            sort,
+            selectedId: this.selectedRowId(),
+            colour: this.scale,
+            colourOf: (row) => this.scaleOf(row),
+            modelColumn: true,
+            caption: `${title} of ${only ? only.label : `the ${this.shown.length} models shown`} at the replay cursor. Activate a row to open its evidence event in the Inspector; Up and Down move between rows.`,
+            emptyText: "No tensors or layers to list at the replay cursor.",
+        });
+        if (this.tableObserver) {
+            this.renderTableCount();
+        } else {
+            this.measureTable(true);
+        }
+    }
+
     private renderTable(): void {
+        if (this.showState.mode === "all") {
+            this.renderTableAll();
+            return;
+        }
         const layers = this.layout.mode === "layers";
         const n = this.rows.length;
         this.tableTitle.textContent = layers ? "Layers" : "Tensors";
@@ -881,7 +1266,14 @@ export class Xray3dPanel {
 
     /** The count line beside the table's title, with the scroll cue while the tensor table is wider than its box. */
     private renderTableCount(): void {
-        const text = tableCountText(this.rows.length, this.layout.mode === "layers" ? "layers" : "tensors", this.shownSort().key !== "file", this.tableOverflows);
+        let text: string;
+        if (this.showState.mode === "all") {
+            const rows = this.tableRows();
+            const said = shownCountText(rows, this.activeFilter() ? 1 : this.shown.length, this.shownSort().key !== "file");
+            text = said !== "" && this.tableOverflows && rows.some((r) => r.bytes !== null) ? `${said}${TABLE_SCROLL_CUE}` : said;
+        } else {
+            text = tableCountText(this.rows.length, this.layout.mode === "layers" ? "layers" : "tensors", this.shownSort().key !== "file", this.tableOverflows);
+        }
         if (this.tableCount.textContent !== text) {
             this.tableCount.textContent = text;
         }
@@ -904,7 +1296,8 @@ export class Xray3dPanel {
     private renderSelection(): void {
         const row = this.selectedRow();
         const event = row && row.evidenceId !== "" ? this.view.events.get(row.evidenceId) : undefined;
-        const stamp = this.selectedId === null ? "none" : !row ? `gone|${this.selectedId}` : `${row.id}|${rowFacts(row, this.scale).join("|")}|${event?.event_id ?? ""}`;
+        const all = this.showState.mode === "all";
+        const stamp = this.selectedId === null ? "none" : !row ? `gone|${all}|${this.selectedId}` : `${row.id}|${rowFacts(row, this.scaleOf(row)).join("|")}|${event?.event_id ?? ""}`;
         if (stamp === this.selectionStamp) {
             return;
         }
@@ -918,7 +1311,8 @@ export class Xray3dPanel {
         if (!row) {
             // By the name the row had when it was selected ("layer 3"), never by its internal id ("layer-slot:3").
             const was = this.selectedLabel;
-            const text = was ? `The selected ${was.what} (${was.name}) is not in the model shown at the replay cursor.` : "The selected block is not in the model shown at the replay cursor.";
+            const where = all ? "models" : "model";
+            const text = was ? `The selected ${was.what} (${was.name}) is not in the ${where} shown at the replay cursor.` : `The selected block is not in the ${where} shown at the replay cursor.`;
             this.selection.replaceChildren(h("p", { class: "x3d-selection-actions" }, h("span", { class: "muted small x3d-selection-gone", text }), clear));
             return;
         }
@@ -929,16 +1323,31 @@ export class Xray3dPanel {
             open.disabled = true;
         }
         this.selection.replaceChildren(
-            h("p", {}, h("strong", { class: "x3d-selected-name", text: `Selected ${row.name}` }), ` · ${rowFacts(row, this.scale).join(" · ")}`),
+            // While several models are shown the first fact is the model the tensor belongs to (`rowFacts`).
+            h("p", {}, h("strong", { class: "x3d-selected-name", text: `Selected ${row.name}` }), ` · ${rowFacts(row, this.scaleOf(row)).join(" · ")}`),
             h("p", { class: "x3d-selection-actions" }, h("span", { class: "muted small", text: "Evidence: " }), open, clear),
         );
     }
 
     /** Selects a block or row (null clears) and opens its evidence event in the Inspector without moving the cursor. */
     select(id: string | null, from: "scene" | "table"): void {
-        this.selectedId = id;
+        const picked = id !== null ? this.rowsById.get(id) : undefined;
+        if (picked?.model) {
+            // One selection across the models: the row's own id and its model, so it is found again in either view.
+            this.selectedId = picked.id.slice(picked.model.key.length + 1);
+            this.selectedModel = picked.model.key;
+            if (from === "scene" && this.activeFilter() !== null && this.filterKey !== picked.model.key) {
+                // A block of a model the table is filtered away from: the table lists every model again, so the row can be shown.
+                this.filterKey = null;
+                this.renderPicker();
+            }
+        } else {
+            this.selectedId = id;
+            this.selectedModel = id !== null ? (this.model?.key ?? null) : null;
+        }
         const row = this.selectedRow();
-        this.selectedLabel = row ? { name: row.name, what: this.layout.mode === "layers" ? "layer cell" : "tensor" } : null;
+        // A layer cell is the row without a size.
+        this.selectedLabel = row ? { name: row.name, what: row.bytes === null ? "layer cell" : "tensor" } : null;
         this.scene?.setSelected(row ? row.index : null);
         this.renderTable();
         this.renderSelection();
@@ -985,15 +1394,17 @@ export class Xray3dPanel {
             const row = this.rows[hit.index];
             if (row) {
                 name = row.name;
-                lines = rowFacts(row, this.scale);
+                // While several models are shown the first line names the row's model (`rowFacts`).
+                lines = rowFacts(row, this.scaleOf(row));
                 // The swatch beside the name is the block's colour in the mode shown.
-                tone = TONES[rowTone(row, this.scale)] ?? "";
+                tone = TONES[rowTone(row, this.scaleOf(row))] ?? "";
             }
         } else if (hit?.kind === "gpu") {
-            const g = this.view.gpu[hit.index];
+            const of = this.showState.mode === "all" ? this.gpuShown[hit.index] : undefined;
+            const g = this.showState.mode === "all" ? of?.adapter : this.view.gpu[hit.index];
             if (g) {
                 name = g.name;
-                lines = [gpuVramText(g), `shared GPU memory ${fmtBytes(g.processShared)}`];
+                lines = [gpuVramText(g), `shared GPU memory ${fmtBytes(g.processShared)}`, ...(of ? [`process of ${of.models.join(" and ")}`] : [])];
             }
         }
         if (name === "") {
@@ -1012,8 +1423,15 @@ export class Xray3dPanel {
         this.hoverLabel.hidden = false;
     }
 
+    /**
+     * Places the scene's labels. One model: as before. Several models reach further down the canvas, where the key
+     * stands, so their labels also keep clear of the key's box (read here, once per camera, size or layout change,
+     * never per frame); a label that would be under it moves to its other anchor or is left out.
+     */
     private placeLabels(labels: ProjectedLabel[], width: number, height: number): void {
-        const kept = cullLabels(labels, width, height);
+        const key = this.key;
+        const avoid = this.showState.mode === "all" && !key.hidden ? [{ left: key.offsetLeft, top: key.offsetTop, width: key.offsetWidth, height: key.offsetHeight }] : [];
+        const kept = cullLabels(labels, width, height, avoid);
         const stamp = kept.map((l) => `${l.id}:${Math.round(l.x)},${Math.round(l.y)}`).join("|");
         if (stamp === this.labelStamp) {
             return;

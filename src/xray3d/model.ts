@@ -152,6 +152,12 @@ export interface Xray3dView {
     models: Xray3dModel[];
     /** GPU adapters of the X-ray target processes, deduplicated by luid. */
     gpu: XrayGpuAdapter[];
+    /**
+     * GPU adapters per X-ray target process, by producer instance (one X-ray instance watches one process), in the
+     * order the processes were first seen. VRAM is reported per process, so the view of several models draws one
+     * set of columns per entry. A process without a GPU sample in view has no entry.
+     */
+    gpuByInstance: Map<string, XrayGpuAdapter[]>;
     /** Evidence events by id, for every evidenceId and latestEventId above. */
     events: Map<string, ObservatoryEvent>;
 }
@@ -756,7 +762,10 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
     const ordered = [...base.processes].sort((x, y) => Number(x.exited) - Number(y.exited));
     for (const p of ordered) for (const g of p.gpu) if (!gpu.has(g.luid)) gpu.set(g.luid, g);
 
-    return { present: base.present, models: out, gpu: [...gpu.values()], events: evidence };
+    const gpuByInstance = new Map<string, XrayGpuAdapter[]>();
+    for (const p of base.processes) if (p.gpu.length > 0) gpuByInstance.set(p.instance, p.gpu);
+
+    return { present: base.present, models: out, gpu: [...gpu.values()], gpuByInstance, events: evidence };
 }
 
 /**

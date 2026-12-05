@@ -2,6 +2,8 @@
  * Builders for the 3D Memory unit tests: read models written out by hand, so
  * a layout or readout test says exactly what goes in. Not a test file.
  */
+import { xrayFixtureEvents } from "../../scripts/xray-fixture-events.mjs";
+import type { ObservatoryEvent } from "../../src/protocol/events";
 import type { XrayGpuAdapter } from "../../src/xray/model";
 import type { Xray3dModel, Xray3dTensor } from "../../src/xray3d/model";
 import type { Box } from "../../src/xray3d/layout";
@@ -114,4 +116,21 @@ export function overlappingPairs(boxes: readonly Box[]): number {
         }
     }
     return pairs;
+}
+
+/**
+ * SYNTHETIC: several synthetic X-ray producers (one `xrayFixtureEvents` session per entry of `sessions`, each with
+ * its own `instanceId`) merged into one session in time order, as the app holds the events of several connected
+ * X-ray instances. Every event keeps `producer.synthetic`.
+ */
+export function mergedXraySessions(sessions: readonly Record<string, unknown>[]): ObservatoryEvent[] {
+    return sessions.flatMap((options) => xrayFixtureEvents(options) as ObservatoryEvent[]).sort((a, b) => a.mono_ns - b.mono_ns);
+}
+
+/**
+ * A hand-written model for the views of several models: `transformer(layers, 9)` in "tensors" mode, of producer
+ * instance `instance` with X-ray's mapping number `mapping`, keyed as the read model keys it.
+ */
+export function mappedModel(instance: string, mapping: number, layers: number, extra: Partial<Xray3dModel> = {}): Xray3dModel {
+    return tensorModel(transformer(layers, 9), { key: `${instance}#${mapping}`, instance, mapping, ...extra });
 }

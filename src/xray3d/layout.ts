@@ -113,6 +113,8 @@ export interface RowSlot {
 export interface GpuSlot extends Box {
     luid: string;
     name: string;
+    /** Only in a layout of several models (`layoutModels`): the producer instance of the process the column belongs to. */
+    instance?: string;
 }
 
 export interface Bounds {
@@ -124,8 +126,12 @@ export interface Bounds {
 export interface LabelAnchor {
     id: string;
     text: string;
-    /** "row": a tensor group, left of every block, at its row's height. "cap" and "layer": in front of a column. "gpu": above a GPU column. */
-    kind: "row" | "cap" | "layer" | "gpu";
+    /**
+     * "row": a tensor group, left of every block, at its row's height. "cap" and "layer": in front of a column. "gpu":
+     * above a GPU column. "model" (only in a layout of several models): the name of a model, in the gap behind it,
+     * ending above the model's back right corner.
+     */
+    kind: "row" | "cap" | "layer" | "gpu" | "model";
     x: number;
     y: number;
     z: number;
@@ -138,6 +144,20 @@ export interface LabelAnchor {
 
 export type LayoutMode = "tensors" | "layers" | "empty";
 
+/** One model of a layout: which blocks are its own and where they stand. */
+export interface ModelSlot {
+    /** `Xray3dModel.key`. */
+    key: string;
+    /** Its blocks are `MemoryLayout.blocks[first]` to `[first + count - 1]`, in the order of its own one-model layout. */
+    first: number;
+    count: number;
+    mode: LayoutMode;
+    /** Its row groups, back to front. */
+    rows: string[];
+    /** Bounds of its blocks where they stand in this layout; null when it has none. */
+    bounds: Bounds | null;
+}
+
 export interface MemoryLayout {
     /** `layoutKey` of the inputs: a new key means the instances have to be rebuilt. */
     key: string;
@@ -148,6 +168,10 @@ export interface MemoryLayout {
     columns: ColumnSlot[];
     rows: RowSlot[];
     gpu: GpuSlot[];
+    /** The models drawn, in block order: one for `layoutModel` (none without a model), up to `MAX_MODELS_SHOWN` for `layoutModels`. */
+    models: ModelSlot[];
+    /** One plate under each model that has blocks: the bounds of its blocks. */
+    plates: Bounds[];
     /** Scene labels, most important first (the panel drops the ones that would overlap an earlier one). */
     labels: LabelAnchor[];
     /** Bounds of the blocks alone (null when there are none). */
@@ -622,10 +646,188 @@ export function layoutModel(model: Xray3dModel | null, gpu: readonly XrayGpuAdap
         columns: placed.columns,
         rows: placed.rows,
         gpu: gpuSlots,
+        models: model ? [{ key: model.key, first: 0, count: placed.blocks.length, mode, rows: placed.rows.map((r) => r.group), bounds: blockBounds }] : [],
+        plates: blockBounds ? [blockBounds] : [],
         labels: placeLabels(placed, gpuSlots),
         blockBounds,
         bounds,
         frame,
+    };
+}
+
+/** The most models `layoutModels` is asked to draw at once ("Show: All models"). */
+export const MAX_MODELS_SHOWN = 4;
+/** Distance along z between two models drawn one behind another: room for the front labels of the one and the name of the other. */
+export const MODEL_GAP = 4.5;
+/** What every model after the second adds to the distance between two models. */
+export const MODEL_GAP_STEP = 1.5;
+/** Distance between a model's back edge and the anchor of its name. */
+export const MODEL_LABEL_GAP = 0.5;
+
+/**
+ * The distance along z between two models when `drawn` models stand one behind
+ * another. A name in the gap is text of a fixed size on screen, and the picture
+ * is smaller the more models it has to hold, so the same distance in the scene
+ * is fewer pixels: with three and four models the gap is wider, so that a name
+ * still stands clear of the front row of the model behind it.
+ */
+export function modelGap(drawn: number): number {
+    return MODEL_GAP + MODEL_GAP_STEP * Math.max(0, drawn - 2);
+}
+/** A model's name in the scene is cut to this many characters. */
+export const MODEL_LABEL_MAX = 48;
+
+/** One model of a layout of several: the model and the name its gap label carries. */
+export interface ModelPart {
+    model: Xray3dModel;
+    label: string;
+}
+
+/**
+ * Identity of a layout of several models (`layoutModels`): the names and, per model, its own `layoutKey` with the
+ * adapters of its process. As for one model, it does not change when only residency or faults do.
+ */
+export function layoutModelsKey(parts: readonly ModelPart[], gpuByInstance: ReadonlyMap<string, readonly XrayGpuAdapter[]>): string {
+    let names = 2166136261;
+    for (const p of parts) {
+        names = hashText(names, p.label);
+    }
+    return `all|${names.toString(16)}|${parts.map((p) => layoutKey(p.model, gpuByInstance.get(p.model.instance) ?? [])).join("||")}`;
+}
+
+/** Order of the label kinds in a layout of several models, most important first. */
+const KIND_ORDER: readonly LabelAnchor["kind"][] = ["model", "cap", "row", "gpu", "layer"];
+
+/**
+ * Lays out several models one behind another along z ("Show: All models"):
+ * the first one is the furthest back, as the first row of a model is. Each
+ * model keeps the blocks, caps, rows and labels of its own one-model layout
+ * (`layoutModel` without adapters), moved along z only, so nothing inside a
+ * model differs from the one-model view. Two models are `modelGap` apart, and
+ * each has its name (`ModelPart.label`) as a label in the gap behind it, above
+ * its back right corner (the text ends there).
+ *
+ * GPU columns are per process, not per model, because X-ray reports VRAM per
+ * process: `gpuByInstance` has the adapters of each producer instance, and the
+ * models of one instance share one set of columns, which stands beside them
+ * (right of the widest, in the middle of their span on z) by the rule
+ * `layoutModel` uses for one model. Models of another instance get their own
+ * set. A process none of whose models has blocks gets no column.
+ *
+ * The labels of a model are those of its one-model layout, with one
+ * difference: the layer numbers of a model that has another model in front of
+ * it have no second line to move to (see the comment where they are copied).
+ *
+ * A model without blocks (no sample yet, no complete table and no layers)
+ * takes no room: it has a `ModelSlot` with `count` 0 and no label. Block
+ * indices run through the models in the order given.
+ */
+export function layoutModels(parts: readonly ModelPart[], gpuByInstance: ReadonlyMap<string, readonly XrayGpuAdapter[]>): MemoryLayout {
+    const subs = parts.map((p) => layoutModel(p.model, []));
+    const depthOf = (b: Bounds): number => b.max[2] - b.min[2];
+    const drawn = subs.filter((s) => s.blockBounds !== null);
+    const gap = modelGap(drawn.length);
+    const total = drawn.reduce((sum, s) => sum + depthOf(s.blockBounds!), 0) + gap * Math.max(0, drawn.length - 1);
+    const blocks: BlockSlot[] = [];
+    const columns: ColumnSlot[] = [];
+    const rows: RowSlot[] = [];
+    const models: ModelSlot[] = [];
+    const plates: Bounds[] = [];
+    const labels: LabelAnchor[] = [];
+    let back = -total / 2;
+    // The model nearest the viewer: the last one that has blocks.
+    const frontmost = subs.map((s) => s.blockBounds !== null).lastIndexOf(true);
+    subs.forEach((sub, i) => {
+        const part = parts[i]!;
+        const bb = sub.blockBounds;
+        if (!bb) {
+            models.push({ key: part.model.key, first: blocks.length, count: 0, mode: "empty", rows: [], bounds: null });
+            return;
+        }
+        const dz = back - bb.min[2];
+        back += depthOf(bb) + gap;
+        const first = blocks.length;
+        const columnBase = columns.length;
+        const rowBase = rows.length;
+        for (const b of sub.blocks) {
+            blocks.push({ ...b, index: first + b.index, column: columnBase + b.column, row: rowBase + b.row, z: b.z + dz });
+        }
+        for (const c of sub.columns) {
+            columns.push({ ...c });
+        }
+        for (const r of sub.rows) {
+            rows.push({ ...r, z: r.z + dz });
+        }
+        const bounds: Bounds = { min: [bb.min[0], bb.min[1], bb.min[2] + dz], max: [bb.max[0], bb.max[1], bb.max[2] + dz] };
+        models.push({ key: part.model.key, first, count: sub.blocks.length, mode: sub.mode, rows: sub.rows.map((r) => r.group), bounds });
+        plates.push(bounds);
+        const name = part.label.length > MODEL_LABEL_MAX ? `${part.label.slice(0, MODEL_LABEL_MAX - 1)}…` : part.label;
+        // At the back right corner, where the text ends. From the default view (a little from the left) the back edge
+        // of a model rises towards the right on screen, so a name that ends at its highest point is clear of all of it.
+        labels.push({ id: `model:${i}`, text: name, kind: "model", x: bounds.max[0], y: bounds.max[1], z: bounds.min[2] - MODEL_LABEL_GAP });
+        for (const l of sub.labels) {
+            const moved: LabelAnchor = { ...l, id: `m${i}:${l.id}`, z: l.z + dz };
+            delete moved.alt;
+            // A layer number's other anchors are further to the front, which behind another model is where that
+            // model's name stands: a number of the model behind would then read as one of the model in front. So
+            // only the frontmost model's layer numbers keep them; behind it a number that has no room is left out.
+            if (l.alt && (l.kind !== "layer" || i === frontmost)) {
+                moved.alt = l.alt.map((p): Vec3 => [p[0], p[1], p[2] + dz]);
+            }
+            labels.push(moved);
+        }
+    });
+
+    // One set of columns per process, beside the models of that process.
+    const gpu: GpuSlot[] = [];
+    const besideOf = new Map<string, Bounds[]>();
+    models.forEach((slot, i) => {
+        if (slot.bounds) {
+            const instance = parts[i]!.model.instance;
+            besideOf.set(instance, [...(besideOf.get(instance) ?? []), slot.bounds]);
+        }
+    });
+    for (const [instance, list] of besideOf) {
+        const adapters = gpuByInstance.get(instance) ?? [];
+        const beside: Bounds = {
+            min: [Math.min(...list.map((b) => b.min[0])), Math.min(...list.map((b) => b.min[1])), Math.min(...list.map((b) => b.min[2]))],
+            max: [Math.max(...list.map((b) => b.max[0])), Math.max(...list.map((b) => b.max[1])), Math.max(...list.map((b) => b.max[2]))],
+        };
+        const height = Math.max(GPU_MIN_HEIGHT, beside.max[1] - beside.min[1] + 1);
+        adapters.forEach((g, k) => {
+            const slot: GpuSlot = {
+                luid: g.luid,
+                name: g.name,
+                instance,
+                x: beside.max[0] + GPU_GAP + GPU_SIZE / 2 + k * GPU_PITCH,
+                y: beside.min[1] + height / 2,
+                z: (beside.min[2] + beside.max[2]) / 2,
+                sx: GPU_SIZE,
+                sy: height,
+                sz: GPU_SIZE,
+            };
+            labels.push({ id: `gpu:${gpu.length}`, text: shortName(g.name), kind: "gpu", x: slot.x, y: slot.y + slot.sy / 2 + LABEL_GAP / 2, z: slot.z });
+            gpu.push(slot);
+        });
+    }
+
+    // Every model's name, then every cap, row, adapter and layer number: a name is never lost to another model's layer number.
+    const ordered = KIND_ORDER.flatMap((kind) => labels.filter((l) => l.kind === kind));
+    const blockBounds = boundsOf(blocks);
+    return {
+        key: layoutModelsKey(parts, gpuByInstance),
+        modelKey: `all:${parts.map((p) => p.model.key).join(",")}`,
+        mode: blocks.length === 0 ? "empty" : subs.some((s) => s.mode === "tensors") ? "tensors" : "layers",
+        blocks,
+        columns,
+        rows,
+        gpu,
+        models,
+        plates,
+        labels: ordered,
+        blockBounds,
+        bounds: boundsOf([...blocks, ...gpu]) ?? { min: [-1, -1, -1], max: [1, 1, 1] },
+        frame: null,
     };
 }
 

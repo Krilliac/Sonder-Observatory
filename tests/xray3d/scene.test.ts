@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BufferGeometry, InstancedMesh, Material, Vector2, type Mesh, type Object3D, type PerspectiveCamera, type WebGLRenderer } from "three";
-import { layoutModel, type MemoryLayout } from "../../src/xray3d/layout";
+import { BufferGeometry, InstancedMesh, Material, Vector2, Vector3, type Mesh, type Object3D, type PerspectiveCamera, type WebGLRenderer } from "three";
+import { framePoints, layoutModel, layoutModels, type MemoryLayout } from "../../src/xray3d/layout";
 import { buildXray3dView } from "../../src/xray3d/model";
 import { cullLabels, labelBox, type ProjectedLabel } from "../../src/xray3d/readout";
 import { xrayFixtureEvents } from "../../scripts/xray-fixture-events.mjs";
 import { MemoryScene, type MemoryPalette, type MemoryState, type SceneHit } from "../../src/xray3d/scene";
-import { adapter, tensorModel, transformer } from "./support";
+import { adapter, mappedModel, tensorModel, transformer } from "./support";
 
 // Node environment (no jsdom): a canvas, a renderer and requestAnimationFrame stand in for the browser, as in
 // tests/inference3d/scene-churn.test.ts. The scene is observed through its three.js object graph, its counters
@@ -818,5 +818,84 @@ describe("3D Memory scene: picking, selection and the camera", () => {
         wheel(zoom);
         expect(zoom.preventDefault).toHaveBeenCalled();
         expect(h.inner.camera.position.distanceTo(before)).toBeGreaterThan(0.1);
+    });
+});
+
+describe("3D Memory scene: several models in one layout", () => {
+    /** Three models of two processes, one behind another, with a GPU column per process. */
+    function layoutOfThree(): MemoryLayout {
+        const models = [mappedModel("xr-a", 1, 12), mappedModel("xr-a", 2, 6), mappedModel("xr-b", 1, 4)];
+        return layoutModels(
+            models.map((model, i) => ({ model, label: `model ${i}` })),
+            new Map([["xr-a", [adapter("gpu-0")]], ["xr-b", [adapter("gpu-0")]]]),
+        );
+    }
+    const plates = (h: Harness): Mesh[] => (h.inner as unknown as { grounds: Mesh[] }).grounds;
+
+    it("draws all models with the same two instanced meshes and a plate per model, and frames every one of them", () => {
+        const h = makeScene();
+        h.scene.setActive(true);
+        const one = layoutOf();
+        h.scene.show(one, stateOf(one));
+        vi.advanceTimersByTime(50);
+        expect(plates(h).filter((p) => p.visible)).toHaveLength(1);
+
+        const all = layoutOfThree();
+        h.scene.show(all, stateOf(all));
+        vi.advanceTimersByTime(50);
+        expect(h.scene.instanceCounts.blocks).toBe(all.blocks.length);
+        expect(h.scene.blockTones).toHaveLength(all.blocks.length);
+        expect([...resources(h.inner.scene).objects].filter((o) => o instanceof InstancedMesh)).toHaveLength(2);
+        // One plate under each model, where its blocks stand.
+        expect(plates(h)).toHaveLength(3);
+        expect(plates(h)[0]).toBe(h.inner.ground);
+        plates(h).forEach((plate, i) => {
+            const bb = all.plates[i]!;
+            expect(plate.visible).toBe(true);
+            expect(plate.position.z).toBeCloseTo((bb.min[2] + bb.max[2]) / 2, 9);
+            expect(plate.scale.y).toBeCloseTo(bb.max[2] - bb.min[2] + 0.8, 9);
+        });
+        // A column per process.
+        expect(h.inner.gpuObjects).toHaveLength(2);
+        // Another set of models is another object: the camera frames all of it, also after the user moved it.
+        h.inner.camera.updateMatrixWorld();
+        for (const p of framePoints(all)) {
+            const ndc = new Vector3(p[0], p[1], p[2]).project(h.inner.camera);
+            expect(Math.abs(ndc.x)).toBeLessThanOrEqual(1);
+            expect(Math.abs(ndc.y)).toBeLessThanOrEqual(1);
+        }
+        // The names of the models are labels like the others, and each fits in the 800x600 canvas.
+        const last = h.labels[h.labels.length - 1]!;
+        expect(last.labels.filter((l) => l.kind === "model").map((l) => l.text)).toEqual(["model 0", "model 1", "model 2"]);
+        expect(cullLabels(last.labels, last.width, last.height).filter((l) => l.kind === "model")).toHaveLength(3);
+
+        // "Reset view" after a move returns to that fit.
+        const home = h.inner.camera.position.clone();
+        h.scene.nudge("in");
+        h.scene.nudge("left");
+        expect(h.inner.camera.position.distanceTo(home)).toBeGreaterThan(0.1);
+        h.scene.reset();
+        expect(h.inner.camera.position.distanceTo(home)).toBeLessThan(1e-9);
+
+        // Back to one model: the extra plates leave the scene.
+        h.scene.show(one, stateOf(one));
+        vi.advanceTimersByTime(50);
+        expect(plates(h)).toHaveLength(1);
+        expect([...resources(h.inner.scene).objects].filter((o) => (o as Mesh).material === h.inner.ground.material)).toHaveLength(1);
+        expect(h.inner.gpuObjects).toHaveLength(1);
+    });
+
+    it("picks a block of the model behind by its index among all blocks", () => {
+        const h = makeScene();
+        h.scene.setActive(true);
+        const all = layoutOfThree();
+        h.scene.show(all, stateOf(all));
+        vi.advanceTimersByTime(50);
+        // A block of the second and of the third model: each is hit at the middle of its own top face.
+        for (const slot of all.models.slice(1)) {
+            const index = slot.first + Math.floor(slot.count / 2);
+            const at = h.scene.screenPoint(index)!;
+            expect(h.scene.hitAt(at.x, at.y)).toEqual({ kind: "block", index });
+        }
     });
 });
