@@ -702,6 +702,45 @@ give ids of the form `<length of the model key>:<model key>/<tensor name>`
 (`shownRowId`; the length in front makes the id read one way only, whatever a
 key or a tensor name contains), and `modelKey()` is null.
 
+### History
+
+A "View" radio group (Map, History) stands above "Show" and "Colour by". The
+Map is everything above; History draws one model's residency over the replay
+time in the same canvas. It needs one model in view (under "All models" the
+option is disabled and says so) and at least one `xray.residency.sample` of
+that model at the replay cursor; otherwise History is disabled with its
+reason and the Map stays. The choice is kept per page and returns when its data
+does. Switching views changes visibility only: the Map's scene is not rebuilt
+(`sceneStats().layouts` and `allocations` are unchanged) and the canvas does not
+move (the History sentence for "Colour by" is the legend's first line, not a
+line above the canvas).
+
+- Left to right the layers (one column per layer cell when X-ray buckets
+  layers), front to back X-ray's samples, newest at the front. Height and
+  colour are the resident share of that layer in that sample; a layer a sample
+  reports no value for has no cell. At most 240 rows: oldest samples are
+  merged in aligned power-of-two groups (averages, listed as such in the
+  legend), the newest stay single where the count allows.
+- Hard faults: a purple tick on a cell where the layer's cumulative
+  `layers_total` rose since the previous `xray.faults.sample`. A delta is
+  "unknown" (no tick, a legend line says so) after a sequence gap, a
+  decrease, a layer-bucket change or without a previous sample; with
+  `hard_faults` 0 it is a known 0. Without hard-fault tracing there are no
+  ticks and the legend says "not traced".
+- Table: one row per row of the surface, newest first (When, Samples, Mean
+  resident, Lowest layer, Hard faults). It is the whole view without WebGL,
+  opens a row's newest sample in the Inspector, and sets no focus.
+- Picking: a cell opens its residency sample in the Inspector and outlines it;
+  with a linked focus model it also sets the focus to that layer when the
+  model has one, and never clears one. A focus from 3D Inference draws a double
+  frame around that layer's column. Escape clears only this tab's selection.
+- Nothing moves: the render loop is off in History and no animation runs, with
+  or without reduced motion.
+- Hook `window.__observatoryXray3dHistory` (read-only): `view`, `widths`,
+  `rows`, `samples`, `ticks`, `cellPoint`, `selected`, `linkedSlot`, `tones`,
+  `stats`, `labels`.
+- Tests: `tests/xray3d/history*.test.ts`, `e2e/xray3d-history.spec.ts`.
+
 ### The two caps
 
 The caps hold the tensors outside the layers (`layer` -1). They are columns
@@ -760,7 +799,7 @@ builds on `src/xray/model.ts`:
 | `backend.layer.timing` | Inference, deep | Reported execution devices per linked layer and differences from the current load. Needs `model` and/or `model_instance_id`, which SI does not send yet (see "GPU placement") |
 | `xray.fault_tracing` | main | The "hard-fault tracing" fact beside the model name |
 | `xray.residency.sample` | samples | The model's resident bytes and ratio (header and summary), the per-layer ratios of layers mode, and the time X-ray's latest sample was taken, which the fault pulse is measured from |
-| `xray.faults.sample` | samples | Per-layer cumulative hard faults in layers mode |
+| `xray.faults.sample` | samples | Per-layer cumulative hard faults in layers mode; the History view's ticks are the differences of consecutive ones |
 | `xray.gpu.sample` | samples | The GPU columns and the "GPU memory of the process" list. The read model also groups the adapters by process (`Xray3dView.processes`: by node and pid, from `xray.attached` and `xray.process.sample`; by producer instance while no pid is in view), which the view of all models draws one set of columns from per process |
 
 `xray.model.tensors` and `xray.faults.tensors` are new in Sonder X-ray 0.2.0
@@ -1150,6 +1189,10 @@ Every sentence comes from `focusWords` (`src/focus/words.ts`). Tests: `tests/foc
 
 ## Limits
 
+- History keeps at most 240 rows (older samples are averaged together),
+  shows one model at a time, and draws a tick only where two consecutive
+  fault samples of the same stream and layer bucket give a rise; elsewhere the
+  delta is unknown, not 0.
 - "All models" stops at four models. With more in view the option is
   disabled and one model is shown.
 - Four models one behind another are small in a 440 px canvas: the fit is

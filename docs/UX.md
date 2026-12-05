@@ -50,7 +50,8 @@ Implemented (src/renderer/, see src/renderer/README.md):
   residency change through its "Colour by" switch, from Sonder X-ray, in
   `src/xray3d/`; with more than one model in view its "Show" switch draws up
   to four models at once, one behind another, with one set of GPU columns per
-  process),
+  process; its "View" switch shows **History**, one model's per-layer
+  residency over time with hard-fault ticks, and a table of the same rows),
   **Diagnostics**, **Agents**, **Compare** (two sessions,
   A = baseline and B = candidate, each
   a recording or the current session, aligned by run, request or turn; a

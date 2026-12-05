@@ -561,16 +561,19 @@
     gap: var(--space-2) var(--space-4);
 }
 
-.x3d-table-wrap {
+.x3d-table-wrap,
+.x3d-htable-wrap {
     max-height: 340px;
     overflow: auto;
 }
 
-.x3d-table-empty {
+.x3d-table-empty,
+.x3d-htable-empty {
     margin: 0;
 }
 
-.x3d-table {
+.x3d-table,
+.x3d-htable {
     width: 100%;
     border-collapse: collapse;
     font-size: var(--font-size-sm);
@@ -601,7 +604,8 @@
     --x3d-table-base-width: 57rem;
 }
 
-.x3d-table thead th {
+.x3d-table thead th,
+.x3d-htable thead th {
     position: sticky;
     top: 0;
     z-index: 1;
@@ -615,7 +619,9 @@
 }
 
 .x3d-table td,
-.x3d-table tbody th {
+.x3d-table tbody th,
+.x3d-htable td,
+.x3d-htable tbody th {
     padding: 0 var(--space-3);
     border-bottom: 1px solid var(--color-border);
     text-align: left;
@@ -624,11 +630,13 @@
     white-space: nowrap;
 }
 
-.x3d-table .x3d-num {
+.x3d-table .x3d-num,
+.x3d-htable .x3d-num {
     text-align: right;
 }
 
-.x3d-table .x3d-name {
+.x3d-table .x3d-name,
+.x3d-htable .x3d-name {
     white-space: normal;
     overflow-wrap: anywhere;
 }
@@ -647,12 +655,15 @@
 }
 
 .x3d-table tr.selected td,
-.x3d-table tr.selected th {
+.x3d-table tr.selected th,
+.x3d-htable tr.selected td,
+.x3d-htable tr.selected th {
     background: var(--color-elevated);
 }
 
 /* The row's swatch, in the cell of the measure the blocks are coloured by. */
-.x3d-table td > .x3d-tone {
+.x3d-table td > .x3d-tone,
+.x3d-htable td > .x3d-tone {
     margin-right: var(--space-3);
     vertical-align: -1px;
 }
@@ -702,4 +713,104 @@
     outline: 1px solid var(--color-text);
     outline-offset: 2px;
     background: transparent;
+}
+
+/* ------------------------------------------------------------ view + History */
+
+/* "View" (Map or History) is on the page whenever a model is. Its label takes the width of the other switches' labels. */
+.x3d-view {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1) var(--space-4);
+    font-size: var(--font-size-sm);
+}
+
+/* "View" and "Colour by" share a line while they fit (the bar keeps its height with the View switch added; the
+   canvas below does not depend on it), and any line of words or a "Show" switch takes a line of its own. */
+.x3d-colour {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: var(--space-5);
+    row-gap: var(--space-4);
+}
+
+.x3d-colour > p:not(:empty),
+.x3d-colour > .x3d-show:not([hidden]) {
+    flex: 1 0 100%;
+}
+
+.x3d-view .x3d-colour-label,
+.x3d-colour-by .x3d-colour-label {
+    min-width: 5em;
+}
+
+.x3d-view-option {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    white-space: nowrap;
+}
+
+.x3d-view-option input {
+    margin: 0;
+    padding: 0;
+    min-height: 0;
+}
+
+.x3d-view-option input:focus {
+    box-shadow: none;
+}
+
+.x3d-view-option.disabled {
+    color: var(--color-muted);
+}
+
+.x3d-view-reason,
+.x3d-view-status {
+    margin: 0;
+    max-width: 60ch;
+}
+
+.x3d-view-reason:not(:empty),
+.x3d-view-status:not(:empty) {
+    margin-top: var(--space-2);
+    margin-bottom: var(--space-1);
+}
+
+/* The hidden twin a label's width is measured on (the panel sets its class like a label's): the same font as the labels, never seen. */
+.x3d-probe {
+    position: absolute;
+    left: 0;
+    top: 0;
+    visibility: hidden;
+    pointer-events: none;
+    white-space: nowrap;
+    font-size: var(--font-size-xs);
+    line-height: 1.3;
+    font-variant-numeric: tabular-nums;
+}
+
+.x3d-probe-row {
+    font-family: var(--font-family-mono);
+}
+
+.x3d-probe-model {
+    font-weight: var(--font-weight-medium);
+}
+
+/* The legend's swatch for height and colour: a column of three steps. */
+.x3d-sw-height {
+    border: none;
+    border-radius: 0;
+    background: linear-gradient(90deg, var(--color-muted) 0 4px, transparent 4px 5px, var(--color-muted) 5px 9px, transparent 9px 10px, var(--color-muted) 10px 12px);
+    clip-path: polygon(0 100%, 0 70%, 33% 70%, 33% 40%, 66% 40%, 66% 10%, 100% 10%, 100% 100%);
+}
+
+/* The History table has five short columns: its cells may wrap, so it needs no sideways scroll. */
+.x3d-history-table td,
+.x3d-history-table tbody th {
+    white-space: normal;
+    overflow-wrap: anywhere;
 }

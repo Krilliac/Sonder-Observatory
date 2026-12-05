@@ -7,6 +7,7 @@
 import { linkedBlocks, matchFocus, memoryLayerTarget, namesakes, type Focus, type FocusMatch, type FocusModel } from "../focus/focus";
 import type { FocusLinkState, FocusTarget } from "../focus/words";
 import { fmtBytes, residencyTone, xrayMappingSuffix } from "../xray/model";
+import { historyColumn, type ModelHistory } from "./history";
 import { slotLayers, type MemoryLayout } from "./layout";
 import type { Xray3dModel } from "./model";
 import { placementAt, tensorPlacement, type PlacementAt, type XrayLayerExecution } from "./placement";
@@ -1076,9 +1077,12 @@ const LABEL_ANCHOR: Record<ProjectedLabel["kind"], { dx: number; dy: number }> =
     model: { dx: -1, dy: -1 },
 };
 
-/** Box of a label, with a width estimated from its length (no text is measured; the estimate only decides what to drop). */
-export function labelBox(label: ProjectedLabel): { left: number; top: number; width: number; height: number } {
-    const width = labelWidth(label);
+/**
+ * Box of a label, with a width estimated from its length (no text is measured; the estimate only decides what to
+ * drop), or the width given (a width measured in the page).
+ */
+export function labelBox(label: ProjectedLabel, measured?: number): { left: number; top: number; width: number; height: number } {
+    const width = measured ?? labelWidth(label);
     const height = 16;
     const a = LABEL_ANCHOR[label.kind];
     return { left: label.x + a.dx * width, top: label.y + a.dy * height, width, height };
@@ -1099,9 +1103,17 @@ export function labelBox(label: ProjectedLabel): { left: number; top: number; wi
  * that no label may touch (the colour key while several models are shown): a
  * label is kept clear of them as of a label placed before it. A label with a
  * `short` text that fits nowhere is tried again with that text, so a model
- * keeps its name where the note after it has no room.
+ * keeps its name where the note after it has no room. `measure` gives the width of a label as drawn (the History
+ * view measures its labels in the page, so a font wider than the estimate never cuts or overlaps one); without it
+ * the widths are estimated.
  */
-export function cullLabels(labels: readonly ProjectedLabel[], width: number, height: number, avoid: readonly ReturnType<typeof labelBox>[] = []): ProjectedLabel[] {
+export function cullLabels(
+    labels: readonly ProjectedLabel[],
+    width: number,
+    height: number,
+    avoid: readonly ReturnType<typeof labelBox>[] = [],
+    measure?: (label: ProjectedLabel) => number,
+): ProjectedLabel[] {
     const kept: ProjectedLabel[] = [];
     const boxes: ReturnType<typeof labelBox>[] = [...avoid];
     /** The label at this anchor, when it fits there. */
@@ -1110,13 +1122,13 @@ export function cullLabels(labels: readonly ProjectedLabel[], width: number, hei
             return false;
         }
         let label = source;
-        let box = labelBox(label);
+        let box = labelBox(label, measure?.(label));
         const centred = label.kind === "cap" || label.kind === "gpu" || label.kind === "model";
         if (centred && label.x >= 0 && label.x <= width && box.width <= width) {
             const shift = Math.max(0, -box.left) - Math.max(0, box.left + box.width - width);
             if (shift !== 0) {
                 label = { ...label, x: label.x + shift };
-                box = labelBox(label);
+                box = labelBox(label, measure?.(label));
             }
         }
         if (label.kind === "model" && box.top < 0 && label.y >= 0 && label.y <= height) {
@@ -1272,4 +1284,37 @@ export function focusOfMemoryPick(side: LinkedSide, row: Pick<MemoryRow, "layer"
         layer: row !== null && row.layer >= 0 ? row.layer : null,
         from: "memory",
     };
+}
+
+/** Where a focus is in the History view: the model file it is on, the target the words are made from and the column of its layer. */
+export interface HistoryFocusPlace {
+    target: FocusTarget | null;
+    model: Xray3dModel | null;
+    /** The layer slot (column) to frame; null unless `target.kind` is "layer". */
+    slot: number | null;
+}
+
+/**
+ * Finds a focus in the History view, which has columns and no blocks: the model file it is on (the same rule as
+ * `memoryFocusPlace` with `listed` and `shown`) and, for a layer, its column in `history` (`historyColumn`).
+ * `history` is the one model shown; null while it has none (the layer then has no place).
+ */
+export function memoryFocusColumn(
+    focus: Focus | null,
+    loaded: readonly FocusModel[],
+    listed: readonly LinkedSide[],
+    shown: readonly Xray3dModel[],
+    history: Pick<ModelHistory, "key" | "layerBucket" | "layerCount" | "slots"> | null,
+): HistoryFocusPlace {
+    // The model and the targets that need no layout are found by the one rule, with nothing to place blocks in.
+    const place = memoryFocusPlace(focus, loaded, listed, shown, false, { blocks: [], columns: [], models: [] });
+    if (focus === null || place.model === null || place.target?.kind !== "no-place" || focus.layer === null) {
+        return { target: place.target, model: place.model, slot: null };
+    }
+    // "no-place" here only says there are no blocks: the column decides.
+    const column = history !== null && history.key === place.model.key ? historyColumn(history, focus.layer) : null;
+    if (column === null) {
+        return { target: { kind: "no-place" }, model: place.model, slot: null };
+    }
+    return { target: { kind: "layer", from: column.from, to: column.to }, model: place.model, slot: column.slot };
 }
