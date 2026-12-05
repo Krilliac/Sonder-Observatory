@@ -9,6 +9,7 @@ import {
     MODEL_KIND,
     modelRowLink,
     modelRowState,
+    otherInstanceNote,
     STRUCTURE_LEGEND,
     STRUCTURE_MEASURES,
     structureClause,
@@ -74,9 +75,9 @@ describe("the chip of the linked focus", () => {
 
     it("says why nothing is outlined when the model is not shown or is unmapped", () => {
         // The chip is the short form, without the model's name; its accessible name and title say it in full.
-        expect(focusWords({ tab: "inference", focus: null, target: null, link: { kind: "linked", names: ["m"], byName: true }, outlined: false, otherInstance: { number: null } }).readout).toBe(
-            "Model link: by name, m in 3D Memory. Selected plane: another instance, not the linked model.",
-        );
+        expect(focusWords({ tab: "inference", focus: null, target: null, link: { kind: "linked", names: ["m"], byName: true }, outlined: false }).readout).toBe("Model link: by name, m in 3D Memory.");
+        expect(otherInstanceNote({ number: null })).toBe("Selected plane: another instance, not the linked model.");
+        expect(otherInstanceNote({ number: 2 })).toBe("Selected plane: instance #2, not the linked model.");
         const layer = words("inference", focus(12, "memory"), { kind: "away" });
         expect(layer.chip).toBe("Focus: layer 12 · not at cursor");
         expect(layer.chipLabel).toBe("Focus: layer 12 of qwen2.5:7b (model not shown at the cursor). Clear the focus in both tabs.");

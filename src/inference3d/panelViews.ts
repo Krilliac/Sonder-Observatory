@@ -2,7 +2,7 @@
  * HUD, side-rail, capabilities, notices, legend, camera-control, and projected
  * label DOM renderers for the 3D Inference tab.
  */
-import { instanceMark, LINKED_MARK, STRUCTURE_LEGEND, STRUCTURE_SHORT, structureClause } from "../focus/words";
+import { instanceMark, LINKED_MARK, RUN_LEGEND, STRUCTURE_LEGEND, STRUCTURE_SHORT, structureClause } from "../focus/words";
 import { layerRunNumbers } from "./derive";
 import { h } from "../renderer/dom";
 import type { PanelAvailability, PipelineModel, ProbabilityBasis, ProducerCapabilities } from "./model";
@@ -421,6 +421,7 @@ export function renderLegend(container: HTMLElement, model: PipelineCore, ridge:
                 ? pipelineOnly("i3d-sw-prob", "Bars beside Output: top alternatives of the newest token that has a candidates event (length = probability)")
                 : null,
             ...(ridge?.legend ?? []).map((entry) => item(entry.swatch, entry.text)),
+            layerRunNumbers(model.layers).size > 0 ? item("i3d-sw-layer", RUN_LEGEND) : null,
             linkedText !== "" ? item("i3d-sw-linked", linkedText) : null,
             item("i3d-sw-selected", "Outline cube: the selected entity"),
         ),

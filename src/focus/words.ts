@@ -56,17 +56,23 @@ export interface FocusWordsInput {
     outlined: boolean;
     /** 3D Memory, "Show: All models": the sentences are about the model files shown, not one of them. */
     several?: boolean;
-    /**
-     * 3D Inference: the plane selected here is of another instance of a linked model's name than the linked one,
-     * so the pick set no focus. `number`: its run among the name's runs of planes; null when it has no number.
-     */
-    otherInstance?: { number: number | null } | null;
 }
 
 /** What tells two runs of planes of one model name apart, beside a plane's label: "#2". Never a model instance ID. */
 export function instanceMark(number: number): string {
     return `#${number}`;
 }
+
+/**
+ * In the selection panel of 3D Inference, when the plane selected is of another instance of a linked model's name
+ * than the linked one: the pick set no focus. `number`: its run among the name's runs of planes; null when it has none.
+ */
+export function otherInstanceNote(other: { number: number | null }): string {
+    return `Selected plane: ${other.number === null ? "another instance" : `instance ${instanceMark(other.number)}`}, not the linked model.`;
+}
+
+/** The legend's entry for the run numbers ("L0 · #2") of planes, shown only where two runs of one model name are drawn. */
+export const RUN_LEGEND = "#1, #2: two loaded instances of one model name, each with its own planes; a pick in the instance that is not the linked model sets no focus";
 
 export interface FocusWords {
     /** The chip's text, kept short (it shares two lines with the readout); "" for no chip. */
@@ -151,16 +157,6 @@ function chipText(input: FocusWordsInput, short: boolean): string {
     }
 }
 
-function readoutText(input: FocusWordsInput): string {
-    const line = linkText(input);
-    const other = input.otherInstance;
-    if (line === "" || input.tab !== "inference" || other == null) {
-        return line;
-    }
-    // A pick that set no focus is not left silent: the plane is of an instance that is not the linked model.
-    return `${line} Selected plane: ${other.number === null ? "another instance" : `instance ${instanceMark(other.number)}`}, not the linked model.`;
-}
-
 function linkText(input: FocusWordsInput): string {
     const link = input.link;
     const other = input.tab === "memory" ? "3D Inference" : "3D Memory";
@@ -198,7 +194,7 @@ export function focusWords(input: FocusWordsInput): FocusWords {
         chip,
         chipLabel: chip === "" ? "" : `${full}. Clear the focus in both tabs.`,
         chipTitle: full === chip ? CHIP_TITLE : `${full}. ${CHIP_TITLE}.`,
-        readout: readoutText(input),
+        readout: linkText(input),
         legend,
     };
 }

@@ -240,10 +240,9 @@ export function focusOfEntity(model: PipelineModel, id: string, current: Focus |
     return model.operators.some((o) => o.id === id) ? whole : undefined;
 }
 
-/** How the models 3D Inference shows stand to the model files of 3D Memory: the readout line's state. */
 /**
  * The plane `id` when it is of another instance of a linked model's name than the listed one: such a pick sets
- * no focus, and the readout line says so. `number`: its run among the name's runs, null when it is the only run
+ * no focus, and the selection panel says so. `number`: its run among the name's runs, null when it is the only run
  * with planes. Null for any other entity.
  */
 export function otherInstanceOf(model: PipelineModel, id: string | null): { number: number | null } | null {
@@ -258,6 +257,7 @@ export function otherInstanceOf(model: PipelineModel, id: string | null): { numb
     return { number: layerRunNumbers(model.layers).get(layer.id) ?? null };
 }
 
+/** How the models 3D Inference shows stand to the model files of 3D Memory: the readout line's state. */
 export function inferenceLinkState(model: PipelineModel): FocusLinkState {
     if (!model.memoryPresent) {
         return { kind: "hidden" };
@@ -506,6 +506,7 @@ export function renderSelectionPanel(
     rowsMap: ReadonlyMap<string, EntityRow>,
     byId: ReadonlyMap<string, ObservatoryEvent>,
     onInspect: (event: ObservatoryEvent) => void,
+    note = "",
 ): void {
     const row = selected ? rowsMap.get(selected) : undefined;
     if (!selected) {
@@ -521,6 +522,8 @@ export function renderSelectionPanel(
     const evidence = [...row.evidence].reverse().slice(0, 12);
     container.replaceChildren(
         h("p", {}, h("strong", { text: `Selected ${row.kind} ${row.label}` }), ` · ${row.where} · ${row.state} · ${row.measures}`),
+        // What the pick means for the link (words.ts): it belongs to the selection, not to the readout line above the scene.
+        ...(note === "" ? [] : [h("p", { class: "small i3d-selection-note", text: note })]),
         h(
             "ul",
             { class: "related i3d-evidence", "aria-label": "Evidence events, newest first" },

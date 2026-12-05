@@ -8,7 +8,7 @@
  * table) and opens its newest evidence event in the Inspector.
  */
 import { sameFocus, type Focus } from "../focus/focus";
-import { FOCUS_CLEARED, focusWords, type FocusWords } from "../focus/words";
+import { FOCUS_CLEARED, focusWords, otherInstanceNote, type FocusWords } from "../focus/words";
 import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
 import { derivePipeline } from "./derive";
@@ -565,8 +565,13 @@ export class Inference3DPanel {
             target: place.target,
             link: model ? inferenceLinkState(model) : { kind: "hidden" },
             outlined: place.plane !== null && this.scene !== null && !this.contextLost,
-            otherInstance: model ? otherInstanceOf(model, this.selected) : null,
         });
+    }
+
+    /** The words of the selection panel for the pick: which instance a plane is of when that is not the linked model. */
+    private selectionNote(): string {
+        const other = this.model ? otherInstanceOf(this.model, this.selected) : null;
+        return other === null ? "" : otherInstanceNote(other);
     }
 
     /**
@@ -693,7 +698,7 @@ export class Inference3DPanel {
         renderProbabilities(this.probabilities, model, onSelect);
         renderLegend(this.legend, core, this.legendRidge(ridge), this.focusText.legend);
         renderEntityTable(this.table, this.listedRows(), this.selected, onSelect, this.focusEntity);
-        renderSelectionPanel(this.selection, this.selected, this.readoutRows(), this.byId, this.cb.onInspect);
+        renderSelectionPanel(this.selection, this.selected, this.readoutRows(), this.byId, this.cb.onInspect, this.selectionNote());
         renderPipelineSummary(this.summary, this.canvas, core, ridge.words.summary);
         if (this.scene) {
             this.scene.update(core, this.sceneSelection(), this.sceneRidge(ridge));
@@ -717,9 +722,8 @@ export class Inference3DPanel {
         }
         const onSelect = (nextId: string) => this.select(nextId);
         renderEntityTable(this.table, this.listedRows(), this.selected, onSelect, this.focusEntity);
-        renderSelectionPanel(this.selection, this.selected, this.readoutRows(), this.byId, this.cb.onInspect);
+        renderSelectionPanel(this.selection, this.selected, this.readoutRows(), this.byId, this.cb.onInspect, this.selectionNote());
         renderStageRail(this.rail, this.model, this.selected, onSelect, this.focusPlane);
-        // The readout line says so when the pick is a plane of an instance that is not the linked model.
         this.showFocus(false);
         // The user's own pick of a model or a layer sets the shared focus; clearing the selection (Escape) does not touch it.
         const focus = id !== null && this.model ? focusOfEntity(this.model, id, this.focus) : undefined;

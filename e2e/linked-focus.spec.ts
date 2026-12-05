@@ -337,6 +337,8 @@ test("without total_layers the linked model has no planes: the chip says so and 
     await expect(readout(inference(page))).toHaveText(`Model link: by name, ${SI_MODEL} in 3D Memory.`);
     expect(await linkedPlane(page)).toBeNull();
     await expect(inference(page).locator(".i3d-legend")).not.toContainText("Double frame");
+    // No two runs of one name: no legend line for run numbers.
+    await expect(inference(page).locator(".i3d-legend")).not.toContainText("#1, #2");
 });
 
 test("a layer the model file does not have is named in the chip and frames nothing", async ({ page }) => {
@@ -592,10 +594,14 @@ test("in a narrow view the readout line is clamped to two lines and still starts
     expect(await canvasBox(inference(page))).toEqual(before);
 });
 
-test("3D Inference: two loaded instances of one model name are two runs that read differently, and a pick in the other one says it sets no focus", async ({ page }) => {
-    const base = recording({ totalLayers: null });
+const OTHER_INSTANCE_NOTE = "Selected plane: instance #1, not the linked model.";
+const RUN_LEGEND_TEXT = "#1, #2: two loaded instances of one model name, each with its own planes; a pick in the instance that is not the linked model sets no focus";
+
+/** Two loads of one name under two model instance IDs, with timing of layers 0 and 1 under each (O6). */
+function twoInstances(name: string): ObservatoryEvent[] {
+    const base = recording({ totalLayers: null, name });
     const first = base[0]!;
-    // A second load of the name under another model instance ID, with no unload: both are loaded (O6).
+    // A second load of the name under another model instance ID, with no unload: both are loaded.
     const second: ObservatoryEvent = { ...first, event_id: "tel-linked-1", sequence: 1, model_instance_id: "mdl-linked-1" };
     const timing = (n: number, layer: number, id: string): ObservatoryEvent => ({
         ...first,
@@ -603,15 +609,21 @@ test("3D Inference: two loaded instances of one model name are two runs that rea
         sequence: 10 + n,
         event_type: "backend.layer.timing",
         model_instance_id: id,
-        attributes: { model: SI_MODEL, layer_index: layer, duration_ms: 1.5 },
+        attributes: { model: name, layer_index: layer, duration_ms: 1.5 },
     });
     const timings = [timing(0, 0, "mdl-linked-0"), timing(1, 1, "mdl-linked-0"), timing(2, 0, "mdl-linked-1"), timing(3, 1, "mdl-linked-1")];
-    await open(page, [first, second, ...timings, ...base.slice(1)], "3d");
+    return [first, second, ...timings, ...base.slice(1)];
+}
+
+test("3D Inference: two loaded instances of one model name are two runs that read differently, and a pick in the other one says in the selection panel that it sets no focus", async ({ page }) => {
+    await open(page, twoInstances(SI_MODEL), "3d");
     // The rail: four planes, two of each layer, each with the number of its run.
     const buttons = inference(page).locator(".i3d-layers .i3d-layer-btn");
     await expect(buttons).toHaveCount(4);
     const rail = (await buttons.allTextContents()).map((t) => t.split(" · ").slice(0, 2).join(" · "));
     expect(rail).toEqual(["L0 · #1", "L1 · #1", "L0 · #2", "L1 · #2"]);
+    // The legend explains the numbers.
+    await expect(inference(page).locator(".i3d-legend")).toContainText(RUN_LEGEND_TEXT);
     // The scene's labels and the rows of "Scene entities" tell the runs apart the same way; no ID is shown.
     await expect.poll(() => inference(page).locator(".i3d-label-layer").count()).toBeGreaterThan(0);
     const labels = await inference(page).locator(".i3d-label-layer").allTextContents();
@@ -620,16 +632,49 @@ test("3D Inference: two loaded instances of one model name are two runs that rea
     await expect(table.locator("tr", { hasText: `${SI_MODEL} #1` })).toHaveCount(2);
     await expect(table.locator("tr", { hasText: `${SI_MODEL} #2` })).toHaveCount(2);
     await expect(inference(page).locator(".i3d-stage")).not.toContainText("mdl-linked");
-    // The listed model is the one loaded last (#2). A plane of the other instance sets no focus, and the readout says so.
+    // The listed model is the one loaded last (#2). A plane of the other instance sets no focus; the selection panel says so.
+    await expect(inference(page).locator(".i3d-selection")).not.toContainText(OTHER_INSTANCE_NOTE);
     await buttons.nth(0).click();
     await expect(buttons.nth(0)).toHaveAttribute("aria-pressed", "true");
     await expect(chip(inference(page))).toBeHidden();
-    await expect(readout(inference(page))).toHaveText(`Model link: by name, ${SI_MODEL} in 3D Memory. Selected plane: instance #1, not the linked model.`);
+    await expect(inference(page).locator(".i3d-selection")).toContainText(OTHER_INSTANCE_NOTE);
+    // The readout line is the model link alone.
+    await expect(readout(inference(page))).toHaveText(INFERENCE_LINE);
     // A plane of the listed model sets the focus, and the sentence goes.
     await buttons.nth(2).click();
     await expect(chip(inference(page))).toHaveText("Focus: layer 0");
     await expect(readout(inference(page))).toHaveText(INFERENCE_LINE);
+    await expect(inference(page).locator(".i3d-selection")).not.toContainText(OTHER_INSTANCE_NOTE);
 });
+
+for (const theme of ["dark", "light"] as const) {
+    test(`3D Inference: with the longest chip and a plane of the other instance picked, the readout is whole, the chip is whole and the canvas stays at 1024x768, ${theme} theme`, async ({ page }) => {
+        await page.setViewportSize({ width: 1024, height: 768 });
+        const events = twoInstances(LONG_NAME);
+        await open(page, events, "xray3d", theme);
+        // A layer the model has no plane for (the planes are of layers 0 and 1): the longest chip of 3D Inference.
+        await memory(page).locator(`[data-row-button="${tensorsOf(events, 3)[0]!}"]`).evaluate((b: HTMLElement) => b.click());
+        await expect(chip(memory(page))).toHaveText("Focus: layer 3");
+        await toInference(page);
+        await page.evaluate(() => window.scrollTo(0, 0));
+        const line = `Model link: by name, ${LONG_NAME} in 3D Memory.`;
+        await expect(chip(inference(page))).toHaveText("Focus: layer 3 (this model has no plane for it here)");
+        const before = await canvasBox(inference(page));
+        expect(await readoutFit(inference(page))).toEqual({ ...WHOLE, text: line });
+        expect(await chipWhole(inference(page))).toBe(true);
+        // A plane of the other instance: the focus stays, and the sentence is in the selection panel, not the readout line.
+        const buttons = inference(page).locator(".i3d-layers .i3d-layer-btn");
+        await expect(buttons).toHaveCount(4);
+        await buttons.nth(0).evaluate((b: HTMLElement) => b.click());
+        await expect(buttons.nth(0)).toHaveAttribute("aria-pressed", "true");
+        await expect(inference(page).locator(".i3d-selection")).toContainText(OTHER_INSTANCE_NOTE);
+        await page.evaluate(() => window.scrollTo(0, 0));
+        await expect(chip(inference(page))).toHaveText("Focus: layer 3 (this model has no plane for it here)");
+        expect(await readoutFit(inference(page))).toEqual({ ...WHOLE, text: line });
+        expect(await chipWhole(inference(page))).toBe(true);
+        expect(await canvasBox(inference(page))).toEqual(before);
+    });
+}
 
 test("3D Inference: a pick in a model that is not linked leaves the focus as it is", async ({ page }) => {
     const base = recording();

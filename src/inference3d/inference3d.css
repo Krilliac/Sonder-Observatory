@@ -823,10 +823,10 @@
     overflow-wrap: anywhere;
 }
 
-/* The chip keeps its words: it wraps onto a second line before the readout line gives up its half. */
+/* The chip keeps its words: it wraps onto a second line before the readout line gives up more than 56% of the row (a 33-character model name beside the longest chip needs that). */
 .i3d-focus-chip {
     flex: none;
-    max-width: 50%;
+    max-width: 44%;
     max-height: 100%;
     white-space: normal;
     text-align: left;

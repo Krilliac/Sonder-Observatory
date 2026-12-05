@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BufferGeometry, Material, Vector2, type Mesh, type Object3D, type PerspectiveCamera, type WebGLRenderer } from "three";
 import { loadedModels, type Focus, type FocusModel } from "../../src/focus/focus";
-import { focusWords, LINKED_MARK, MODEL_KIND, STRUCTURE_MEASURES, STRUCTURE_STATE } from "../../src/focus/words";
+import { focusWords, LINKED_MARK, otherInstanceNote, MODEL_KIND, STRUCTURE_MEASURES, STRUCTURE_STATE } from "../../src/focus/words";
 import { derivePipeline, layerOfModel, layerRunNumbers } from "../../src/inference3d/derive";
 import { deepSyntheticFixture } from "../../src/inference3d/fixtures";
 import { UpdateMemo, type Inference3DInput } from "../../src/inference3d/inference3dPanel";
@@ -255,9 +255,10 @@ describe("derivePipeline: one plane per layer of a model, and no model after its
         expect(otherInstanceOf(model, own!.id)).toBeNull();
         expect(otherInstanceOf(model, model.models[0]!.id)).toBeNull();
         expect(otherInstanceOf(model, null)).toBeNull();
-        const words = (id: string) => focusWords({ tab: "inference", focus: null, target: null, link: inferenceLinkState(model), outlined: false, otherInstance: otherInstanceOf(model, id) });
-        expect(words(other!.id).readout).toBe("Model link: by instance, m in 3D Memory. Selected plane: instance #1, not the linked model.");
-        expect(words(own!.id).readout).toBe("Model link: by instance, m in 3D Memory.");
+        // The readout line is the model link alone; the sentence is the selection panel's.
+        const readout = focusWords({ tab: "inference", focus: null, target: null, link: inferenceLinkState(model), outlined: false }).readout;
+        expect(readout).toBe("Model link: by instance, m in 3D Memory.");
+        expect(otherInstanceNote(otherInstanceOf(model, other!.id)!)).toBe("Selected plane: instance #1, not the linked model.");
     });
 
     it("one run of a name carries no run number, and neither do planes that name no model", () => {
