@@ -516,6 +516,36 @@ for (const size of [{ width: 1440, height: 1000 }, { width: 1024, height: 768 }]
     }
 }
 
+for (const theme of ["dark", "light"] as const) {
+    test(`3D Memory: with a 33-character model name and its longest chips the readout is whole, the chip is whole and the canvas stays at 1024x768, ${theme} theme`, async ({ page }) => {
+        await page.setViewportSize({ width: 1024, height: 768 });
+        // The load reports 16 layers and the model file has 12: layer 14 gives 3D Memory its longest chip from a pick.
+        const events = recording({ totalLayers: 16, name: LONG_NAME });
+        await open(page, events, "xray3d", theme);
+        await expect.poll(() => memoryHook(page, (h) => h.frameStats()?.frames ?? 0)).toBeGreaterThan(0);
+        const before = await canvasBox(memory(page));
+        const line = `Model link: by name, ${LONG_NAME} in 3D Inference.`;
+        expect(await readoutFit(memory(page))).toEqual({ ...WHOLE, text: line });
+        await toInference(page);
+        await layerButton(page, 14).evaluate((b: HTMLElement) => b.click());
+        await toMemory(page);
+        await page.evaluate(() => window.scrollTo(0, 0));
+        await expect(chip(memory(page))).toHaveText("Focus: layer 14 (not in this model: it has 12 layers)");
+        expect(await readoutFit(memory(page))).toEqual({ ...WHOLE, text: line });
+        expect(await chipWhole(memory(page))).toBe(true);
+        expect(await canvasBox(memory(page))).toEqual(before);
+        // The unmapped chip of a layer, written into the chip directly (a scrubbed recording with the unmap at the
+        // cursor is not needed to measure the chip's own box). The unmapped chip of a whole model with this name
+        // needs three lines in a two-line row at any width of the chip that leaves the readout whole: not covered.
+        await chip(memory(page)).evaluate((el, text) => {
+            el.textContent = text;
+        }, "Focus: layer 3 (model file unmapped at the cursor)");
+        expect(await readoutFit(memory(page))).toEqual({ ...WHOLE, text: line });
+        expect(await chipWhole(memory(page))).toBe(true);
+        expect(await canvasBox(memory(page))).toEqual(before);
+    });
+}
+
 for (const size of [{ width: 1440, height: 1000 }, { width: 1024, height: 768 }]) {
     for (const name of [SI_MODEL, LONG_NAME]) {
         test(`with the cursor before the model's load the readout line and the chip are whole in both tabs at ${size.width}x${size.height}, a name of ${name.length} characters`, async ({ page }) => {
@@ -595,7 +625,7 @@ test("in a narrow view the readout line is clamped to two lines and still starts
 });
 
 const OTHER_INSTANCE_NOTE = "Selected plane: instance #1, not the linked model.";
-const RUN_LEGEND_TEXT = "#1, #2: two loaded instances of one model name, each with its own planes; a pick in the instance that is not the linked model sets no focus";
+const RUN_LEGEND_TEXT = "#1, #2 …: separate loaded instances of one model name, each with its own planes; only the linked instance's planes set a focus";
 
 /** Two loads of one name under two model instance IDs, with timing of layers 0 and 1 under each (O6). */
 function twoInstances(name: string): ObservatoryEvent[] {
@@ -632,11 +662,15 @@ test("3D Inference: two loaded instances of one model name are two runs that rea
     await expect(table.locator("tr", { hasText: `${SI_MODEL} #1` })).toHaveCount(2);
     await expect(table.locator("tr", { hasText: `${SI_MODEL} #2` })).toHaveCount(2);
     await expect(inference(page).locator(".i3d-stage")).not.toContainText("mdl-linked");
-    // The listed model is the one loaded last (#2). A plane of the other instance sets no focus; the selection panel says so.
+    // The listed model is the one loaded last (#2). A plane of it sets a focus and the selection panel has no note.
+    await buttons.nth(2).click();
+    await expect(buttons.nth(2)).toHaveAttribute("aria-pressed", "true");
+    await expect(chip(inference(page))).toHaveText("Focus: layer 0");
     await expect(inference(page).locator(".i3d-selection")).not.toContainText(OTHER_INSTANCE_NOTE);
+    // A plane of the other instance sets no focus; the selection panel says so.
     await buttons.nth(0).click();
     await expect(buttons.nth(0)).toHaveAttribute("aria-pressed", "true");
-    await expect(chip(inference(page))).toBeHidden();
+    await expect(chip(inference(page))).toHaveText("Focus: layer 0");
     await expect(inference(page).locator(".i3d-selection")).toContainText(OTHER_INSTANCE_NOTE);
     // The readout line is the model link alone.
     await expect(readout(inference(page))).toHaveText(INFERENCE_LINE);

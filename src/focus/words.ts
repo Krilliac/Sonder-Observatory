@@ -71,8 +71,11 @@ export function otherInstanceNote(other: { number: number | null }): string {
     return `Selected plane: ${other.number === null ? "another instance" : `instance ${instanceMark(other.number)}`}, not the linked model.`;
 }
 
-/** The legend's entry for the run numbers ("L0 · #2") of planes, shown only where two runs of one model name are drawn. */
-export const RUN_LEGEND = "#1, #2: two loaded instances of one model name, each with its own planes; a pick in the instance that is not the linked model sets no focus";
+/**
+ * The legend's entry for the run numbers ("L0 · #2") of planes, shown only where runs of one model name are drawn
+ * and a model is linked (so that a pick of a plane can set a focus at all).
+ */
+export const RUN_LEGEND = "#1, #2 …: separate loaded instances of one model name, each with its own planes; only the linked instance's planes set a focus";
 
 export interface FocusWords {
     /** The chip's text, kept short (it shares two lines with the readout); "" for no chip. */
@@ -136,10 +139,13 @@ function chipText(input: FocusWordsInput, short: boolean): string {
     if (focus === null || target === null) {
         return "";
     }
-    const what = focus.layer === null ? `model ${focus.model.name}` : `layer ${focus.layer}`;
+    const named = focus.layer === null ? `model ${focus.model.name}` : `layer ${focus.layer}`;
+    // The chip shares two lines with the readout: beside a reason, a long model name would cut one of them, so the
+    // short form says "model" and the chip's accessible name and title carry the name.
+    const what = short && focus.layer === null ? "model" : named;
     switch (target.kind) {
         case "model":
-            return `Focus: ${what}`;
+            return `Focus: ${named}`;
         case "layer":
             return `Focus: ${layerRangeText(target.from, target.to)}${target.files !== undefined && target.files > 1 ? ` (first of ${target.files} linked model files framed)` : ""}`;
         case "no-layer":
@@ -149,9 +155,9 @@ function chipText(input: FocusWordsInput, short: boolean): string {
             return input.tab === "inference" ? `Focus: ${what} (this model has no plane for it here)` : `Focus: ${what} (no blocks for it in view)`;
         case "away":
             if (short) {
-                return `Focus: ${focus.layer === null ? "model" : what} · not at cursor`;
+                return `Focus: ${what} · not at cursor`;
             }
-            return `Focus: ${focus.layer === null ? what : `${what} of ${focus.model.name}`} (model not shown at the cursor)`;
+            return `Focus: ${focus.layer === null ? named : `${named} of ${focus.model.name}`} (model not shown at the cursor)`;
         case "unmapped":
             return `Focus: ${what} (model file unmapped at the cursor)`;
     }

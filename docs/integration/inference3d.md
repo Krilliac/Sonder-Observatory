@@ -391,7 +391,9 @@ shown request has a single row or the scene cannot draw.
   Where two runs on a stream carry one name, each plane says which run it is of in the scene label, the
   stage rail and "Scene entities" ("L0 · #2", "synthetic-llama #2"), by a number and never by the ID; the
   runs stand in one order everywhere (`layerOrder`). Selecting a plane of the run that is not the listed
-  model adds to the selection panel "Selected plane: instance #1, not the linked model."; the legend explains the "#1, #2" numbers while two runs are drawn. This is not what
+  model adds to the selection panel "Selected plane: instance #1, not the linked model."; the legend explains
+  the "#1, #2" numbers while runs are drawn and a model is linked (no run line without a link, since no
+  pick sets a focus then). This is not what
   origin/main draws for such recordings: there, timing under two IDs merges into one run of planes; here
   it is one run per instance, and no timing is dropped. An unload also takes the instance's planes whose
   events carry the ID without the name. The list has one model per name, the one loaded last. `model.unload` is read by the model's name, else by

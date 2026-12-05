@@ -658,6 +658,13 @@
     background: var(--semantic-activation);
 }
 
+/* Two thin planes side by side: the runs of one model name. */
+.i3d-sw-run {
+    border-radius: 1px;
+    width: 8px;
+    background: repeating-linear-gradient(90deg, var(--semantic-activation) 0 2px, transparent 2px 4px);
+}
+
 .i3d-sw-op {
     border-radius: 2px;
     background: var(--semantic-attention);
@@ -823,7 +830,7 @@
     overflow-wrap: anywhere;
 }
 
-/* The chip keeps its words: it wraps onto a second line before the readout line gives up more than 56% of the row (a 33-character model name beside the longest chip needs that). */
+/* The chip keeps its words: it wraps onto a second line before the readout line gives up more than 56% of the row (a 33-character model name beside the longest chip needs that). The same value is in src/xray3d/xray3d.css (`.x3d-focus-chip`): the two must match. */
 .i3d-focus-chip {
     flex: none;
     max-width: 44%;

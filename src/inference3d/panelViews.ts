@@ -3,7 +3,7 @@
  * label DOM renderers for the 3D Inference tab.
  */
 import { instanceMark, LINKED_MARK, RUN_LEGEND, STRUCTURE_LEGEND, STRUCTURE_SHORT, structureClause } from "../focus/words";
-import { layerRunNumbers } from "./derive";
+import { hasLinkedModel, layerRunNumbers } from "./derive";
 import { h } from "../renderer/dom";
 import type { PanelAvailability, PipelineModel, ProbabilityBasis, ProducerCapabilities } from "./model";
 import type { PipelineCore } from "./model";
@@ -415,13 +415,13 @@ export function renderLegend(container: HTMLElement, model: PipelineCore, ridge:
             item("i3d-sw-age", "Opacity: age since the request finished (fades over 60 s)"),
             item("i3d-sw-kv", "Box: logical KV pool per producer; fill = blocks in use / total (amber high, red critical)"),
             model.layers.some((l) => !l.structure) ? item("i3d-sw-layer", "Thin planes L0…Ln: backend.layer.* events; brightness = activation RMS when reported") : null,
+            hasLinkedModel(model) && layerRunNumbers(model.layers).size > 0 ? item("i3d-sw-run", RUN_LEGEND) : null,
             model.layers.some((l) => l.structure) ? item("i3d-sw-structure", STRUCTURE_LEGEND) : null,
             model.operators.length > 0 ? item("i3d-sw-op", "Cube above a layer: backend.operator.* (purple attention, cyan MLP, grey other)") : null,
             model.tokens.some((t) => t.alternatives)
                 ? pipelineOnly("i3d-sw-prob", "Bars beside Output: top alternatives of the newest token that has a candidates event (length = probability)")
                 : null,
             ...(ridge?.legend ?? []).map((entry) => item(entry.swatch, entry.text)),
-            layerRunNumbers(model.layers).size > 0 ? item("i3d-sw-layer", RUN_LEGEND) : null,
             linkedText !== "" ? item("i3d-sw-linked", linkedText) : null,
             item("i3d-sw-selected", "Outline cube: the selected entity"),
         ),

@@ -115,6 +115,14 @@ export function layerRunNumbers(layers: readonly LayerEntity[]): Map<string, num
     return out;
 }
 
+/**
+ * True when a focus can be set from a model's planes: the recording has a 3D Memory view and at least one loaded
+ * model is linked to a model file of it (the readout's "Model link: by ID" or "by name"; not "none", "ambiguous" or hidden).
+ */
+export function hasLinkedModel(model: { memoryPresent: boolean; modelLinks: readonly unknown[] }): boolean {
+    return model.memoryPresent && model.modelLinks.some((link) => link != null);
+}
+
 export interface DeriveOptions {
     /** Replay cursor (mono_ns). Defaults to the last event. */
     nowNs?: number | null;

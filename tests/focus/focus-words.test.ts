@@ -87,6 +87,13 @@ describe("the chip of the linked focus", () => {
         expect(whole.chipLabel).toBe("Focus: model qwen2.5:7b (model not shown at the cursor). Clear the focus in both tabs.");
         expect(whole.chipTitle).toBe(`Focus: model qwen2.5:7b (model not shown at the cursor). ${CHIP_TITLE}.`);
         expect(words("memory", focus(12), { kind: "unmapped" }).chip).toBe("Focus: layer 12 (model file unmapped at the cursor)");
+        // A whole-model focus with a reason: the chip says "model", the accessible name and title keep the name.
+        const unmapped = words("memory", focus(null), { kind: "unmapped" });
+        expect(unmapped.chip).toBe("Focus: model (model file unmapped at the cursor)");
+        expect(unmapped.chipLabel).toBe("Focus: model qwen2.5:7b (model file unmapped at the cursor). Clear the focus in both tabs.");
+        expect(unmapped.chipTitle).toBe(`Focus: model qwen2.5:7b (model file unmapped at the cursor). ${CHIP_TITLE}.`);
+        // With no reason the name is the point of the chip and stays.
+        expect(words("memory", focus(null), { kind: "model" }).chip).toBe("Focus: model qwen2.5:7b");
     });
 
     it("is absent without a focus", () => {
