@@ -35,7 +35,8 @@ import {
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { streamLabel } from "./derive";
 import { tupleKey } from "../query/identity";
-import type { LayerEntity, PipelineModel, RequestEntity, StageId } from "./model";
+import { TOKEN_RIDGE_ROWS, type LayerEntity, type PipelineCore, type RequestEntity, type StageId, type TokenRidgeRow } from "./model";
+import { ridgeRowTone, TOKEN_RIDGE_COLUMNS, tokenRidgeRowId } from "./tokenRidge";
 
 // ------------------------------------------------------------------ layout
 
@@ -84,7 +85,7 @@ export interface SceneLayout {
 }
 
 /** Positions of stage planes, layer planes, lanes and node bands. */
-export function layoutScene(model: PipelineModel): SceneLayout {
+export function layoutScene(model: PipelineCore): SceneLayout {
     const planes: PlaneSlot[] = [];
     const stageX: SceneLayout["stageX"] = {};
     let x = 0;
@@ -192,6 +193,97 @@ export function operatorColor(operator: string, p: ScenePalette): string {
     return p.muted;
 }
 
+/** Ridge view: world height of a bar of probability 1 (the length of such a bar in the pipeline view). */
+export const RIDGE_BAR_HEIGHT = 3;
+/** Ridge view: distance between two candidates' bars, and a bar's width. */
+const RIDGE_COLUMN_STEP = 0.7;
+const RIDGE_COLUMN_WIDTH = 0.5;
+/** Ridge view: distance between two tokens' rows, and a row's depth. */
+export const RIDGE_ROW_STEP = 0.25;
+const RIDGE_ROW_DEPTH = 0.13;
+/** Distance of the ridge view's label in front of the newest row, in world units. */
+const RIDGE_LABEL_GAP = 1.8;
+/** Greatest width of the ridge view's label as a share of the canvas width; `max-width` of `.i3d-label-ridge`. */
+const RIDGE_LABEL_WIDTH = 0.6;
+
+/** The box the ridge view's rows stand in: `x0`, `base` and `zFront` are its left, bottom and front faces' centres of bars. */
+export interface RidgeBlock {
+    /** Left edge (x) of the first candidate's column. */
+    x0: number;
+    /** Floor (y) the bars stand on. */
+    base: number;
+    /** z of the newest row; older rows are at smaller z. */
+    zFront: number;
+    width: number;
+    height: number;
+    depth: number;
+}
+
+/**
+ * Extents of the ridge view's block beside the Output plane at `outputX`, for all TOKEN_RIDGE_ROWS rows and
+ * TOKEN_RIDGE_COLUMNS candidates, so the framing does not move while rows arrive. Pure.
+ */
+export function ridgeBlock(outputX: number): RidgeBlock {
+    return {
+        x0: outputX + 1.2,
+        base: -RIDGE_BAR_HEIGHT / 2,
+        zFront: PLANE_DEPTH / 2 + 0.5,
+        width: TOKEN_RIDGE_COLUMNS * RIDGE_COLUMN_STEP,
+        height: RIDGE_BAR_HEIGHT,
+        depth: (TOKEN_RIDGE_ROWS - 1) * RIDGE_ROW_STEP + RIDGE_ROW_DEPTH,
+    };
+}
+
+/**
+ * One bar of the ridge view: candidates run across (x, most probable first), the probability is the bar's height
+ * (y, standing on the block's floor), and tokens recede (z): `back` is 0 for the newest token. Centre and size. Pure.
+ */
+export function ridgeCell(block: RidgeBlock, back: number, column: number, probability: number): { x: number; y: number; z: number; w: number; h: number; d: number } {
+    const h = Math.max(0.03, probability * RIDGE_BAR_HEIGHT);
+    return {
+        x: block.x0 + (column + 0.5) * RIDGE_COLUMN_STEP,
+        y: block.base + h / 2,
+        z: block.zFront - back * RIDGE_ROW_STEP,
+        w: RIDGE_COLUMN_WIDTH,
+        h,
+        d: RIDGE_ROW_DEPTH,
+    };
+}
+
+/** Client rectangle around the drawn token-alternatives bars, and a point on the newest token's first bar. */
+export interface RidgeScreenBox {
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+    /** Middle of the front face of the newest token's most probable candidate's bar, in client coordinates. */
+    front: { x: number; y: number };
+}
+
+/**
+ * The "Token alternatives" view, as the scene is told to draw it: the rows (oldest first) and the finished label
+ * of the block (`ridgeWords` in ./tokenRidge). The scene words nothing and decides no view: it draws this view
+ * when it is given one, and the pipeline's own bars beside Output when it is given none.
+ */
+export interface RidgeViewInput {
+    rows: readonly TokenRidgeRow[];
+    label: string;
+}
+
+/** What the scene drew of the token alternatives at its last update (the test hook reads it). */
+export interface RidgeDrawn {
+    /** `pipeline`: the pipeline's own bars beside Output (its newest token with alternatives); `ridge`: every row given, in the close framing. */
+    view: "pipeline" | "ridge";
+    /** Rows that have bar meshes. */
+    rows: number;
+    /** Bar meshes. */
+    bars: number;
+    /** Rows whose sampled candidate is marked (ridge view only). */
+    sampled: number;
+    /** Bar colour of each drawn row, oldest first. */
+    tones: string[];
+}
+
 /** Particle radius from backend-reported tokens (completion, else prompt); base size when none reported. */
 export function requestRadius(r: RequestEntity): number {
     const tokens = r.completionTokens ?? r.promptTokens ?? 0;
@@ -263,7 +355,7 @@ export function requestColor(r: RequestEntity, p: ScenePalette, runtime: boolean
 export interface ProjectedLabel {
     id: string;
     text: string;
-    kind: "stage" | "layer" | "lane" | "node";
+    kind: "stage" | "layer" | "lane" | "node" | "ridge";
     x: number;
     y: number;
     visible: boolean;
@@ -368,6 +460,19 @@ export class InferenceScene {
     private readonly raycaster = new Raycaster();
     private readonly pickables: Object3D[] = [];
     private readonly positions = new Map<string, Vector3>();
+    /** Ridge view: the selection marker of a row, a frame around that row only with a solid cap at each end. */
+    private readonly rowMarkers = new Map<string, { centre: Vector3; size: Vector3; caps: [Vector3, Vector3]; capSizes: [Vector3, Vector3] }>();
+    private selectionCaps: Mesh[] = [];
+    /** The "Token alternatives" view to draw with the newest model; null for the pipeline view. Set by `update`. */
+    private ridge: RidgeViewInput | null = null;
+    /** The last update drew the "Token alternatives" view. */
+    private ridgeShown = false;
+    /** Where the ridge view's block was framed (re-framed when the pipeline's shape moves it). */
+    private ridgeFramedAt = "";
+    private drawn: RidgeDrawn = { view: "pipeline", rows: 0, bars: 0, sampled: 0, tones: [] };
+    private readonly ridgeBars: Mesh[] = [];
+    /** The first bar of the newest token's row, in either view. */
+    private ridgeFront: Mesh | null = null;
     /** Scene objects by entity key; all are direct children of `root`. */
     private readonly objects = new Map<string, Object3D>();
     /** Keys used by the update in progress. */
@@ -388,7 +493,7 @@ export class InferenceScene {
     private frame = 0;
     private raf = 0;
     /** Newest model not yet in the scene (inactive, context lost, or inside the throttle interval). */
-    private pending: PipelineModel | null = null;
+    private pending: PipelineCore | null = null;
     private cooldown: ReturnType<typeof setTimeout> | null = null;
     /** Shared resources may be unreferenced; they are disposed at the next throttle tick. */
     private sweepDue = false;
@@ -495,6 +600,46 @@ export class InferenceScene {
         this.requestRender();
     }
 
+    /** What the last update drew of the token alternatives. */
+    get ridgeDrawn(): RidgeDrawn {
+        return { ...this.drawn, tones: [...this.drawn.tones] };
+    }
+
+    /** Client rectangle around every drawn token-alternatives bar (tests; projects each bar's corners); null when none is drawn or in view. */
+    ridgeScreenBox(): RidgeScreenBox | null {
+        const first = this.ridgeFront;
+        if (this.ridgeBars.length === 0 || !first) {
+            return null;
+        }
+        this.camera.updateMatrixWorld();
+        const rect = this.canvas.getBoundingClientRect();
+        let left = Infinity;
+        let top = Infinity;
+        let right = -Infinity;
+        let bottom = -Infinity;
+        for (const bar of this.ridgeBars) {
+            for (let corner = 0; corner < 8; corner += 1) {
+                tmp.set(
+                    bar.position.x + (corner & 1 ? 0.5 : -0.5) * bar.scale.x,
+                    bar.position.y + (corner & 2 ? 0.5 : -0.5) * bar.scale.y,
+                    bar.position.z + (corner & 4 ? 0.5 : -0.5) * bar.scale.z,
+                ).project(this.camera);
+                if (tmp.z > 1) {
+                    return null;
+                }
+                const x = rect.left + ((tmp.x + 1) / 2) * rect.width;
+                const y = rect.top + ((1 - tmp.y) / 2) * rect.height;
+                left = Math.min(left, x);
+                right = Math.max(right, x);
+                top = Math.min(top, y);
+                bottom = Math.max(bottom, y);
+            }
+        }
+        tmp.set(first.position.x, first.position.y, first.position.z + first.scale.z / 2).project(this.camera);
+        const front = { x: rect.left + ((tmp.x + 1) / 2) * rect.width, y: rect.top + ((1 - tmp.y) / 2) * rect.height };
+        return { left, top, right, bottom, front };
+    }
+
     /** Starts or stops all scene work (the view is hidden, or the page is in the background). No-op when unchanged. */
     setActive(active: boolean): void {
         if (active === this.active || this.disposed) {
@@ -597,12 +742,17 @@ export class InferenceScene {
     /**
      * Shows a new model. The newest model replaces any model still waiting; it reaches the scene at once when
      * the scene is active and the throttle interval has passed, else at the next tick or on activation.
+     *
+     * `ridge` chooses the view: null (the default) is the pipeline view, drawn from `model` alone; a value is the
+     * "Token alternatives" view of those rows. A change of view is a jump cut: the scene is redrawn and the camera
+     * placed at that view's framing with the same update, and nothing animates.
      */
-    update(model: PipelineModel, selected: string | null): void {
+    update(model: PipelineCore, selected: string | null, ridge: RidgeViewInput | null = null): void {
         if (this.disposed) {
             return;
         }
         this.pending = model;
+        this.ridge = ridge;
         if (selected !== this.selected) {
             this.selected = selected;
             this.selectionDirty = true;
@@ -731,11 +881,14 @@ export class InferenceScene {
      * and objects of vanished entities are removed. The model is small and bounded, so the pass itself is cheap;
      * it allocates only small vectors and, for a new colour/opacity key, one material.
      */
-    private apply(model: PipelineModel): void {
+    private apply(model: PipelineCore): void {
         const before = this.layout ? `${this.layout.planes.length}|${this.layout.lanes.length}` : "";
         this.seen.clear();
         this.pickables.length = 0;
         this.positions.clear();
+        this.rowMarkers.clear();
+        this.ridgeBars.length = 0;
+        this.ridgeFront = null;
         this.pulsing = [];
         this.labels = [];
         const layout = layoutScene(model);
@@ -920,8 +1073,10 @@ export class InferenceScene {
             this.positions.set(c.id, m.position.clone());
         });
 
+        // The "Token alternatives" view when one is given; else the pipeline view, whose bars are the pipeline's own.
+        const ridge = this.ridge;
         // Output distribution: probability bars of the latest token with alternatives (only when reported).
-        const latest = [...model.tokens].reverse().find((t) => t.alternatives && t.alternatives.length > 0) ?? null;
+        const latest = ridge !== null ? null : ([...model.tokens].reverse().find((t) => t.alternatives && t.alternatives.length > 0) ?? null);
         if (latest?.alternatives) {
             const barMaterial = this.standardMaterial(p.warning, 0.3, 1);
             latest.alternatives.slice(0, 5).forEach((a, i) => {
@@ -934,6 +1089,96 @@ export class InferenceScene {
             this.positions.set(latest.id, new Vector3(outputX + 1.8, halfH - 0.6, PLANE_DEPTH / 2 - 0.6));
         }
 
+        // What was drawn of the token alternatives, for the test hook. The pipeline bars are only counted here.
+        const viewChanged = (ridge !== null) !== this.ridgeShown;
+        this.ridgeShown = ridge !== null;
+        const drawn: RidgeDrawn = { view: ridge !== null ? "ridge" : "pipeline", rows: 0, bars: 0, sampled: 0, tones: [] };
+        const block = ridgeBlock(outputX);
+        if (latest?.alternatives) {
+            drawn.rows = 1;
+            drawn.bars = Math.min(5, latest.alternatives.length);
+            drawn.tones.push(p.warning);
+            for (let i = 0; i < drawn.bars; i += 1) {
+                const bar = this.objects.get(`mesh:bar:${i}`) as Mesh;
+                this.ridgeBars.push(bar);
+                if (i === 0) {
+                    this.ridgeFront = bar;
+                }
+            }
+        }
+        if (ridge !== null) {
+            // Ridge view: one row of standing bars per token. Candidates run across, the probability is the height,
+            // tokens recede with the newest in front. Rows are opaque and tinted toward the surface colour by age.
+            // Objects are keyed by row age and candidate, so a ridge that moves on by one token restyles the same
+            // objects. Rows appear in place: nothing here animates.
+            const rows = ridge.rows;
+            for (let r = 0; r < rows.length; r += 1) {
+                const row = rows[r]!;
+                const back = rows.length - 1 - r;
+                const id = tokenRidgeRowId(row);
+                const tone = ridgeRowTone(p.warning, p.surface, back);
+                const barMaterial = this.standardMaterial(tone, 0.3, 1);
+                const columns = Math.min(TOKEN_RIDGE_COLUMNS, row.probabilities.length);
+                let tallest = 0;
+                let z = block.zFront;
+                let depth = 0;
+                for (let i = 0; i < columns; i += 1) {
+                    const cell = ridgeCell(block, back, i, row.probabilities[i]!);
+                    const bar = this.mesh(`ridge:${back}:${i}`, "box", barMaterial);
+                    bar.scale.set(cell.w, cell.h, cell.d);
+                    bar.position.set(cell.x, cell.y, cell.z);
+                    // Same priority as output points, so the nearest of them under the pointer is picked.
+                    this.pickable(bar, id, 1);
+                    this.ridgeBars.push(bar);
+                    if (back === 0 && i === 0) {
+                        this.ridgeFront = bar;
+                    }
+                    tallest = Math.max(tallest, cell.h);
+                    z = cell.z;
+                    depth = cell.d;
+                    if (i === row.sampledRank) {
+                        // The sampled candidate: a cap on its bar and an outline around it (shape, not colour).
+                        const capMaterial = this.material(`cap|${p.selected}`, () => new MeshBasicMaterial({ color: p.selected }));
+                        const lid = this.mesh(`ridge-lid:${back}`, "box", capMaterial);
+                        lid.scale.set(cell.w + 0.1, 0.07, cell.d + 0.05);
+                        lid.position.set(cell.x, block.base + cell.h + 0.035, cell.z);
+                        lid.userData.ridgeRow = id;
+                        const outline = this.segments(`ridge-edge:${back}`, "boxEdges", this.lineMaterial(p.selected, 1));
+                        outline.scale.set(cell.w + 0.04, cell.h, cell.d + 0.04);
+                        outline.position.set(cell.x, cell.y, cell.z);
+                        drawn.sampled += 1;
+                    }
+                }
+                drawn.rows += 1;
+                drawn.bars += columns;
+                drawn.tones.push(tone);
+                // The row's place (tests, selection): the left end of its floor line.
+                this.positions.set(id, new Vector3(block.x0 - 0.3, block.base, z));
+                this.rowMarkers.set(id, {
+                    centre: new Vector3(block.x0 + block.width / 2, block.base + (tallest + 0.2) / 2, z),
+                    size: new Vector3(block.width + 0.2, tallest + 0.2, depth + 0.07),
+                    // A block at each end, against the frame. The left one is as tall as the frame, so it shows
+                    // over the nearer rows' tall first bars; nothing stands behind it. The right one is low, so it
+                    // hides next to nothing of the rows behind it.
+                    caps: [
+                        new Vector3(block.x0 - 0.22, block.base + (tallest + 0.2) / 2, z),
+                        new Vector3(block.x0 + block.width + 0.22, block.base + 0.4, z),
+                    ],
+                    capSizes: [new Vector3(0.24, tallest + 0.2, depth + 0.07), new Vector3(0.24, 0.8, depth + 0.07)],
+                });
+            }
+            // One label names the block: a caption on the floor in front of the newest row. Its text arrives finished.
+            // The id carries the text: the label layer places the labels again only when an id, a rounded place, a
+            // visibility or the selection changes (`placeProjectedLabels`), so every label's id has to fix its text.
+            this.labels.push({
+                id: `ridge:${ridge.label}`,
+                text: ridge.label,
+                kind: "ridge",
+                at: new Vector3(block.x0 + block.width / 2, block.base - 0.2, block.zFront + RIDGE_LABEL_GAP),
+            });
+        }
+        this.drawn = drawn;
+
         // Objects of entities that are gone.
         for (const [key, o] of this.objects) {
             if (!this.seen.has(key)) {
@@ -944,8 +1189,23 @@ export class InferenceScene {
         this.sweepDue = true;
 
         this.drawSelection();
-        // Re-frame when the pipeline's shape changes (new lanes or layer planes), unless the user moved the camera.
-        if (before !== `${layout.planes.length}|${layout.lanes.length}` && !this.userMoved) {
+        const framedAt = `${block.x0}`;
+        if (viewChanged) {
+            // A view switch is a jump cut to that view's framing.
+            this.userMoved = false;
+            if (ridge !== null) {
+                this.frameRidge(block);
+            } else {
+                this.frameCamera();
+            }
+            this.ridgeFramedAt = framedAt;
+        } else if (ridge !== null) {
+            if (framedAt !== this.ridgeFramedAt && !this.userMoved) {
+                this.frameRidge(block);
+                this.ridgeFramedAt = framedAt;
+            }
+        } else if (before !== `${layout.planes.length}|${layout.lanes.length}` && !this.userMoved) {
+            // Re-frame when the pipeline's shape changes (new lanes or layer planes), unless the user moved the camera.
             this.frameCamera();
         }
         this.syncLoop();
@@ -1003,7 +1263,15 @@ export class InferenceScene {
 
     private drawSelection(): void {
         this.selectionDirty = false;
-        const at = this.selected ? this.positions.get(this.selected) : undefined;
+        const row = this.selected ? this.rowMarkers.get(this.selected) : undefined;
+        const at = row ? row.centre : this.selected ? this.positions.get(this.selected) : undefined;
+        if (!row && this.selectionCaps.length > 0) {
+            for (const cap of this.selectionCaps) {
+                this.root.remove(cap);
+            }
+            this.selectionCaps = [];
+            this.sweepDue = true;
+        }
         if (!at) {
             if (this.selectionMarker) {
                 this.root.remove(this.selectionMarker);
@@ -1016,7 +1284,6 @@ export class InferenceScene {
         let marker = this.selectionMarker;
         if (!marker) {
             marker = new LineSegments(this.geometry("boxEdges"), material);
-            marker.scale.setScalar(1.1);
             this.selectionMarker = marker;
             this.root.add(marker);
         }
@@ -1025,6 +1292,92 @@ export class InferenceScene {
             this.sweepDue = true;
         }
         marker.position.copy(at);
+        if (!row) {
+            marker.scale.setScalar(1.1);
+            return;
+        }
+        // A ridge row: a frame around that row only, and a solid cap at each end of it, outside the bars. The
+        // sampled candidate's mark is a cap on one bar, so the two differ in shape and place, not in colour.
+        marker.scale.copy(row.size);
+        const capMaterial = this.material(`cap|${this.palette.selected}`, () => new MeshBasicMaterial({ color: this.palette.selected }));
+        row.caps.forEach((capAt, i) => {
+            let cap = this.selectionCaps[i];
+            if (!cap) {
+                cap = new Mesh(this.geometry("box"), capMaterial);
+                cap.userData.selectionCap = true;
+                this.selectionCaps[i] = cap;
+                this.root.add(cap);
+            }
+            if (cap.material !== capMaterial) {
+                cap.material = capMaterial;
+                this.sweepDue = true;
+            }
+            cap.position.copy(capAt);
+            cap.scale.copy(row.capSizes[i]!);
+        });
+    }
+
+    /**
+     * Frames the ridge view's block from the front right, raised: candidates run left to right, the newest token
+     * is nearest, and nothing of the pipeline is between the camera and the block. The camera is as near as keeps
+     * the whole block (at full bar height) and its label's place on the canvas, below the camera buttons.
+     */
+    private frameRidge(block: RidgeBlock): void {
+        this.resize();
+        const dir = new Vector3(0.32, 0.8, 0.58).normalize();
+        const right = new Vector3().crossVectors(new Vector3(0, 1, 0), dir).normalize();
+        const up = new Vector3().crossVectors(dir, right);
+        const points: Vector3[] = [];
+        for (let corner = 0; corner < 8; corner += 1) {
+            points.push(
+                new Vector3(
+                    corner & 1 ? block.x0 + block.width + 0.5 : block.x0 - 0.5,
+                    corner & 2 ? block.base + block.height : block.base,
+                    corner & 4 ? block.zFront + 0.2 : block.zFront - block.depth,
+                ),
+            );
+        }
+        // The last point is the place of the label, on the floor in front of the block. The label is centred on
+        // it and at most RIDGE_LABEL_WIDTH of the canvas wide (inference3d.css), so it needs that room to each side.
+        points.push(new Vector3(block.x0 + block.width / 2, block.base - 0.5, block.zFront + RIDGE_LABEL_GAP));
+        const label = points.length - 1;
+        const tanV = Math.tan((this.camera.fov * Math.PI) / 360);
+        const tanH = tanV * this.camera.aspect;
+        // The top of the canvas holds the camera buttons: points above the centre get less of the half height.
+        const above = 0.78;
+        const target = new Vector3(block.x0 + block.width / 2, block.base + block.height / 2, block.zFront - block.depth / 2);
+        let distance = 0;
+        // A few passes of: the smallest distance that keeps every point in view, then centre what is seen.
+        for (let pass = 0; pass < 5; pass += 1) {
+            distance = 0;
+            points.forEach((point, i) => {
+                tmp.copy(point).sub(target);
+                const u = tmp.dot(up);
+                const room = i === label ? 1 - RIDGE_LABEL_WIDTH : 1;
+                const lateral = Math.max(Math.abs(tmp.dot(right)) / (tanH * room), Math.abs(u) / (tanV * (u > 0 ? above : 1)));
+                distance = Math.max(distance, lateral * 1.05 + tmp.dot(dir));
+            });
+            let x0 = Infinity;
+            let x1 = -Infinity;
+            let y0 = Infinity;
+            let y1 = -Infinity;
+            points.forEach((point, i) => {
+                tmp.copy(point).sub(target);
+                const depth = distance - tmp.dot(dir);
+                const u = tmp.dot(up);
+                const x = tmp.dot(right) / (depth * tanH);
+                const y = u / (depth * tanV * (u > 0 ? above : 1));
+                const half = i === label ? RIDGE_LABEL_WIDTH : 0;
+                x0 = Math.min(x0, x - half);
+                x1 = Math.max(x1, x + half);
+                y0 = Math.min(y0, y);
+                y1 = Math.max(y1, y);
+            });
+            target.addScaledVector(right, ((x0 + x1) / 2) * distance * tanH).addScaledVector(up, ((y0 + y1) / 2) * distance * tanV);
+        }
+        this.home.target.copy(target);
+        this.home.position.copy(target).addScaledVector(dir, distance);
+        this.resetView();
     }
 
     /** Frames the whole pipeline from a front-left, slightly raised viewpoint. */
@@ -1191,6 +1544,11 @@ export class InferenceScene {
         this.root.clear();
         this.objects.clear();
         this.pickables.length = 0;
+        this.rowMarkers.clear();
+        this.ridgeBars.length = 0;
+        this.ridgeFront = null;
+        this.selectionCaps = [];
+        this.ridge = null;
         this.selectionMarker = null;
         this.pulsing = [];
         for (const g of this.geometries.values()) {

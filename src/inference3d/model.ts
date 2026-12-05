@@ -220,6 +220,102 @@ export interface TokenCandidates {
     ns: number;
 }
 
+/** Most tokens of one request kept for the token alternatives ridge (rows, oldest first). */
+export const TOKEN_RIDGE_ROWS = 32;
+/** Requests whose token ridge rows are kept: the ones with the most recent candidates events. */
+export const MAX_RIDGE_REQUESTS = 128;
+
+/**
+ * Why a ridge row has no rank for its sampled token:
+ * - `outside-top-k`: the sampled token id is reported, every candidate has an id, and none of them is it;
+ * - `capture-off`: neither the sampled token nor any candidate carries an id, and the session's declared text
+ *   capture policy (`capturePolicy` on the row) does not allow text (Sonder Inference sends token ids only when
+ *   it does);
+ * - `ids-missing`: ids are missing or incomplete for another reason, so the rank is unknown.
+ * The rank is never inferred from equal probabilities.
+ */
+export type SampledRankGap = "outside-top-k" | "capture-off" | "ids-missing";
+
+/**
+ * One sampled token of the token alternatives ridge: a token that has an `inference.sampling.candidates` event.
+ * Plain data, built by `tokenRidgeRows` (./tokenRidge) from a source that `derivePipeline` keeps; rows are never
+ * shared between requests, and no two rows of a ridge have the same `eventId`.
+ */
+export interface TokenRidgeRow {
+    /** The events' `request_id`; "" when they carry none. */
+    requestId: string;
+    /** Generated-token index; null when the producer sends none. */
+    index: number | null;
+    /** The inference.token.generated event (or the candidates event when no token event carries a probability). */
+    eventId: string;
+    /** The inference.sampling.candidates event. */
+    candidatesEventId: string;
+    /** Candidate probabilities, most probable first (at most MAX_ALTERNATIVES of ./derive). */
+    probabilities: number[];
+    /**
+     * One display label per candidate: its text (quoted) when the capture policy allows text, else `token <id>`;
+     * `#<rank>` for a candidate that has neither. Null when no candidate has text or an id.
+     */
+    labels: string[] | null;
+    /** Position of the sampled token among the candidates (0 = most probable), matched by token id only; null when unknown or absent. */
+    sampledRank: number | null;
+    /** Why `sampledRank` is null; null when it is known. */
+    sampledRankGap: SampledRankGap | null;
+    /** Display label of the sampled token (text when allowed, else `token <id>`); null when neither is reported. */
+    sampledLabel: string | null;
+    /** The request entity the row belongs to; null when no request entity exists for its events. */
+    requestEntityId: string | null;
+    /** Probability of the sampled token from its inference.token.generated event; null when not reported. */
+    probability: number | null;
+    /** Distribution basis when reported. */
+    probabilityBasis: ProbabilityBasis | null;
+    /** The session's declared text capture policy when the candidates event arrived; null when none was declared. */
+    capturePolicy: string | null;
+}
+
+/** One candidate-bearing token of a ridge source: the token and the capture policy its candidates arrived under. */
+export interface TokenRidgeEntry {
+    token: TokenCandidates;
+    capturePolicy: string | null;
+}
+
+/**
+ * Counts read off the events of one ridge group (a request, or one producer stream's requestless session) at the
+ * cursor. Kept for every group, also for one whose rows are trimmed or no longer kept, so the text can give the
+ * real number of candidates events and say what a ridge's front row leaves out. Nothing here is inferred.
+ */
+export interface TokenRidgeFacts {
+    /** `inference.sampling.candidates` events of the group. */
+    events: number;
+    /** Those of them that carry at least one readable candidate (a row can be built from them). */
+    readable: number;
+    /**
+     * Highest `index` on the group's `inference.token.generated` events; null when none carries one, and always
+     * null for a requestless group (an index is an identity only within a request).
+     */
+    newestOutputIndex: number | null;
+    /** The group's `inference.token.generated` events (any unit) that arrived after its newest candidates event. */
+    outputEventsAfter: number;
+}
+
+/**
+ * The candidate-bearing tokens of one request (or of one producer stream's requestless session), from which its
+ * ridge rows are built on demand (`tokenRidgeRows` in ./tokenRidge). Plain data owned by the model.
+ */
+export interface TokenRidgeSource {
+    /** The events' `request_id`; "" when they carry none. */
+    requestId: string;
+    /** The request entity, when one exists for these events. */
+    requestEntityId: string | null;
+    /**
+     * In arrival order; at most 2 x TOKEN_RIDGE_ROWS. Keyed by generated-token index within a request (else the
+     * candidates event id), so a repeated candidates event replaces its row in place. A requestless group is
+     * keyed by the event its token entity is named after (the token's `eventId` when the candidates event
+     * arrived), and each entry holds its own copy of the token as it was then.
+     */
+    entries: ReadonlyMap<string, TokenRidgeEntry>;
+}
+
 export interface RequestLink {
     /** Runtime turn entity id. */
     from: string;
@@ -288,9 +384,33 @@ export interface PipelineModel {
     layers: LayerEntity[];
     operators: OperatorEntity[];
     tokens: TokenCandidates[];
+    /**
+     * Token alternatives ridge of the default request: its last tokens that have a candidates event, oldest first
+     * and newest last, at most TOKEN_RIDGE_ROWS. The default is, of the requests in flight at the cursor that have
+     * candidates, the one that started first (ties by request id); when none is in flight, the owner of the
+     * newest candidates event. Empty when there are no candidates events. Only the "Token alternatives" section
+     * and view read it (`chooseTokenRidge` in ./tokenRidge); the pipeline view never does (`PipelineCore`).
+     */
+    tokenRidge: TokenRidgeRow[];
+    /** Key of the default request's group in `tokenRidgeSources` and `tokenRidgeFacts`; null when `tokenRidge` is empty. */
+    tokenRidgeKey: string | null;
+    /**
+     * Every kept ridge source by its key: the request entity id, or a stream-and-session key for requestless
+     * events (the MAX_RIDGE_REQUESTS sources with the most recent candidates events).
+     */
+    tokenRidgeSources: ReadonlyMap<string, TokenRidgeSource>;
+    /** Counts per ridge group, by the same keys. Never trimmed: a group dropped from `tokenRidgeSources` keeps its counts. */
+    tokenRidgeFacts: ReadonlyMap<string, TokenRidgeFacts>;
     links: RequestLink[];
     capabilities: ProducerCapabilities[];
     synthetic: boolean;
     /** Window used for rates (ms). */
     windowMs: number;
 }
+
+/**
+ * The model as the pipeline (default) view reads it: everything except the token alternatives ridge. The scene's
+ * pipeline drawing, the legend and the canvas summary are typed on it, so the compiler refuses a read of ridge
+ * state there. The ridge reaches the view only as finished rows and strings (./tokenRidge `ridgeWords`).
+ */
+export type PipelineCore = Omit<PipelineModel, "tokenRidge" | "tokenRidgeKey" | "tokenRidgeSources" | "tokenRidgeFacts">;

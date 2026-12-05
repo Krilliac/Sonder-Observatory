@@ -1,10 +1,12 @@
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import AxeBuilder from "@axe-core/playwright";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type TestInfo } from "@playwright/test";
 import { themeVariables, type ThemeName } from "../src/design/tokens";
-import { deepSyntheticFixture, ollamaPoolFixture, toNdjson } from "../src/inference3d/fixtures";
-import type { ScenePalette } from "../src/inference3d/scene";
+import { deepSyntheticFixture, ollamaPoolFixture, tokenRidgeFixture, toNdjson } from "../src/inference3d/fixtures";
+import type { RidgeDrawn, RidgeScreenBox, ScenePalette } from "../src/inference3d/scene";
+import { ridgeRowTone } from "../src/inference3d/tokenRidge";
 import { inspectorEventId, openFixture, scrubTo, shot } from "./helpers";
 
 /**
@@ -28,6 +30,8 @@ interface Hook {
     selected(): string | null;
     frameStats(): { calls: number; triangles: number; frames: number } | null;
     palette(): ScenePalette | null;
+    tokenRidge(): { rows: number; newestIndex: number | null; requestId: string | null };
+    ridgeScene(): (RidgeDrawn & { box: RidgeScreenBox | null }) | null;
 }
 
 declare global {
@@ -383,3 +387,552 @@ for (const theme of ["dark", "light"] as const) {
         }
     });
 }
+
+/**
+ * Token alternatives. The recording is SYNTHETIC (`tokenRidgeFixture`): `req-ridge-noids` (finished, text capture
+ * off, 6 tokens whose candidates carry probabilities only) and `req-ridge-ids` (in flight, 40 tokens with ids and
+ * text). The ids below are worked out from the same fixture the page loads.
+ *
+ * Two views: the pipeline view (default, and after "Reset view") is the view it was before the ridge, with the
+ * bars of the newest token that has a candidates event beside Output; the "Token alternatives" button of the
+ * camera row jumps to the ridge view, which draws every row of one request. Everything the ridge adds to the page
+ * is in the "Token alternatives" section, behind that button, or in that view.
+ */
+test.describe("3D Inference: token alternatives", () => {
+    const events = tokenRidgeFixture();
+    const recording = toNdjson(events);
+    const eventOf = (request: string, type: string, index: number) =>
+        events.find((e) => e.request_id === request && e.event_type === type && e.attributes.index === index)!;
+    /** Entity id and candidates event id of one token of a request. */
+    const tokenOf = (request: string, index: number) => ({
+        id: `tok:${eventOf(request, "inference.token.generated", index).event_id}`,
+        candidates: eventOf(request, "inference.sampling.candidates", index).event_id,
+    });
+    const ALL = { rows: 32, newestIndex: 39, requestId: "req-ridge-ids" };
+    /** Bars of the 32 newest tokens of req-ridge-ids: five each, one for the token with a single candidate. */
+    const ALL_BARS = 31 * 5 + 1;
+    /** Their sampled candidates that are marked: every row but the one sampled outside its candidates. */
+    const ALL_SAMPLED = 31;
+    const ridge = (page: Page) => page.evaluate(() => window.__observatory3d!.tokenRidge());
+    const drawn = (page: Page) => page.evaluate(() => window.__observatory3d!.ridgeScene());
+    const ridgeSection = (page: Page) => page.locator("#view-3d .i3d-ridge");
+    const ridgeTable = (page: Page) => page.getByRole("region", { name: "Token alternatives (text alternative)" });
+    const ridgeButton = (page: Page) => page.getByRole("group", { name: "Camera" }).getByRole("button", { name: "Token alternatives", exact: true });
+    const legend = (page: Page) => page.getByRole("list", { name: "3D scene legend" });
+    const resetButton = (page: Page) => page.getByRole("group", { name: "Camera" }).getByRole("button", { name: "Reset view" });
+    const BARS_ENTRY = "Bars beside Output: top alternatives of the newest token that has a candidates event (length = probability)";
+    /** Token entities listed in "Scene entities" (and drawn by the scene). */
+    const tokenEntities = (page: Page) => page.evaluate(() => window.__observatory3d!.entities().filter((e) => e.kind === "token").length);
+    /**
+     * What the pipeline view shows of the token alternatives: the bars drawn, and where they and the bars' token
+     * are on the canvas (relative to the canvas, so scrolling the page changes nothing here).
+     */
+    const pipelineBars = (page: Page, barsToken: string) =>
+        page.evaluate((id) => {
+            const hook = window.__observatory3d!;
+            const scene = hook.ridgeScene()!;
+            const canvas = document.querySelector<HTMLCanvasElement>("#view-3d canvas.i3d-canvas")!.getBoundingClientRect();
+            const onCanvas = (point: { x: number; y: number } | null) =>
+                point === null ? null : { x: Math.round((point.x - canvas.left) * 100) / 100, y: Math.round((point.y - canvas.top) * 100) / 100 };
+            const box = scene.box;
+            return {
+                view: scene.view,
+                rows: scene.rows,
+                bars: scene.bars,
+                sampled: scene.sampled,
+                tones: scene.tones,
+                corners: box === null ? null : [onCanvas({ x: box.left, y: box.top }), onCanvas({ x: box.right, y: box.bottom }), onCanvas(box.front)],
+                at: onCanvas(hook.screenPoint(id)),
+            };
+        }, barsToken);
+
+    /** Moves the replay cursor without moving the keyboard focus (the scrubber is not focused, unlike `scrubTo`). */
+    async function stepCursor(page: Page, value: number): Promise<void> {
+        await page.locator("#scrubber").evaluate((el, v) => {
+            (el as HTMLInputElement).value = String(v);
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+            el.dispatchEvent(new Event("change", { bubbles: true }));
+        }, value);
+    }
+
+    async function openRidgeView(page: Page): Promise<void> {
+        await ridgeButton(page).focus();
+        await page.keyboard.press("Enter");
+        await expect(ridgeButton(page)).toHaveAttribute("aria-pressed", "true");
+        await expect.poll(async () => (await drawn(page))?.view).toBe("ridge");
+    }
+
+    /** Client rectangles of the canvas labels of a kind, as drawn. */
+    async function labelRects(page: Page, kind: string): Promise<{ text: string; left: number; right: number; top: number; bottom: number }[]> {
+        return page.locator(`.i3d-labels .i3d-label-${kind}`).evaluateAll((els) =>
+            els.map((el) => {
+                const r = el.getBoundingClientRect();
+                return { text: el.textContent ?? "", left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+            }),
+        );
+    }
+
+    /** Labels whose rectangle intersects the rectangle around the drawn bars. */
+    async function labelsOnBars(page: Page, kinds: readonly string[]): Promise<string[]> {
+        const box = (await drawn(page))!.box!;
+        const hits: string[] = [];
+        for (const kind of kinds) {
+            for (const l of await labelRects(page, kind)) {
+                if (l.left < box.right && box.left < l.right && l.top < box.bottom && box.top < l.bottom) {
+                    hits.push(l.text);
+                }
+            }
+        }
+        return hits;
+    }
+
+    /** Screenshot of the scene only (the canvas with its labels and buttons), beside the full-page shots. */
+    async function sceneShot(page: Page, testInfo: TestInfo, name: string, selector = "#view-3d .i3d-canvas-wrap"): Promise<void> {
+        const dir = process.env.E2E_SHOTS_DIR ?? path.join(process.cwd(), "test-results", "shots");
+        mkdirSync(dir, { recursive: true });
+        const file = path.join(dir, `${name}.png`);
+        await page.locator(selector).scrollIntoViewIfNeeded();
+        // Two frames, so the labels of the newest camera position are placed.
+        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(null)))));
+        await page.locator(selector).screenshot({ path: file, animations: "disabled" });
+        await testInfo.attach(name, { path: file, contentType: "image/png" });
+    }
+
+    test("default framing: only the newest token's bars are drawn; the legend and the table say what they are", async ({ page }, testInfo) => {
+        await openRecording(page, "token-ridge.ndjson", recording);
+        await expect(page.locator("#synthetic-badge")).toBeVisible();
+        expect(await ridge(page)).toEqual(ALL);
+        // Meshes, not table rows: one row of five bars, none marked, in the bar colour.
+        const scene = (await drawn(page))!;
+        expect({ view: scene.view, rows: scene.rows, bars: scene.bars, sampled: scene.sampled }).toEqual({ view: "pipeline", rows: 1, bars: 5, sampled: 0 });
+        expect(scene.tones).toEqual([themePalette("dark").warning]);
+        expect(scene.box).not.toBeNull();
+        expect(await labelsOnBars(page, ["stage", "layer", "lane", "node"]), "labels over the bars").toEqual([]);
+        await expect(page.locator(".i3d-labels .i3d-label-ridge")).toHaveCount(0);
+        await expect(legend(page).getByRole("listitem").filter({ hasText: "Bars beside Output" })).toHaveText(BARS_ENTRY);
+        await expect(legend(page)).not.toContainText("latest token");
+        await expect(legend(page)).not.toContainText("Token alternatives view");
+        // The default layout lists and summarises what it did before the ridge: at most two token entities, no clause.
+        expect(await tokenEntities(page)).toBeLessThanOrEqual(2);
+        await expect(page.locator("#i3d-summary")).not.toContainText("token alternatives");
+        await expect(ridgeButton(page)).toBeVisible();
+        await expect(ridgeButton(page)).toHaveAttribute("aria-pressed", "false");
+        await expect(ridgeSection(page).getByRole("heading", { name: "Token alternatives" })).toBeVisible();
+        await expect(ridgeSection(page).getByTestId("ridge-note")).toHaveText(
+            "Request req-ridge-ids: 40 candidates events at the cursor; 32 rows shown, newest first (at most 32). The scene's Token alternatives button shows these rows close up. Select a row to read its candidates.",
+        );
+        const rows = ridgeTable(page).locator("tbody tr");
+        await expect(rows).toHaveCount(32);
+        await expect(rows.first().getByRole("button")).toHaveText("#39");
+        await expect(rows.last().getByRole("button")).toHaveText("#8");
+        // Token 32 was sampled outside its candidates; token 35 has a single candidate.
+        await expect(rows.filter({ has: page.getByRole("button", { name: "#32", exact: true }) })).toContainText("sampled token outside the top 5");
+        await expect(rows.filter({ has: page.getByRole("button", { name: "#35", exact: true }) })).toContainText("rank 1 of 1");
+        await sceneShot(page, testInfo, "3d-token-ridge-pipeline-dark");
+    });
+
+    test("the Token alternatives button jumps to the ridge view: every row drawn, rows apart on screen, no label on the block", async ({ page }, testInfo) => {
+        await openRecording(page, "token-ridge.ndjson", recording);
+        await openRidgeView(page);
+        const scene = (await drawn(page))!;
+        expect({ view: scene.view, rows: scene.rows, bars: scene.bars, sampled: scene.sampled }).toEqual({
+            view: "ridge",
+            rows: 32,
+            bars: ALL_BARS,
+            sampled: ALL_SAMPLED,
+        });
+        // Every row is apart on screen: from the newest row back, each row's place is higher on screen (further
+        // from the camera) than the one before it, and at least 4 px from it.
+        const points = await page.evaluate(
+            (ids) => ids.map((id) => window.__observatory3d!.screenPoint(id)),
+            Array.from({ length: 32 }, (_, back) => tokenOf("req-ridge-ids", 39 - back).id),
+        );
+        expect(points.every((point) => point !== null)).toBe(true);
+        for (let back = 1; back < points.length; back += 1) {
+            const nearer = points[back - 1]!;
+            const further = points[back]!;
+            expect(further.y, `row ${back} back is above row ${back - 1} back`).toBeLessThan(nearer.y);
+            expect(Math.hypot(nearer.x - further.x, nearer.y - further.y), `rows ${back - 1} and ${back} back`).toBeGreaterThanOrEqual(4);
+        }
+        // The block has room on the canvas, and no label lies on it: not a stage label, and not its own.
+        expect(scene.box!.right - scene.box!.left).toBeGreaterThan(200);
+        expect(scene.box!.bottom - scene.box!.top).toBeGreaterThan(200);
+        expect(await labelsOnBars(page, ["stage", "layer", "lane", "node", "ridge"]), "labels over the block").toEqual([]);
+        const own = page.locator(".i3d-labels .i3d-label-ridge");
+        await expect(own).toHaveCount(1);
+        await expect(own).toHaveText("Token alternatives · request req-ridge-ids");
+        // The legend names what this view draws.
+        await expect(legend(page)).toContainText(
+            "Token alternatives view: one row of bars per token with a candidates event of request req-ridge-ids, the 32 newest (at most 32), the newest in front and older rows behind it, tinted toward the panel colour with age; across a row up to 5 candidates, most probable on the left; bar height = probability.",
+        );
+        await expect(legend(page)).toContainText("Bar with a cap and an outline: the candidate that was sampled (only where token ids are reported and it is among the 5 drawn)");
+        await expect(legend(page)).toContainText("Frame around one row with a block at each end: the selected token");
+        await expect(legend(page)).not.toContainText("Bars beside Output");
+        await expect(legend(page)).not.toContainText("paler");
+        // The note, the summary and "Scene entities" follow the view: the rows are drawn now, so they are listed.
+        await expect(ridgeSection(page).getByTestId("ridge-note")).toContainText("The scene shows these rows, the newest in front.");
+        await expect(ridgeSection(page).getByTestId("ridge-note")).not.toContainText("button");
+        await expect(page.locator("#i3d-summary")).toContainText("; token alternatives view: 32 rows of request req-ridge-ids");
+        expect(await tokenEntities(page)).toBe(32);
+        await sceneShot(page, testInfo, "3d-token-ridge-view-dark");
+        // A row selected from the table is marked in the scene (seen in the shot) and opens its candidates event.
+        const token = tokenOf("req-ridge-ids", 30);
+        await ridgeTable(page).locator(`button[data-entity="${token.id}"]`).click();
+        expect(await page.evaluate(() => window.__observatory3d!.selected())).toBe(token.id);
+        await expect(inspectorEventId(page)).toHaveText(token.candidates);
+        await sceneShot(page, testInfo, "3d-token-ridge-view-selected-dark");
+        // The view is a mode: it is kept while another row is selected, and Reset view leaves it.
+        expect((await drawn(page))!.view).toBe("ridge");
+        await resetButton(page).click();
+        await expect(ridgeButton(page)).toHaveAttribute("aria-pressed", "false");
+        await expect.poll(async () => (await drawn(page))?.rows).toBe(1);
+        expect((await drawn(page))!.view).toBe("pipeline");
+        await expect(page.locator(".i3d-labels .i3d-label-ridge")).toHaveCount(0);
+        // Back in the default layout: its legend entry, its summary and its entity rows.
+        await expect(legend(page).getByRole("listitem").filter({ hasText: "Bars beside Output" })).toHaveText(BARS_ENTRY);
+        await expect(legend(page)).not.toContainText("Token alternatives view");
+        await expect(page.locator("#i3d-summary")).not.toContainText("token alternatives");
+        expect(await tokenEntities(page)).toBeLessThanOrEqual(2);
+        // Pressing the button again while pressed also leaves it.
+        await openRidgeView(page);
+        await ridgeButton(page).click();
+        await expect(ridgeButton(page)).toHaveAttribute("aria-pressed", "false");
+        await expect.poll(async () => (await drawn(page))?.view).toBe("pipeline");
+    });
+
+    test("clicking the newest token's bars selects it and opens its candidates event; a click on a row of the ridge view selects a row", async ({ page }) => {
+        await openRecording(page, "token-ridge.ndjson", recording);
+        const newest = tokenOf("req-ridge-ids", 39);
+        const canvas = page.locator("#view-3d canvas");
+        await canvas.scrollIntoViewIfNeeded();
+        expect(await page.evaluate((id) => window.__observatory3d!.screenPoint(id), newest.id), "the newest token has a place in the scene").not.toBeNull();
+        const point = (await drawn(page))!.box!.front;
+        await page.mouse.click(point.x, point.y);
+        await expect.poll(() => page.evaluate(() => window.__observatory3d!.selected())).toBe(newest.id);
+        await expect(inspectorEventId(page)).toHaveText(newest.candidates);
+        await expect(page.locator(".i3d-selection")).toContainText("Selected token #39");
+        // An older token has no place in the pipeline view.
+        expect(await page.evaluate((id) => window.__observatory3d!.screenPoint(id), tokenOf("req-ridge-ids", 20).id)).toBeNull();
+        // In the ridge view a click on the newest row's first bar selects that row, with another one selected before.
+        await ridgeTable(page).locator(`button[data-entity="${tokenOf("req-ridge-ids", 20).id}"]`).click();
+        await openRidgeView(page);
+        expect(await page.evaluate((id) => window.__observatory3d!.screenPoint(id), tokenOf("req-ridge-ids", 20).id)).not.toBeNull();
+        await canvas.scrollIntoViewIfNeeded();
+        const front = (await drawn(page))!.box!.front;
+        await page.mouse.click(front.x, front.y);
+        await expect.poll(() => page.evaluate(() => window.__observatory3d!.selected())).toBe(newest.id);
+        await expect(inspectorEventId(page)).toHaveText(newest.candidates);
+    });
+
+    test("a row of the table selects its token, opens its candidates event and names the candidates", async ({ page }) => {
+        await openRecording(page, "token-ridge.ndjson", recording);
+        const token = tokenOf("req-ridge-ids", 20);
+        const button = ridgeTable(page).locator(`button[data-entity="${token.id}"]`);
+        await expect(button).toHaveText("#20");
+        await button.focus();
+        await page.keyboard.press("Enter");
+        await expect(button).toHaveAttribute("aria-pressed", "true");
+        expect(await page.evaluate(() => window.__observatory3d!.selected())).toBe(token.id);
+        await expect(inspectorEventId(page)).toHaveText(token.candidates);
+        await expect(page.locator("#inspector")).toContainText("inference.sampling.candidates");
+        // Text capture is on for this request: the readout names the candidates by their text.
+        const readout = page.locator(".i3d-selection");
+        await expect(readout).toContainText(/Selected token #20 · req-ridge-ids · p 0\.\d{3} · post-sampling/);
+        await expect(readout).toContainText(/5 alternatives: "[a-z]+" 0\.\d{3}, /);
+        await expect(readout).toContainText(/rank \d of 5/);
+        // Still the same request's ridge, and the scrolling region is the element it was.
+        expect(await ridge(page)).toEqual(ALL);
+        const region = ridgeTable(page);
+        const next = ridgeTable(page).locator(`button[data-entity="${tokenOf("req-ridge-ids", 12).id}"]`);
+        await next.scrollIntoViewIfNeeded();
+        const scrolled = await region.evaluate((el) => {
+            (el as HTMLElement).dataset.kept = "yes";
+            return el.scrollTop;
+        });
+        expect(scrolled, "the table scrolls inside its region").toBeGreaterThan(0);
+        await next.click();
+        await expect(next).toHaveAttribute("aria-pressed", "true");
+        expect(await region.evaluate((el) => [(el as HTMLElement).dataset.kept, el.scrollTop])).toEqual(["yes", scrolled]);
+        // The clicked button keeps the keyboard focus although the rows were replaced, also when the cursor moves.
+        await expect(next).toBeFocused();
+        await stepCursor(page, 950);
+        await expect.poll(async () => (await ridge(page)).newestIndex).toBeLessThan(39);
+        expect((await ridge(page)).newestIndex).toBeGreaterThanOrEqual(12);
+        await expect(next).toBeFocused();
+        await expect(next).toHaveAttribute("aria-pressed", "true");
+    });
+
+    test("the Token alternatives button hiding while it has the focus hands the focus to Reset view", async ({ page }) => {
+        await openRecording(page, "token-ridge.ndjson", recording);
+        await openRidgeView(page);
+        await expect(ridgeButton(page)).toBeFocused();
+        // Before the first candidates event there is nothing to show: the button goes, the focus stays in the camera row.
+        await stepCursor(page, 0);
+        await expect(ridgeButton(page)).toBeHidden();
+        await expect(resetButton(page)).toBeFocused();
+        // The wish is kept: the view returns with the rows, and the focus is left where it is.
+        await stepCursor(page, 1000);
+        await expect(ridgeButton(page)).toHaveAttribute("aria-pressed", "true");
+        await expect.poll(async () => (await drawn(page))?.view).toBe("ridge");
+        await expect(resetButton(page)).toBeFocused();
+    });
+
+    test("a request without token ids: no bar is marked and the text says identities are not captured", async ({ page }, testInfo) => {
+        await openRecording(page, "token-ridge.ndjson", recording);
+        const entities = page.getByRole("region", { name: "Scene entities (text alternative)" });
+        // Selecting a request in the pipeline view changes the rows of the Token alternatives section and nothing of
+        // the scene's bars beside Output: the same bars, of the same token, in the same place.
+        const barsToken = tokenOf("req-ridge-ids", 39).id;
+        const before = await pipelineBars(page, barsToken);
+        expect(before.at).not.toBeNull();
+        expect({ view: before.view, rows: before.rows, bars: before.bars }).toEqual({ view: "pipeline", rows: 1, bars: 5 });
+        await entities.getByRole("button", { name: "req-ridge-noids", exact: true }).click();
+        await expect.poll(() => ridge(page)).toEqual({ rows: 6, newestIndex: 5, requestId: "req-ridge-noids" });
+        // Past the scene's update interval, so a redraw would have happened by now.
+        await page.waitForTimeout(300);
+        expect(await pipelineBars(page, barsToken)).toEqual(before);
+        await expect(legend(page).getByRole("listitem").filter({ hasText: "Bars beside Output" })).toHaveText(BARS_ENTRY);
+        await expect(page.locator("#i3d-summary")).not.toContainText("token alternatives");
+        expect(await tokenEntities(page)).toBeLessThanOrEqual(2);
+        const rows = ridgeTable(page).locator("tbody tr");
+        await expect(rows).toHaveCount(6);
+        for (const row of await rows.all()) {
+            await expect(row).toContainText("not captured");
+            await expect(row).toContainText("token identities are not captured (text capture is off)");
+        }
+        await expect(ridgeSection(page)).not.toContainText("outside the top");
+        await expect(ridgeSection(page).getByTestId("ridge-note")).toHaveText(
+            "Request req-ridge-noids: 6 candidates events at the cursor; 6 rows shown, newest first (at most 32). The scene's Token alternatives button shows these rows close up. Candidates are labelled by rank (#1 is the most probable). Select a row to read its candidates.",
+        );
+        await openRidgeView(page);
+        await expect(ridgeSection(page).getByTestId("ridge-note")).toContainText("Candidates are labelled by rank (#1 is the most probable). No bar is marked as sampled.");
+        const scene = (await drawn(page))!;
+        expect({ view: scene.view, rows: scene.rows, bars: scene.bars, sampled: scene.sampled }).toEqual({ view: "ridge", rows: 6, bars: 30, sampled: 0 });
+        await expect(page.locator(".i3d-labels .i3d-label-ridge")).toHaveText("Token alternatives · request req-ridge-noids");
+        await expect(legend(page)).toContainText("Token alternatives view: one row of bars per token with a candidates event of request req-ridge-noids, the 6 newest (at most 32)");
+        await expect(legend(page)).not.toContainText("cap and an outline");
+        await sceneShot(page, testInfo, "3d-token-ridge-view-noids-dark");
+        // A token of that request: the readout labels its candidates by rank.
+        await rows.first().getByRole("button").click();
+        await expect(page.locator(".i3d-selection")).toContainText("5 alternatives: #1 0.");
+        await expect(page.locator(".i3d-selection")).toContainText("token identities are not captured (text capture is off)");
+        expect((await ridge(page)).requestId).toBe("req-ridge-noids");
+        // Clearing the selection returns to the request in flight; the chosen view is kept.
+        await page.keyboard.press("Escape");
+        await expect.poll(() => ridge(page)).toEqual(ALL);
+        await expect.poll(async () => (await drawn(page))?.rows).toBe(32);
+        expect((await drawn(page))!.view).toBe("ridge");
+        await expect(legend(page)).toContainText("Bar with a cap and an outline: the candidate that was sampled");
+    });
+
+    test("the ridge follows the replay cursor, a selected row returns with it, and a selected request keeps its ridge", async ({ page }) => {
+        await openRecording(page, "token-ridge.ndjson", recording);
+        const token = tokenOf("req-ridge-ids", 30);
+        await ridgeTable(page).locator(`button[data-entity="${token.id}"]`).click();
+        expect(await page.evaluate(() => window.__observatory3d!.selected())).toBe(token.id);
+        await openRidgeView(page);
+        await scrubTo(page, 0);
+        await expect.poll(() => ridge(page)).toEqual({ rows: 0, newestIndex: null, requestId: null });
+        await expect(ridgeSection(page)).toBeHidden();
+        await expect(ridgeButton(page)).toBeHidden();
+        await expect.poll(async () => (await drawn(page))?.view).toBe("pipeline");
+        await expect(page.locator(".i3d-selection")).toContainText("does not exist at the replay cursor");
+        expect(await page.evaluate(() => window.__observatory3d!.selected())).toBe(token.id);
+        // The recording spans 323 ms. At 30% only the finished request has candidates: with none in flight it is shown.
+        await scrubTo(page, 300);
+        await expect.poll(() => ridge(page)).toEqual({ rows: 6, newestIndex: 5, requestId: "req-ridge-noids" });
+        await expect.poll(async () => (await drawn(page))?.rows).toBe(6);
+        await expect(page.locator(".i3d-labels .i3d-label-ridge")).toHaveText("Token alternatives · request req-ridge-noids");
+        // At 80% the request in flight has 18 tokens with candidates; the selected token is not among them yet.
+        await scrubTo(page, 800);
+        await expect.poll(() => ridge(page)).toEqual({ rows: 18, newestIndex: 17, requestId: "req-ridge-ids" });
+        await expect.poll(async () => (await drawn(page))?.rows).toBe(18);
+        // The label on the canvas names the request that the note and the legend name at this cursor.
+        await expect(ridgeSection(page).getByTestId("ridge-note")).toContainText("Request req-ridge-ids: 18 candidates events at the cursor");
+        await expect(legend(page)).toContainText("candidates event of request req-ridge-ids");
+        await expect(page.locator(".i3d-labels .i3d-label-ridge")).toHaveText("Token alternatives · request req-ridge-ids");
+        expect((await drawn(page))!.view, "the chosen view returns with the ridge").toBe("ridge");
+        await scrubTo(page, 1000);
+        await expect.poll(() => ridge(page)).toEqual(ALL);
+        await expect(ridgeTable(page).locator(`button[data-entity="${token.id}"]`)).toHaveAttribute("aria-pressed", "true");
+        await expect(page.locator(".i3d-selection")).toContainText("Selected token #30");
+        await expect(ridgeButton(page)).toHaveAttribute("aria-pressed", "true");
+
+        // A selected request that is not the default: its ridge goes with the cursor and returns with it.
+        const entities = page.getByRole("region", { name: "Scene entities (text alternative)" });
+        await entities.getByRole("button", { name: "req-ridge-noids", exact: true }).click();
+        await expect.poll(() => ridge(page)).toEqual({ rows: 6, newestIndex: 5, requestId: "req-ridge-noids" });
+        await scrubTo(page, 0);
+        await expect.poll(() => ridge(page)).toEqual({ rows: 0, newestIndex: null, requestId: null });
+        await scrubTo(page, 1000);
+        await expect.poll(() => ridge(page)).toEqual({ rows: 6, newestIndex: 5, requestId: "req-ridge-noids" });
+        await expect.poll(async () => (await drawn(page))?.rows).toBe(6);
+    });
+
+    test("no candidates events: no bars, no button, no table, and nothing throws", async ({ page }) => {
+        await openRecording(page, "ollama-pool.ndjson", toNdjson(ollamaPoolFixture({ synthetic: true })));
+        expect(await ridge(page)).toEqual({ rows: 0, newestIndex: null, requestId: null });
+        const scene = (await drawn(page))!;
+        expect({ view: scene.view, rows: scene.rows, bars: scene.bars, box: scene.box }).toEqual({ view: "pipeline", rows: 0, bars: 0, box: null });
+        await expect(ridgeSection(page)).toBeHidden();
+        await expect(ridgeButton(page)).toBeHidden();
+        await expect(legend(page)).not.toContainText("Bars beside Output");
+        await expect(legend(page)).not.toContainText("Token alternatives view");
+        // The reason stays where it was: the Top alternatives block of the token panel and the Capabilities row.
+        await expect(page.locator('.i3d-caps-row[data-producer="sonder-inference@workstation"] .i3d-chip[data-panel="alternatives"]')).toHaveAttribute(
+            "data-status",
+            "unavailable",
+        );
+    });
+
+    test("a single token with candidates: the bars as before, and no Token alternatives button", async ({ page }) => {
+        await openRecording(page, "deep-synthetic-1.ndjson", toNdjson(deepSyntheticFixture(8, 1)));
+        expect((await ridge(page)).rows).toBe(1);
+        const scene = (await drawn(page))!;
+        expect({ view: scene.view, rows: scene.rows, bars: scene.bars }).toEqual({ view: "pipeline", rows: 1, bars: 5 });
+        await expect(ridgeButton(page)).toBeHidden();
+    });
+
+    test("without WebGL 2 the Token alternatives table and the legend carry the tokens", async ({ page }) => {
+        await page.addInitScript(() => {
+            const original = HTMLCanvasElement.prototype.getContext;
+            HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, ...args: unknown[]) {
+                if (type === "webgl2" || type === "webgl") {
+                    return null;
+                }
+                return (original as (...a: unknown[]) => RenderingContext | null).call(this, type, ...args);
+            } as typeof HTMLCanvasElement.prototype.getContext;
+        });
+        await openRecording(page, "token-ridge.ndjson", recording);
+        expect(await page.evaluate(() => window.__observatory3d!.webgl)).toBe(false);
+        await expect(page.locator("#view-3d canvas")).toBeHidden();
+        expect(await ridge(page)).toEqual(ALL);
+        expect(await drawn(page)).toBeNull();
+        await expect(ridgeButton(page)).toBeHidden();
+        await expect(ridgeTable(page).locator("tbody tr")).toHaveCount(32);
+        // No scene: the note says what the table holds and nothing about a scene, a bar or a button.
+        await expect(ridgeSection(page).getByTestId("ridge-note")).toHaveText(
+            "Request req-ridge-ids: 40 candidates events at the cursor; 32 rows shown, newest first (at most 32). Select a row to read its candidates.",
+        );
+        await expect(legend(page)).not.toContainText("Token alternatives view");
+        await expect(page.locator("#i3d-summary")).not.toContainText("token alternatives");
+        const token = tokenOf("req-ridge-ids", 39);
+        await ridgeTable(page).locator(`button[data-entity="${token.id}"]`).click();
+        await expect(inspectorEventId(page)).toHaveText(token.candidates);
+    });
+
+    test("a lost WebGL context leaves the Token alternatives table in place", async ({ page }) => {
+        await openRecording(page, "token-ridge.ndjson", recording);
+        await page.evaluate(() => {
+            const canvas = document.querySelector<HTMLCanvasElement>("#view-3d canvas.i3d-canvas")!;
+            canvas.getContext("webgl2")!.getExtension("WEBGL_lose_context")!.loseContext();
+        });
+        await expect(page.locator(".i3d-fallback-table")).toBeVisible();
+        await expect(ridgeTable(page).locator("tbody tr")).toHaveCount(32);
+        expect(await ridge(page)).toEqual(ALL);
+        // The canvas is hidden: no button to a view of it, and the note does not speak of a scene.
+        await expect(ridgeButton(page)).toBeHidden();
+        await expect(ridgeSection(page).getByTestId("ridge-note")).toHaveText(
+            "Request req-ridge-ids: 40 candidates events at the cursor; 32 rows shown, newest first (at most 32). Select a row to read its candidates.",
+        );
+    });
+
+    test("losing the WebGL context in the ridge view takes the button and the view's legend entry away, and both return with the context", async ({ page }) => {
+        await openRecording(page, "token-ridge.ndjson", recording);
+        await openRidgeView(page);
+        await expect(legend(page)).toContainText("Token alternatives view");
+        await page.evaluate(() => {
+            const canvas = document.querySelector<HTMLCanvasElement>("#view-3d canvas.i3d-canvas")!;
+            const lose = canvas.getContext("webgl2")!.getExtension("WEBGL_lose_context")!;
+            (window as unknown as { __loseContext: WEBGL_lose_context }).__loseContext = lose;
+            lose.loseContext();
+        });
+        await expect(page.locator(".i3d-fallback-table")).toBeVisible();
+        await expect(page.locator("#view-3d canvas.i3d-canvas")).toBeHidden();
+        await expect(ridgeButton(page)).toBeHidden();
+        await expect(legend(page)).not.toContainText("Token alternatives view");
+        await expect(legend(page)).not.toContainText("cap and an outline");
+        await expect(page.locator("#i3d-summary")).not.toContainText("token alternatives");
+        await expect(ridgeSection(page).getByTestId("ridge-note")).not.toContainText(/scene|button|\bbars?\b|in front/i);
+        await expect(ridgeTable(page).locator("tbody tr")).toHaveCount(32);
+        // The focus was on the button when it went: it is on Reset view now.
+        await expect(resetButton(page)).toBeFocused();
+        await page.evaluate(() => (window as unknown as { __loseContext: WEBGL_lose_context }).__loseContext.restoreContext());
+        await expect(page.locator("#view-3d canvas.i3d-canvas")).toBeVisible();
+        await expect(ridgeButton(page)).toBeVisible();
+        await expect(ridgeButton(page)).toHaveAttribute("aria-pressed", "true");
+        await expect(legend(page)).toContainText("Token alternatives view");
+        await expect(ridgeSection(page).getByTestId("ridge-note")).toContainText("The scene shows these rows, the newest in front.");
+        await expect.poll(async () => (await drawn(page))?.view).toBe("ridge");
+        await expect.poll(async () => (await drawn(page))?.rows).toBe(32);
+    });
+
+    test("1024x768: the ridge view keeps its rows apart and its labels off the block; the table stays inside the tab", async ({ page }, testInfo) => {
+        await page.setViewportSize({ width: 1024, height: 768 });
+        await openRecording(page, "token-ridge.ndjson", recording);
+        const box = async (selector: string) => (await page.locator(selector).boundingBox())!;
+        const tab = await box("#view-3d .i3d");
+        const section = await box("#view-3d .i3d-ridge");
+        const canvasWrap = await box("#view-3d .i3d-canvas-wrap");
+        const legendBox = await box("#view-3d .i3d-legend");
+        expect(section.x).toBeGreaterThanOrEqual(tab.x - 0.5);
+        expect(section.x + section.width).toBeLessThanOrEqual(tab.x + tab.width + 0.5);
+        expect(legendBox.y).toBeGreaterThanOrEqual(canvasWrap.y + canvasWrap.height - 0.5);
+        expect(section.y).toBeGreaterThanOrEqual(legendBox.y + legendBox.height - 0.5);
+        const wrap = await box("#view-3d .i3d-ridge .i3d-table-wrap");
+        expect(wrap.x + wrap.width).toBeLessThanOrEqual(section.x + section.width + 0.5);
+        // The camera row with its extra button stays inside the canvas.
+        const camera = await box("#view-3d .i3d-camera");
+        expect(camera.x).toBeGreaterThanOrEqual(canvasWrap.x);
+        expect(camera.x + camera.width).toBeLessThanOrEqual(canvasWrap.x + canvasWrap.width + 0.5);
+        expect(await labelsOnBars(page, ["stage", "layer", "lane", "node"]), "labels over the bars (pipeline view)").toEqual([]);
+        await sceneShot(page, testInfo, "3d-token-ridge-pipeline-1024");
+
+        await openRidgeView(page);
+        const points = await page.evaluate(
+            (ids) => ids.map((id) => window.__observatory3d!.screenPoint(id)),
+            Array.from({ length: 32 }, (_, back) => tokenOf("req-ridge-ids", 39 - back).id),
+        );
+        for (let back = 1; back < points.length; back += 1) {
+            const nearer = points[back - 1]!;
+            const further = points[back]!;
+            expect(further.y, `row ${back} back is above row ${back - 1} back`).toBeLessThan(nearer.y);
+            expect(Math.hypot(nearer.x - further.x, nearer.y - further.y), `rows ${back - 1} and ${back} back`).toBeGreaterThanOrEqual(4);
+        }
+        expect(await labelsOnBars(page, ["stage", "layer", "lane", "node", "ridge"]), "labels over the block").toEqual([]);
+        // The block is not under the camera buttons.
+        const bars = (await drawn(page))!.box!;
+        const cameraNow = await box("#view-3d .i3d-camera");
+        const underButtons = bars.left < cameraNow.x + cameraNow.width && cameraNow.x < bars.right && bars.top < cameraNow.y + cameraNow.height && cameraNow.y < bars.bottom;
+        expect(underButtons, "the block lies under the camera buttons").toBe(false);
+        await ridgeTable(page).locator(`button[data-entity="${tokenOf("req-ridge-ids", 30).id}"]`).click();
+        await sceneShot(page, testInfo, "3d-token-ridge-view-1024");
+    });
+
+    for (const theme of ["dark", "light"] as const) {
+        test(`the ridge view is axe-clean and its rows use the ${theme} theme's colours`, async ({ page }, testInfo) => {
+            await openRecording(page, "token-ridge.ndjson", recording, `theme=${theme}`);
+            await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+            const palette = themePalette(theme);
+            expect(await scenePalette(page), `scene palette with theme=${theme}`).toEqual(palette);
+            expect((await drawn(page))!.tones, "the newest token's bars are the theme's bar colour").toEqual([palette.warning]);
+            await openRidgeView(page);
+            // The ridge's own colours: the newest row is the bar colour, older rows are mixed toward the surface.
+            const tones = (await drawn(page))!.tones;
+            expect(tones).toEqual(Array.from({ length: 32 }, (_, r) => ridgeRowTone(palette.warning, palette.surface, 31 - r)));
+            expect(tones.at(-1)).toBe(palette.warning);
+            expect(tones[0]).not.toBe(palette.warning);
+            await expect(ridgeTable(page).locator("tbody tr")).toHaveCount(32);
+            await ridgeTable(page).locator(`button[data-entity="${tokenOf("req-ridge-ids", 30).id}"]`).click();
+            const results = await new AxeBuilder({ page }).withTags(TAGS).analyze();
+            expect(results.violations.map((v) => ({ id: v.id, targets: v.nodes.map((n) => n.target.join(" ")) }))).toEqual([]);
+            await sceneShot(page, testInfo, `3d-token-ridge-view-selected-${theme}`);
+            await sceneShot(page, testInfo, `3d-token-ridge-legend-${theme}`, "#view-3d .i3d-legend");
+            if (theme === "light") {
+                await shot(page, testInfo, "3d-token-ridge-light");
+            } else {
+                await shot(page, testInfo, "3d-token-ridge-dark");
+            }
+        });
+    }
+});

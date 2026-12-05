@@ -10,13 +10,21 @@
 import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
 import { derivePipeline } from "./derive";
-import type { HealthBackend, HealthScheduler, PipelineModel } from "./model";
+import { requestLabelsAt } from "./labels";
+import type { HealthBackend, HealthScheduler, PipelineCore, PipelineModel, TokenRidgeRow } from "./model";
 import {
     buildEntityRows,
+    buildRidgeEntityRows,
+    createTokenRidgeSection,
     renderEntityTable,
     renderFallbackTable,
     renderSelectionPanel,
+    renderTokenRidge,
+    ridgeReadoutRow,
+    ridgeViewDraws,
+    ridgeViewEntityRows,
     type EntityRow,
+    type TokenRidgeSection,
 } from "./panelEntities";
 import {
     createCameraControls,
@@ -30,7 +38,17 @@ import {
     renderProbabilities,
     renderStageRail,
 } from "./panelViews";
-import { createRenderer, InferenceScene, readPalette, type ProjectedLabel, type ScenePalette } from "./scene";
+import {
+    createRenderer,
+    InferenceScene,
+    readPalette,
+    type ProjectedLabel,
+    type RidgeDrawn,
+    type RidgeScreenBox,
+    type RidgeViewInput,
+    type ScenePalette,
+} from "./scene";
+import { chooseTokenRidge, ridgeToned, ridgeView, ridgeWords, ridgeWordsInput, type RidgeView, type RidgeWords } from "./tokenRidge";
 import "./inference3d.css";
 
 export interface Inference3DCallbacks {
@@ -72,6 +90,13 @@ export interface Inference3DTestHook {
     frameStats(): { calls: number; triangles: number; frames: number } | null;
     /** A copy of the theme colours the scene holds (null without WebGL). */
     palette(): ScenePalette | null;
+    /** The ridge the "Token alternatives" section shows: its row count, the newest row's token index and its request id (nulls when there is none). */
+    tokenRidge(): { rows: number; newestIndex: number | null; requestId: string | null };
+    /**
+     * What the scene drew of the token alternatives at its last update (view, rows and bars that have meshes,
+     * marked sampled bars, row colours) and the client rectangle around the bars; null without WebGL.
+     */
+    ridgeScene(): (RidgeDrawn & { box: RidgeScreenBox | null }) | null;
 }
 
 declare global {
@@ -108,6 +133,19 @@ export class UpdateMemo {
     }
 }
 
+/**
+ * The token alternatives as the page shows them: the rows of the chosen request, the view, the finished words
+ * (`ridgeWords`) and the rows' entity rows. Worked out in one place (`Inference3DPanel.ridgeFor`) and handed on;
+ * the pipeline's own output (bars beside Output, legend, summary, "Scene entities") is not made from it.
+ */
+interface RidgeShown {
+    rows: readonly TokenRidgeRow[];
+    view: RidgeView;
+    words: RidgeWords;
+    /** Entity rows of `rows`, by entity id. */
+    entities: ReadonlyMap<string, EntityRow>;
+}
+
 export class Inference3DPanel {
     readonly element: HTMLElement;
     private readonly cb: Inference3DCallbacks;
@@ -122,11 +160,26 @@ export class Inference3DPanel {
     private readonly legend: HTMLElement;
     private readonly selection: HTMLElement;
     private readonly table: HTMLElement;
+    private readonly ridge: TokenRidgeSection;
+    /** The camera row's "Token alternatives" button (the ridge view's control). */
+    private readonly ridgeButton: HTMLElement | null;
+    /** The camera row's "Reset view" button: it takes the focus when the focused "Token alternatives" button hides. */
+    private readonly resetButton: HTMLElement | null;
+    /** The user's wish for the "Token alternatives" view (its button). Whether the view is shown is `ridgeView`'s answer. */
+    private ridgeWish = false;
+    /** The WebGL context is lost: the canvas is hidden and the 2D summary stands in its place. */
+    private contextLost = false;
+    /** The token alternatives as last worked out for the page; null before the first model. */
+    private ridgeShown: RidgeShown | null = null;
+    /** Entity rows of the shown ridge's rows, reused while the same rows are shown (rows are built once per model). */
+    private ridgeEntities: { rows: readonly TokenRidgeRow[]; entities: Map<string, EntityRow> } | null = null;
     private readonly summary: HTMLElement;
     private readonly motionNote: HTMLElement;
     private scene: InferenceScene | null = null;
     private readonly webgl: boolean;
     private model: PipelineModel | null = null;
+    /** The last input's visible events, to label the requests of the ridge rows a selection brings up. */
+    private visible: readonly ObservatoryEvent[] = [];
     private readonly memo = new UpdateMemo();
     private selected: string | null = null;
     private rows = new Map<string, EntityRow>();
@@ -165,6 +218,7 @@ export class Inference3DPanel {
         this.legend = h("ul", { class: "legend i3d-legend", "aria-label": "3D scene legend" });
         this.selection = h("div", { class: "i3d-selection", "aria-live": "polite" });
         this.table = h("div", { class: "i3d-table-wrap", tabindex: 0, role: "region", "aria-label": "Scene entities (text alternative)" });
+        this.ridge = createTokenRidgeSection();
         this.summary = h("p", { id: "i3d-summary", class: "muted small i3d-summary" });
         this.motionNote = h("span", { class: "i3d-motion muted small" });
         this.motion = window.matchMedia?.("(prefers-reduced-motion: reduce)") ?? null;
@@ -175,10 +229,18 @@ export class Inference3DPanel {
             }
             if (action === "reset") {
                 this.scene.reset();
+                // Reset view also leaves the token alternatives view.
+                this.ridgeWish = false;
+                this.applyRidge();
+            } else if (action === "ridge") {
+                this.ridgeWish = !this.ridgeWish;
+                this.applyRidge();
             } else {
                 this.scene.nudge(action);
             }
         });
+        this.ridgeButton = cameraButtons.querySelector<HTMLElement>('[data-camera="ridge"]');
+        this.resetButton = cameraButtons.querySelector<HTMLElement>('[data-camera="reset"]');
 
         this.element = h(
             "section",
@@ -226,6 +288,7 @@ export class Inference3DPanel {
             ),
             this.selection,
             this.caps,
+            this.ridge.section,
             h(
                 "section",
                 { class: "i3d-entities", "aria-labelledby": "i3d-entities-title" },
@@ -261,7 +324,7 @@ export class Inference3DPanel {
             webgl: this.webgl,
             animating: () => this.scene?.animating ?? false,
             reducedMotion: () => this.reducedMotion(),
-            entities: () => [...this.rows.values()].map((r) => ({ id: r.id, kind: r.kind, label: r.label })),
+            entities: () => [...this.listedRows().values()].map((r) => ({ id: r.id, kind: r.kind, label: r.label })),
             screenPoint: (id) => this.scene?.screenPoint(id) ?? null,
             selected: () => this.selected,
             frameStats: () => this.scene?.frameStats ?? null,
@@ -269,6 +332,12 @@ export class Inference3DPanel {
                 const palette = this.scene?.activePalette;
                 return palette ? { ...palette } : null;
             },
+            tokenRidge: () => {
+                const rows = this.ridgeShown?.rows ?? [];
+                const newest = rows.at(-1);
+                return { rows: rows.length, newestIndex: newest?.index ?? null, requestId: newest?.requestId ?? null };
+            },
+            ridgeScene: () => (this.scene ? { ...this.scene.ridgeDrawn, box: this.scene.ridgeScreenBox() } : null),
         };
     }
 
@@ -283,6 +352,121 @@ export class Inference3DPanel {
      */
     private readThemePalette(): ScenePalette {
         return readPalette(document.documentElement);
+    }
+
+    /**
+     * The token alternatives for a model, the selection, the view wish and the scene's state: which request's rows
+     * are shown (`chooseTokenRidge`), in which view (`ridgeView`), and every word about them (`ridgeWords`). This
+     * is the only place the panel reads the model's ridge fields.
+     */
+    private ridgeFor(model: PipelineModel): RidgeShown {
+        const choice = chooseTokenRidge(model, this.selected);
+        const view = ridgeView({ scene: this.scene !== null, contextLost: this.contextLost, wanted: this.ridgeWish, rows: choice.rows.length });
+        const palette = this.scene?.activePalette ?? null;
+        const toned = palette !== null && ridgeToned(palette.warning, palette.surface);
+        const words = ridgeWords(ridgeWordsInput(model, choice, view, this.selected, toned));
+        if (this.ridgeEntities?.rows !== choice.rows) {
+            this.ridgeEntities = { rows: choice.rows, entities: buildRidgeEntityRows(choice.rows, requestLabelsAt(this.visible, choice.rows, model.nowNs)) };
+        }
+        return { rows: choice.rows, view, words, entities: this.ridgeEntities.entities };
+    }
+
+    /** The "Token alternatives" view for the scene; null in any other view, which makes the scene draw the pipeline view. */
+    private sceneRidge(ridge: RidgeShown): RidgeViewInput | null {
+        return ridge.view === "ridge" ? { rows: ridge.rows, label: ridge.words.sceneLabel } : null;
+    }
+
+    /** The legend's ridge entries; null in any view but "Token alternatives", which leaves the pipeline's legend as it is. */
+    private legendRidge(ridge: RidgeShown): RidgeWords | null {
+        return ridge.view === "ridge" ? ridge.words : null;
+    }
+
+    /**
+     * Rows of "Scene entities" and of the test hook: every entity the scene draws. That is the pipeline's rows;
+     * in the "Token alternatives" view, the rows of what that view draws (`ridgeViewEntityRows`): no token that is
+     * only the pipeline's, and the ridge's rows.
+     */
+    private listedRows(): ReadonlyMap<string, EntityRow> {
+        const ridge = this.ridgeShown;
+        if (!ridge || ridge.view !== "ridge") {
+            return this.rows;
+        }
+        return ridgeViewEntityRows(this.rows, ridge.entities);
+    }
+
+    /**
+     * The row of an entity for the readout, the evidence highlight and the Inspector: a token of the shown ridge
+     * (with its candidates and rank named), else the pipeline's row.
+     */
+    private entityRow(id: string | null): EntityRow | undefined {
+        if (id === null) {
+            return undefined;
+        }
+        const ridge = this.ridgeShown;
+        return (ridge ? ridgeReadoutRow(id, this.rows, ridge.rows, ridge.entities) : undefined) ?? this.rows.get(id);
+    }
+
+    /** The rows the selection readout looks the selected entity up in. */
+    private readoutRows(): ReadonlyMap<string, EntityRow> {
+        const row = this.entityRow(this.selected);
+        return row ? new Map([[row.id, row]]) : new Map();
+    }
+
+    /** The selection the scene marks: an entity it draws (the pipeline's, and in the "Token alternatives" view the ridge's rows). */
+    private sceneSelection(): string | null {
+        const id = this.selected;
+        if (id === null) {
+            return null;
+        }
+        const ridge = this.ridgeShown;
+        const drawn = ridge !== null && ridge.view === "ridge" ? ridgeViewDraws(id, this.rows, ridge.entities) : this.rows.has(id);
+        return drawn ? id : null;
+    }
+
+    /** Pushes the token alternatives to their own places: the "Token alternatives" section and the camera row's button. */
+    private showRidge(ridge: RidgeShown): void {
+        renderTokenRidge(this.ridge, ridge.rows, ridge.words, this.selected, (id) => this.select(id));
+        const button = this.ridgeButton;
+        if (button) {
+            const hadFocus = !button.hidden && document.activeElement === button;
+            button.hidden = ridge.words.button.hidden;
+            button.setAttribute("aria-pressed", ridge.words.button.pressed ? "true" : "false");
+            if (hadFocus && button.hidden) {
+                // The focused control went away: keep the keyboard in the camera row instead of dropping it to the page.
+                this.resetButton?.focus();
+            }
+        }
+    }
+
+    /**
+     * Brings the page in line with the token alternatives after a change that is not a new model: a selection, the
+     * button, "Reset view", a lost or restored context. Works the ridge, the view and the words out once and
+     * pushes them to the section and the button, and, when the "Token alternatives" view is shown or was, to
+     * the legend, the summary, "Scene entities" and the scene. While the pipeline view stays, those four are not
+     * touched here. Returns true when the scene was given a new drawing (which carries the selection).
+     */
+    private applyRidge(): boolean {
+        const model = this.model;
+        if (!model) {
+            return false;
+        }
+        const before = this.ridgeShown;
+        const ridge = this.ridgeFor(model);
+        this.ridgeShown = ridge;
+        let redrawn = false;
+        if (ridge.view === "ridge" || before?.view === "ridge") {
+            const core: PipelineCore = model;
+            renderLegend(this.legend, core, this.legendRidge(ridge));
+            renderPipelineSummary(this.summary, this.canvas, core, ridge.words.summary);
+            renderEntityTable(this.table, this.listedRows(), this.selected, (id) => this.select(id));
+            if (this.scene && (ridge.view !== before?.view || ridge.rows !== before?.rows)) {
+                // A view switch (a jump cut) or another request's rows: the scene draws again.
+                this.scene.update(core, this.sceneSelection(), this.sceneRidge(ridge));
+                redrawn = true;
+            }
+        }
+        this.showRidge(ridge);
+        return redrawn;
     }
 
     private renderMotionNote(): void {
@@ -309,6 +493,9 @@ export class Inference3DPanel {
         if (lost && this.model) {
             renderFallbackTable(this.fallback, this.model);
         }
+        // Without the canvas no view of the token alternatives is shown; with it back, the view chosen before is.
+        this.contextLost = lost;
+        this.applyRidge();
     }
 
     /**
@@ -360,8 +547,15 @@ export class Inference3DPanel {
         this.indexEvents(input.all);
         const model = derivePipeline(input.visible, { nowNs: input.nowNs, health: input.health, declaredLevels: input.declaredLevels, schedulers: input.schedulers, followLive: input.visible.length === input.all.length && input.follow !== false });
         this.model = model;
+        this.visible = input.visible;
         this.rows = buildEntityRows(model, input.visible, input.relativeTime);
-        if (this.selected && !this.rows.has(this.selected)) {
+        // The token alternatives are worked out once, before anything is drawn. The pipeline's calls below read
+        // `core`, which has no ridge fields; they get the "Token alternatives" view's rows and words only while
+        // that view is shown, and nothing of it otherwise.
+        const ridge = this.ridgeFor(model);
+        this.ridgeShown = ridge;
+        const core: PipelineCore = model;
+        if (this.selected && this.sceneSelection() === null) {
             // Keep the selection id: it comes back when the cursor returns to where the entity exists.
             this.scene?.setSelected(null);
         }
@@ -371,27 +565,32 @@ export class Inference3DPanel {
         renderStageRail(this.rail, model, this.selected, onSelect);
         renderOutputFeed(this.output, model, input.relativeTime, onSelect);
         renderProbabilities(this.probabilities, model, onSelect);
-        renderLegend(this.legend, model);
-        renderEntityTable(this.table, this.rows, this.selected, onSelect);
-        renderSelectionPanel(this.selection, this.selected, this.rows, this.byId, this.cb.onInspect);
-        renderPipelineSummary(this.summary, this.canvas, model);
+        renderLegend(this.legend, core, this.legendRidge(ridge));
+        renderEntityTable(this.table, this.listedRows(), this.selected, onSelect);
+        renderSelectionPanel(this.selection, this.selected, this.readoutRows(), this.byId, this.cb.onInspect);
+        renderPipelineSummary(this.summary, this.canvas, core, ridge.words.summary);
         if (this.scene) {
-            this.scene.update(model, this.rows.has(this.selected ?? "") ? this.selected : null);
+            this.scene.update(core, this.sceneSelection(), this.sceneRidge(ridge));
             if (this.scene.isContextLost) {
                 renderFallbackTable(this.fallback, model);
             }
         } else {
             renderFallbackTable(this.fallback, model);
         }
+        this.showRidge(ridge);
     }
 
     select(id: string | null): void {
         this.selected = id;
-        const row = id ? this.rows.get(id) : undefined;
-        this.scene?.setSelected(row ? id : null);
+        // The selection can change which request's rows the "Token alternatives" section and view show.
+        const redrawn = this.applyRidge();
+        const row = this.entityRow(id);
+        if (!redrawn) {
+            this.scene?.setSelected(this.sceneSelection());
+        }
         const onSelect = (nextId: string) => this.select(nextId);
-        renderEntityTable(this.table, this.rows, this.selected, onSelect);
-        renderSelectionPanel(this.selection, this.selected, this.rows, this.byId, this.cb.onInspect);
+        renderEntityTable(this.table, this.listedRows(), this.selected, onSelect);
+        renderSelectionPanel(this.selection, this.selected, this.readoutRows(), this.byId, this.cb.onInspect);
         renderStageRail(this.rail, this.model, this.selected, onSelect);
         this.cb.onEvidence(row ? row.evidence : []);
         const newest = row

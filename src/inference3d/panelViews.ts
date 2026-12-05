@@ -4,11 +4,13 @@
  */
 import { h } from "../renderer/dom";
 import type { PanelAvailability, PipelineModel, ProbabilityBasis, ProducerCapabilities } from "./model";
+import type { PipelineCore } from "./model";
 import { STAGES } from "./model";
 import type { ProjectedLabel } from "./scene";
+import type { RidgeWords } from "./tokenRidge";
 
 export type CameraNudgeAction = "left" | "right" | "up" | "down" | "in" | "out";
-export type CameraAction = CameraNudgeAction | "reset";
+export type CameraAction = CameraNudgeAction | "reset" | "ridge";
 
 const STATUS_WORD: Record<PanelAvailability["status"], string> = {
     available: "available",
@@ -58,6 +60,16 @@ export function createCameraControls(onAction: (action: CameraAction) => void): 
             h("button", { type: "button", class: "small i3d-cam-btn", "data-camera": action, "aria-label": label, title: label, text: glyph }),
         ),
         h("button", { type: "button", class: "small", "data-camera": "reset", text: "Reset view" }),
+        // Hidden and pressed by the panel from `ridgeWords` (./tokenRidge): shown only while there is a scene and more than one row.
+        h("button", {
+            type: "button",
+            class: "small i3d-ridge-btn",
+            "data-camera": "ridge",
+            "aria-pressed": "false",
+            title: "Token alternatives close up (press again or Reset view for the pipeline)",
+            hidden: true,
+            text: "Token alternatives",
+        }),
     );
     cameraButtons.addEventListener("click", (ev) => {
         const action = (ev.target as HTMLElement).closest<HTMLElement>("[data-camera]")?.dataset.camera as CameraAction | undefined;
@@ -364,9 +376,15 @@ export function renderProbabilities(container: HTMLElement, model: PipelineModel
     );
 }
 
-export function renderLegend(container: HTMLElement, model: PipelineModel): void {
+/**
+ * The scene legend. With `ridge` null (the default, and every view but "Token alternatives") it is the pipeline's
+ * own legend, read from `model` alone. With the words of the "Token alternatives" view it leaves out the entry for
+ * the bars beside Output, which that view does not draw, and adds that view's entries as they are given.
+ */
+export function renderLegend(container: HTMLElement, model: PipelineCore, ridge: RidgeWords | null = null): void {
     const item = (swatch: string, text: string) => h("li", {}, h("span", { class: `swatch i3d-sw ${swatch}`, "aria-hidden": "true" }), text);
     const stageNames = model.stages.map((s) => s.label).join(" → ");
+    const pipelineOnly = (swatch: string, text: string) => (ridge === null ? item(swatch, text) : null);
     container.replaceChildren(
         ...nodes(
             item("i3d-sw-depth", `Depth, left to right: ${stageNames}`),
@@ -384,20 +402,23 @@ export function renderLegend(container: HTMLElement, model: PipelineModel): void
             model.hasLayers ? item("i3d-sw-layer", "Thin planes L0…Ln: backend.layer.* events; brightness = activation RMS when reported") : null,
             model.operators.length > 0 ? item("i3d-sw-op", "Cube above a layer: backend.operator.* (purple attention, cyan MLP, grey other)") : null,
             model.tokens.some((t) => t.alternatives)
-                ? item("i3d-sw-prob", "Bars beside Output: top alternatives of the latest token (length = probability)")
+                ? pipelineOnly("i3d-sw-prob", "Bars beside Output: top alternatives of the newest token that has a candidates event (length = probability)")
                 : null,
+            ...(ridge?.legend ?? []).map((entry) => item(entry.swatch, entry.text)),
             item("i3d-sw-selected", "Outline cube: the selected entity"),
         ),
     );
 }
 
-export function renderPipelineSummary(summaryEl: HTMLElement, canvasEl: HTMLCanvasElement, model: PipelineModel): void {
+/** The canvas summary. `ridgeClause` is the finished clause of the "Token alternatives" view (`ridgeWords`), empty in any other view. */
+export function renderPipelineSummary(summaryEl: HTMLElement, canvasEl: HTMLCanvasElement, model: PipelineCore, ridgeClause = ""): void {
     const active = model.requests.filter((r) => r.state === "active").length;
     const text =
         `${model.lanes.length} lane(s) on ${model.nodes.length} node(s); ${active} request(s) in flight, ` +
         model.stages.map((s) => `${s.label} ${s.requests}`).join(", ") +
         `; ${model.chunks.length} recent output event(s); ${model.kvPools.length} KV pool(s)` +
         (model.hasLayers ? `; ${model.layers.length} layer plane(s)` : "; layer internals not reported") +
+        ridgeClause +
         (model.omittedFinished > 0 ? `; ${model.omittedFinished} older finished request(s) not drawn` : "") +
         ". The table below lists every entity.";
     if (summaryEl.textContent !== text) {
