@@ -7,6 +7,8 @@
  * Every scene entity is pickable (click in the scene, or the text-alternative
  * table) and opens its newest evidence event in the Inspector.
  */
+import { sameFocus, type Focus } from "../focus/focus";
+import { focusWords, type FocusWords } from "../focus/words";
 import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
 import { derivePipeline } from "./derive";
@@ -16,6 +18,9 @@ import {
     buildEntityRows,
     buildRidgeEntityRows,
     createTokenRidgeSection,
+    focusOfEntity,
+    focusPlace,
+    inferenceLinkState,
     renderEntityTable,
     renderFallbackTable,
     renderSelectionPanel,
@@ -56,9 +61,16 @@ export interface Inference3DCallbacks {
     onInspect(event: ObservatoryEvent): void;
     /** Evidence ids of the selection, for highlighting in the timeline and table (empty = none). */
     onEvidence(ids: string[]): void;
+    /**
+     * Sets the focus shared with 3D Memory (null clears it in both tabs). Called for the user's own selection of
+     * a model or a layer here and for the chip; never for a focus this panel was given.
+     */
+    onFocus?(focus: Focus | null): void;
 }
 
 export interface Inference3DInput {
+    /** The focus shared with 3D Memory (`FocusLink` of the app shell); absent or null for none. */
+    focus?: Focus | null;
     /** Every event of the session (for evidence lookup). */
     all: readonly ObservatoryEvent[];
     /** Events at or before the replay cursor, in replay order. */
@@ -99,10 +111,19 @@ export interface Inference3DTestHook {
     ridgeScene(): (RidgeDrawn & { box: RidgeScreenBox | null }) | null;
 }
 
+/** Read-only hook for e2e tests of the linked focus (its own global: e2e specs redeclare `__observatory3d` by shape). */
+export interface Inference3DFocusHook {
+    /** The entity id of the plane the scene marks for the linked focus; null when it marks none (and without WebGL). */
+    linkedPlane(): string | null;
+    /** The entity the words mark as linked (a plane, or a model's row); null for none. */
+    linkedEntity(): string | null;
+}
+
 declare global {
     interface Window {
         /** Read-only hook for e2e tests (entity ids and their screen positions). */
         __observatory3d?: Inference3DTestHook;
+        __observatory3dFocus?: Inference3DFocusHook;
     }
 }
 
@@ -159,6 +180,14 @@ export class Inference3DPanel {
     private readonly probabilities: HTMLElement;
     private readonly legend: HTMLElement;
     private readonly selection: HTMLElement;
+    /** The linked focus: the chip that shows and clears it, and the readout line under the selection. */
+    private readonly focusChip: HTMLButtonElement;
+    private readonly linkLine: HTMLElement;
+    /** The focus last given (`Inference3DInput.focus`), where it is here (`focusPlace`) and its words. */
+    private focus: Focus | null = null;
+    private focusEntity: string | null = null;
+    private focusPlane: string | null = null;
+    private focusText: FocusWords = focusWords({ tab: "inference", focus: null, target: null, link: { kind: "hidden" }, outlined: false });
     private readonly table: HTMLElement;
     private readonly ridge: TokenRidgeSection;
     /** The camera row's "Token alternatives" button (the ridge view's control). */
@@ -217,6 +246,10 @@ export class Inference3DPanel {
         this.probabilities = h("div", { class: "i3d-probs" });
         this.legend = h("ul", { class: "legend i3d-legend", "aria-label": "3D scene legend" });
         this.selection = h("div", { class: "i3d-selection", "aria-live": "polite" });
+        // The one control that clears the shared focus (Escape clears this tab's own selection only).
+        this.focusChip = h("button", { type: "button", class: "small i3d-focus-chip", "data-testid": "focus-chip", hidden: true });
+        this.focusChip.addEventListener("click", () => this.cb.onFocus?.(null));
+        this.linkLine = h("p", { class: "muted small i3d-link", "data-testid": "focus-readout", hidden: true });
         this.table = h("div", { class: "i3d-table-wrap", tabindex: 0, role: "region", "aria-label": "Scene entities (text alternative)" });
         this.ridge = createTokenRidgeSection();
         this.summary = h("p", { id: "i3d-summary", class: "muted small i3d-summary" });
@@ -287,6 +320,8 @@ export class Inference3DPanel {
                 ),
             ),
             this.selection,
+            // Under the scene, like the selection: the chip coming and going moves nothing above it.
+            h("div", { class: "i3d-link-row" }, this.linkLine, this.focusChip),
             this.caps,
             this.ridge.section,
             h(
@@ -338,6 +373,10 @@ export class Inference3DPanel {
                 return { rows: rows.length, newestIndex: newest?.index ?? null, requestId: newest?.requestId ?? null };
             },
             ridgeScene: () => (this.scene ? { ...this.scene.ridgeDrawn, box: this.scene.ridgeScreenBox() } : null),
+        };
+        window.__observatory3dFocus = {
+            linkedPlane: () => this.scene?.linkedPlane ?? null,
+            linkedEntity: () => this.focusEntity,
         };
     }
 
@@ -456,9 +495,9 @@ export class Inference3DPanel {
         let redrawn = false;
         if (ridge.view === "ridge" || before?.view === "ridge") {
             const core: PipelineCore = model;
-            renderLegend(this.legend, core, this.legendRidge(ridge));
+            renderLegend(this.legend, core, this.legendRidge(ridge), this.focusText.legend);
             renderPipelineSummary(this.summary, this.canvas, core, ridge.words.summary);
-            renderEntityTable(this.table, this.listedRows(), this.selected, (id) => this.select(id));
+            renderEntityTable(this.table, this.listedRows(), this.selected, (id) => this.select(id), this.focusEntity);
             if (this.scene && (ridge.view !== before?.view || ridge.rows !== before?.rows)) {
                 // A view switch (a jump cut) or another request's rows: the scene draws again.
                 this.scene.update(core, this.sceneSelection(), this.sceneRidge(ridge));
@@ -496,6 +535,55 @@ export class Inference3DPanel {
         // Without the canvas no view of the token alternatives is shown; with it back, the view chosen before is.
         this.contextLost = lost;
         this.applyRidge();
+        // Nor is the linked plane outlined, so the legend does not explain an outline.
+        this.showFocus(true);
+    }
+
+    /**
+     * Works out where the focus is at the cursor and its words (`focusWords`): which plane the scene marks, which
+     * entity row says "linked", the chip and the readout line. Reads the model; draws nothing.
+     */
+    private placeFocus(): void {
+        const model = this.model;
+        const place = model ? focusPlace(model, this.focus) : { target: null, entity: null, plane: null };
+        this.focusEntity = place.entity;
+        this.focusPlane = place.plane;
+        this.focusText = focusWords({
+            tab: "inference",
+            focus: model ? this.focus : null,
+            target: place.target,
+            link: model ? inferenceLinkState(model) : { kind: "hidden" },
+            outlined: place.plane !== null && this.scene !== null && !this.contextLost,
+        });
+    }
+
+    /**
+     * Shows the focus: the chip, the readout line and the mark on the scene's plane; with `lists`, also the
+     * legend, the stage rail and "Scene entities" (a full render writes those itself). It never changes this
+     * tab's selection, the Inspector, the evidence highlight or the camera, and gives the scene no new drawing.
+     */
+    private showFocus(lists: boolean): void {
+        this.placeFocus();
+        const words = this.focusText;
+        this.focusChip.hidden = words.chip === "";
+        if (this.focusChip.textContent !== words.chip) {
+            this.focusChip.textContent = words.chip;
+            this.focusChip.setAttribute("aria-label", words.chipLabel);
+            this.focusChip.title = words.chipTitle;
+        }
+        this.linkLine.hidden = words.readout === "";
+        if (this.linkLine.textContent !== words.readout) {
+            this.linkLine.textContent = words.readout;
+        }
+        this.scene?.setLinked(this.focusPlane);
+        const model = this.model;
+        if (lists && model) {
+            const onSelect = (id: string) => this.select(id);
+            const core: PipelineCore = model;
+            renderLegend(this.legend, core, this.ridgeShown ? this.legendRidge(this.ridgeShown) : null, words.legend);
+            renderStageRail(this.rail, model, this.selected, onSelect, this.focusPlane);
+            renderEntityTable(this.table, this.listedRows(), this.selected, onSelect, this.focusEntity);
+        }
     }
 
     /**
@@ -531,9 +619,16 @@ export class Inference3DPanel {
     }
 
     update(input: Inference3DInput): void {
+        const focus = input.focus ?? null;
         if (!this.memo.changed(input)) {
+            if (!sameFocus(focus, this.focus)) {
+                // Only the focus changed (it was set in 3D Memory, or cleared): nothing is derived or drawn again.
+                this.focus = focus;
+                this.showFocus(true);
+            }
             return;
         }
+        this.focus = focus;
         try {
             this.render(input);
         } catch (error) {
@@ -554,6 +649,7 @@ export class Inference3DPanel {
         // that view is shown, and nothing of it otherwise.
         const ridge = this.ridgeFor(model);
         this.ridgeShown = ridge;
+        this.placeFocus();
         const core: PipelineCore = model;
         if (this.selected && this.sceneSelection() === null) {
             // Keep the selection id: it comes back when the cursor returns to where the entity exists.
@@ -562,11 +658,11 @@ export class Inference3DPanel {
         const onSelect = (id: string) => this.select(id);
         renderCapabilities(this.caps, model);
         renderNotices(this.notices, model, this.webgl);
-        renderStageRail(this.rail, model, this.selected, onSelect);
+        renderStageRail(this.rail, model, this.selected, onSelect, this.focusPlane);
         renderOutputFeed(this.output, model, input.relativeTime, onSelect);
         renderProbabilities(this.probabilities, model, onSelect);
-        renderLegend(this.legend, core, this.legendRidge(ridge));
-        renderEntityTable(this.table, this.listedRows(), this.selected, onSelect);
+        renderLegend(this.legend, core, this.legendRidge(ridge), this.focusText.legend);
+        renderEntityTable(this.table, this.listedRows(), this.selected, onSelect, this.focusEntity);
         renderSelectionPanel(this.selection, this.selected, this.readoutRows(), this.byId, this.cb.onInspect);
         renderPipelineSummary(this.summary, this.canvas, core, ridge.words.summary);
         if (this.scene) {
@@ -578,6 +674,7 @@ export class Inference3DPanel {
             renderFallbackTable(this.fallback, model);
         }
         this.showRidge(ridge);
+        this.showFocus(false);
     }
 
     select(id: string | null): void {
@@ -589,9 +686,14 @@ export class Inference3DPanel {
             this.scene?.setSelected(this.sceneSelection());
         }
         const onSelect = (nextId: string) => this.select(nextId);
-        renderEntityTable(this.table, this.listedRows(), this.selected, onSelect);
+        renderEntityTable(this.table, this.listedRows(), this.selected, onSelect, this.focusEntity);
         renderSelectionPanel(this.selection, this.selected, this.readoutRows(), this.byId, this.cb.onInspect);
-        renderStageRail(this.rail, this.model, this.selected, onSelect);
+        renderStageRail(this.rail, this.model, this.selected, onSelect, this.focusPlane);
+        // The user's own pick of a model or a layer sets the shared focus; clearing the selection (Escape) does not touch it.
+        const focus = id !== null && this.model ? focusOfEntity(this.model, id, this.focus) : undefined;
+        if (focus !== undefined) {
+            this.cb.onFocus?.(focus);
+        }
         this.cb.onEvidence(row ? row.evidence : []);
         const newest = row
             ? [...row.evidence]
@@ -618,6 +720,9 @@ export class Inference3DPanel {
         this.scene = null;
         if (window.__observatory3d) {
             delete window.__observatory3d;
+        }
+        if (window.__observatory3dFocus) {
+            delete window.__observatory3dFocus;
         }
     }
 }

@@ -167,10 +167,42 @@ export interface KvPhysical {
     shiftedBytes: number;
 }
 
-export interface LayerEntity {
-    /** Opaque canonical identity of (producer stream, layer index). */
+/**
+ * A model a producer has loaded at the cursor (`model.load.completed`, or a layer event that names a model whose
+ * load is not in view). One per producer stream and model name; a reload under another model instance ID replaces it.
+ */
+export interface ModelEntity {
+    /** Opaque canonical identity of (producer stream, model instance ID or name). */
     id: string;
     stream: string;
+    /** `producer.node_id` and `producer.synthetic` of its events: a model links only within one node and one of the two. */
+    nodeId: string;
+    synthetic: boolean;
+    /** Producer instance ID; null when the events reveal none. */
+    instance: string | null;
+    name: string;
+    modelInstanceId: string | null;
+    /** `total_layers` of the load; null when not reported. */
+    totalLayers: number | null;
+    evidence: string[];
+}
+
+export interface LayerEntity {
+    /**
+     * Opaque canonical identity of (producer stream, layer index) when the events name no model; of (producer
+     * stream, model instance ID or model name, layer index) when they do.
+     */
+    id: string;
+    stream: string;
+    /** The model the layer belongs to, by the name it was loaded under; null when the events name none. */
+    model: string | null;
+    /** `model_instance_id` of the layer's events (for a structure plane: of the load); null when not reported. */
+    modelInstanceId: string | null;
+    /**
+     * True for a plane drawn from the model's `total_layers` alone: the model is linked from 3D Memory and no
+     * layer event of it is in view. It has no events, no timing and no rate.
+     */
+    structure: boolean;
     layer: number;
     layerCount: number | null;
     events: number;
@@ -371,8 +403,19 @@ export interface PipelineModel {
     /** mono_ns the model describes (the replay cursor); null when there are no events. */
     nowNs: number | null;
     stages: StageSummary[];
-    /** True when layer telemetry exists, so the `layers` stage is shown. */
+    /** True when layer telemetry exists, or a linked model's layer count gives structure planes, so the `layers` stage is shown. */
     hasLayers: boolean;
+    /** The models the producers have loaded at the cursor, by stream and name. */
+    models: ModelEntity[];
+    /**
+     * How each of `models` (same order) is named by a model file of 3D Memory (`inferenceLinks` in ../focus/focus):
+     * by ID, by name alone, or not (null).
+     */
+    modelLinks: ("identity" | "name" | null)[];
+    /** A name a model file of 3D Memory gives that several of `models` carry (no link), with how many; null when none. */
+    modelLinkAmbiguous: { name: string; count: number } | null;
+    /** True when the events in view include any of Sonder X-ray's: the recording has a 3D Memory view to link to. */
+    memoryPresent: boolean;
     lanes: Lane[];
     nodes: string[];
     /** Active requests plus the most recent finished ones (see omittedFinished). */

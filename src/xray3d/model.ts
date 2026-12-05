@@ -119,6 +119,10 @@ export interface Xray3dModel {
     /** X-ray's id of this mapping (`mapping`); null when the events carry none (X-ray 0.1.0, older recordings). */
     mapping: number | null;
     siModel: string | null;
+    /** The producer instance of Sonder Inference that X-ray says loaded the file (`si_instance_id`); absent when not reported. */
+    siInstanceId?: string;
+    /** The model instance ID X-ray reported for the mapping last (the envelope's `model_instance_id`); absent when not reported. */
+    modelInstanceId?: string;
     /** Load-time placement of the linked Inference model, if reported in view. */
     placement?: Xray3dPlacement | null;
     /** Per-layer execution of the linked model from attributable timing events. */
@@ -795,6 +799,8 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
             modelFile: s.modelFile,
             mapping: s.mapping,
             siModel,
+            ...(s.siInstanceId !== null ? { siInstanceId: s.siInstanceId } : {}),
+            ...((s.siModelInstanceId ?? b?.modelInstanceId ?? null) !== null ? { modelInstanceId: (s.siModelInstanceId ?? b?.modelInstanceId)! } : {}),
             ...placement,
             architecture: b?.architecture ?? meta?.architecture ?? null,
             layerCount: b && b.layerCount > 0 ? b.layerCount : (meta?.layerCount ?? 0),

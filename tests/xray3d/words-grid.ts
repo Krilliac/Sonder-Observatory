@@ -6,10 +6,12 @@
  * from hand-written models, and its words come from `shownWords`, the function the panel writes its text from.
  * SYNTHETIC: the models are written out here; no recording is read.
  */
+import type { Focus, FocusModel } from "../../src/focus/focus";
+import { focusWords, layerRangeText } from "../../src/focus/words";
 import type { XrayGpuAdapter } from "../../src/xray/model";
 import { layoutModels, MODEL_LABEL_MAX, type MemoryLayout } from "../../src/xray3d/layout";
 import { instanceProcessKey, type Xray3dModel, type Xray3dProcess } from "../../src/xray3d/model";
-import { changeReported, changeText, faultsTitleText, faultsTraced, hasPlacementColumn, LABEL_NO_PLACEMENT, type MemoryRow } from "../../src/xray3d/readout";
+import { changeReported, changeText, faultsTitleText, faultsTraced, hasPlacementColumn, LABEL_NO_PLACEMENT, memoryFocusPlace, memoryLinkState, type MemoryRow } from "../../src/xray3d/readout";
 import { gpuOwners, modelParts, modelShortLabels, modelsInView, showModels, shownGpu, type ShownModel } from "../../src/xray3d/showAll";
 import { shownWords, type ShownScene, type ShownWords } from "../../src/xray3d/showWords";
 import type { Xray3dColourBy } from "../../src/xray3d/tones";
@@ -708,6 +710,86 @@ export const RULES: Rule[] = [
             for (const t of c.said) {
                 if (/no hard faults recorded/i.test(t.text) && !(byFaults.length > 0 && byFaults.every((s) => s.scale.faultMax === 0))) {
                     out.push(broke(t, "said of models that have totals above zero, or of none"));
+                }
+            }
+            return out;
+        },
+    },
+    {
+        // The linked focus (src/focus/words.ts) is worded apart from `shownWords`. Each model shown is taken in turn
+        // as the one model file X-ray links (by the model's name alone), with the focus on a layer it has, on one it
+        // does not have and on the model as a whole. Sentences of a state whose place starts with "linked focus" are
+        // judged for IDs too.
+        name: "the words of the linked focus name a layer its model file has, and never a key",
+        check(c) {
+            const out: string[] = [];
+            const keys = c.shown.flatMap((s) => [s.model.key, `${s.model.instance}#`]);
+            const keyed = (t: Said): void => {
+                const key = keys.find((k) => t.text.includes(k));
+                if (key !== undefined || /layer-slot:|\bundefined\b|\bnull\b|\bNaN\b/.test(t.text)) {
+                    out.push(broke(t, `it carries ${key !== undefined ? `the key ${key}` : "a value that is not a word"}`));
+                }
+            };
+            c.said.filter((t) => t.where.startsWith("linked focus")).forEach(keyed);
+            for (const s of c.shown) {
+                const model: Xray3dModel = { ...s.model, siModel: "linked-model" };
+                const loaded: FocusModel = { node: model.node, synthetic: true, instance: "si-1", modelInstanceId: "mi-1", name: "linked-model" };
+                const models = c.shown.map((o) => (o === s ? model : o.model));
+                const listed = models.map((m) => ({ model: m, synthetic: true }));
+                const slot = c.layout.models.find((m) => m.key === model.key);
+                for (const layer of [0, 1, 99, null]) {
+                    const focus: Focus = { model: loaded, layer, from: "inference" };
+                    const place = memoryFocusPlace(focus, [loaded], listed, models, true, c.layout);
+                    const outlined = c.spec.scene === "webgl" && place.blocks.length > 0;
+                    const words = focusWords({ tab: "memory", focus, target: place.target, link: memoryLinkState(listed, [loaded]), outlined, several: true });
+                    const where = `linked focus on ${layer === null ? "the model" : `layer ${layer}`} of ${s.label}`;
+                    const chip: Said = { where: `${where}, chip`, text: words.chip };
+                    [chip, { where: `${where}, chip label`, text: words.chipLabel }, { where: `${where}, readout`, text: words.readout }, { where: `${where}, legend`, text: words.legend }].forEach(keyed);
+                    if (words.readout !== "Linked to linked-model in 3D Inference (matched by model name only).") {
+                        out.push(broke({ where: `${where}, readout`, text: words.readout }, "the model file is linked, by its name alone"));
+                    }
+                    const target = place.target;
+                    const has = layer !== null && s.rows.length > 0 && layer < model.layerCount;
+                    if (layer === null) {
+                        if (target?.kind !== "model" || words.chip !== "linked: model linked-model" || place.blocks.length > 0) {
+                            out.push(broke(chip, "a focus on the model as a whole names the model and frames nothing"));
+                        }
+                    } else if (!has) {
+                        if (target?.kind !== "no-layer" || place.blocks.length > 0 || !words.chip.startsWith(`linked: layer ${layer} (not in this model`)) {
+                            out.push(broke(chip, `${s.label} has no layer ${layer}`));
+                        }
+                        if (target?.kind === "no-layer" && (target.layers === null) !== (model.layerCount === 0)) {
+                            out.push(broke(chip, `${s.label} has ${model.layerCount} layers`));
+                        }
+                    } else if (target?.kind !== "layer" || !slot) {
+                        out.push(broke(chip, `${s.label} has layer ${layer} and blocks for it`));
+                    } else {
+                        if (target.from > layer || target.to < layer || target.to >= model.layerCount || words.chip !== `linked: ${layerRangeText(target.from, target.to)}`) {
+                            out.push(broke(chip, `layer ${layer} is not in the layers named`));
+                        }
+                        if ((target.to > target.from) !== (model.mode === "layers" && model.layerBucket > 1)) {
+                            out.push(broke(chip, "a range of layers is a layer cell of several layers"));
+                        }
+                        // The blocks framed are the model's own, and all of them are in the layer's column.
+                        const own = place.blocks.every((i) => i >= slot.first && i < slot.first + slot.count);
+                        const column = place.blocks.every((i) => {
+                            const col = c.layout.columns[c.layout.blocks[i]!.column]!;
+                            return col.kind === "layer" && col.layer === target.from;
+                        });
+                        const all = c.layout.blocks.filter((b, i) => {
+                            const col = c.layout.columns[b.column]!;
+                            return i >= slot.first && i < slot.first + slot.count && col.kind === "layer" && col.layer === target.from;
+                        }).length;
+                        if (place.blocks.length === 0 || !own || !column || place.blocks.length !== all) {
+                            out.push(broke(chip, `the blocks framed are not the blocks of that layer in ${s.label}`));
+                        }
+                    }
+                    if ((words.legend !== "") !== outlined) {
+                        out.push(broke({ where: `${where}, legend`, text: words.legend }, outlined ? "the frame is drawn and the legend does not say what it is" : "no frame is drawn"));
+                    }
+                    if (words.legend !== "" && target?.kind === "layer" && words.legend.includes("layer cell") !== target.to > target.from) {
+                        out.push(broke({ where: `${where}, legend`, text: words.legend }, "a layer cell is said of several layers only"));
+                    }
                 }
             }
             return out;

@@ -14,6 +14,7 @@ import type { ObservatoryEvent } from "../protocol/events";
 import { outputTokenCount, producerInstance } from "../query/attributes";
 import { streamKey } from "../replay/order";
 import { scopedRequestKey, scopedSessionKey, streamNameAndNode, tupleKey } from "../query/identity";
+import { createLoadedModels, createMemoryLinks, inferenceLinks, type LoadedModel } from "../focus/focus";
 import { captureAllowsText, emptyFacts, higherLevel, isRuntime, producerCapabilities, type StreamFacts } from "./capabilities";
 import {
     STAGE_ORDER,
@@ -26,6 +27,7 @@ import {
     type KvPool,
     type Lane,
     type LayerEntity,
+    type ModelEntity,
     type OperatorEntity,
     type PipelineModel,
     type ProbabilityBasis,
@@ -56,6 +58,19 @@ const MAX_PROBABILITY = 1 + 1e-6;
 const MAX_EVIDENCE = 60;
 const EVIDENCE_HEAD = 5;
 const MAX_STAGE_TRANSITIONS = 64;
+/** Most layers a model's layer count alone is drawn as planes for; a larger count draws none. */
+export const MAX_STRUCTURE_LAYERS = 512;
+
+/**
+ * True when a layer plane belongs to a loaded model: on its stream and of its name, or, for a layer whose events
+ * name no model, of its model instance ID.
+ */
+export function layerOfModel(layer: Pick<LayerEntity, "stream" | "model" | "modelInstanceId">, model: Pick<ModelEntity, "stream" | "name" | "modelInstanceId">): boolean {
+    if (layer.stream !== model.stream) {
+        return false;
+    }
+    return layer.model !== null ? layer.model === model.name : layer.modelInstanceId !== null && layer.modelInstanceId === model.modelInstanceId;
+}
 
 export interface DeriveOptions {
     /** Replay cursor (mono_ns). Defaults to the last event. */
@@ -347,6 +362,28 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         stageEvents.set(s.id, { count: 0, recent: 0, evidence: [] });
     }
 
+    // ----- loaded models, the model files 3D Memory links to them, and which loaded model owns a layer plane
+    const loaded = createLoadedModels();
+    const memory = createMemoryLinks();
+    const layerOwner = new Map<string, LoadedModel>();
+    /**
+     * A model that was unloaded, or replaced by a reload, takes the planes of the layer events that name it with
+     * it. Planes of events that name no model stay, as they always did, and belong to no model from then on.
+     */
+    const dropLayers = (gone: LoadedModel | null): void => {
+        if (gone === null) {
+            return;
+        }
+        for (const [id, owner] of layerOwner) {
+            if (owner === gone) {
+                layerOwner.delete(id);
+                if (layers.get(id)?.model != null) {
+                    layers.delete(id);
+                }
+            }
+        }
+    };
+
     const factsFor = (e: ObservatoryEvent, stream: string): StreamFacts => {
         let f = facts.get(stream);
         if (!f) {
@@ -375,6 +412,9 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         const runtime = isRuntime(f.role, f.producer);
         const recent = e.mono_ns > windowStart;
 
+        if (t.startsWith("xray.")) {
+            memory.note(e);
+        }
         const policy = str(e.attributes.text_capture);
         if (policy && (t === "session.created" || t === "session.started" || t === "engine.started")) {
             streamPolicy.set(scopedSessionKey(stream, e.session_id), policy);
@@ -393,6 +433,11 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             const m = str(e.attributes.model);
             if (m && e.model_instance_id) {
                 instanceModel.set(tupleKey("model-instance", stream, e.model_instance_id), m);
+            }
+            if (t === "model.load.completed") {
+                dropLayers(loaded.load(e, stream).dropped);
+            } else if (t === "model.unload") {
+                dropLayers(loaded.unload(e, stream).dropped);
             }
             const b = str(e.attributes.backend);
             if (b) {
@@ -486,12 +531,18 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             // SI emits `layer_index` (backend.layer.timing); `layer` is the legacy/proposed name.
             const index = int(e.attributes.layer_index) ?? int(e.attributes.layer);
             if (index !== null && index >= 0) {
-                const id = tupleKey("layer", stream, String(index));
+                // An event that names its model keeps that model's planes apart from another model's on the stream.
+                const named = str(e.attributes.model);
+                const modelInstanceId = str(e.model_instance_id);
+                const id = named === null ? tupleKey("layer", stream, String(index)) : tupleKey("layer", stream, modelInstanceId ?? named, String(index));
                 let l = layers.get(id);
                 if (!l) {
                     l = {
                         id,
                         stream,
+                        model: named,
+                        modelInstanceId,
+                        structure: false,
                         layer: index,
                         layerCount: null,
                         events: 0,
@@ -503,6 +554,10 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                         evidence: [],
                     };
                     layers.set(id, l);
+                }
+                const owner = loaded.of(e, stream);
+                if (owner) {
+                    layerOwner.set(id, owner);
                 }
                 l.events += 1;
                 l.layerCount = int(e.attributes.layer_count) ?? l.layerCount;
@@ -883,6 +938,54 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             cancelledTotal += 1;
         }
     }
+    // ----- loaded models and their links from 3D Memory; structure planes of a linked model without layer events
+    const loadedList = loaded.list();
+    const modelLinks = inferenceLinks(loadedList, memory.list());
+    const models: ModelEntity[] = loadedList.map((m) => ({
+        id: tupleKey("model", m.stream, m.modelInstanceId ?? m.name),
+        stream: m.stream,
+        nodeId: m.node,
+        synthetic: m.synthetic,
+        instance: m.instance,
+        name: m.name,
+        modelInstanceId: m.modelInstanceId,
+        totalLayers: m.totalLayers,
+        evidence: m.evidence,
+    }));
+    const owners = new Set(layerOwner.values());
+    const unowned = new Set<string>();
+    for (const l of layers.values()) {
+        if (!layerOwner.has(l.id)) {
+            unowned.add(l.stream);
+        }
+    }
+    loadedList.forEach((m, i) => {
+        // Only where there is a layer to link and nothing reported to draw: a model no model file names, a model
+        // with layer events of its own, and a stream whose layer events name no model keep what they have today.
+        if (modelLinks.matches[i] === null || m.totalLayers === null || m.totalLayers > MAX_STRUCTURE_LAYERS || owners.has(m) || unowned.has(m.stream)) {
+            return;
+        }
+        for (let index = 0; index < m.totalLayers; index += 1) {
+            const id = tupleKey("layer", m.stream, m.modelInstanceId ?? m.name, String(index));
+            layers.set(id, {
+                id,
+                stream: m.stream,
+                model: m.name,
+                modelInstanceId: m.modelInstanceId,
+                structure: true,
+                layer: index,
+                layerCount: m.totalLayers,
+                events: 0,
+                lastDurationMs: null,
+                totalDurationMs: 0,
+                activationRms: null,
+                attentionEntropy: null,
+                ratePerSec: 0,
+                evidence: m.evidence.slice(),
+            });
+        }
+    });
+
     const hasLayers = layers.size > 0;
     const stages: StageSummary[] = STAGES.filter((s) => s.id !== "layers" || hasLayers).map((s) => {
         const ev = stageEvents.get(s.id)!;
@@ -991,13 +1094,17 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         nowNs,
         stages,
         hasLayers,
+        models,
+        modelLinks: modelLinks.matches,
+        modelLinkAmbiguous: modelLinks.ambiguous,
+        memoryPresent: memory.present,
         lanes,
         nodes,
         requests: requestList,
         omittedFinished: allRequests.length - requestList.length,
         chunks: chunks.slice(-MAX_CHUNKS),
         kvPools: [...kv.values()].sort((a, b) => a.nodeId.localeCompare(b.nodeId) || a.stream.localeCompare(b.stream)),
-        layers: [...layers.values()].sort((a, b) => a.stream.localeCompare(b.stream) || a.layer - b.layer),
+        layers: [...layers.values()].sort((a, b) => a.stream.localeCompare(b.stream) || (a.model ?? "").localeCompare(b.model ?? "") || a.layer - b.layer),
         operators: [...operators.values()].sort(
             (a, b) => a.stream.localeCompare(b.stream) || (a.layer ?? -1) - (b.layer ?? -1) || a.operator.localeCompare(b.operator),
         ),

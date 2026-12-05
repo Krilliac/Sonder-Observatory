@@ -685,3 +685,38 @@
 .x3d-sort-mark {
     color: var(--color-text);
 }
+
+/* ------------------------------------------------------------ linked focus */
+
+/* The chip that shows the focus shared with 3D Inference and clears it. A button of the page's own kind; the words carry it. */
+/* The readout line of the link and, beside it, the chip. Under the scene, so neither moves the scene when it comes or goes. */
+.x3d-link-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--space-2) var(--space-4);
+}
+
+/* With nothing to show it takes no row of the column (and no gap). */
+.x3d-link-row:not(:has(> :not([hidden]))) {
+    display: none;
+}
+
+.x3d-link {
+    margin: 0;
+    overflow-wrap: anywhere;
+}
+
+/* Beside the name of a row of the linked layer. */
+.x3d-linked {
+    margin-left: var(--space-3);
+    color: var(--color-text);
+}
+
+/* The linked layer: two frames, one inside the other, in the text colour. */
+.x3d-sw-linked {
+    border: 1px solid var(--color-text);
+    outline: 1px solid var(--color-text);
+    outline-offset: 2px;
+    background: transparent;
+}

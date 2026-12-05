@@ -99,13 +99,15 @@ interface RowEls {
     faultsCell: HTMLElement;
     faults: HTMLElement;
     now: HTMLElement;
+    /** The words beside the name while the row is of the linked layer. */
+    linked: HTMLElement;
     /** The "Last change" cell and its text; null when the table has no such column. */
     changeCell: HTMLElement | null;
     change: HTMLElement | null;
     placement: HTMLElement | null;
     layer: HTMLElement | null;
     /** What the patched cells show, to skip writes that would change nothing. */
-    shown: { by: string; tone: string; resident: string; percent: string; faults: string; faultsTitle: string; change: string; changeTitle: string; now: boolean; selected: boolean };
+    shown: { by: string; tone: string; resident: string; percent: string; faults: string; faultsTitle: string; change: string; changeTitle: string; now: boolean; selected: boolean; linked: boolean };
 }
 
 export interface TensorTableCallbacks {
@@ -143,6 +145,8 @@ export interface TensorTableInput {
      * layer" while the rows of several models are tensors and layer cells. Absent: the mode's own.
      */
     nameHead?: string;
+    /** The rows of the layer the linked focus is on, by row id, and the words such a row carries beside its name. Absent: none. */
+    linked?: { ids: ReadonlySet<string>; text: string };
 }
 
 /** Owns its DOM subtree and listeners (they go with the element). Main thread only. */
@@ -168,6 +172,8 @@ export class TensorTable {
     private order: string[] = [];
     /** The row whose button is the table's Tab stop. */
     private tabStop: string | null = null;
+    /** The rows of the linked layer, as last rendered. */
+    private linkedIds: ReadonlySet<string> | null = null;
 
     constructor(cb: TensorTableCallbacks) {
         this.cb = cb;
@@ -263,11 +269,12 @@ export class TensorTable {
         const percent = h("span", {});
         const faults = h("span", {});
         const now = h("span", { class: "tag x3d-now", hidden: true, text: FAULTING_NOW });
+        const linked = h("span", { class: "tag x3d-linked", hidden: true });
         const residentCell = h("td", { class: "x3d-num x3d-resident" }, swatch, percent);
         const faultsCell = h("td", { class: "x3d-num x3d-faults" }, faults, now);
         const change = withChange ? h("span", {}) : null;
         const changeCell = change ? h("td", { class: "x3d-num x3d-change" }, change) : null;
-        const name = h("th", { scope: "row", class: "x3d-name" }, button);
+        const name = h("th", { scope: "row", class: "x3d-name" }, button, linked);
         // The model's short name, as the scene's gap label and the legend have it.
         const model = withModel ? h("td", { class: "x3d-model-cell", text: row.model?.label ?? "" }) : null;
         const placement = this.withPlacement ? h("td", { class: "x3d-placement" }) : null;
@@ -300,17 +307,25 @@ export class TensorTable {
             faultsCell,
             faults,
             now,
+            linked,
             changeCell,
             change,
             placement,
             layer,
             // The swatch starts in the Resident cell.
-            shown: { by: "resident", tone: "", resident: "", percent: "", faults: "", faultsTitle: "", change: "", changeTitle: "", now: false, selected: false },
+            shown: { by: "resident", tone: "", resident: "", percent: "", faults: "", faultsTitle: "", change: "", changeTitle: "", now: false, selected: false, linked: false },
         };
     }
 
-    private patchRow(els: RowEls, row: MemoryRow, selected: boolean, colour: ColourScale, changeSample?: string, placementText = placementCellText): void {
+    private patchRow(els: RowEls, row: MemoryRow, selected: boolean, colour: ColourScale, changeSample?: string, placementText = placementCellText, linked = ""): void {
         const shown = els.shown;
+        // A row of the linked layer says so in words; the frame in the scene is not the only sign.
+        if ((linked !== "") !== shown.linked || (linked !== "" && els.linked.textContent !== linked)) {
+            els.linked.hidden = linked === "";
+            els.linked.textContent = linked;
+            els.tr.toggleAttribute("data-linked", linked !== "");
+            shown.linked = linked !== "";
+        }
         // A load/reload can change NextN labels independently of the X-ray table's identity.
         if (els.button.textContent !== row.name) els.button.textContent = row.name;
         if (els.layer && els.layer.textContent !== row.layerText) els.layer.textContent = row.layerText;
@@ -463,10 +478,11 @@ export class TensorTable {
             moved = true;
         }
         this.order = order;
+        this.linkedIds = input.linked?.ids ?? null;
         for (const row of rows) {
             const els = this.els.get(row.id);
             if (els) {
-                this.patchRow(els, row, row.id === input.selectedId, input.colourOf?.(row) ?? input.colour, input.changeSample, input.placementText);
+                this.patchRow(els, row, row.id === input.selectedId, input.colourOf?.(row) ?? input.colour, input.changeSample, input.placementText, input.linked?.ids.has(row.id) ? input.linked.text : "");
             }
         }
 
@@ -491,16 +507,30 @@ export class TensorTable {
         }
     }
 
+    /** Scrolls the first listed row of the linked layer into the table's scroll area. Returns its id, or null when no such row is listed. */
+    revealLinked(): string | null {
+        const ids = this.linkedIds;
+        const first = ids ? this.order.find((id) => ids.has(id)) : undefined;
+        if (first === undefined) {
+            return null;
+        }
+        this.reveal(first, false);
+        return first;
+    }
+
     /**
      * Brings a row into the table's own scroll area and makes it the Tab stop (a block was selected in the scene).
      * Only the table scrolls: the page stays where it is, so the scene the user clicked in does not move away.
+     * `tabStop` false scrolls only (a layer linked from the other tab: the keyboard's place in the table is the user's).
      */
-    reveal(id: string): void {
+    reveal(id: string, tabStop = true): void {
         const els = this.els.get(id);
         if (!els) {
             return;
         }
-        this.setTabStop(id);
+        if (tabStop) {
+            this.setTabStop(id);
+        }
         const row = els.tr.getBoundingClientRect();
         const wrap = this.element.getBoundingClientRect();
         const top = wrap.top + this.head.getBoundingClientRect().height;

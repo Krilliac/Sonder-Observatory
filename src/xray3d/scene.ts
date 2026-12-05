@@ -35,7 +35,7 @@ import {
     type Material,
 } from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import { fitCamera, framePoints, pickBox, VIEW_DIRECTION, type Box, type MemoryLayout, type Vec3 } from "./layout";
+import { fitCamera, framePoints, pickBox, VIEW_DIRECTION, type BlockSlot, type Box, type MemoryLayout, type Vec3 } from "./layout";
 import type { ProjectedLabel } from "./readout";
 import { FAULT_TOKEN, TONES, toneColors, type ResidencyTone } from "./tones";
 
@@ -134,6 +134,8 @@ const CAMERA_FOV = 32;
 const FIT_MARGIN = 1.2;
 /** How far the outline box reaches past its block on each side. */
 const OUTLINE = 0.022;
+/** How far each of the two frames around the linked layer's blocks reaches past them, on every side. */
+const LINK_FRAME_GROW: readonly number[] = [0.2, 0.42];
 const PIN_WIDTH = 0.3;
 const PIN_HEIGHT = 0.5;
 const PIN_GAP = 0.14;
@@ -225,6 +227,7 @@ export class MemoryScene {
     private readonly flashMaterial = new MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false });
     private readonly selectMaterial = new MeshBasicMaterial({ side: BackSide });
     private readonly selectEdgeMaterial = new LineBasicMaterial({ depthTest: false });
+    private readonly linkMaterial = new LineBasicMaterial({ depthTest: false });
     private readonly hoverMaterial = new MeshBasicMaterial({ side: BackSide });
     private readonly groundMaterial = new MeshBasicMaterial({ transparent: true, opacity: 0.16, depthWrite: false });
     private readonly gpuShellMaterial = new LineBasicMaterial();
@@ -237,6 +240,7 @@ export class MemoryScene {
         this.flashMaterial,
         this.selectMaterial,
         this.selectEdgeMaterial,
+        this.linkMaterial,
         this.hoverMaterial,
         this.groundMaterial,
         this.gpuShellMaterial,
@@ -275,6 +279,9 @@ export class MemoryScene {
     private labels: { id: string; text: string; short?: string; kind: ProjectedLabel["kind"]; at: Vector3; alt: Vector3[] }[] = [];
     private labelsDirty = true;
     private selected: number | null = null;
+    /** The blocks of the linked layer (`setLinked`) and the two frames around them, made when first needed. */
+    private linked: readonly number[] = [];
+    private linkFrames: LineSegments[] = [];
     private hover: SceneHit | null = null;
     private pointer: { x: number; y: number } | null = null;
     private hoverFrame = 0;
@@ -417,6 +424,8 @@ export class MemoryScene {
         this.flashMaterial.color.set(palette.flash);
         this.selectMaterial.color.set(palette.selected);
         this.selectEdgeMaterial.color.set(palette.selected);
+        // The theme's text colour: it reads on the blocks and the ground of either theme.
+        this.linkMaterial.color.set(palette.hover);
         this.hoverMaterial.color.set(palette.hover);
         this.groundMaterial.color.set(palette.ground);
         this.gpuShellMaterial.color.set(palette.gpuShell);
@@ -577,6 +586,8 @@ export class MemoryScene {
         // The indices of the old layout mean nothing in the new one; the panel selects again after `show`.
         this.selected = null;
         this.placeSelection();
+        this.linked = [];
+        this.placeLinked();
         this.setHover(null, 0, 0);
 
         const shape = (l: MemoryLayout): string => `${l.mode}|${l.columns.length}|${l.rows.length}|${l.gpu.length}`;
@@ -850,6 +861,59 @@ export class MemoryScene {
         this.selected = index;
         this.placeSelection();
         this.requestRender();
+    }
+
+    /**
+     * Marks the blocks of the linked layer (none: no mark) with two frames around all of them together. Indices
+     * are positions in the blocks of the layout shown last. Like the selection it moves no block and no camera,
+     * and it leaves the selection's own outline as it is.
+     */
+    setLinked(indices: readonly number[]): void {
+        if (this.disposed || (indices.length === this.linked.length && indices.every((v, i) => v === this.linked[i]))) {
+            return;
+        }
+        this.linked = indices.slice();
+        this.placeLinked();
+        this.requestRender();
+    }
+
+    /** The positions `setLinked` was last given that the layout has a block for. */
+    get linkedBlocks(): number[] {
+        return this.linked.filter((i) => this.layout?.blocks[i] !== undefined);
+    }
+
+    private placeLinked(): void {
+        const boxes = this.linked.map((i) => this.layout?.blocks[i]).filter((b): b is BlockSlot => b !== undefined);
+        if (boxes.length === 0) {
+            for (const frame of this.linkFrames) {
+                frame.visible = false;
+            }
+            return;
+        }
+        const min = [Infinity, Infinity, Infinity];
+        const max = [-Infinity, -Infinity, -Infinity];
+        for (const b of boxes) {
+            const centre = [b.x, b.y, b.z];
+            const size = [b.sx, b.sy, b.sz];
+            for (let axis = 0; axis < 3; axis += 1) {
+                min[axis] = Math.min(min[axis]!, centre[axis]! - size[axis]! / 2);
+                max[axis] = Math.max(max[axis]!, centre[axis]! + size[axis]! / 2);
+            }
+        }
+        LINK_FRAME_GROW.forEach((grow, i) => {
+            let frame = this.linkFrames[i];
+            if (!frame) {
+                frame = new LineSegments(this.edges, this.linkMaterial);
+                // With the selection's edges: over the blocks, so a frame behind a nearer block stays in sight.
+                frame.renderOrder = 2;
+                frame.userData.linkFrame = true;
+                this.linkFrames[i] = frame;
+                this.scene.add(frame);
+            }
+            frame.visible = true;
+            frame.position.set((min[0]! + max[0]!) / 2, (min[1]! + max[1]!) / 2, (min[2]! + max[2]!) / 2);
+            frame.scale.set(max[0]! - min[0]! + grow, max[1]! - min[1]! + grow, max[2]! - min[2]! + grow);
+        });
     }
 
     private placeSelection(): void {
@@ -1249,6 +1313,8 @@ export class MemoryScene {
         this.pinCapacity = 0;
         this.gpuObjects.length = 0;
         this.grounds.length = 0;
+        this.linkFrames = [];
+        this.linked = [];
         this.scene.clear();
         this.labels = [];
         this.framed = [];

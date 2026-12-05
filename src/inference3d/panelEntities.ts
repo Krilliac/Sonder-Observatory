@@ -2,11 +2,13 @@
  * Text-alternative entity table, selection/evidence panel, and 2D WebGL
  * fallback table for the 3D Inference tab.
  */
+import { matchFocus, type Focus, type FocusModel } from "../focus/focus";
+import { LINKED_MARK, MODEL_KIND, modelRowLink, modelRowState, STRUCTURE_STATE, type FocusLinkState, type FocusTarget } from "../focus/words";
 import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
-import { MAX_CHUNKS, streamLabel } from "./derive";
+import { layerOfModel, MAX_CHUNKS, streamLabel } from "./derive";
 import { requestLabel, requestLabelsAt } from "./labels";
-import type { KvPhysical, KvPool, PipelineModel } from "./model";
+import type { KvPhysical, KvPool, ModelEntity, PipelineModel } from "./model";
 import { STAGES } from "./model";
 import { fmtBytes, fmtMs, fmtProbabilityBasis, fmtRate } from "./panelViews";
 import type { TokenRidgeRow } from "./model";
@@ -46,7 +48,33 @@ export function buildEntityRows(
             evidence: s.evidence,
         });
     }
+    // A model's own row only where there is a 3D Memory view to link it to: a recording without X-ray events lists what it always did.
+    if (model.memoryPresent) {
+        model.models.forEach((m, i) => {
+            add({
+                id: m.id,
+                kind: MODEL_KIND,
+                label: m.name,
+                where: streamLabel(m.stream),
+                state: modelRowState(m.totalLayers),
+                measures: modelRowLink(model.modelLinks[i] ?? null),
+                evidence: m.evidence,
+            });
+        });
+    }
     for (const l of model.layers) {
+        if (l.structure) {
+            add({
+                id: l.id,
+                kind: "layer",
+                label: `L${l.layer}${l.layerCount !== null ? ` of ${l.layerCount}` : ""}`,
+                where: l.model !== null ? `${l.model} · ${streamLabel(l.stream)}` : streamLabel(l.stream),
+                state: STRUCTURE_STATE,
+                measures: "no layer events",
+                evidence: l.evidence,
+            });
+            continue;
+        }
         add({
             id: l.id,
             kind: "layer",
@@ -143,6 +171,78 @@ export function buildEntityRows(
         });
     }
     return rows;
+}
+
+// ------------------------------------------------------------------ linked focus (pure)
+
+/** A loaded model as the linked focus names it. */
+export function modelFocus(m: ModelEntity): FocusModel {
+    return { node: m.nodeId, synthetic: m.synthetic, instance: m.instance, modelInstanceId: m.modelInstanceId, name: m.name };
+}
+
+/**
+ * Where a focus is in 3D Inference at the cursor: the entity it is on (the layer's plane, or the model's row for
+ * a focus on the model as a whole), whether that entity is a plane the scene can outline, and the target the
+ * words are made from. Nothing for no focus.
+ */
+export function focusPlace(model: PipelineModel, focus: Focus | null): { target: FocusTarget | null; entity: string | null; plane: string | null } {
+    if (focus === null) {
+        return { target: null, entity: null, plane: null };
+    }
+    const found = matchFocus(focus.model, model.models.map(modelFocus));
+    const owner = found.index >= 0 ? model.models[found.index] : undefined;
+    if (!owner) {
+        return { target: { kind: "away" }, entity: null, plane: null };
+    }
+    if (focus.layer === null) {
+        return { target: { kind: "model" }, entity: model.memoryPresent ? owner.id : null, plane: null };
+    }
+    const own = model.layers.filter((l) => layerOfModel(l, owner));
+    const layer = own.find((l) => l.layer === focus.layer);
+    if (layer) {
+        return { target: { kind: "layer", from: layer.layer, to: layer.layer }, entity: layer.id, plane: layer.id };
+    }
+    return { target: own.length === 0 ? { kind: "no-planes" } : { kind: "no-layer", layers: owner.totalLayers ?? own.length }, entity: null, plane: null };
+}
+
+/**
+ * The focus a selection in 3D Inference sets. A model's row or a plane of a linked model: that model, and the
+ * plane's layer. A model no model file of 3D Memory names: null, which clears the focus. A request of a linked
+ * model: that model as a whole. An operator, or a request of no linked model: the model of the focus there is,
+ * as a whole. Anything else (a stage, a KV pool, a token, an output event, a layer of no known model):
+ * undefined, which leaves the focus as it is.
+ */
+export function focusOfEntity(model: PipelineModel, id: string, current: Focus | null): Focus | null | undefined {
+    const linkedFocus = (index: number, layer: number | null): Focus | null =>
+        model.modelLinks[index] != null ? { model: modelFocus(model.models[index]!), layer, from: "inference" } : null;
+    const asModel = model.models.findIndex((m) => m.id === id);
+    if (asModel >= 0) {
+        return linkedFocus(asModel, null);
+    }
+    const layer = model.layers.find((l) => l.id === id);
+    if (layer) {
+        const owner = model.models.findIndex((m) => layerOfModel(layer, m));
+        return owner >= 0 ? linkedFocus(owner, layer.layer) : undefined;
+    }
+    const whole = current !== null && current.layer !== null ? { model: current.model, layer: null, from: "inference" as const } : undefined;
+    const request = model.requests.find((r) => r.id === id);
+    if (request) {
+        const named = model.models.map((m, i) => ({ m, i })).filter(({ m, i }) => m.name === request.model && m.nodeId === request.nodeId && model.modelLinks[i] != null);
+        return named.length === 1 ? linkedFocus(named[0]!.i, null) : whole;
+    }
+    return model.operators.some((o) => o.id === id) ? whole : undefined;
+}
+
+/** How the models 3D Inference shows stand to the model files of 3D Memory: the readout line's state. */
+export function inferenceLinkState(model: PipelineModel): FocusLinkState {
+    if (!model.memoryPresent) {
+        return { kind: "hidden" };
+    }
+    const names = model.models.filter((_, i) => model.modelLinks[i] != null).map((m) => m.name);
+    if (names.length > 0) {
+        return { kind: "linked", names: [...new Set(names)], byName: model.modelLinks.some((m) => m === "name") };
+    }
+    return model.modelLinkAmbiguous ? { kind: "ambiguous", ...model.modelLinkAmbiguous } : { kind: "none", siModel: null };
 }
 
 /**
@@ -330,6 +430,7 @@ export function renderEntityTable(
     rowsMap: ReadonlyMap<string, EntityRow>,
     selected: string | null,
     onSelect: (id: string) => void,
+    linked: string | null = null,
 ): void {
     const rows = [...rowsMap.values()];
     if (rows.length === 0) {
@@ -350,9 +451,10 @@ export function renderEntityTable(
         tbody.append(
             h(
                 "tr",
-                { class: r.id === selected ? "selected" : "", "data-entity-row": r.id },
+                { class: r.id === selected ? "selected" : "", "data-entity-row": r.id, ...(r.id === linked ? { "data-linked": "true" } : {}) },
                 h("td", { text: r.kind }),
-                h("td", {}, btn),
+                // The entity the linked focus is on says so in words, beside its name.
+                r.id === linked ? h("td", {}, btn, h("span", { class: "tag i3d-linked", text: LINKED_MARK })) : h("td", {}, btn),
                 h("td", { text: r.where }),
                 h("td", { text: r.state }),
                 h("td", { text: r.measures }),

@@ -1,0 +1,388 @@
+/**
+ * The linked focus in 3D Inference: where a focus is among the entities (`focusPlace`), the focus a selection sets
+ * (`focusOfEntity`), and the two frames the scene puts around the linked plane. SYNTHETIC: every event is written
+ * out here.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { BufferGeometry, Material, Vector2, type Mesh, type Object3D, type PerspectiveCamera, type WebGLRenderer } from "three";
+import type { Focus, FocusModel } from "../../src/focus/focus";
+import { LINKED_MARK, MODEL_KIND, STRUCTURE_STATE } from "../../src/focus/words";
+import { derivePipeline } from "../../src/inference3d/derive";
+import { deepSyntheticFixture } from "../../src/inference3d/fixtures";
+import { UpdateMemo, type Inference3DInput } from "../../src/inference3d/inference3dPanel";
+import type { PipelineModel } from "../../src/inference3d/model";
+import { buildEntityRows, focusOfEntity, focusPlace, inferenceLinkState, modelFocus } from "../../src/inference3d/panelEntities";
+import { InferenceScene, type ScenePalette } from "../../src/inference3d/scene";
+import type { ObservatoryEvent } from "../../src/protocol/events";
+import { makeEvent } from "../helpers";
+
+const SI: ObservatoryEvent["producer"] = { name: "sonder-inference", version: "0.3.0", node_id: "host", instance_id: "tel-a", role: "inference" };
+const XRAY: ObservatoryEvent["producer"] = { name: "sonder-xray", version: "0.2.0", node_id: "host", instance_id: "xr-1", role: "system" };
+
+let clock = 0;
+function ev(type: string, producer: ObservatoryEvent["producer"], attributes: Record<string, unknown>, extra: Partial<ObservatoryEvent> = {}): ObservatoryEvent {
+    clock += 1;
+    return makeEvent({ event_id: `${producer.instance_id}-${clock}`, sequence: clock, mono_ns: clock * 1_000_000, event_type: type, producer, attributes, ...extra });
+}
+
+const load = (model: string, attributes: Record<string, unknown> = {}, id = `mdl-${model}`): ObservatoryEvent => ev("model.load.completed", SI, { model, ...attributes }, { model_instance_id: id });
+const mapped = (siModel: string | null, mapping = 1): ObservatoryEvent =>
+    ev("xray.model.mapped", XRAY, { model: `file-${mapping}`, model_file: `file-${mapping}.gguf`, mapping, ...(siModel === null ? {} : { si_model: siModel, si_instance_id: "tel-a" }) });
+const timing = (layer: number, model: string): ObservatoryEvent => ev("backend.layer.timing", SI, { layer_index: layer, duration_ms: 1.5, model }, { model_instance_id: `mdl-${model}` });
+
+/** A model of 28 layers that a model file of 3D Memory names: 28 structure planes. */
+function linked(): PipelineModel {
+    return derivePipeline([load("m", { total_layers: 28 }), mapped("m")]);
+}
+
+const focusOn = (model: PipelineModel, layer: number | null, from: Focus["from"] = "memory"): Focus => ({ model: modelFocus(model.models[0]!), layer, from });
+const planeOf = (model: PipelineModel, layer: number): string => model.layers.find((l) => l.layer === layer)!.id;
+
+describe("focusPlace: a focus among the entities of 3D Inference", () => {
+    it("is nothing without a focus", () => {
+        expect(focusPlace(linked(), null)).toEqual({ target: null, entity: null, plane: null });
+    });
+
+    it("is the plane of the layer", () => {
+        const model = linked();
+        const id = planeOf(model, 12);
+        expect(focusPlace(model, focusOn(model, 12))).toEqual({ target: { kind: "layer", from: 12, to: 12 }, entity: id, plane: id });
+    });
+
+    it("is the model's row, and no plane, for a focus on the model as a whole", () => {
+        const model = linked();
+        expect(focusPlace(model, focusOn(model, null))).toEqual({ target: { kind: "model" }, entity: model.models[0]!.id, plane: null });
+    });
+
+    it("says the model does not have a layer beyond its count", () => {
+        const model = linked();
+        expect(focusPlace(model, focusOn(model, 40))).toEqual({ target: { kind: "no-layer", layers: 28 }, entity: null, plane: null });
+    });
+
+    it("says there are no planes for a model whose load reports no layer count", () => {
+        const model = derivePipeline([load("m"), mapped("m")]);
+        expect(model.layers).toEqual([]);
+        expect(focusPlace(model, focusOn(model, 12))).toEqual({ target: { kind: "no-planes" }, entity: null, plane: null });
+    });
+
+    it("says the model is not shown for a model that is not loaded at the cursor", () => {
+        const model = linked();
+        const other: FocusModel = { ...modelFocus(model.models[0]!), name: "another" };
+        expect(focusPlace(model, { model: other, layer: 12, from: "memory" })).toEqual({ target: { kind: "away" }, entity: null, plane: null });
+        const elsewhere: FocusModel = { ...modelFocus(model.models[0]!), node: "host-2" };
+        expect(focusPlace(model, { model: elsewhere, layer: 12, from: "memory" }).target).toEqual({ kind: "away" });
+    });
+
+    it("finds the timed plane of a model whose timing names it", () => {
+        const model = derivePipeline([load("m", { total_layers: 4 }), mapped("m"), timing(0, "m"), timing(1, "m")]);
+        const place = focusPlace(model, focusOn(model, 1));
+        expect(place.target).toEqual({ kind: "layer", from: 1, to: 1 });
+        expect(model.layers.find((l) => l.id === place.plane)).toMatchObject({ layer: 1, structure: false });
+        // Timing replaced the structure planes: the model has the layers that were timed.
+        expect(focusPlace(model, focusOn(model, 3)).target).toEqual({ kind: "no-layer", layers: 4 });
+    });
+});
+
+describe("focusOfEntity: the focus a selection in 3D Inference sets", () => {
+    it("is the model and the layer for a plane of a linked model", () => {
+        const model = linked();
+        expect(focusOfEntity(model, planeOf(model, 12), null)).toEqual({ model: modelFocus(model.models[0]!), layer: 12, from: "inference" });
+    });
+
+    it("is the model as a whole for the model's row", () => {
+        const model = linked();
+        expect(focusOfEntity(model, model.models[0]!.id, null)).toEqual({ model: modelFocus(model.models[0]!), layer: null, from: "inference" });
+    });
+
+    it("clears the focus for a model no model file names", () => {
+        const model = derivePipeline([load("m", { total_layers: 4 }), mapped(null), timing(0, "m")]);
+        expect(model.modelLinks).toEqual([null]);
+        expect(focusOfEntity(model, model.layers[0]!.id, focusOn(model, 2))).toBeNull();
+        expect(focusOfEntity(model, model.models[0]!.id, focusOn(model, 2))).toBeNull();
+    });
+
+    it("leaves the focus as it is for a stage and for an entity that is not there", () => {
+        const model = linked();
+        const current = focusOn(model, 12);
+        expect(focusOfEntity(model, model.stages[0]!.id, current)).toBeUndefined();
+        expect(focusOfEntity(model, "no-such-entity", current)).toBeUndefined();
+    });
+
+    it("leaves the layers of a recording without X-ray out of it", () => {
+        const model = derivePipeline(deepSyntheticFixture());
+        expect(model.layers.length).toBe(8);
+        expect(focusOfEntity(model, model.layers[0]!.id, null)).toBeNull();
+        expect(inferenceLinkState(model)).toEqual({ kind: "hidden" });
+    });
+});
+
+describe("the words 3D Inference has for a linked model", () => {
+    it("says which model is linked, by name alone when no ID decides", () => {
+        expect(inferenceLinkState(linked())).toEqual({ kind: "linked", names: ["m"], byName: false });
+        const byName = derivePipeline([load("m", { total_layers: 4 }), ev("xray.model.mapped", XRAY, { model: "file", model_file: "file.gguf", mapping: 1, si_model: "m" })]);
+        expect(inferenceLinkState(byName)).toEqual({ kind: "linked", names: ["m"], byName: true });
+    });
+
+    it("says no model is linked when X-ray names none of the loaded ones", () => {
+        expect(inferenceLinkState(derivePipeline([load("m", { total_layers: 4 }), mapped(null)]))).toEqual({ kind: "none", siModel: null });
+        expect(inferenceLinkState(derivePipeline([load("m", { total_layers: 4 }), mapped("another")]))).toEqual({ kind: "none", siModel: null });
+    });
+
+    it("lists the model and its structure planes among the scene entities, in words", () => {
+        const model = linked();
+        const rows = buildEntityRows(model, [], (ns) => `${ns} ns`);
+        const row = rows.get(model.models[0]!.id)!;
+        expect(row.kind).toBe(MODEL_KIND);
+        expect(row.label).toBe("m");
+        expect(row.state).toBe("28 layers");
+        const plane = rows.get(planeOf(model, 12))!;
+        expect(plane.state).toBe(STRUCTURE_STATE);
+        // No row's words carry the ids the rows are keyed by.
+        for (const [id, r] of rows) {
+            expect(`${r.label} ${r.kind} ${r.where} ${r.state} ${r.measures}`, id).not.toContain("mdl-m");
+        }
+        expect(LINKED_MARK).toBe("linked");
+    });
+
+    it("lists no model row in a recording without X-ray events", () => {
+        const model = derivePipeline(deepSyntheticFixture());
+        expect(model.models).toHaveLength(1);
+        expect(buildEntityRows(model, deepSyntheticFixture(), (ns) => `${ns} ns`).has(model.models[0]!.id)).toBe(false);
+    });
+});
+
+describe("3D panel update memo and the focus", () => {
+    it("does not derive again for a focus change alone", () => {
+        const memo = new UpdateMemo();
+        const all = [load("m", { total_layers: 28 }), mapped("m")];
+        const model = derivePipeline(all);
+        const input = { all, visible: all, nowNs: all[all.length - 1]!.mono_ns, healthStamp: "" };
+        expect(memo.changed(input)).toBe(true);
+        // The panel's whole input, with a focus: the memo does not read it.
+        const withFocus: Pick<Inference3DInput, "all" | "visible" | "nowNs" | "healthStamp" | "focus"> = { ...input, focus: focusOn(model, 12) };
+        const cleared: Pick<Inference3DInput, "all" | "visible" | "nowNs" | "healthStamp" | "focus"> = { ...input, focus: null };
+        expect(memo.changed(withFocus)).toBe(false);
+        expect(memo.changed(cleared)).toBe(false);
+    });
+});
+
+// ---------------------------------------------------------------------------------------------- the scene's frames
+// Node environment (no jsdom), as in tests/inference3d/scene-churn.test.ts.
+
+class FakeCanvas {
+    clientWidth = 800;
+    clientHeight = 600;
+    style: Record<string, string> = {};
+    ownerDocument = { addEventListener: (): void => undefined, removeEventListener: (): void => undefined };
+    addEventListener(): void {}
+    removeEventListener(): void {}
+    getBoundingClientRect() {
+        return { left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 };
+    }
+    setPointerCapture(): void {}
+    releasePointerCapture(): void {}
+}
+
+const PALETTE: ScenePalette = {
+    text: "#ffffff",
+    muted: "#888888",
+    border: "#333333",
+    surface: "#111111",
+    primary: "#3B82F6",
+    cyan: "#22D3EE",
+    purple: "#A855F7",
+    success: "#10B981",
+    warning: "#F59E0B",
+    error: "#EF4444",
+    selected: "#FFFFFF",
+};
+
+function makeScene() {
+    const canvas = new FakeCanvas();
+    const size = new Vector2(0, 0);
+    const renderer = {
+        domElement: canvas,
+        capabilities: { isWebGL2: true },
+        info: { render: { calls: 0, triangles: 0, frame: 0 }, memory: { geometries: 0, textures: 0 } },
+        setPixelRatio: vi.fn(),
+        setSize: vi.fn((w: number, h: number) => size.set(w, h)),
+        getSize: (v: Vector2) => v.copy(size),
+        render: vi.fn(),
+        dispose: vi.fn(),
+        forceContextLoss: vi.fn(),
+    };
+    const picks: (string | null)[] = [];
+    const scene = new InferenceScene(renderer as unknown as WebGLRenderer, PALETTE, { reducedMotion: true, onPick: (id) => picks.push(id) });
+    const inner = scene as unknown as { root: Object3D; camera: PerspectiveCamera };
+    return { scene, renderer, picks, root: () => inner.root, camera: () => inner.camera };
+}
+
+interface Seen {
+    objects: Map<Object3D, string>;
+    geometries: Set<BufferGeometry>;
+    materials: Set<Material>;
+}
+
+/** Every object under the root that is not a frame of the link, with where it stands and whether it is drawn. */
+function pipeline(root: Object3D): Seen {
+    const seen: Seen = { objects: new Map(), geometries: new Set(), materials: new Set() };
+    root.traverse((o) => {
+        if (o === root || o.userData.linkFrame === true) {
+            return;
+        }
+        seen.objects.set(o, JSON.stringify([o.position.toArray(), o.scale.toArray(), o.quaternion.toArray(), o.visible]));
+        const mesh = o as Mesh;
+        if (mesh.geometry) {
+            seen.geometries.add(mesh.geometry);
+        }
+        const m = mesh.material as Material | Material[] | undefined;
+        for (const x of Array.isArray(m) ? m : m ? [m] : []) {
+            seen.materials.add(x);
+        }
+    });
+    return seen;
+}
+
+const frames = (root: Object3D): Object3D[] => {
+    const out: Object3D[] = [];
+    root.traverse((o) => {
+        if (o.userData.linkFrame === true) {
+            out.push(o);
+        }
+    });
+    return out;
+};
+
+let geometryDispose: ReturnType<typeof vi.spyOn>;
+let materialDispose: ReturnType<typeof vi.spyOn>;
+
+beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubGlobal("window", { devicePixelRatio: 1 });
+    vi.stubGlobal("requestAnimationFrame", (cb: (t: number) => void) => setTimeout(() => cb(performance.now()), 16) as unknown as number);
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
+    geometryDispose = vi.spyOn(BufferGeometry.prototype, "dispose").mockImplementation(() => undefined);
+    materialDispose = vi.spyOn(Material.prototype, "dispose").mockImplementation(() => undefined);
+});
+
+afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+});
+
+describe("3D Inference scene: the frames around the linked plane", () => {
+    function shown() {
+        const h = makeScene();
+        const model = linked();
+        h.scene.setActive(true);
+        h.scene.update(model, null);
+        vi.advanceTimersByTime(300);
+        return { ...h, model };
+    }
+
+    it("marks nothing until a plane is linked", () => {
+        const h = shown();
+        expect(frames(h.root())).toEqual([]);
+        expect(h.scene.linkedPlane).toBeNull();
+    });
+
+    it("puts two frames of different sizes around the linked plane", () => {
+        const h = shown();
+        const id = planeOf(h.model, 12);
+        h.scene.setLinked(id);
+        expect(h.scene.linkedPlane).toBe(id);
+        const drawn = frames(h.root());
+        expect(drawn).toHaveLength(2);
+        expect(drawn[0]!.position.toArray()).toEqual(drawn[1]!.position.toArray());
+        expect(drawn[1]!.scale.x).toBeGreaterThan(drawn[0]!.scale.x);
+        expect(drawn[1]!.scale.y).toBeGreaterThan(drawn[0]!.scale.y);
+        // Another plane: the same two frames, moved along the row of planes.
+        const x = drawn[0]!.position.x;
+        h.scene.setLinked(planeOf(h.model, 20));
+        expect(frames(h.root())).toEqual(drawn);
+        expect(drawn[0]!.position.x).not.toBe(x);
+    });
+
+    it("a focus change alone redraws no pipeline geometry", () => {
+        const h = shown();
+        const before = pipeline(h.root());
+        const camera = JSON.stringify([h.camera().position.toArray(), h.camera().quaternion.toArray()]);
+        expect(before.objects.size).toBeGreaterThan(28);
+        geometryDispose.mockClear();
+        materialDispose.mockClear();
+        for (const layer of [12, 3, 27]) {
+            h.scene.setLinked(planeOf(h.model, layer));
+            vi.advanceTimersByTime(300);
+        }
+        h.scene.setLinked(null);
+        vi.advanceTimersByTime(300);
+        h.scene.setLinked(planeOf(h.model, 5));
+        vi.advanceTimersByTime(300);
+        const after = pipeline(h.root());
+        // The same objects, where they were, with the geometries and materials they had.
+        expect([...after.objects.keys()]).toEqual([...before.objects.keys()]);
+        expect([...after.objects.values()]).toEqual([...before.objects.values()]);
+        expect([...after.geometries].filter((g) => !before.geometries.has(g))).toEqual([]);
+        expect([...after.materials].filter((m) => !before.materials.has(m))).toEqual([]);
+        expect(geometryDispose).not.toHaveBeenCalled();
+        // The camera did not move and nothing was picked.
+        expect(JSON.stringify([h.camera().position.toArray(), h.camera().quaternion.toArray()])).toBe(camera);
+        expect(h.picks).toEqual([]);
+    });
+
+    it("leaves the selection where it is, and the selection leaves the frames", () => {
+        const h = shown();
+        const selected = planeOf(h.model, 4);
+        h.scene.update(h.model, selected);
+        vi.advanceTimersByTime(300);
+        const before = pipeline(h.root());
+        h.scene.setLinked(planeOf(h.model, 12));
+        vi.advanceTimersByTime(300);
+        expect([...pipeline(h.root()).objects.values()]).toEqual([...before.objects.values()]);
+        const linkedAt = frames(h.root()).map((f) => f.position.toArray());
+        h.scene.update(h.model, planeOf(h.model, 9));
+        vi.advanceTimersByTime(300);
+        expect(frames(h.root()).map((f) => f.position.toArray())).toEqual(linkedAt);
+        expect(h.scene.linkedPlane).toBe(planeOf(h.model, 12));
+    });
+
+    it("draws a structure plane as its outline only, and still picks it", () => {
+        const h = shown();
+        const fills: Mesh[] = [];
+        h.root().traverse((o) => {
+            if ((o as Mesh).isMesh && h.model.layers.some((l) => l.id === o.userData.entityId)) {
+                fills.push(o as Mesh);
+            }
+        });
+        expect(fills).toHaveLength(28);
+        expect(fills.every((f) => !f.visible)).toBe(true);
+    });
+
+    it("removes the frames when the link is cleared and when its plane goes away", () => {
+        const h = shown();
+        h.scene.setLinked(planeOf(h.model, 12));
+        h.scene.setLinked(null);
+        expect(frames(h.root())).toEqual([]);
+        expect(h.scene.linkedPlane).toBeNull();
+        h.scene.setLinked(planeOf(h.model, 12));
+        expect(frames(h.root())).toHaveLength(2);
+        // The model file is no longer in view: no structure planes, no plane to frame.
+        h.scene.update(derivePipeline([load("m", { total_layers: 28 })]), null);
+        vi.advanceTimersByTime(300);
+        expect(frames(h.root())).toEqual([]);
+        expect(h.scene.linkedPlane).toBeNull();
+    });
+
+    it("draws the frames on activation when the link was set while the tab was hidden", () => {
+        const h = makeScene();
+        const model = linked();
+        h.scene.update(model, null);
+        h.scene.setLinked(planeOf(model, 12));
+        expect(frames(h.root())).toEqual([]);
+        h.scene.setActive(true);
+        vi.advanceTimersByTime(300);
+        expect(frames(h.root())).toHaveLength(2);
+        expect(h.scene.linkedPlane).toBe(planeOf(model, 12));
+    });
+});

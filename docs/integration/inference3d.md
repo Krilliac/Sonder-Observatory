@@ -341,6 +341,35 @@ shown request has a single row or the scene cannot draw.
   the scene's next update, which can be up to 100 ms later
   (`SCENE_UPDATE_INTERVAL_MS`).
 
+## Linked focus
+
+3D Inference and 3D Memory share one focus: a loaded model and, optionally, one of its layers
+(`src/focus/focus.ts`). See "Linked focus" in [xray3d.md](xray3d.md) for when a model is linked and for the
+3D Memory side.
+
+- **Loaded models.** `derivePipeline` lists the models loaded at the cursor (`PipelineModel.models`, from
+  `model.load.completed` and `model.unload`) and how each is linked (`modelLinks`). In a recording with X-ray
+  events they are rows of kind "model" in "Scene entities"; without X-ray events nothing is listed and no
+  line about the link is shown.
+- **Structure planes.** A model that a model file of 3D Memory names, whose load reports `total_layers` (up to
+  512) and for which no layer timing is in view, gets one plane per layer: an outline with no fill and no
+  pulse, with the state "structure only, no timing at this level". Its evidence is the load event. A model no
+  model file names, and a recording without `total_layers`, is drawn exactly as before.
+- **Layer ownership.** A `backend.layer.timing` event that carries `model` belongs to that loaded model, and
+  each model's planes are a run of their own; an event without it keeps the layer id of stream and index.
+- **Setting it here.** Selecting a plane or the model's row of a linked model sets the focus; selecting one of
+  a model that is not linked clears it. A request of a linked model sets the model as a whole.
+- **Receiving it.** The plane of the layer gets two frames, one inside the other, in the text colour; its
+  button in the stage rail and its row in "Scene entities" carry the word "linked", and the legend names the
+  frame. Nothing is derived or laid out again for a focus change, the camera does not move and this tab's
+  selection stays.
+- **When nothing can be framed** the chip says why: no layer planes for the model here, no such layer, or the
+  model is not shown at the cursor.
+- **Clearing.** The chip clears the focus in both tabs; Escape clears this tab's selection only.
+
+Tests: `tests/inference3d/structure-planes.test.ts` (with the model of commit 868b60a as a baseline for
+recordings without `total_layers`), `tests/inference3d/linked-plane.test.ts`, `e2e/linked-focus.spec.ts`.
+
 ## Evidence
 
 Every drawn entity (stages, layers, operators, requests, KV pools, output

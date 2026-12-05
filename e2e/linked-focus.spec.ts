@@ -1,0 +1,351 @@
+import AxeBuilder from "@axe-core/playwright";
+import { expect, test, type Page } from "@playwright/test";
+import { xrayFixtureEvents } from "../scripts/xray-fixture-events.mjs";
+import type { ObservatoryEvent } from "../src/protocol/events";
+import { inspectorEventId, shot } from "./helpers";
+
+/**
+ * Linked focus between the 3D Inference and the 3D Memory tabs (src/focus). The recording is the SYNTHETIC X-ray
+ * session of scripts/xray-fixture-events.mjs (one model file of 12 layers that names the Sonder Inference model
+ * "synthetic-llama") with one SYNTHETIC `model.load.completed` of that model on the same node, written here.
+ * X-ray gives no producer or model instance ID for it, so the link is by the model's name.
+ *
+ * The hooks are read-only: `__observatory3dFocus` and `__observatoryXray3dFocus` say what each scene marks.
+ */
+
+interface MemoryHook {
+    webgl: boolean;
+    rowCount(): number;
+    blockIds(): string[];
+    screenPoint(id: string): { x: number; y: number } | null;
+    selected(): string | null;
+    frameStats(): { calls: number; triangles: number; frames: number } | null;
+    showMode(): "one" | "all";
+    modelsShown(): number;
+}
+
+interface InferenceHook {
+    webgl: boolean;
+    entities(): { id: string; kind: string; label: string }[];
+    screenPoint(id: string): { x: number; y: number } | null;
+    selected(): string | null;
+}
+
+declare global {
+    interface Window {
+        __observatoryXray3dFocus?: { linkedRows(): string[]; linkedBlocks(): number[] };
+        __observatory3dFocus?: { linkedPlane(): string | null; linkedEntity(): string | null };
+    }
+}
+
+const memoryHook = <T>(page: Page, read: (h: MemoryHook) => T): Promise<T> =>
+    page.evaluate(`(${read.toString()})(window.__observatoryXray3d)`) as Promise<T>;
+const inferenceHook = <T>(page: Page, read: (h: InferenceHook) => T): Promise<T> =>
+    page.evaluate(`(${read.toString()})(window.__observatory3d)`) as Promise<T>;
+const linkedRows = (page: Page): Promise<string[]> => page.evaluate(() => window.__observatoryXray3dFocus?.linkedRows() ?? []);
+const linkedBlocks = (page: Page): Promise<number[]> => page.evaluate(() => window.__observatoryXray3dFocus?.linkedBlocks() ?? []);
+const linkedPlane = (page: Page): Promise<string | null> => page.evaluate(() => window.__observatory3dFocus?.linkedPlane() ?? null);
+
+const SI_MODEL = "synthetic-llama";
+const LAYERS = 12;
+const TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
+
+interface RecordingOptions {
+    /** The model file names the Sonder Inference model (`si_model`). */
+    linked?: boolean;
+    /** `total_layers` of the load; null for a load that reports none. */
+    totalLayers?: number | null;
+    /** A second model file that names no Sonder Inference model. */
+    second?: boolean;
+}
+
+/** The X-ray session and one load of the model it names by Sonder Inference on the same node. SYNTHETIC. */
+function recording(options: RecordingOptions = {}): ObservatoryEvent[] {
+    const { linked = true, totalLayers = LAYERS, second = false } = options;
+    const xray: ObservatoryEvent[] = xrayFixtureEvents(second ? { models: 2 } : {});
+    const events = linked
+        ? xray
+        : xray.map((e) => {
+              if (e.attributes.si_model === undefined) {
+                  return e;
+              }
+              const attributes = { ...e.attributes };
+              delete attributes.si_model;
+              return { ...e, attributes };
+          });
+    const first = events[0]!;
+    const load: ObservatoryEvent = {
+        ...first,
+        event_id: "tel-linked-0",
+        sequence: 0,
+        event_type: "model.load.completed",
+        model_instance_id: "mdl-linked-0",
+        producer: { name: "sonder-inference", version: "0.3.0", node_id: first.producer.node_id, instance_id: "tel-linked", role: "inference", synthetic: true },
+        attributes: { model: SI_MODEL, ...(totalLayers === null ? {} : { total_layers: totalLayers }) },
+    };
+    return [load, ...events];
+}
+
+/** The names of the tensors of a layer, counted from the events themselves. */
+function tensorsOf(events: readonly ObservatoryEvent[], layer: number): string[] {
+    const names = events
+        .filter((e) => e.event_type === "xray.model.tensors" && e.attributes.model === "synthetic-xray-12l")
+        .flatMap((e) => ((e.attributes as { tensors?: { tensor: string }[] }).tensors ?? []).map((t) => t.tensor));
+    return [...new Set(names)].filter((name) => name.startsWith(`blk.${layer}.`));
+}
+
+async function open(page: Page, events: readonly ObservatoryEvent[], view: "3d" | "xray3d", theme: "dark" | "light" = "dark"): Promise<string[]> {
+    const errors: string[] = [];
+    page.on("pageerror", (err) => errors.push(err.message));
+    await page.goto(`./?fixture=0&view=${view}&theme=${theme}`);
+    const name = "synthetic-linked-focus.ndjson";
+    await page.locator("#file-input").setInputFiles({ name, mimeType: "application/x-ndjson", buffer: Buffer.from(events.map((e) => JSON.stringify(e)).join("\n") + "\n") });
+    await expect(page.locator("#source-badge")).toContainText(name);
+    if (view === "3d") {
+        await expect(page.locator("#view-3d .i3d")).toBeVisible();
+    } else {
+        await memoryShown(page);
+    }
+    return errors;
+}
+
+async function memoryShown(page: Page): Promise<void> {
+    await expect(page.locator("#view-xray3d .x3d")).toBeVisible();
+    await expect.poll(() => page.evaluate(() => (window as unknown as { __observatoryXray3d?: MemoryHook }).__observatoryXray3d?.rowCount() ?? -1)).toBeGreaterThan(0);
+}
+
+async function toMemory(page: Page): Promise<void> {
+    await page.getByRole("tab", { name: "3D Memory", exact: true }).click();
+    await memoryShown(page);
+}
+
+async function toInference(page: Page): Promise<void> {
+    await page.getByRole("tab", { name: "3D Inference", exact: true }).click();
+    await expect(page.locator("#view-3d .i3d")).toBeVisible();
+}
+
+const memory = (page: Page) => page.locator("#view-xray3d");
+const inference = (page: Page) => page.locator("#view-3d");
+const chip = (tab: ReturnType<typeof memory>) => tab.getByTestId("focus-chip");
+const readout = (tab: ReturnType<typeof memory>) => tab.getByTestId("focus-readout");
+/** The button of a layer in the stage rail of 3D Inference. */
+const layerButton = (page: Page, layer: number) => inference(page).locator(".i3d-layers .i3d-layer-btn", { hasText: new RegExp(`^L${layer} `) });
+
+/** Where a sample of the blocks of 3D Memory are on screen: the camera's state, as far as a test can see it. */
+function blockPoints(page: Page): Promise<({ x: number; y: number } | null)[]> {
+    return memoryHook(page, (h) => {
+        const ids = h.blockIds();
+        return [0, Math.floor(ids.length / 2), ids.length - 1].map((i) => h.screenPoint(ids[i]!));
+    });
+}
+
+for (const theme of ["dark", "light"] as const) {
+    test(`a layer picked in 3D Inference is framed in 3D Memory, in the ${theme} theme`, async ({ page }, testInfo) => {
+        const events = recording();
+        const errors = await open(page, events, "xray3d", theme);
+        expect(await memoryHook(page, (h) => h.webgl), "WebGL in the test browser").toBe(true);
+        // Before any focus: the readout says which model is linked and there is no chip and no frame.
+        await expect(readout(memory(page))).toHaveText(`Linked to ${SI_MODEL} in 3D Inference (matched by model name only).`);
+        await expect(chip(memory(page))).toBeHidden();
+        expect(await linkedBlocks(page)).toEqual([]);
+        await expect(memory(page).locator(".x3d-legend")).not.toContainText("Double frame");
+        await expect.poll(() => memoryHook(page, (h) => h.frameStats()?.frames ?? 0)).toBeGreaterThan(0);
+        const camera = await blockPoints(page);
+        expect(camera.every((p) => p !== null)).toBe(true);
+
+        await toInference(page);
+        // The model's 12 layers are drawn from its layer count: outline planes, each said to be structure only.
+        await expect(inference(page).locator(".i3d-layers .i3d-layer-btn")).toHaveCount(LAYERS);
+        await expect(layerButton(page, 7)).toHaveText("L7 · structure only");
+        await expect(inference(page).locator(".i3d-legend")).toContainText("Plane outline with no fill");
+        await expect(readout(inference(page))).toHaveText(`Linked to 3D Memory: ${SI_MODEL} (matched by model name only).`);
+        await expect(chip(inference(page))).toBeHidden();
+        expect(await linkedPlane(page)).toBeNull();
+
+        await layerButton(page, 7).click();
+        // The tab that set the focus keeps its own selection and shows the chip too.
+        const selected = await inferenceHook(page, (h) => h.selected());
+        expect(selected).not.toBeNull();
+        await expect(chip(inference(page))).toHaveText("linked: layer 7");
+        await expect(chip(inference(page))).toHaveAccessibleName("linked: layer 7. Clear the link in both tabs.");
+        await expect.poll(() => linkedPlane(page)).toBe(selected);
+        await expect(inference(page).locator('.i3d-layers li[data-linked="true"]')).toHaveText(/^L7 · structure only\s*linked$/);
+        await expect(inference(page).locator(".i3d-legend")).toContainText("Double frame around a plane: the linked layer, shared with 3D Memory");
+        const inspected = await inspectorEventId(page).textContent();
+
+        await toMemory(page);
+        await expect(chip(memory(page))).toHaveText("linked: layer 7");
+        await expect(chip(memory(page))).toHaveAttribute("title", "Clear the link in 3D Inference and 3D Memory");
+        const expected = tensorsOf(events, 7);
+        expect(expected.length).toBeGreaterThan(1);
+        await expect.poll(async () => (await linkedRows(page)).sort()).toEqual([...expected].sort());
+        expect((await linkedBlocks(page)).length).toBe(expected.length);
+        // The rows say so in words, and the first of them is in the table's scroll area.
+        const rows = memory(page).locator("tr[data-linked]");
+        await expect(rows).toHaveCount(expected.length);
+        await expect(rows.first().locator(".x3d-linked")).toHaveText("linked");
+        await expect(rows.first().locator(".x3d-linked")).toBeVisible();
+        const inside = await rows.first().evaluate((tr) => {
+            const wrap = tr.closest(".x3d-table-wrap") ?? tr.closest("table")!.parentElement!;
+            const a = tr.getBoundingClientRect();
+            const b = wrap.getBoundingClientRect();
+            return a.top >= b.top - 1 && a.bottom <= b.bottom + 1;
+        });
+        expect(inside, "the first linked row is inside the table's scroll area").toBe(true);
+        await expect(memory(page).locator(".x3d-legend")).toContainText("Double frame: the linked layer, shared with 3D Inference");
+        // Receiving a focus selects nothing here, leaves the Inspector on the other tab's selection and moves no camera.
+        expect(await memoryHook(page, (h) => h.selected())).toBeNull();
+        expect(await inspectorEventId(page).textContent()).toBe(inspected);
+        await expect.poll(() => blockPoints(page)).toEqual(camera);
+
+        const results = await new AxeBuilder({ page }).withTags(TAGS).analyze();
+        expect(results.violations.map((v) => ({ id: v.id, targets: v.nodes.map((n) => n.target.join(" ")) }))).toEqual([]);
+        await memory(page).locator("canvas").first().scrollIntoViewIfNeeded();
+        await shot(page, testInfo, `linked-focus-memory-${theme}`);
+
+        // Back in 3D Inference the frame and the selection are as they were.
+        await toInference(page);
+        expect(await inferenceHook(page, (h) => h.selected())).toBe(selected);
+        await expect.poll(() => linkedPlane(page)).toBe(selected);
+        const there = await new AxeBuilder({ page }).withTags(TAGS).analyze();
+        expect(there.violations.map((v) => ({ id: v.id, targets: v.nodes.map((n) => n.target.join(" ")) }))).toEqual([]);
+        await shot(page, testInfo, `linked-focus-inference-${theme}`);
+        expect(errors, "uncaught page errors").toEqual([]);
+    });
+}
+
+test("a tensor picked in 3D Memory frames its layer's plane in 3D Inference, and the chip clears both tabs", async ({ page }) => {
+    const events = recording();
+    const errors = await open(page, events, "xray3d");
+    const name = tensorsOf(events, 3)[0]!;
+    await memory(page).locator(`[data-row-button="${name}"]`).click();
+    expect(await memoryHook(page, (h) => h.selected())).toBe(name);
+    await expect(chip(memory(page))).toHaveText("linked: layer 3");
+    // The whole layer is framed here as well, around the selected block's own outline.
+    await expect.poll(async () => (await linkedRows(page)).sort()).toEqual(tensorsOf(events, 3).sort());
+
+    await toInference(page);
+    await expect(chip(inference(page))).toHaveText("linked: layer 3");
+    await expect(inference(page).locator('.i3d-layers li[data-linked="true"]')).toHaveText(/^L3 · structure only\s*linked$/);
+    await expect.poll(() => linkedPlane(page)).not.toBeNull();
+    // Receiving the focus selects nothing in 3D Inference.
+    expect(await inferenceHook(page, (h) => h.selected())).toBeNull();
+    await expect(layerButton(page, 3)).toHaveAttribute("aria-pressed", "false");
+    // The linked plane's row in "Scene entities" says so in words.
+    await expect(inference(page).locator("tr", { hasText: "linked" }).filter({ hasText: "L3" }).first()).toBeAttached();
+
+    // Escape clears this tab's own selection only: the link stays.
+    await layerButton(page, 5).click();
+    await expect(chip(inference(page))).toHaveText("linked: layer 5");
+    // The rail was drawn again by the selection: Escape is pressed from a control of the panel.
+    await inference(page).locator(".i3d-selection button").first().focus();
+    await page.keyboard.press("Escape");
+    await expect.poll(() => inferenceHook(page, (h) => h.selected())).toBeNull();
+    await expect(chip(inference(page))).toHaveText("linked: layer 5");
+    await expect.poll(() => linkedPlane(page)).not.toBeNull();
+
+    // The chip clears the link in both tabs.
+    await chip(inference(page)).click();
+    await expect(chip(inference(page))).toBeHidden();
+    await expect.poll(() => linkedPlane(page)).toBeNull();
+    await expect(inference(page).locator('.i3d-layers li[data-linked="true"]')).toHaveCount(0);
+    await toMemory(page);
+    await expect(chip(memory(page))).toBeHidden();
+    expect(await linkedRows(page)).toEqual([]);
+    expect(await linkedBlocks(page)).toEqual([]);
+    await expect(memory(page).locator("tr[data-linked]")).toHaveCount(0);
+    // 3D Memory kept its own selection throughout.
+    expect(await memoryHook(page, (h) => h.selected())).toBe(name);
+    expect(errors, "uncaught page errors").toEqual([]);
+});
+
+test("Escape in 3D Memory clears its selection and keeps the link; the chip there clears it", async ({ page }) => {
+    const events = recording();
+    await open(page, events, "xray3d");
+    const name = tensorsOf(events, 9)[0]!;
+    const button = memory(page).locator(`[data-row-button="${name}"]`);
+    await button.click();
+    await expect(chip(memory(page))).toHaveText("linked: layer 9");
+    await button.press("Escape");
+    await expect.poll(() => memoryHook(page, (h) => h.selected())).toBeNull();
+    await expect(chip(memory(page))).toHaveText("linked: layer 9");
+    expect((await linkedRows(page)).length).toBe(tensorsOf(events, 9).length);
+    await chip(memory(page)).click();
+    await expect(chip(memory(page))).toBeHidden();
+    expect(await linkedRows(page)).toEqual([]);
+    await toInference(page);
+    await expect(chip(inference(page))).toBeHidden();
+    expect(await linkedPlane(page)).toBeNull();
+});
+
+test("without si_model nothing is linked: both tabs say so, no chip appears and 3D Inference draws no layers", async ({ page }) => {
+    const events = recording({ linked: false });
+    await open(page, events, "xray3d");
+    await expect(readout(memory(page))).toHaveText("No linked model: X-ray names no Sonder Inference model for this model file.");
+    await memory(page).locator(`[data-row-button="${tensorsOf(events, 3)[0]!}"]`).click();
+    await expect(chip(memory(page))).toBeHidden();
+    expect(await linkedRows(page)).toEqual([]);
+    await toInference(page);
+    await expect(readout(inference(page))).toHaveText("No linked model: no model file in 3D Memory names a model loaded here.");
+    await expect(chip(inference(page))).toBeHidden();
+    // The load reports 12 layers, and no model file names the model: the view is what it was before the link.
+    await expect(inference(page).locator(".i3d-layers")).toHaveCount(0);
+    await expect(inference(page).locator(".i3d-stage-absent")).toContainText("Layers: not reported");
+    expect(await linkedPlane(page)).toBeNull();
+});
+
+test("without total_layers the linked model has no planes: the chip says so and nothing is framed", async ({ page }) => {
+    const events = recording({ totalLayers: null });
+    await open(page, events, "xray3d");
+    await expect(readout(memory(page))).toHaveText(`Linked to ${SI_MODEL} in 3D Inference (matched by model name only).`);
+    await memory(page).locator(`[data-row-button="${tensorsOf(events, 3)[0]!}"]`).click();
+    await expect(chip(memory(page))).toHaveText("linked: layer 3");
+    await toInference(page);
+    await expect(inference(page).locator(".i3d-layers")).toHaveCount(0);
+    await expect(inference(page).locator(".i3d-stage-absent")).toContainText("Layers: not reported");
+    await expect(chip(inference(page))).toHaveText("linked: layer 3 (no layer planes for this model here)");
+    await expect(readout(inference(page))).toHaveText(`Linked to 3D Memory: ${SI_MODEL} (matched by model name only).`);
+    expect(await linkedPlane(page)).toBeNull();
+    await expect(inference(page).locator(".i3d-legend")).not.toContainText("Double frame");
+});
+
+test("a layer the model file does not have is named in the chip and frames nothing", async ({ page }) => {
+    // The load reports more layers than the model file X-ray watches has.
+    const events = recording({ totalLayers: 16 });
+    await open(page, events, "3d");
+    await expect(inference(page).locator(".i3d-layers .i3d-layer-btn")).toHaveCount(16);
+    await layerButton(page, 14).click();
+    await expect(chip(inference(page))).toHaveText("linked: layer 14");
+    await toMemory(page);
+    await expect(chip(memory(page))).toHaveText("linked: layer 14 (not in this model: it has 12 layers)");
+    expect(await linkedRows(page)).toEqual([]);
+    expect(await linkedBlocks(page)).toEqual([]);
+    await expect(memory(page).locator(".x3d-legend")).not.toContainText("Double frame");
+});
+
+test("All models with the table filtered to another model: the filter is removed and the layer's rows are listed", async ({ page }) => {
+    const events = recording({ second: true });
+    await open(page, events, "xray3d");
+    await page.getByRole("radiogroup", { name: "Show" }).getByRole("radio", { name: "All models", exact: true }).check();
+    await expect.poll(() => memoryHook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["all", 2]);
+    await expect(readout(memory(page))).toHaveText(`Linked to ${SI_MODEL} in 3D Inference (matched by model name only).`);
+    // The table lists the other model file only: the one that names no Sonder Inference model.
+    const picker = page.locator("#x3d-model");
+    const other = await picker.locator("option").evaluateAll((options) => (options as HTMLOptionElement[]).map((o) => ({ value: o.value, text: o.textContent ?? "" })).find((o) => o.value !== "" && o.text.includes("aux"))?.value ?? "");
+    expect(other).not.toBe("");
+    await picker.selectOption(other);
+    await expect(picker).toHaveValue(other);
+    const camera = await blockPoints(page);
+
+    await toInference(page);
+    await layerButton(page, 5).click();
+    await toMemory(page);
+    await expect(chip(memory(page))).toHaveText("linked: layer 5");
+    await expect(picker).toHaveValue("");
+    const expected = tensorsOf(events, 5);
+    await expect(memory(page).locator("tr[data-linked]")).toHaveCount(expected.length);
+    // Only the linked model file's blocks are framed: the other model has a layer 5 of its own, or none.
+    expect((await linkedBlocks(page)).length).toBe(expected.length);
+    expect(await memoryHook(page, (h) => [h.showMode(), h.modelsShown()])).toEqual(["all", 2]);
+    await expect.poll(() => blockPoints(page)).toEqual(camera);
+});

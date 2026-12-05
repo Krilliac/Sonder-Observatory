@@ -1022,6 +1022,34 @@ synthetic banner).
   faults; that table has no minimum width, fits its box at both sizes and
   never shows the cue.
 
+## Linked focus
+
+3D Memory and 3D Inference share one focus: a Sonder Inference model and, optionally, one of its layers
+(`src/focus/focus.ts`; the app shell owns it, `src/renderer/viewTabs.ts`). Each tab reads both sides from the
+events at the replay cursor, so the link works when the other tab has not been opened.
+
+- **When a model file is linked.** X-ray names a Sonder Inference model for it (`si_model`), and exactly one
+  model loaded on the same node with the same synthetic flag matches (`matchFocus`): by the producer instance
+  (`si_instance_id`) or the model instance ID where both sides have one, else by the name alone, which the
+  readout says ("matched by model name only"). Two loaded models of that name and no ID to decide: no link
+  ("No linked model: 2 models are named ..."). The line under the scene always says which case holds.
+- **Setting it here.** Selecting a block or a table row of a linked model file sets the focus to that model and
+  the row's layer (a layer cell: its first layer; a tensor outside the layers: the model as a whole). Choosing
+  a linked model file in the picker sets the model. Selecting in a model file that is not linked clears it.
+- **Receiving it.** A layer set in 3D Inference gets two frames, one inside the other, around all of its blocks
+  (in "layers" mode around the layer cell that contains it; the chip then reads "linked: layers 12–15"). Its
+  table rows carry the word "linked", the table scrolls to the first of them, and the legend names the frame.
+  In "One model" the view goes to the linked model file; in "All models" a table filter on another model is
+  removed. The camera, this tab's selection and the Inspector are not touched.
+- **When nothing can be framed** the chip stays and says why: the model file has no such layer, is unmapped at
+  the cursor, or is not shown.
+- **Clearing.** The chip ("linked: layer 12") is the one control that clears the focus, in both tabs. Escape
+  clears this tab's selection only. Another recording clears it.
+
+Every sentence comes from `focusWords` (`src/focus/words.ts`). Tests: `tests/focus`,
+`tests/xray3d/linked-layer.test.ts`, the linked-focus rule of `tests/xray3d/words-grid.ts`, and
+`e2e/linked-focus.spec.ts`.
+
 ## Accessibility and fallback
 
 - The canvas has `role="img"`, a name with the model file and a description

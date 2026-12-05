@@ -62,6 +62,8 @@ export interface ShownWordsInput {
     /** The layout of the scene (`layoutModels`): what is drawn where. */
     layout: Pick<MemoryLayout, "mode" | "blocks" | "gpu" | "models">;
     reducedMotion: boolean;
+    /** The legend's entry for the frame around the linked layer (`focusWords` of src/focus/words.ts); absent or "" while none is drawn. */
+    linkedLegend?: string;
 }
 
 /** One entry of the legend: a sentence ("text", with what it is about), or words beside a swatch. */
@@ -214,6 +216,9 @@ function legendOf(input: ShownWordsInput): LegendEntry[] {
         item("x3d-sw-gpu", gpuLegendText(input.gpuShown.map((g) => g.owner)));
     }
     if (scene && layout.blocks.length > 0) {
+        if (input.linkedLegend) {
+            item("x3d-sw-linked", input.linkedLegend);
+        }
         item("x3d-sw-selected", "Outline: the selected block");
     }
     return out;

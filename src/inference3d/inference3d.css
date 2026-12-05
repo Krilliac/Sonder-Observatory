@@ -784,3 +784,50 @@
     position: static;
     font-family: var(--font-family-mono);
 }
+
+/* ------------------------------------------------------------ linked focus */
+
+/* The chip that shows the focus shared with 3D Memory and clears it. A button of the page's own kind; the words carry it. */
+/* The readout line of the link and, beside it, the chip. Under the scene, so neither moves the scene when it comes or goes. */
+.i3d-link-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--space-2) var(--space-4);
+}
+
+.i3d-link-row:has(> :not([hidden])) {
+    margin: 0 0 var(--space-2);
+}
+
+.i3d-link {
+    margin: 0;
+    overflow-wrap: anywhere;
+}
+
+/* `button { display: inline-flex }` of the page would otherwise show a [hidden] chip. */
+.i3d-focus-chip[hidden],
+.i3d-link[hidden] {
+    display: none;
+}
+
+.i3d-linked {
+    margin-left: var(--space-2);
+}
+
+/* A layer plane drawn from the model's layer count alone: an outline with no fill. */
+.i3d-sw-structure {
+    border-radius: 1px;
+    width: 8px;
+    border: 1px solid var(--semantic-activation);
+    background: transparent;
+}
+
+/* The linked plane: two frames, one inside the other, in the text colour. */
+.i3d-sw-linked {
+    border-radius: 0;
+    border: 1px solid var(--color-text);
+    outline: 1px solid var(--color-text);
+    outline-offset: 2px;
+    background: transparent;
+}
