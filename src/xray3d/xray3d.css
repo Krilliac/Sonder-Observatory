@@ -446,6 +446,26 @@
     background: linear-gradient(0deg, var(--semantic-token) 45%, transparent 45%);
 }
 
+.x3d-sw-placement {
+    background: linear-gradient(90deg, transparent 15%, currentColor 15% 35%, transparent 35%);
+}
+
+.x3d-sw-disagreement {
+    background:
+        linear-gradient(45deg, transparent 43%, currentColor 43% 57%, transparent 57%),
+        linear-gradient(-45deg, transparent 43%, currentColor 43% 57%, transparent 57%);
+}
+
+/* A block with no stripe: an empty outline. */
+.x3d-sw-no-placement {
+    background: transparent;
+}
+
+/* The marks in the key inside the canvas frame: the legend's swatches, drawn in the key's text colour. */
+.x3d-key-marks .swatch {
+    color: var(--color-text);
+}
+
 .x3d-sw-selected {
     border: 2px solid var(--color-markSelected);
     background: transparent;
@@ -559,21 +579,26 @@
 /* Seven columns keep a readable name column; narrower than this the table scrolls sideways inside its own box
    (the count line then says so). The three columns of layers mode fit any box. */
 .x3d-table[data-mode="tensors"] {
-    min-width: 40rem;
+    --x3d-table-base-width: 40rem;
+    min-width: calc(var(--x3d-table-base-width) + var(--x3d-placement-width, 0rem));
+}
+
+.x3d-table[data-placement] {
+    --x3d-placement-width: 8rem;
 }
 
 /* With the "Last change" column (only while the blocks are coloured by it) there are eight. */
 .x3d-table[data-mode="tensors"][data-change] {
-    min-width: 47rem;
+    --x3d-table-base-width: 47rem;
 }
 
 /* With the "Model" column (only while several models are shown) there is one more. */
 .x3d-table[data-mode="tensors"][data-models] {
-    min-width: 50rem;
+    --x3d-table-base-width: 50rem;
 }
 
 .x3d-table[data-mode="tensors"][data-models][data-change] {
-    min-width: 57rem;
+    --x3d-table-base-width: 57rem;
 }
 
 .x3d-table thead th {
@@ -610,6 +635,13 @@
 
 .x3d-table .x3d-model-cell {
     max-width: 16rem;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+.x3d-table .x3d-placement {
+    min-width: 6rem;
+    max-width: 18rem;
     white-space: normal;
     overflow-wrap: anywhere;
 }

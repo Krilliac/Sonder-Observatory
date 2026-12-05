@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BufferGeometry, InstancedMesh, Material, Vector2, Vector3, type Mesh, type Object3D, type PerspectiveCamera, type WebGLRenderer } from "three";
+import { BufferGeometry, Color, InstancedMesh, Material, Matrix4, Vector2, Vector3, type Mesh, type Object3D, type PerspectiveCamera, type WebGLRenderer } from "three";
 import { framePoints, layoutModel, layoutModels, type MemoryLayout } from "../../src/xray3d/layout";
 import { buildXray3dView } from "../../src/xray3d/model";
 import { cullLabels, labelBox, type ProjectedLabel } from "../../src/xray3d/readout";
 import { xrayFixtureEvents } from "../../scripts/xray-fixture-events.mjs";
 import { MemoryScene, type MemoryPalette, type MemoryState, type SceneHit } from "../../src/xray3d/scene";
-import { adapter, mappedModel, tensorModel, transformer } from "./support";
+import { adapter, layersModel, mappedModel, tensorModel, transformer } from "./support";
 
 // Node environment (no jsdom): a canvas, a renderer and requestAnimationFrame stand in for the browser, as in
 // tests/inference3d/scene-churn.test.ts. The scene is observed through its three.js object graph, its counters
@@ -73,6 +73,7 @@ interface Internals {
     outlines: InstancedMesh | null;
     pins: InstancedMesh | null;
     flashes: InstancedMesh | null;
+    marks: InstancedMesh | null;
     selectHull: Mesh;
     selectEdges: Object3D;
     hoverHull: Mesh;
@@ -343,6 +344,220 @@ describe("3D Memory scene: one instanced mesh for all blocks", () => {
         expect(outline).toBe("3a4d6b");
         const after = resources(h.inner.scene);
         expect([...after.materials].filter((m) => !before.materials.has(m))).toEqual([]);
+    });
+});
+
+describe("3D Memory scene: load placement and disagreement", () => {
+    it("draws a stripe and crossed strokes on each specified block of one model; a mixed layer cell gets a shorter stripe", () => {
+        const h = makeScene({ reducedMotion: true });
+        for (const model of [mappedModel("a", 1, 3), layersModel([0.5, 1])]) {
+            const layout = layoutModels([{ model, label: model.key, process: model.instance }], new Map());
+            const indices = [0, layout.blocks.length - 1];
+            const gpuBlocks = indices.map((index, i) => ({ index, share: i === 1 ? 0.5 : 1 }));
+            h.scene.show(layout, stateOf(layout, { gpuBlocks, disagreements: indices, faulted: indices }));
+            const mesh = h.inner.marks!;
+            const matrix = new Matrix4();
+            // Two stripes, two arms per X, and an edge under each stripe.
+            expect(mesh.count).toBe(8);
+            expect(h.scene.placementMarkCounts).toEqual({ gpu: 2, disagreements: 2 });
+            expect(h.inner.pins!.count).toBe(2);
+            // Above the selection's edges, which are drawn without a depth test: an X on the selected block stays in sight.
+            expect(mesh.renderOrder).toBeGreaterThan(h.inner.selectEdges.renderOrder);
+            indices.forEach((index, i) => {
+                const b = layout.blocks[index]!;
+                mesh.getMatrixAt(i, matrix);
+                expect(matrix.elements[12]).toBeLessThan(b.x);
+                expect(matrix.elements[13]).toBeGreaterThan(b.y + b.sy / 2);
+                expect(matrix.elements[10]).toBeCloseTo(b.sz * 0.92 * gpuBlocks[i]!.share);
+                expect(matrix.elements[14]! + matrix.elements[10]! / 2).toBeCloseTo(b.z + b.sz * 0.46);
+                // The two diagonals meet to the right of the stripe, on the same block.
+                mesh.getMatrixAt(2 + i * 2, matrix);
+                expect(matrix.elements[12]).toBeGreaterThan(b.x);
+                expect(matrix.elements[14]).toBeCloseTo(b.z);
+                const diagonal = matrix.elements[8]!;
+                mesh.getMatrixAt(3 + i * 2, matrix);
+                expect(matrix.elements[8]).toBeCloseTo(-diagonal);
+                expect(Math.abs(diagonal)).toBeGreaterThan(0);
+            });
+            h.scene.show(layout, stateOf(layout));
+            expect(h.scene.placementMarkCounts).toEqual({ gpu: 0, disagreements: 0 });
+            expect(mesh.visible).toBe(false);
+        }
+        const mesh = h.inner.marks!;
+        h.scene.dispose();
+        expect(disposed.instanced.has(mesh)).toBe(true);
+    });
+
+    it("across four models draws one stripe along the left of each layer slot and one X on a plate over it, wider than the slot", () => {
+        const h = makeScene({ reducedMotion: true });
+        const models = [mappedModel("a", 1, 3), layersModel([0.5, 1]), mappedModel("c", 1, 6), layersModel([1], { key: "d" })];
+        const layout = layoutModels(models.map((model) => ({ model, label: model.key, process: model.instance })), new Map());
+        const indices = layout.models.map((m) => m.first + m.count - 1);
+        const gpuBlocks = indices.map((index, i) => ({ index, share: i === 1 ? 0.5 : 1 }));
+        h.scene.show(layout, stateOf(layout, { gpuBlocks, disagreements: indices, faulted: indices }));
+        const mesh = h.inner.marks!;
+        const matrix = new Matrix4();
+        // Four stripes, then a plate and two arms per X, then an edge under each stripe.
+        expect(mesh.count).toBe(20);
+        expect(h.scene.placementMarkCounts).toEqual({ gpu: 4, disagreements: 4 });
+        expect(h.inner.pins!.count).toBe(4);
+        const colour = new Color();
+        indices.forEach((index, i) => {
+            const b = layout.blocks[index]!;
+            // Each of these blocks is alone in its row of its column: the stripe is the block's whole length, or its GPU share.
+            mesh.getMatrixAt(i, matrix);
+            const left = matrix.elements[12]! - matrix.elements[0]! / 2;
+            const right = matrix.elements[12]! + matrix.elements[0]! / 2;
+            // Wider than a block's own stripe, in the left half, with a sliver of the block left of it.
+            expect(matrix.elements[0]).toBeGreaterThan(b.sx * 0.25);
+            expect(left).toBeGreaterThan(b.x - b.sx / 2);
+            expect(left).toBeLessThan(b.x - b.sx * 0.3);
+            expect(right).toBeLessThanOrEqual(b.x);
+            expect(matrix.elements[13]).toBeGreaterThan(b.y + b.sy / 2);
+            expect(matrix.elements[10]).toBeCloseTo(b.sz * gpuBlocks[i]!.share);
+            expect(matrix.elements[14]! + matrix.elements[10]! / 2).toBeCloseTo(b.z + b.sz / 2);
+            // On these bright blocks the stripe is the surface colour, the colour of the gaps between blocks: its edge,
+            // under it and reaching past it on every side, is the text colour, so the stripe is not taken for a gap.
+            const stripe = matrix.clone();
+            mesh.getColorAt(i, colour);
+            expect(colour.getHexString()).toBe(new Color(PALETTE.tones.cold).getHexString());
+            mesh.getMatrixAt(16 + i, matrix);
+            mesh.getColorAt(16 + i, colour);
+            expect(colour.getHexString()).toBe(new Color(PALETTE.hover).getHexString());
+            expect(matrix.elements[12]).toBeCloseTo(stripe.elements[12]!);
+            expect(matrix.elements[14]).toBeCloseTo(stripe.elements[14]!);
+            expect(matrix.elements[0]).toBeGreaterThan(stripe.elements[0]! + b.sx * 0.15);
+            expect(matrix.elements[10]).toBeGreaterThan(stripe.elements[10]!);
+            expect(matrix.elements[13]! + matrix.elements[5]! / 2).toBeLessThan(stripe.elements[13]! + stripe.elements[5]! / 2);
+            expect(matrix.elements[13]! - matrix.elements[5]! / 2).toBeGreaterThanOrEqual(b.y + b.sy / 2 - 1e-6);
+            // The plate is centred over the layer slot, above its tallest block, and wider than the slot.
+            mesh.getMatrixAt(4 + i * 3, matrix);
+            expect(matrix.elements[12]).toBeCloseTo(b.x);
+            const plateTop = matrix.elements[13]! + matrix.elements[5]! / 2;
+            expect(matrix.elements[13]).toBeGreaterThan(b.y + b.sy / 2);
+            expect(matrix.elements[0]).toBeGreaterThan(b.sx * 1.5);
+            expect(matrix.elements[10]).toBeCloseTo(matrix.elements[0]!);
+            const plate = matrix.elements[0]!;
+            // The plate is the surface colour and the two arms the text colour: the X reads on any tone and off the blocks.
+            mesh.getColorAt(4 + i * 3, colour);
+            expect(colour.getHexString()).toBe(new Color(PALETTE.tones.cold).getHexString());
+            // The two arms cross on the plate, above it, and stay inside it.
+            mesh.getMatrixAt(5 + i * 3, matrix);
+            expect(matrix.elements[12]).toBeCloseTo(b.x);
+            expect(matrix.elements[13]! + 0.03).toBeGreaterThan(plateTop);
+            const arm = Math.hypot(matrix.elements[8]!, matrix.elements[9]!, matrix.elements[10]!);
+            expect(arm).toBeGreaterThan(b.sx * 1.5);
+            expect(arm).toBeLessThan(plate * Math.SQRT2);
+            mesh.getColorAt(5 + i * 3, colour);
+            expect(colour.getHexString()).toBe(new Color(PALETTE.hover).getHexString());
+            const diagonal = matrix.elements[8]!;
+            mesh.getMatrixAt(6 + i * 3, matrix);
+            expect(matrix.elements[8]).toBeCloseTo(-diagonal);
+            expect(Math.abs(diagonal)).toBeGreaterThan(0);
+        });
+        // On blocks in the cold tone the stripe is already the text colour: the edge has the same ink and adds nothing.
+        h.scene.show(layout, stateOf(layout, { tone: 0, gpuBlocks, disagreements: indices }));
+        for (const at of [0, 16]) {
+            mesh.getColorAt(at, colour);
+            expect(colour.getHexString()).toBe(new Color(PALETTE.hover).getHexString());
+        }
+        h.scene.show(layout, stateOf(layout));
+        expect(h.scene.placementMarkCounts).toEqual({ gpu: 0, disagreements: 0 });
+        expect(mesh.visible).toBe(false);
+        h.scene.dispose();
+        expect(disposed.instanced.has(mesh)).toBe(true);
+    });
+
+    it("among several models joins the offloaded tensors of a row of a layer into one stripe, and a layer's disagreements into one X", () => {
+        const h = makeScene({ reducedMotion: true });
+        const models = [mappedModel("a", 1, 3), mappedModel("b", 1, 2)];
+        const layout = layoutModels(models.map((model) => ({ model, label: model.key, process: model.instance })), new Map());
+        const first = layout.models[0]!;
+        const own = layout.blocks.map((b, index) => ({ b, index })).filter(({ index }) => index >= first.first && index < first.first + first.count);
+        // A whole layer of the first model: nine tensors in three rows.
+        const column = own[4]!.b.column;
+        const layer = own.filter(({ b }) => b.column === column);
+        expect(layer.length).toBe(9);
+        const rows = [...new Set(layer.map(({ b }) => b.row))];
+        expect(rows.length).toBe(3);
+        h.scene.show(layout, stateOf(layout, { gpuBlocks: layer.map(({ index }) => ({ index, share: 1 })), disagreements: layer.map(({ index }) => index) }));
+        const mesh = h.inner.marks!;
+        expect(h.scene.placementMarkCounts).toEqual({ gpu: 3, disagreements: 1 });
+        expect(mesh.count).toBe(9);
+        const matrix = new Matrix4();
+        rows.forEach((row, i) => {
+            const band = layer.filter(({ b }) => b.row === row).map(({ b }) => b);
+            const back = Math.min(...band.map((b) => b.z - b.sz / 2));
+            const front = Math.max(...band.map((b) => b.z + b.sz / 2));
+            mesh.getMatrixAt(i, matrix);
+            expect(matrix.elements[10]).toBeCloseTo(front - back);
+            expect(matrix.elements[14]).toBeCloseTo((front + back) / 2);
+            expect(matrix.elements[13]).toBeGreaterThan(Math.max(...band.map((b) => b.y + b.sy / 2)));
+        });
+        // The one X is over the middle of the layer's whole depth, above its tallest block.
+        mesh.getMatrixAt(3, matrix);
+        const back = Math.min(...layer.map(({ b }) => b.z - b.sz / 2));
+        const front = Math.max(...layer.map(({ b }) => b.z + b.sz / 2));
+        expect(matrix.elements[14]).toBeCloseTo((front + back) / 2);
+        expect(matrix.elements[13]).toBeGreaterThan(Math.max(...layer.map(({ b }) => b.y + b.sy / 2)));
+        h.scene.dispose();
+    });
+
+    it("in a mode that leaves most blocks in its lowest tone, draws the marks on those blocks in a quieter ink", () => {
+        const h = makeScene();
+        const layout = layoutOf();
+        const gpuBlocks = [{ index: 0, share: 1 }, { index: 1, share: 1 }];
+        const tones = Int8Array.from(layout.blocks, (_, i) => (i === 1 ? 4 : 0));
+        const inks = (quietTone: number | null): Color[] => {
+            h.scene.show(layout, stateOf(layout, { tones, gpuBlocks, quietTone }));
+            return gpuBlocks.map((_, i) => {
+                const ink = new Color();
+                h.inner.marks!.getColorAt(i, ink);
+                return ink;
+            });
+        };
+        const luminance = ({ r, g, b }: Color): number => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        const contrast = (a: number, b: number): number => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+        const [fullOnNone, fullOnTop] = inks(null);
+        const block = new Color();
+        h.inner.blocks!.getColorAt(0, block);
+        const [quietOnNone, quietOnTop] = inks(0);
+        // Lower than the full ink on the lowest tone, still told from the block; a block with a tone keeps the full ink.
+        expect(contrast(luminance(quietOnNone!), luminance(block))).toBeLessThan(contrast(luminance(fullOnNone!), luminance(block)));
+        expect(contrast(luminance(quietOnNone!), luminance(block))).toBeGreaterThan(1.5);
+        expect(quietOnTop!.getHex()).toBe(fullOnTop!.getHex());
+        // And back: the mode that colours every block draws the full ink again.
+        expect(inks(null)[0]!.getHex()).toBe(fullOnNone!.getHex());
+        h.scene.dispose();
+    });
+
+    it("keeps the same marks on theme and tone changes and picks contrasting ink for every block tone", () => {
+        const h = makeScene();
+        const layout = layoutOf();
+        const gpuBlocks = Array.from({ length: 5 }, (_, index) => ({ index, share: 1 }));
+        const tones = Int8Array.from(layout.blocks, (_, i) => i % 5);
+        h.scene.show(layout, stateOf(layout, { tones, gpuBlocks, disagreements: [0] }));
+        const mesh = h.inner.marks!;
+        const version = mesh.instanceMatrix.version;
+        for (const palette of [PALETTE, { ...PALETTE, tones: { ...PALETTE.tones, cold: "#e4ecf6" }, hover: "#101522" }]) {
+            h.scene.setPalette(palette);
+            for (const offset of [0, 1]) {
+                h.scene.show(layout, stateOf(layout, { tones: tones.map((tone) => (tone + offset) % 5), gpuBlocks, disagreements: [0] }));
+                const luminance = ({ r, g, b }: Color): number => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                for (const { index } of gpuBlocks) {
+                    const ink = new Color();
+                    const block = new Color();
+                    mesh.getColorAt(index, ink);
+                    h.inner.blocks!.getColorAt(index, block);
+                    const a = luminance(ink);
+                    const b = luminance(block);
+                    expect((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)).toBeGreaterThan(3);
+                }
+            }
+        }
+        expect(h.inner.marks).toBe(mesh);
+        expect(mesh.instanceMatrix.version).toBe(version);
+        expect(h.scene.placementMarkCounts).toEqual({ gpu: 5, disagreements: 1 });
     });
 });
 
@@ -756,6 +971,53 @@ describe("3D Memory scene: picking, selection and the camera", () => {
         h.scene.show(layout, stateOf(layout, { gpuFill: [1.7] }));
         expect(fill.visible).toBe(true);
         expect(fill.scale.y).toBeCloseTo(g.sy, 10);
+    });
+
+    it("frames the scene above a bottom inset: further away, moved up, and picking still lands on the block drawn there", () => {
+        const { h, layout } = ready();
+        const camera = h.inner.camera;
+        const spans = (): { top: number; bottom: number; left: number; right: number } => {
+            camera.updateMatrixWorld();
+            const at = new Vector3();
+            const out = { top: -Infinity, bottom: Infinity, left: Infinity, right: -Infinity };
+            for (const b of layout.blocks) {
+                for (let corner = 0; corner < 8; corner += 1) {
+                    at.set(b.x + (corner & 1 ? 0.5 : -0.5) * b.sx, b.y + (corner & 2 ? 0.5 : -0.5) * b.sy, b.z + (corner & 4 ? 0.5 : -0.5) * b.sz).project(camera);
+                    out.top = Math.max(out.top, at.y);
+                    out.bottom = Math.min(out.bottom, at.y);
+                    out.left = Math.min(out.left, at.x);
+                    out.right = Math.max(out.right, at.x);
+                }
+            }
+            return out;
+        };
+        const before = spans();
+        const distance = camera.position.length();
+        const height = h.canvas.clientHeight;
+        const inset = Math.round(height / 5);
+        h.scene.setBottomInset(inset);
+        vi.advanceTimersByTime(50);
+        const after = spans();
+        // The foot of the scene is above the inset (in NDC the bottom edge is -1, the inset's top is -1 + 2 * inset / height).
+        expect(after.bottom).toBeGreaterThan(-1 + (2 * inset) / height);
+        expect(after.top).toBeLessThanOrEqual(1);
+        expect(after.left).toBeGreaterThanOrEqual(-1);
+        expect(after.right).toBeLessThanOrEqual(1);
+        expect(after.bottom).toBeGreaterThan(before.bottom);
+        // A model limited by the canvas width stays where it was; one limited by the height moves away. Never closer.
+        expect(camera.position.length()).toBeGreaterThanOrEqual(distance - 1e-6);
+        // The point the scene gives for a block's top is above the inset and still picks that block.
+        layout.blocks.forEach((_, i) => {
+            const p = h.scene.screenPoint(i)!;
+            expect(p.y, `block ${i}`).toBeLessThan(height - inset);
+            expect(h.scene.hitAt(p.x, p.y), `block ${i}`).toEqual({ kind: "block", index: i });
+        });
+        // Without the inset the first framing is back.
+        h.scene.setBottomInset(0);
+        vi.advanceTimersByTime(50);
+        expect(camera.view?.enabled ?? false).toBe(false);
+        expect(camera.position.length()).toBeCloseTo(distance);
+        expect(spans().bottom).toBeCloseTo(before.bottom);
     });
 
     it("keeps the user's camera across updates of the same model, and frames a new model again", () => {

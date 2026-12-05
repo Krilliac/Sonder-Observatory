@@ -57,6 +57,18 @@ emit(10, "model.load.started", { model_instance_id: MODEL, device_id: DEVICE }, 
 });
 emit(780, "model.load.completed", { model_instance_id: MODEL, device_id: DEVICE }, {
     load_ms: 770,
+    model: "synthetic-7b",
+    total_layers: 12,
+    nextn_layers: 1,
+    gpu_layers: 8,
+    first_gpu_layer: 4,
+    output_on_gpu: true,
+    gpu_layers_requested: 9,
+    tensor_overrides: false,
+    offload_source: "requested",
+    split_mode: "none",
+    main_gpu: "gpu:0",
+    devices: ["gpu:0"],
 });
 emit(900, "agent.spawned", { agent_id: "agt_owner" }, { role: "owner" });
 emit(905, "agent.started", { agent_id: "agt_owner" }, { role: "owner" });

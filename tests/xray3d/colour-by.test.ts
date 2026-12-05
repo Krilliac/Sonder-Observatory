@@ -562,6 +562,7 @@ describe("the texts follow the mode", () => {
             "resident 0% (cold, not resident)",
             "hard faults 40 (160.0 KiB)",
             "last residency change 10 s–1 min ago",
+            "GPU placement not reported",
         ]);
         // In Hard faults the fault line also says where the total stands against the maximum.
         expect(rowFacts(c, colourScale("faults", model, rows))).toEqual([
@@ -569,10 +570,11 @@ describe("the texts follow the mode", () => {
             "resident 0% (cold, not resident)",
             "hard faults 40 (160.0 KiB), 90% or more of the model's maximum of 40",
             "last residency change 10 s–1 min ago",
+            "GPU placement not reported",
         ]);
         expect(rowFacts(rows[1]!, colourScale("faults", model, rows))[2]).toBe("hard faults 10 (40.0 KiB), 25% to under 50% of the model's maximum of 40");
         // A zero says it all; a tensor without a change says so.
-        expect(rowFacts(rows[0]!, colourScale("faults", model, rows)).slice(2)).toEqual(["hard faults 0", "no residency change in view"]);
+        expect(rowFacts(rows[0]!, colourScale("faults", model, rows)).slice(2)).toEqual(["hard faults 0", "no residency change in view", "GPU placement not reported"]);
         expect(rowFacts(rows[3]!, colourScale("recency", model, rows))[3]).toBe("last residency change 10 min or more ago");
         expect(rowFacts(rows[1]!, colourScale("recency", model, rows))[3]).toBe("last residency change under 10 s ago");
     });
@@ -588,11 +590,11 @@ describe("the texts follow the mode", () => {
     it("rowFacts of a layer cell has no change line: X-ray's layer samples carry no per-tensor changes", () => {
         const layers = layersModel([1, 0.5, 0], { faultLayers: [4, 0] });
         const rows = buildRows(layers);
-        expect(rowFacts(rows[0]!, colourScale("resident", layers, rows))).toEqual(["resident 100% (90% or more resident)", "hard faults 4"]);
-        expect(rowFacts(rows[0]!, colourScale("faults", layers, rows))).toEqual(["resident 100% (90% or more resident)", "hard faults 4, 90% or more of the model's maximum of 4"]);
-        expect(rowFacts(rows[2]!, colourScale("faults", layers, rows))).toEqual(["resident 0% (cold, not resident)", "hard faults not reported"]);
+        expect(rowFacts(rows[0]!, colourScale("resident", layers, rows))).toEqual(["resident 100% (90% or more resident)", "hard faults 4", "GPU placement not reported"]);
+        expect(rowFacts(rows[0]!, colourScale("faults", layers, rows))).toEqual(["resident 100% (90% or more resident)", "hard faults 4, 90% or more of the model's maximum of 4", "GPU placement not reported"]);
+        expect(rowFacts(rows[2]!, colourScale("faults", layers, rows))).toEqual(["resident 0% (cold, not resident)", "hard faults not reported", "GPU placement not reported"]);
         // Without a scale the lines are the ones the view had before the switch.
-        expect(rowFacts(rows[0]!)).toEqual(["resident 100% (90% or more resident)", "hard faults 4"]);
+        expect(rowFacts(rows[0]!)).toEqual(["resident 100% (90% or more resident)", "hard faults 4", "GPU placement not reported"]);
     });
 
     it("summaryText: unchanged in Resident, and one more sentence in the other two", () => {

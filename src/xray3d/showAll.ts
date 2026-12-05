@@ -18,6 +18,7 @@ import {
     colourLegend,
     colourScale,
     colourUnavailable,
+    LABEL_NO_PLACEMENT,
     lowerFirst,
     memoryNotices,
     summaryText,
@@ -637,7 +638,7 @@ export function shownNotices(shown: readonly ShownModel[], webgl: boolean, only:
         }));
     for (const s of shown) {
         for (const n of memoryNotices(s.model, true)) {
-            const words = shownNoticeText(n.id, s.model);
+            const words = n.id === "placement-disagreement" ? n : shownNoticeText(n.id, s.model);
             if (words) {
                 items.push({ id: n.id, strong: `${s.label}: ${words.strong}`, text: words.text, model: s.model.key });
             }
@@ -676,7 +677,15 @@ export function gpuOwners(shown: readonly ShownModel[], processOf: ReadonlyMap<s
 
 /** The models shown as `layoutModels` takes them: each with its name and the key of its process. */
 export function modelParts(shown: readonly ShownModel[], processOf: ReadonlyMap<string, Xray3dProcess>): ModelPart[] {
-    return shown.map((s) => ({ model: s.model, label: s.label, process: processOf.get(s.model.instance)?.key ?? instanceProcessKey(s.model.instance) }));
+    // A block without a stripe is on the CPU, or its model's load reported no placement. While some model shown
+    // has a reported placement, the models that have none say so beside their name in the scene.
+    const reported = shown.some((s) => s.rows.length > 0 && !!s.model.placement);
+    return shown.map((s) => ({
+        model: s.model,
+        label: s.label,
+        process: processOf.get(s.model.instance)?.key ?? instanceProcessKey(s.model.instance),
+        ...(reported && !s.model.placement ? { note: LABEL_NO_PLACEMENT } : {}),
+    }));
 }
 
 /** A GPU column of the scene with the adapter it shows and whose it is. */

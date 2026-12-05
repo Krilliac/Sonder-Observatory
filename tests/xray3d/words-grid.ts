@@ -9,7 +9,7 @@
 import type { XrayGpuAdapter } from "../../src/xray/model";
 import { layoutModels, MODEL_LABEL_MAX, type MemoryLayout } from "../../src/xray3d/layout";
 import { instanceProcessKey, type Xray3dModel, type Xray3dProcess } from "../../src/xray3d/model";
-import { changeReported, changeText, faultsTitleText, faultsTraced, rowFacts, type MemoryRow } from "../../src/xray3d/readout";
+import { changeReported, changeText, faultsTitleText, faultsTraced, hasPlacementColumn, LABEL_NO_PLACEMENT, type MemoryRow } from "../../src/xray3d/readout";
 import { gpuOwners, modelParts, modelShortLabels, modelsInView, showModels, shownGpu, type ShownModel } from "../../src/xray3d/showAll";
 import { shownWords, type ShownScene, type ShownWords } from "../../src/xray3d/showWords";
 import type { Xray3dColourBy } from "../../src/xray3d/tones";
@@ -24,6 +24,8 @@ export type Procs = "one" | "each" | "nopid" | "mixed" | "nogpu";
 /** Which models have hard-fault totals. */
 export type Faults = "all" | "none" | "first";
 export type Filter = "none" | "first" | "last" | "empty";
+export const PLACEMENTS = ["none", "all", "partial", "cpu", "approximate", "requested"] as const;
+type Placement = (typeof PLACEMENTS)[number];
 
 export interface Spec {
     modes: Mode[];
@@ -34,6 +36,7 @@ export interface Spec {
     scene: ShownScene;
     filter: Filter;
     sorted: boolean;
+    placements?: readonly Placement[];
 }
 
 /** One sentence of a state: where it stands, and the model it is about when it is one model's own. */
@@ -88,7 +91,8 @@ function buildModel(mode: Mode, i: number, names: Names, traced: boolean, twinFi
     }
     if (mode === "L") {
         // An older X-ray, or (every other model) a newer one whose tensor list has not arrived.
-        return layersModel([1, 0.2, 0.6], { ...own, tableState: i % 2 === 0 ? "unsupported" : "awaited", layerBucket: i % 2 === 0 ? 1 : 2, faultLayers: traced ? [3, 0, 1] : null });
+        const layerBucket = i % 2 === 0 ? 1 : 2;
+        return layersModel([1, 0.2, 0.6], { ...own, tableState: i % 2 === 0 ? "unsupported" : "awaited", layerBucket, layerCount: layerBucket * 3, faultLayers: traced ? [3, 0, 1] : null });
     }
     // No sample yet, or (every other model) a tensor list that was reset.
     return tensorModel([], { ...own, mode: "none", tableState: i % 2 === 0 ? "complete" : "interrupted", tableComplete: i % 2 === 0, tableSeq: null, lastSampleNs: 0 });
@@ -111,12 +115,27 @@ function processes(models: readonly Xray3dModel[], procs: Procs): Map<string, Xr
 }
 
 function nameOf(spec: Spec): string {
-    return `${spec.modes.join("")} ${spec.names} ${spec.procs} ${spec.chosen} faults:${spec.faults} ${spec.scene} filter:${spec.filter}${spec.sorted ? " sorted" : ""}`;
+    return `${spec.modes.join("")} ${spec.names} ${spec.procs} ${spec.chosen} faults:${spec.faults} ${spec.scene} filter:${spec.filter}${spec.sorted ? " sorted" : ""} placement:${spec.placements?.join("/") ?? "none"}`;
+}
+
+function withPlacement(model: Xray3dModel, state: Placement): Xray3dModel {
+    if (state === "none") return model;
+    const total = Math.max(2, model.layerCount);
+    const gpu = state === "all" ? total : state === "cpu" ? 0 : 1;
+    const placement: NonNullable<Xray3dModel["placement"]> = {
+        totalLayers: total, gpuLayers: gpu, firstGpuLayer: total - gpu, nextnLayers: 1, outputOnGpu: gpu > 0,
+        gpuLayersRequested: state === "requested" ? -1 : gpu, tensorOverrides: state === "approximate",
+        offloadSource: state === "requested" ? "requested" : "observed", splitMode: "none", adapterId: gpu ? "gpu:2" : null,
+        nameOnly: state === "cpu" ? true : undefined,
+    };
+    const layer = total - 1;
+    const execution = state === "partial" ? new Map([[layer, { layer, device: "CPU", devices: ["CPU"], kind: "cpu" as const, disagreement: true }]]) : undefined;
+    return { ...model, placement, execution };
 }
 
 export function buildCase(spec: Spec): Case | null {
     const twinFile = spec.names === "mappings" && spec.modes.length === 4 ? "synthetic-model-with-a-file-name-long-enough-to-shorten-in-the-scene.gguf" : "m.gguf";
-    const models = spec.modes.map((mode, i) => buildModel(mode, i, spec.names, spec.faults === "all" || (spec.faults === "first" && i === 0), twinFile));
+    const models = spec.modes.map((mode, i) => withPlacement(buildModel(mode, i, spec.names, spec.faults === "all" || (spec.faults === "first" && i === 0), twinFile), spec.placements?.[i] ?? "none"));
     const inView = modelsInView(models);
     const labels = modelShortLabels(models);
     const together = showModels(inView, labels, spec.chosen);
@@ -158,6 +177,7 @@ export function buildCase(spec: Spec): Case | null {
                   { where: "key title", text: words.key.title },
                   { where: "key note", text: words.key.note },
                   ...words.key.entries.map((e) => ({ where: "key entry", text: e.text })),
+                  ...words.keyMarks.map((e) => ({ where: `key mark ${e.what}`, text: e.text })),
               ]
             : []),
         ...words.legend.map((e) => ({ where: `legend ${e.kind} ${e.what}`, text: e.text })),
@@ -167,6 +187,7 @@ export function buildCase(spec: Spec): Case | null {
         { where: "table title", text: words.table.title },
         { where: "table caption", text: words.table.caption },
         { where: "table count", text: words.table.count },
+        { where: "table scroll cue", text: words.table.scrollCue },
         { where: "table empty", text: words.table.rows.length === 0 ? words.table.empty : "" },
         { where: "table name head", text: words.table.nameHead ?? "" },
         { where: "file order title", text: words.table.fileOrderTitle },
@@ -174,10 +195,13 @@ export function buildCase(spec: Spec): Case | null {
         ...(spec.scene === "webgl" ? layout.labels.filter((l) => l.kind === "model").map((l) => ({ where: "scene name", text: l.text })) : []),
     ];
     // The readout and the hover label of a row, and its "Last change" cell: the first and the last row of each model.
+    // The placement rule also reads every row on demand, without retaining its full wording in all 3,888 cases.
+    const placementColumn = hasPlacementColumn(words.table.rows);
     for (const s of shown) {
         for (const row of new Set([s.rows[0], s.rows[s.rows.length - 1]])) {
             if (row) {
-                said.push({ where: "row facts", text: rowFacts(row, s.scale).join(" · "), of: s.model.key });
+                said.push({ where: "row facts", text: words.rowFacts(row).join(" · "), of: s.model.key });
+                if (placementColumn && (!only || s === only)) said.push({ where: "placement cell", text: words.table.placementText(row), of: s.model.key });
                 said.push({ where: "faults tooltip", text: faultsTitleText(row, s.scale), of: s.model.key });
                 if (together.by === "recency") {
                     said.push({ where: "last change cell", text: changeReported(row, s.scale) ? changeText(row, s.scale) : "not reported", of: s.model.key });
@@ -220,7 +244,8 @@ export function buildGrid(): Case[] {
             for (const filter of ["none", "first", modes.includes("N") ? "empty" : "last"] as const) {
                 for (const chosen of ["resident", "faults", "recency"] as const) {
                     for (const faults of ["all", "none", "first"] as const) {
-                        const built = buildCase({ modes, names: NAMES[turn % NAMES.length]!, procs: PROCS[Math.floor(turn / NAMES.length) % PROCS.length]!, chosen, faults, scene, filter, sorted: turn % 2 === 1 });
+                        const placements = modes.map((_, i) => PLACEMENTS[(turn + i) % PLACEMENTS.length]!);
+                        const built = buildCase({ modes, placements, names: NAMES[turn % NAMES.length]!, procs: PROCS[Math.floor(turn / NAMES.length) % PROCS.length]!, chosen, faults, scene, filter, sorted: turn % 2 === 1 });
                         turn += 1;
                         if (built) {
                             cases.push(built);
@@ -247,6 +272,44 @@ const count = (text: string, part: string): number => text.split(part).length - 
 /** "A", "A and B", "A, B and C": the names a sentence gives. */
 const listed = (names: readonly string[]): string => (names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]!}`);
 
+/** Expected words from the fixture's input tensor or layer bucket, independent of MemoryRow and its formatters. */
+function expectedPlacementCell(model: Xray3dModel, index: number, loadSaid = false): string {
+    const load = model.placement;
+    if (!load) return "not reported"; // The grid's unreported state carries neither a load nor timing.
+    if (load.totalLayers === null || load.gpuLayers === null) throw new Error("Grid placement fixture needs valid layer counts");
+    const tensor = model.mode === "tensors" ? model.tensors[index] : undefined;
+    const first = tensor?.layer ?? index * model.layerBucket;
+    const last = tensor ? first : Math.min(first + model.layerBucket, model.layerCount) - 1;
+    let cell: string;
+    if (first < 0) {
+        const output = tensor?.name === "output.weight" || tensor?.name === "output_norm.weight";
+        cell = output ? (load.outputOnGpu ? "GPU" : "CPU") : "not reported";
+    } else {
+        // The synthetic GPU layers occupy the tail. Check both ends of the interval for a mixed bucket.
+        const boundary = load.totalLayers - load.gpuLayers;
+        cell = last < boundary ? "CPU" : first >= boundary ? "GPU" : "CPU and GPU";
+    }
+    if (cell !== "not reported" && load.tensorOverrides) cell += " (approximate)";
+    if (cell !== "not reported" && load.offloadSource === "requested") cell += " from the load options";
+    const loadByName = cell !== "not reported" && !!load.nameOnly;
+    // The partial fixture samples the last (NextN) layer on CPU, inside an offloaded interval.
+    const timed = load.totalLayers - 1;
+    if (model.execution?.has(timed) && first <= timed && timed <= last) {
+        cell += ` · L${timed} NextN ran on CPU · differs from load placement`;
+    }
+    // Said once, at the end of the cell. The grid's timing is never matched by name alone. In the selection the
+    // line before this one says it of the load (`loadSaid`), so the cell there does not say it again.
+    return loadByName && !loadSaid ? `${cell} (load matched by model name only)` : cell;
+}
+
+function matchesPlacementSummary(text: string, load: Xray3dModel["placement"]): boolean {
+    const expected = load ? `${load.tensorOverrides ? "Up to " : ""}${load.gpuLayers} of ${load.totalLayers} layers on a GPU` : "GPU placement not reported";
+    return text.includes(expected) && text.includes("approximate layer split") === !!load?.tensorOverrides &&
+        text.includes("from the load options") === (load?.offloadSource === "requested") &&
+        text.includes("adapter gpu:2") === !!load?.adapterId && text.includes(", all requested") === (load?.gpuLayersRequested === -1) &&
+        text.includes("load matched by model name only") === !!load?.nameOnly;
+}
+
 /**
  * What a sentence says of every model, and when that is true. A sentence with "each model" or "every model" that
  * none of these knows is itself a break, so a new one cannot be added without its rule.
@@ -266,6 +329,104 @@ const OF_EVERY: { said: RegExp; holds(c: Case): boolean; why: string }[] = [
 ];
 
 export const RULES: Rule[] = [
+    {
+        name: "placement words belong to their model, preserve their source and bounds, and survive table filtering",
+        check(c) {
+            const out: string[] = [];
+            for (const s of c.shown) {
+                const load = s.model.placement;
+                const own = [c.segments.get(s.model.key) ?? "", ...c.said.filter((t) => t.of === s.model.key && t.where === "row facts").map((t) => t.text)];
+                for (const text of own) {
+                    if (!matchesPlacementSummary(text, load)) {
+                        out.push(`${s.label}: ${text} (placement summary differs from the load)`);
+                    }
+                }
+                const mismatch = [...(s.model.execution?.values() ?? [])].some((run) => run.disagreement);
+                if (c.words.notices.some((n) => n.id === "placement-disagreement" && n.model === s.model.key) !== mismatch) out.push(`${s.label}: disagreement notice does not match timing`);
+            }
+            return out;
+        },
+    },
+    {
+        name: "every row reports its own load placement, execution device and disagreement",
+        check(c) {
+            const out: string[] = [];
+            const tableRows = new Set(c.words.table.rows);
+            let columnExpected = false;
+            for (const s of c.shown) {
+                s.rows.forEach((row, index) => {
+                    const expected = expectedPlacementCell(s.model, index);
+                    if (tableRows.has(row)) {
+                        columnExpected ||= expected !== "not reported";
+                        const actual = c.words.table.placementText(row);
+                        if (actual !== expected) out.push(`${s.label} / ${row.name} cell: "${actual}", expected "${expected}"`);
+                    }
+                    // Scene selections can belong to a model that the table filter excludes.
+                    const facts = c.words.rowFacts(row);
+                    const placement = facts.filter((f) => /Load placement:| ran on |differs from load placement/.test(f));
+                    const wantLine = s.model.placement ? `Load placement: ${expectedPlacementCell(s.model, index, true)}` : undefined;
+                    const byName = facts.join(" · ").split("matched by model name only").length - 1;
+                    if (placement.length !== Number(wantLine !== undefined) || placement[0] !== wantLine || byName !== Number(!!s.model.placement?.nameOnly) ||
+                        facts[0] !== `model ${s.label}` || !facts.some((f) => matchesPlacementSummary(f, s.model.placement))) {
+                        out.push(`${s.label} / ${row.name} facts: "${facts.join(" · ")}", expected placement "${expected}"`);
+                    }
+                });
+            }
+            if (hasPlacementColumn(c.words.table.rows) !== columnExpected) out.push("placement column visibility differs from its listed rows' evidence");
+            return out;
+        },
+    },
+    {
+        name: "the key and the legend explain exactly the marks the scene draws, a block without a stripe among them, and the scroll cue names the placement column",
+        check(c) {
+            const out: string[] = [];
+            // From the fixture's own cells, not from the rows' placement: what each drawn block is at load.
+            const cells = c.drawn.flatMap((s) => s.rows.map((_, index) => ({ s, cell: expectedPlacementCell(s.model, index) })));
+            const gpu = (cell: string): boolean => cell.startsWith("GPU") || cell.startsWith("CPU and GPU");
+            const scene = c.spec.scene === "webgl";
+            const stripe = scene && cells.some((x) => gpu(x.cell));
+            const cross = scene && c.drawn.some((s) => [...(s.model.execution?.values() ?? [])].some((run) => run.disagreement));
+            const legend = (what: string): string[] => c.words.legend.filter((e) => e.what === what).map((e) => e.text);
+            const key = (what: string): string[] => c.words.keyMarks.filter((e) => e.what === what).map((e) => e.text);
+            if (key("x3d-sw-placement").join("|") !== (stripe ? "GPU at load" : "") || legend("x3d-sw-placement").length !== Number(stripe)) {
+                out.push(`stripe: key "${key("x3d-sw-placement").join("|")}", legend "${legend("x3d-sw-placement").join("|")}", drawn: ${stripe}`);
+            }
+            if (key("x3d-sw-disagreement").join("|") !== (cross ? "ran elsewhere" : "") || legend("x3d-sw-disagreement").length !== Number(cross)) {
+                out.push(`X: key "${key("x3d-sw-disagreement").join("|")}", legend "${legend("x3d-sw-disagreement").join("|")}", drawn: ${cross}`);
+            }
+            // Several models are drawn one mark per layer, and the legend says where the mark is.
+            const perLayer = c.drawn.length > 1;
+            for (const text of [...legend("x3d-sw-placement"), ...legend("x3d-sw-disagreement")]) {
+                if (/a layer:/.test(text) !== perLayer) out.push(`legend: ${text} (${c.drawn.length} models drawn)`);
+            }
+            const plain = cells.filter((x) => !gpu(x.cell));
+            // The key says of a block without a stripe what it can be among the blocks drawn.
+            const kinds = [...(plain.some((x) => x.cell.startsWith("CPU")) ? ["CPU"] : []), ...(plain.some((x) => !x.cell.startsWith("CPU")) ? ["not reported"] : [])];
+            const wantKey = stripe && plain.length > 0 ? `no stripe: ${kinds.join(" or ")}` : "";
+            if (key("x3d-sw-no-placement").join("|") !== wantKey) out.push(`no stripe in the key: "${key("x3d-sw-no-placement").join("|")}", expected "${wantKey}"`);
+            if (c.words.keyMarks.length !== Number(stripe) + Number(cross) + Number(wantKey !== "")) out.push(`key marks: ${c.words.keyMarks.map((e) => e.text).join(" | ")}`);
+            const none = legend("x3d-sw-no-placement");
+            if (none.length !== Number(stripe && plain.length > 0)) {
+                out.push(`no stripe: "${none.join("|")}" with ${plain.length} blocks without a stripe, stripes drawn: ${stripe}`);
+            } else if (none.length === 1) {
+                const text = none[0]!;
+                const onCpu = plain.some((x) => x.cell.startsWith("CPU"));
+                const unknown = plain.filter((x) => !x.cell.startsWith("CPU"));
+                const whole = [...new Set(unknown.filter((x) => !x.s.model.placement).map((x) => x.s.label))];
+                const partly = unknown.some((x) => !!x.s.model.placement);
+                const why = unknown.length === 0 ? []
+                    : !partly ? [`placement not reported for ${whole.join("; ")}`]
+                    : [`placement not reported for that block${whole.length > 0 ? ` (none reported for ${whole.join("; ")})` : ""}`];
+                const want = `No stripe: ${[...(onCpu ? ["on the CPU at load"] : []), ...why].join(", or ")}`;
+                if (text !== want) out.push(`no stripe: "${text}", expected "${want}"`);
+            }
+            const column = hasPlacementColumn(c.words.table.rows);
+            if (c.words.table.scrollCue.includes("GPU / CPU") !== column || !c.words.table.scrollCue.includes("layer, group")) {
+                out.push(`scroll cue: "${c.words.table.scrollCue}" with the placement column ${column ? "listed" : "absent"}`);
+            }
+            return out;
+        },
+    },
     {
         name: "what is said of each or every model holds for every model drawn",
         check(c) {
@@ -443,8 +604,13 @@ export const RULES: Rule[] = [
             }
             if (c.spec.scene === "webgl") {
                 const inScene = c.said.filter((t) => t.where === "scene name").map((t) => t.text);
+                // A model whose load reported no placement says so after its name, exactly while another model's did.
+                const reported = c.drawn.some((s) => !!s.model.placement);
+                const note = ` · ${LABEL_NO_PLACEMENT}`;
                 const named = c.drawn.every(({ label, model }, i) => {
-                    const name = inScene[i] ?? "";
+                    const whole = inScene[i] ?? "";
+                    if (whole.endsWith(note) !== (reported && !model.placement)) return false;
+                    const name = whole.endsWith(note) ? whole.slice(0, -note.length) : whole;
                     if (label.length <= MODEL_LABEL_MAX) return name === label;
                     // The grid's long twins share a file and differ by mapping. Check their visible ends independently of the layout cut.
                     const [start, end] = name.split("…");

@@ -394,6 +394,14 @@ describe("layoutModels: the models one behind another", () => {
         expect(layoutModelsKey(parts([...models].reverse()), NO_GPU)).not.toBe(key);
         expect(layoutModelsKey(parts(family(3)), NO_GPU)).not.toBe(key);
         expect(layoutModelsKey(parts(models).map((p) => ({ ...p, label: `${p.label} · x` })), NO_GPU)).not.toBe(key);
+        // A note after a model's name is drawn too: the labels are written again when it comes or goes.
+        const noted = parts(models).map((p, i) => (i === 1 ? { ...p, note: "placement not reported" } : p));
+        expect(layoutModelsKey(noted, NO_GPU)).not.toBe(key);
+        const names = (list: ModelPart[]) => layoutModels(list, NO_GPU).labels.filter((l) => l.kind === "model").map((l) => [l.text, l.short]);
+        const plain = names(parts(models));
+        expect(plain.map(([, short]) => short)).toEqual([undefined, undefined]);
+        // The name with the note, and the name alone for a canvas the note has no room in.
+        expect(names(noted)).toEqual([plain[0], [`${plain[1]![0]} · placement not reported`, plain[1]![0]]]);
         expect(layoutModelsKey(parts(models), new Map([["xr-a", [adapter("gpu0")]]]))).not.toBe(key);
         // Never the key of a one-model layout, so going from one to all always lays out again.
         expect(key.startsWith("all|")).toBe(true);

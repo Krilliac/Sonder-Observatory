@@ -11,7 +11,7 @@
 import type { XrayGpuAdapter } from "../xray/model";
 import type { MemoryLayout } from "./layout";
 import type { Xray3dModel } from "./model";
-import { canvasNoteText, COLOUR_LABEL, faultLegendText, faultsTraced, latestSample, UNTRACED_TEXT, type ColourKey, type MemoryNotice, type MemoryRow } from "./readout";
+import { canvasNoteText, COLOUR_LABEL, faultLegendText, faultsTraced, hasPlacementColumn, latestSample, placementCellText, placementKey, placementLegend, placementSummary, rowFacts, tableScrollCue, UNTRACED_TEXT, type ColourKey, type MemoryNotice, type MemoryRow } from "./readout";
 import {
     gpuLegendText,
     gpuListTitle,
@@ -74,6 +74,7 @@ export interface LegendEntry {
 
 /** The words of the table of several models. */
 export interface ShownTableWords {
+    placementText: typeof placementCellText;
     /** The sample a tensor's last-change tooltip measures from, even with a table filter. */
     changeSample: string;
     /** The rows listed: every model's, or the rows of the model the table is filtered to. */
@@ -83,6 +84,8 @@ export interface ShownTableWords {
     caption: string;
     /** The line beside the title, without the scroll cue; "" for no rows. */
     count: string;
+    /** Added to `count` while the table is wider than its box: the columns out of sight, "GPU / CPU" among them when the table has it. */
+    scrollCue: string;
     /** In place of the table when it has no rows. */
     empty: string;
     /** The `title` of the "File order" button. */
@@ -93,6 +96,8 @@ export interface ShownTableWords {
 
 /** Every sentence of the view of several models. */
 export interface ShownWords {
+    /** Hover and selection facts in the row's own model scale. */
+    rowFacts(row: MemoryRow): string[];
     /** The sentence under the tab's title. */
     lede: string;
     /** Per mode of "Colour by", why it is disabled (null: it can be chosen). */
@@ -107,6 +112,8 @@ export interface ShownWords {
     /** The key in the canvas frame, and whether it is on the page. */
     key: ColourKey;
     keyShown: boolean;
+    /** The marks the key explains beside the tones (a swatch class and short words); none without a scene or without marks. */
+    keyMarks: { what: string; text: string }[];
     legend: LegendEntry[];
     /** The canvas's description. */
     summary: string;
@@ -149,6 +156,13 @@ function legendOf(input: ShownWordsInput): LegendEntry[] {
     }
     for (const line of shownModelLines(by, shown, unmapped)) {
         sentence("model", line);
+    }
+    for (const s of shown) {
+        if (s.model.placement) sentence("placement", `${s.label}: ${placementSummary(s.model.placement)}`);
+    }
+    if (scene) {
+        // Several models are drawn one mark per layer (scene.ts, `placeMarks`).
+        for (const mark of placementLegend(drawn.flatMap((s) => s.rows), drawn.length > 1)) item(mark.what, mark.text);
     }
     // A model the mode has no data for is in the Resident tones, which the key does not list in this mode.
     const residentTones = coloured ? shownResidentTones(shown) : null;
@@ -213,12 +227,14 @@ function tableOf(input: ShownWordsInput): ShownTableWords {
     const mode = cells && !tensors ? "layers" : "tensors";
     const title = cells && tensors ? "Tensors and layers" : mode === "layers" ? "Layers" : "Tensors";
     return {
+        placementText: placementCellText,
         rows,
         mode,
         changeSample: latestSample(input.shown.length > 1),
         title,
         caption: `${title} of ${shownTableOf(rows, only ? only.label : null)} at the replay cursor. Activate a row to open its evidence event in the Inspector; Up and Down move between rows.`,
         count: shownCountText(rows, modelsListed(rows), input.sorted),
+        scrollCue: tableScrollCue(hasPlacementColumn(rows)),
         empty: shownEmptyText(only ? only.label : null),
         fileOrderTitle: FILE_ORDER_TITLE_ALL,
         nameHead: cells && tensors ? "Tensor or layer" : null,
@@ -234,6 +250,7 @@ export function shownWords(input: ShownWordsInput): ShownWords {
     // Whose GPU memory is listed: every process of a model shown that reports an adapter.
     const reporting = input.owners.filter((o) => o.gpu.length > 0);
     return {
+        rowFacts: (row) => rowFacts(row, shown.find((s) => s.model.key === row.model?.key)?.scale),
         lede: shownLede(by, shown),
         colourReasons: shownColourReasons(shown),
         facts: shownFactsText(shown),
@@ -246,6 +263,7 @@ export function shownWords(input: ShownWordsInput): ShownWords {
                 : canvasNoteText({ contextLost: input.scene === "lost", blocks: input.layout.blocks.length, gpu: input.layout.gpu.length, unmapped: false, filtered: only ? only.label : null }),
         key: shownColourKey(by, shown),
         keyShown: input.layout.mode !== "empty",
+        keyMarks: input.scene === "webgl" ? placementKey(shown.flatMap((s) => s.rows)) : [],
         legend: legendOf(input),
         summary: shownSummary(shown, input.synthetic, input.scene === "webgl", only),
         gpuTitle: gpuListTitle(reporting),

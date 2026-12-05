@@ -26,6 +26,7 @@
  */
 import type { XrayGpuAdapter } from "../xray/model";
 import { XRAY3D_GROUP_ORDER, type Xray3dModel } from "./model";
+import { placementAt } from "./placement";
 
 /** Distance between two layer columns (x). */
 export const LAYER_PITCH = 1;
@@ -140,6 +141,8 @@ export interface LabelAnchor {
      * before it (a cap's, the layer label next to it) is in the way at the first one.
      */
     alt?: Vec3[];
+    /** A model's name with a note after it (`ModelPart.note`): the name alone, shown when the text with the note does not fit. */
+    short?: string;
 }
 
 export type LayoutMode = "tensors" | "layers" | "empty";
@@ -261,7 +264,7 @@ function shortName(name: string): string {
  * then has two more places to go (`alt`): towards the back of its row's band,
  * beside the cap block the cap label hangs in front of, and towards the front.
  */
-function placeLabels(placed: Placed, gpu: readonly GpuSlot[]): LabelAnchor[] {
+function placeLabels(placed: Placed, gpu: readonly GpuSlot[], model: Xray3dModel | null): LabelAnchor[] {
     const { blocks, columns, rows } = placed;
     let left = Infinity;
     const rowUsed = rows.map(() => false);
@@ -310,7 +313,16 @@ function placeLabels(placed: Placed, gpu: readonly GpuSlot[]): LabelAnchor[] {
         // The two ends first: they keep a place when a narrow canvas has no room for every label.
         for (const i of [...new Set([labelled[0]!, labelled[labelled.length - 1]!]), ...labelled.slice(1, -1)]) {
             const c = layerColumns[i]!;
-            labels.push({ id: `layer:${i}`, text: c.label, kind: "layer", x: c.x, y, z, alt: LAYER_LABEL_DROPS.map((drop): Vec3 => [c.x, y, z + drop]) });
+            let text = c.label;
+            if (model?.placement?.nextnLayers && c.layer !== null) {
+                const layers = model.mode === "layers" ? slotLayers(model, i) : { from: c.layer, to: c.layer };
+                const nextn = placementAt(model, layers).nextn;
+                if (nextn !== "none") {
+                    const range = layers.from === layers.to ? c.label : `${c.label}–${layers.to}`;
+                    text = nextn === "all" ? `${range} NextN` : `${range} (some NextN)`;
+                }
+            }
+            labels.push({ id: `layer:${i}`, text, kind: "layer", x: c.x, y, z, alt: LAYER_LABEL_DROPS.map((drop): Vec3 => [c.x, y, z + drop]) });
         }
     }
     return labels;
@@ -357,11 +369,13 @@ export function layoutKey(model: Xray3dModel | null, gpu: readonly XrayGpuAdapte
     if (model.unmapped) {
         return `${model.key}|unmapped|${adapters}`;
     }
+    // Only the NextN tail changes label text. GPU placement and execution marks update in place.
+    const nextn = model.placement?.nextnLayers ? `|nextn:${model.placement.totalLayers},${model.placement.nextnLayers}` : "";
     if (model.mode === "tensors") {
-        return `${model.key}|tensors|${model.tensors.length}|${tableHash(model).toString(16)}|${adapters}`;
+        return `${model.key}|tensors|${model.tensors.length}|${tableHash(model).toString(16)}|${adapters}${nextn}`;
     }
     if (model.mode === "layers") {
-        return `${model.key}|layers|${model.layers.length}|${model.layerBucket}|${model.layerCount}|${adapters}`;
+        return `${model.key}|layers|${model.layers.length}|${model.layerBucket}|${model.layerCount}|${adapters}${nextn}`;
     }
     return `${model.key}|none|${adapters}`;
 }
@@ -648,7 +662,7 @@ export function layoutModel(model: Xray3dModel | null, gpu: readonly XrayGpuAdap
         gpu: gpuSlots,
         models: model ? [{ key: model.key, first: 0, count: placed.blocks.length, mode, rows: placed.rows.map((r) => r.group), bounds: blockBounds }] : [],
         plates: blockBounds ? [blockBounds] : [],
-        labels: placeLabels(placed, gpuSlots),
+        labels: placeLabels(placed, gpuSlots, model),
         blockBounds,
         bounds,
         frame,
@@ -715,6 +729,8 @@ export interface ModelPart {
      * It is the caller's: by node and pid where X-ray reports the pid, else the X-ray instance.
      */
     process: string;
+    /** Short words added to the model's name in the scene (" · " between them); absent or "" for none. */
+    note?: string;
 }
 
 /**
@@ -725,7 +741,7 @@ export interface ModelPart {
 export function layoutModelsKey(parts: readonly ModelPart[], gpuByProcess: ReadonlyMap<string, readonly XrayGpuAdapter[]>): string {
     let names = 2166136261;
     for (const p of parts) {
-        names = hashText(hashText(names, p.label), `\u0001${p.process}\u0001`);
+        names = hashText(hashText(names, p.label), `\u0001${p.process}\u0001${p.note ?? ""}\u0001`);
     }
     return `all|${names.toString(16)}|${parts.map((p) => layoutKey(p.model, gpuByProcess.get(p.process) ?? [])).join("||")}`;
 }
@@ -801,7 +817,9 @@ export function layoutModels(parts: readonly ModelPart[], gpuByProcess: Readonly
         plates.push(bounds);
         // At the back right corner, where the text ends. From the default view (a little from the left) the back edge
         // of a model rises towards the right on screen, so a name that ends at its highest point is clear of all of it.
-        labels.push({ id: `model:${i}`, text: names.get(part.label)!, kind: "model", x: bounds.max[0], y: bounds.max[1], z: bounds.min[2] - MODEL_LABEL_GAP });
+        const name = names.get(part.label)!;
+        const noted = part.note ? { text: `${name} · ${part.note}`, short: name } : { text: name };
+        labels.push({ id: `model:${i}`, ...noted, kind: "model", x: bounds.max[0], y: bounds.max[1], z: bounds.min[2] - MODEL_LABEL_GAP });
         for (const l of sub.labels) {
             const moved: LabelAnchor = { ...l, id: `m${i}:${l.id}`, z: l.z + dz };
             delete moved.alt;

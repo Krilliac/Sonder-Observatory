@@ -14,9 +14,8 @@ draws all of them at once, one behind another (see "Show: one model or all
 models"). It is the per-tensor counterpart of the
 flat "Memory (X-ray)" panel on Overview and reads the same producer.
 
-It displays only what the visible `xray.*` events carry. Nothing is estimated,
-and the browser never calls X-ray's HTTP endpoints: the tab reads the events
-the app already holds, like every other panel.
+The tab reads the X-ray events and linked Sonder Inference events already in
+the recording or live session. The replay cursor bounds both sources.
 
 ## What the scene means
 
@@ -31,6 +30,9 @@ the app already holds, like every other panel.
 | Pin above a block, and a flash of the block | Hard page faults since X-ray's latest sample at the cursor (see "The fault pulse"). The pin is in the `--semantic-attention` token (purple), which is not one of the five tones. With `prefers-reduced-motion` the pin stays and nothing flashes | `hard_faults` of `xray.faults.tensors` |
 | Outlined column right of the model | One per GPU adapter, for the process and not for the model: the fill is the process's dedicated VRAM as a share of the adapter's dedicated memory. No fill when the adapter total is not reported | `xray.gpu.sample` |
 | Outline around a block | The selected block | |
+| Raised stripe on the left of a block | The load placed this layer or output on a GPU. For a layer cell that spans the CPU/GPU boundary, the stripe length shows the fraction of its layers offloaded. In "Show" All models the stripe is drawn per layer (see "Marks in the scene and the key") | Inference `model.load.completed` |
+| No stripe | The load placed the block on the CPU, or no placement is reported for it (no load in view, or a block the load says nothing of, such as the embeddings). The scene draws the two alike; the key, the legend and the table tell them apart | |
+| Raised X on the right of a block | A sampled layer ran on a device that differs from the placement its own load reported: the latest load of the model reported the placement and the sample is from that load's producer instance. In "Show" All models one X stands over the layer | Inference `backend.layer.timing` |
 
 Colour is never the only signal: the key names every tone, the hover label
 and the table state the resident share as a number and in words, and each
@@ -79,6 +81,184 @@ lines and "L10" alone has no room between "L9" and "L11". Both sizes are
 checked in `e2e/xray3d.spec.ts` (first and last present, no layer number over
 another label), and canvas sizes from 360x300 to 800x600 in
 `tests/xray3d/scene.test.ts`.
+
+### GPU placement
+
+X-ray's `si_model` links a mapped file to the Inference load's
+`attributes.model`. Each mapped model uses the latest matching
+`model.load.completed` with `total_layers` in view at the cursor. A reload
+can move the boundary. If a newer load omits placement, the view identifies
+the earlier load as the source of the stripes: the summary, the table cell
+("GPU (earlier load)") and the scene legend ("Raised stripe on the left: GPU
+placement at load, last reported by an earlier load"; among several models
+the ones it is true of are named) all say so. Current execution is shown
+beside that placement and is not compared with it: nobody reported where the
+newer load put its layers, so there is no X and no notice. Scrubbing before
+the first matching load
+restores “GPU placement not reported”. The health snapshot also carries
+`models[].offload`, but only recorded events can place a load in replay time.
+
+Loads and timings use the same ownership rule within one host and the same
+synthetic or measured stream. If X-ray identifies only a model instance,
+an event must carry that model instance ID. An accepted load carrying the
+ID can establish its SI producer for subsequent loads. A linked or
+established SI producer can report a same-name reload with a new model ID.
+Timing then belongs to that load when it matches the current model ID or
+names the model on that producer. Conflicting IDs or names exclude an event.
+
+With neither identity available, the viewer uses the model name and says
+“matched by model name only”. The latest eligible load wins. If that load
+identifies its producer or model instance, those IDs constrain subsequent
+timing samples. Placement and execution each disclose their own name-only
+match, once per place: a table cell and a disagreement notice end with
+"(load matched by model name only)", "(execution matched by model name
+only)" or "(load and execution matched by model name only)"; the selection
+says it of the load in the load's line and of the execution in the cell
+after it. A sample attributed through a load that was itself accepted by name
+only is name-only too: the load's producer or model ID ties the sample to
+that load, and only the name ties the load to the X-ray mapping. The words
+"matched by model name only" therefore appear exactly when X-ray's events
+give no `si_instance_id` and no model instance ID for the mapping.
+
+One valid range field can establish the other when it was omitted. A
+supplied invalid total, count or boundary, or a pair of fields that disagree,
+leaves the layer range unknown. The summary identifies the inconsistent
+report. Independent facts such as output placement and adapter identity
+remain visible. Invalid NextN and requested counts affect only their own facts.
+
+The stripe marks the tail beginning at `first_gpu_layer` in all three colour
+modes. A tensor inherits its block's placement. The output tensor and output
+normalization use the separate `output_on_gpu` flag. Embeddings and other
+unidentified cap tensors have no reported placement. Layer labels identify
+the final `nextn_layers` as NextN/MTP. A stripe describes block placement
+even when a NextN block's tensors are unloaded. It provides no byte count.
+
+#### Marks in the scene and the key
+
+One model: every offloaded block has its own stripe and every block of a
+disagreeing layer its own X. Several models ("Show" All models with more
+than one model that has blocks) stand one behind another and the camera
+frames them all, so a block is about ten pixels wide and a mark on it a
+speck. There the marks are drawn per layer (`placeMarks` in `scene.ts`): one
+stripe along the left of the layer's column through each row's offloaded
+blocks (a lone, partly offloaded layer cell keeps its shorter stripe), and
+one X over the layer, on a plate of the surface colour in the text colour,
+wider than the column, so it reads on any tone and on the canvas behind the
+blocks. A minimum on-screen size per block was not used: a mark bounded by a
+ten-pixel block cannot be told from its neighbour's. `placementMarkCounts`
+(the e2e hook) counts stripes and Xs as drawn. In both views a stripe has an
+edge under it, a little wider and longer: where the stripe's ink is the
+surface colour (a dark stripe on a bright block in the dark theme, the
+colour of the gaps between blocks) the edge is the text colour, so the
+stripe cannot be taken for a gap; elsewhere the edge has the stripe's ink. The marks are drawn after the
+selection's outline, so an X on the selected block stays in sight. In
+"Colour by" Hard faults the marks on blocks in the "none" tone use a softer
+ink (`MemoryState.quietTone`), so they do not outweigh the few fault colours.
+
+While the scene draws marks, the key inside the canvas frame lists them
+after the tones (`placementKey`): "GPU at load", "no stripe: CPU or not
+reported" (only the cases that occur among the blocks drawn) and "ran
+elsewhere". The legend below has the sentences, including "No stripe: on
+the CPU at load, or placement not reported for ..." with the models whose
+load reported nothing named. In All models such a model also has
+"placement not reported" after its name in the scene while another model's
+load did report placement; in a canvas too narrow for the note (1024 wide)
+the name alone is kept (`short` on the label, `cullLabels`). A key that
+wraps onto more rows covers more of the scene's foot, so the scene is
+framed above the rows after the first (`MemoryScene.setBottomInset`, a
+camera view offset; one row needs no inset).
+
+The summary and selection give the GPU block count, requested count ("8 of
+12 layers on a GPU, 9 requested"; "all requested" for -1), and
+identified adapter when available. “From the load options” identifies a
+calculation by the producer. “Approximate” and “up to” identify an upper
+bound when per-tensor overrides, MoE host caching or a CPU/GPU device list
+can change where individual tensors reside. The sortable **GPU / CPU**
+column appears when the listed rows have placement or execution evidence.
+Each model keeps its own evidence in **All models**.
+
+At deep level a model-linked `backend.layer.timing` names the ggml device
+in `backend_device`. The table and selection name it on its layer. A CPU
+observation on a GPU layer, or a GPU observation on a CPU layer, also puts
+an X on the layer's blocks and adds a notice naming the layer and the device.
+That comparison is made only when the load that reported the placement is
+the latest accepted load of the model and the sample comes from that load's
+producer instance. With a placement from an earlier load, or from a load
+whose producer instance the events do not reveal, the execution is still
+named on its layer, with no X and no notice.
+The notice survives table filtering. Multiple sampled devices remain visible
+for the current load. The replay cursor excludes samples from before that
+load and samples carrying a retired model ID. Unrecognized device names are
+displayed verbatim. A shared session label alone cannot establish a producer
+instance.
+
+Samples of one layer from more than one producer instance are not merged
+(this can happen only without an identifying load, when the name is all that
+selects them). The layer shows the devices of the process that sampled it
+last, the cell says "newest of samples from several processes", and the
+summary says "Execution samples came from several processes." Two processes
+on different devices are not one layer running on both. Producers that
+reveal no instance are told apart by their name.
+
+One load is the load of one model instance. Its ID is the one it carries,
+or else the first new ID X-ray reports for the mapping after it (a change
+of ID: a repeat, after the load, of an ID first reported before it does not
+count). Until that ID is known, a sample that carries a model instance ID is
+shown and not compared with the load, because it may be another instance's;
+samples without an ID are compared. When X-ray
+reports, after the latest load in view, a new ID that is not that one, the load
+is not the mapped instance (the instance's own load is missing from the
+session). It is then treated as an earlier generation: its placement reads
+"last reported by an earlier load", nothing is compared with it, samples
+carrying its ID are dropped, and samples carrying the ID X-ray reports are
+shown. If X-ray returns to the load's ID, the comparison returns.
+
+An ID X-ray reported before an ID-less load is retired by that load, so
+samples carrying it are dropped until X-ray reports a different ID. The view
+remembers the last 32 ID changes of a mapping; when an ID-less load's first
+new ID has fallen out of that history, its ID is unknown and nothing is
+compared with it.
+
+Two limits of that rule. Samples that carry no model ID and arrived after
+the superseded load, including those from before X-ray's re-report, are
+listed as the mapping's execution without comparison: their generation is
+unknown (Sonder Inference timings carry no ID today, so this is the common
+shape). And the rule needs `si_instance_id` on the mapping: without it the
+mapping is identified by its model instance ID alone, so a re-report with a
+new ID leaves the old load unmatched, and placement and ID-less samples drop
+out until a load carrying the new ID arrives.
+
+Under a link by name, the latest load's producer is itself chosen by name.
+Samples of the model from another process are then not attributed to it,
+and the summary says "Execution samples from another process were left
+out." Under a link with an identity nothing is said: another process is
+another model.
+
+**Limit today: Sonder Inference's deep timings carry no model identity.**
+As of this writing SI's `backend.layer.timing` has no `model` attribute, and
+the telemetry context of its graph sink never sets a model instance ID, so
+the event's `model_instance_id` is empty as well. The viewer requires one of
+the two to attribute a sample to a mapped model and correctly refuses a
+sample with neither, so with real SI telemetry the "where layers ran" part
+shows nothing: no device beside a layer, no X, no notice. That absence means
+"not reported by the producer". It is not an error and nothing reports it as
+one; load placement (stripes, summary, table column) is unaffected. For
+execution to appear, SI must add `model` (the name its `model.load.completed`
+carries) and/or `model_instance_id` to `backend.layer.timing`; both is best,
+because a name alone can only be matched "by model name only" when X-ray
+does not name the SI producer. The synthetic placement recording in
+`e2e/xray3d.spec.ts` and the unit tests supply these fields themselves.
+
+Cost: the read model folds each timing into a per-producer, per-layer record
+as the events pass (`createPlacementIndex` in `placement.ts`) and does not
+return to the samples, so 300,000 timings of one model build in under twice
+the time of the same events without `backend_device` (a bound of 4x is
+asserted in `tests/xray3d/placement.test.ts`).
+
+Inference names a pinned adapter with a health ID such as `gpu:0`. X-ray
+identifies each process VRAM column by Windows adapter LUID and supplies a
+display name. The events carry no shared identifier between those namespaces,
+so the tab prints the health ID and draws no connector.
 
 ### Colour by
 
@@ -576,6 +756,8 @@ builds on `src/xray/model.ts`:
 | `xray.faults.tensors` | main | Change-only entries `{tensor, hard_faults, hard_faults_total, hard_fault_bytes_total}`: totals after the table in use, and (through `hard_faults`) which tensors pulse. In a keyframe's tick they come before the table parts. Only with `--hard-faults` |
 | `xray.model.mapped`, `xray.model.unmapped` | main | Architecture, layer count, SI model name; whether the file is still mapped. Both reset the model's per-tensor state |
 | `xray.model.linked` | main | SI model name |
+| `model.load.completed` | Inference, metrics | Last matching load carrying the block range, NextN tail, output placement, request and provenance |
+| `backend.layer.timing` | Inference, deep | Reported execution devices per linked layer and differences from the current load. Needs `model` and/or `model_instance_id`, which SI does not send yet (see "GPU placement") |
 | `xray.fault_tracing` | main | The "hard-fault tracing" fact beside the model name |
 | `xray.residency.sample` | samples | The model's resident bytes and ratio (header and summary), the per-layer ratios of layers mode, and the time X-ray's latest sample was taken, which the fault pulse is measured from |
 | `xray.faults.sample` | samples | Per-layer cumulative hard faults in layers mode |
@@ -832,7 +1014,9 @@ synthetic banner).
   `e2e/xray3d.spec.ts`), while the columns to the right are reached by
   scrolling. While the table is wider than its box the count line beside its
   title says so: "111 tensors · file order · scroll sideways for layer, group
-  and type" (`tableCountText`; measured by a `ResizeObserver` on the table
+  and type", and with the "GPU / CPU" column, the last and furthest out of
+  sight, "... for layer, group, type and GPU / CPU" (`tableCountText`,
+  `tableScrollCue`; measured by a `ResizeObserver` on the table
   and its box, so it follows the window; no cue at 1440x1000, where every
   column fits). Layers mode has three columns: Layers, Resident, Hard
   faults; that table has no minimum width, fits its box at both sizes and
@@ -899,7 +1083,11 @@ synthetic banner).
   reads, through the same filter as `buildXray3dView` (`readFilter` in
   `model.ts`): every `xray.*` event, plus any other main-stream event of a
   producer that has sent an `xray.*` event on its main stream, because such
-  an event takes part in the sequence-gap check. The scene renders single frames on
+  an event takes part in the sequence-gap check. The stamp also counts the
+  Inference loads and layer timings of a model that some X-ray event links
+  to (by `si_model`, or by a model instance ID an X-ray event or such a load
+  carries; `createPlacementStamp` in `placement.ts`). Timings and loads of a
+  model that is not mapped leave the stamp alone, so they rebuild nothing. The scene renders single frames on
   demand; a render loop runs only while a faulting block flashes, and nothing
   renders while the tab or the page is hidden.
 - `dispose` releases the instanced meshes, geometries, materials, listeners
@@ -1003,8 +1191,9 @@ synthetic banner).
   does not.
 - While the tensor table has its "Last change" column and scrolls sideways,
   the count line's cue still names only layer, group and type.
-- The GPU columns show process VRAM per adapter. X-ray does not report which
-  tensors are offloaded to a GPU, so no block is linked to a column.
+- GPU columns report process VRAM. Layer placement describes the linked
+  Inference load. Connecting a block to an X-ray column would require a
+  reported link between the Inference health ID and the adapter LUID.
 - The block depth scale is fixed (1 MiB floor, 1 GiB cap), not fitted to the
   model, so the same tensor size has the same depth in every model.
 - The layout was checked up to 2,051 tensors (128 layers of 16) in unit tests:

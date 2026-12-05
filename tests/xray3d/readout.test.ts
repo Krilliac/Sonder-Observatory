@@ -13,6 +13,7 @@ import {
     faultsText,
     faultsTraced,
     FILE_ORDER,
+    hasPlacementColumn,
     labelBox,
     memoryNotices,
     modelFacts,
@@ -21,11 +22,16 @@ import {
     nextSort,
     NOT_REPORTED,
     NOT_TRACED,
+    placementCellText,
+    placementSummary,
     residentText,
     rowFacts,
     sortRows,
     summaryText,
+    placementKey,
+    placementLegend,
     TABLE_SCROLL_CUE,
+    TABLE_SCROLL_CUE_PLACEMENT,
     tableCountText,
     toneCounts,
     UNMAPPED_NOTE,
@@ -176,7 +182,7 @@ describe("buildRows", () => {
         expect(rows.map((r) => r.faults)).toEqual([4, 0, null]);
         expect(rows.map((r) => r.faultsUnreported)).toEqual([undefined, undefined, true]);
         expect(rows.map(faultsText)).toEqual(["4", "0", "not reported"]);
-        expect(rowFacts(rows[2]!)).toEqual(["resident 0% (cold, not resident)", "hard faults not reported"]);
+        expect(rowFacts(rows[2]!)).toEqual(["resident 0% (cold, not resident)", "hard faults not reported", "GPU placement not reported"]);
         // It sorts with the unknowns: last in both directions.
         expect(sortRows(rows, { key: "faults", dir: "desc" }).map((r) => r.index)).toEqual([0, 1, 2]);
         expect(sortRows(rows, { key: "faults", dir: "asc" }).map((r) => r.index)).toEqual([1, 0, 2]);
@@ -232,6 +238,150 @@ function row(index: number, extra: Partial<MemoryRow>): MemoryRow {
         ...extra,
     };
 }
+
+describe("GPU placement at load and execution at deep level", () => {
+    const load: NonNullable<Xray3dModel["placement"]> = {
+        totalLayers: 6, gpuLayers: 3, firstGpuLayer: 3, nextnLayers: 1, outputOnGpu: true,
+        tensorOverrides: false, offloadSource: "observed", splitMode: "none", adapterId: "gpu:2", gpuLayersRequested: -1,
+    };
+    const run = { layer: 5, device: "CPU", devices: ["CPU", "CUDA0"], kind: "mixed" as const, disagreement: true };
+
+    it("explains inconsistent layer reports and retains independent output, request and adapter facts", () => {
+        const model = tensorModel([tensor("blk.3.attn", 3, "attn", MIB), tensor("output.weight", -1, "output", MIB)], {
+            placement: { ...load, gpuLayers: null, firstGpuLayer: null, numericIssues: ["first_gpu_layer"], offloadSource: "requested" },
+        });
+        const rows = buildRows(model);
+        const summary = placementSummary(model.placement);
+        expect(summary).toContain("GPU placement not reported");
+        expect(summary).toContain("inconsistent load report (first_gpu_layer)");
+        expect(summary).toContain("from the load options, adapter gpu:2, output on GPU");
+        expect(summaryText(model, rows, true)).toContain(summary);
+        expect(rowFacts(rows[0]!)).toContain(summary);
+        expect(rows.map(placementCellText)).toEqual(["not reported", "GPU from the load options"]);
+        expect(placementSummary({ ...load, nextnLayers: null, numericIssues: ["nextn_layers"] })).toContain("3 of 6 layers on a GPU");
+    });
+
+    it("the key names each mark the scene draws, and the legend says what a block without a stripe can be", () => {
+        const tensors = [tensor("token_embd", -1, "embedding", MIB), tensor("blk.0.attn", 0, "attn", MIB), tensor("blk.5.attn", 5, "attn", MIB)];
+        const words = (extra: Partial<Xray3dModel>) => {
+            const rows = buildRows(tensorModel(tensors, extra));
+            return { key: placementKey(rows), legend: placementLegend(rows) };
+        };
+        // No load: no marks, so nothing to explain.
+        expect(words({})).toEqual({ key: [], legend: [] });
+        // Layers 3 to 5 on a GPU: a stripe, and blocks without one that are on the CPU or (the embedding) unreported.
+        expect(words({ placement: load })).toEqual({
+            key: [{ what: "x3d-sw-placement", text: "GPU at load" }, { what: "x3d-sw-no-placement", text: "no stripe: CPU or not reported" }],
+            legend: [
+                { what: "x3d-sw-placement", text: "Raised stripe on the left: GPU placement at load" },
+                { what: "x3d-sw-no-placement", text: "No stripe: on the CPU at load, or placement not reported for that block" },
+            ],
+        });
+        const ranElsewhere = words({ placement: load, execution: new Map([[5, { ...run, devices: ["CPU"], kind: "cpu" as const }]]) });
+        expect(ranElsewhere.key.map((mark) => mark.text)).toEqual(["GPU at load", "no stripe: CPU or not reported", "ran elsewhere"]);
+        expect(ranElsewhere.key.map((mark) => mark.what)).toEqual(ranElsewhere.legend.map((mark) => mark.what));
+        expect(ranElsewhere.legend.map((mark) => mark.what)).toEqual(["x3d-sw-placement", "x3d-sw-no-placement", "x3d-sw-disagreement"]);
+        // Every block without a stripe is on the CPU: the legend does not suggest an unreported placement.
+        const layersOnly = buildRows(tensorModel(tensors.slice(1), { placement: load }));
+        expect(placementLegend(layersOnly)[1]).toEqual({ what: "x3d-sw-no-placement", text: "No stripe: on the CPU at load" });
+        expect(placementKey(layersOnly)[1]).toEqual({ what: "x3d-sw-no-placement", text: "no stripe: CPU" });
+        // Every block has a stripe: no line about a block without one.
+        const allGpu = buildRows(tensorModel(tensors.slice(1), { placement: { ...load, gpuLayers: 6, firstGpuLayer: 0 } }));
+        expect(placementLegend(allGpu).map((mark) => mark.what)).toEqual(["x3d-sw-placement"]);
+        expect(placementKey(allGpu)).toEqual([{ what: "x3d-sw-placement", text: "GPU at load" }]);
+        // Among several models: the marks are per layer, and a model whose load reported nothing is named.
+        const labelled = (rows: ReturnType<typeof buildRows>, label: string, slot: number) => rows.map((row) => ({ ...row, model: { key: label, label, slot } }));
+        const together = [...labelled(layersOnly, "A", 0), ...labelled(buildRows(tensorModel(tensors.slice(1))), "B", 1)];
+        expect(placementLegend(together, true)).toEqual([
+            { what: "x3d-sw-placement", text: "Raised stripe along the left of a layer: GPU placement at load" },
+            { what: "x3d-sw-no-placement", text: "No stripe: on the CPU at load, or placement not reported for B" },
+        ]);
+    });
+
+    it("discloses timing matched by model name only in the summary, selection and table", () => {
+        const sample = { ...run, devices: ["CPU"], kind: "cpu" as const, disagreement: false, nameOnly: true as const };
+        const model = tensorModel([tensor("blk.5.attn", 5, "attn", MIB)], { execution: new Map([[5, sample]]) });
+        const rows = buildRows(model);
+        const words = placementCellText(rows[0]!);
+        expect(words).toBe("not reported · L5 ran on CPU (execution matched by model name only)");
+        expect(rowFacts(rows[0]!).join(" ")).toContain(words);
+        expect(rowFacts(rows[0]!).join(" ").split("matched by model name only").length - 1).toBe(1);
+        expect(summaryText(model, rows, false)).toContain("Execution matched by model name only.");
+    });
+
+    it.each([
+        { loadByName: true, timingByName: false },
+        { loadByName: true, timingByName: true },
+        { loadByName: false, timingByName: true },
+        { loadByName: false, timingByName: false },
+    ])("qualifies load and execution independently (load by name: $loadByName, timing by name: $timingByName)", ({ loadByName, timingByName }) => {
+        const model = tensorModel([tensor("blk.5.attn", 5, "attn", MIB)], {
+            placement: { ...load, nameOnly: loadByName ? true : undefined },
+            execution: new Map([[5, { ...run, devices: ["CPU"], kind: "cpu", nameOnly: timingByName ? true : undefined }]]),
+        });
+        const rows = buildRows(model);
+        const summary = summaryText(model, rows, false);
+        expect(summary.includes("load matched by model name only")).toBe(loadByName);
+        expect(summary.includes("Execution matched by model name only.")).toBe(timingByName);
+        // Said once, at the end, naming which of the two it is about.
+        const who = loadByName && timingByName ? "load and execution" : loadByName ? "load" : "execution";
+        const byName = loadByName || timingByName ? ` (${who} matched by model name only)` : "";
+        const cell = "GPU · L5 NextN ran on CPU · differs from load placement";
+        expect(placementCellText(rows[0]!)).toBe(cell + byName);
+        // The selection says the load's part in the load's own line, and the execution's part in the cell after it.
+        const selection = rowFacts(rows[0]!);
+        expect(selection.filter((fact) => fact.includes("load matched by model name only")).length).toBe(loadByName ? 1 : 0);
+        expect(selection).toContain(`Load placement: ${cell}${timingByName ? " (execution matched by model name only)" : ""}`);
+        expect(selection.join(" ").split("matched by model name only").length - 1).toBe(Number(loadByName) + Number(timingByName));
+        const notice = memoryNotices(model, true).find((entry) => entry.id === "placement-disagreement")?.text;
+        expect(notice).toBe(`L5 NextN ran on CPU, load placement: GPU${byName}.`);
+    });
+
+    it("words upper bounds and load-option estimates in the summary, selected row and table", () => {
+        const model = layersModel([1, 1, 1], {
+            layerCount: 6, layerBucket: 2,
+            placement: { ...load, tensorOverrides: true, offloadSource: "requested" }, execution: new Map([[5, run]]),
+        });
+        const rows = buildRows(model);
+        const summary = "Up to 3 of 6 layers on a GPU, all requested, approximate layer split, from the load options, adapter gpu:2, output on GPU";
+        expect(summaryText(model, rows, true)).toContain(summary);
+        expect(rowFacts(rows[2]!)).toContain(summary);
+        expect(rows.map((r) => r.name)).toEqual(["layers 0-1", "layers 2-3", "layers 4-5 (some NextN)"]);
+        expect(rows.map(placementCellText)).toEqual([
+            "CPU (approximate) from the load options",
+            "CPU and GPU (approximate) from the load options",
+            "GPU (approximate) from the load options · L5 NextN ran on CPU (sampled devices: CPU, CUDA0) · differs from load placement",
+        ]);
+        expect(memoryNotices(model, true).find((n) => n.id === "placement-disagreement")?.text).toBe(
+            "L5 NextN ran on CPU (sampled devices: CPU, CUDA0), load placement: GPU (approximate) from the load options.",
+        );
+    });
+
+    it("sorts CPU, mixed and GPU with unreported rows last in either direction", () => {
+        const model = layersModel([1, 1, 1, 1], { layerCount: 8, layerBucket: 2, placement: load });
+        const rows = buildRows(model);
+        expect(hasPlacementColumn(rows)).toBe(true);
+        expect(sortRows(rows, nextSort(FILE_ORDER, "placement")).map(placementCellText)).toEqual(["CPU", "CPU and GPU", "GPU", "not reported"]);
+        expect(sortRows(rows, { key: "placement", dir: "desc" }).map(placementCellText)).toEqual(["GPU", "CPU and GPU", "CPU", "not reported"]);
+    });
+
+    it("shows timing without manufacturing load placement, and keeps unmatched caps unreported", () => {
+        const model = tensorModel([
+            tensor("token_embd.weight", -1, "embd", MIB), tensor("unclassified", -1, "other", MIB),
+            tensor("output_norm.weight", -1, "norm", MIB), tensor("blk.5.attn", 5, "attn", MIB),
+        ]);
+        expect(hasPlacementColumn(buildRows(model))).toBe(false);
+        const rows = buildRows({ ...model, execution: new Map([[5, { ...run, devices: ["CPU"], disagreement: false }]]) });
+        expect(hasPlacementColumn(rows)).toBe(true);
+        expect(placementCellText(rows[3]!)).toBe("not reported · L5 ran on CPU");
+        expect(rowFacts(rows[3]!)).toContain("GPU placement not reported");
+        const placed = buildRows({ ...model, placement: load });
+        expect(placed.map(placementCellText)).toEqual(["not reported", "not reported", "GPU", "GPU"]);
+        expect(placed[3]!.layerText).toBe("5 NextN");
+        expect(rowFacts(placed[3]!)[0]).toContain("layer 5 NextN");
+        expect(placementSummary({ ...load, gpuLayers: null, firstGpuLayer: null, outputOnGpu: null, adapterId: null, gpuLayersRequested: 3 })).toBe("GPU placement not reported, 3 requested on a GPU");
+    });
+});
 
 describe("sorting the table", () => {
     it("the first click on a column sorts text upwards, sizes and faults largest first, residency coldest first", () => {
@@ -382,8 +532,8 @@ describe("the words of the view", () => {
         ["m.gguf · host-b", "host"],
     ])("keeps the node location for the file name %s", (modelFile, node) => {
         const model = tensorModel([], { modelFile, node });
-        expect(summaryText(model, [], false)).toBe(`${modelFile} on ${node}: nothing to draw at the replay cursor. No residency sample at the replay cursor yet.`);
-        expect(summaryText(model, [], false, " · mapping 1")).toBe(`${modelFile} · mapping 1 on ${node}: nothing to draw at the replay cursor. No residency sample at the replay cursor yet.`);
+        expect(summaryText(model, [], false)).toBe(`${modelFile} on ${node}: nothing to draw at the replay cursor. No residency sample at the replay cursor yet. GPU placement not reported.`);
+        expect(summaryText(model, [], false, " · mapping 1")).toBe(`${modelFile} · mapping 1 on ${node}: nothing to draw at the replay cursor. No residency sample at the replay cursor yet. GPU placement not reported.`);
         const shown = showModels([model], modelShortLabels([model]), "resident").shown;
         expect(shownSummary(shown, () => false)).toContain(`${modelFile} on ${node}: nothing to show at the replay cursor.`);
     });
@@ -409,7 +559,7 @@ describe("the words of the view", () => {
         expect(text).toBe(
             "big.gguf on pc: 4 tensors in 2 layers. X-ray's last sample: resident 1.7 GiB of 4.0 GiB (43%). " +
                 "Resident share by tensor: 1 cold, 1 under 25%, 0 at 25% to under 50%, 1 at 50% to under 90%, 1 at 90% or more. " +
-                "Hard faults are not traced. The table below lists every tensor.",
+                "GPU placement not reported. Hard faults are not traced. The table below lists every tensor.",
         );
     });
 
@@ -450,7 +600,7 @@ describe("the words of the view", () => {
         const model = layersModel([1, 0, 0.3]);
         expect(summaryText(model, buildRows(model), false)).toBe(
             "m.gguf on host: per-layer residency only, 3 layer cells. X-ray's last sample: resident 2.0 GiB of 4.0 GiB (50%). " +
-                "Resident share by cell: 1 cold, 0 under 25%, 1 at 25% to under 50%, 0 at 50% to under 90%, 1 at 90% or more. The table below lists every cell.",
+                "Resident share by cell: 1 cold, 0 under 25%, 1 at 25% to under 50%, 0 at 50% to under 90%, 1 at 90% or more. GPU placement not reported. The table below lists every cell.",
         );
     });
 
@@ -462,7 +612,7 @@ describe("the words of the view", () => {
         expect(summaryText(unmapped, buildRows(unmapped), true, " · mapping 2")).toBe("m.gguf · mapping 2 on host (synthetic data): unmapped at the replay cursor, so no tensors are drawn.");
         expect(text).not.toMatch(/\d+%/);
         const empty = tensorModel([], { mode: "none", totalBytes: 0 });
-        expect(summaryText(empty, buildRows(empty), false)).toBe("m.gguf on host: nothing to draw at the replay cursor. No residency sample at the replay cursor yet.");
+        expect(summaryText(empty, buildRows(empty), false)).toBe("m.gguf on host: nothing to draw at the replay cursor. No residency sample at the replay cursor yet. GPU placement not reported.");
     });
 
     it("words hard faults: a count, a count with bytes, not traced, or not reported", () => {
@@ -482,11 +632,13 @@ describe("the words of the view", () => {
             "Q4_K · 8.0 MiB · layer 3 · group attn",
             "resident 52% (50% to under 90% resident)",
             "hard faults 12 (768.0 KiB) · faulting now",
+            "GPU placement not reported",
         ]);
         expect(rowFacts(row(0, { type: "F32", bytes: 16 * KIB, layer: -1, group: "norm", ratio: 0, faults: null, faultBytes: null }))).toEqual([
             "F32 · 16.0 KiB · outside the layers · group norm",
             "resident 0% (cold, not resident)",
             "hard faults not traced",
+            "GPU placement not reported",
         ]);
         // The number never contradicts the words beside it: just under a threshold it is rounded down, not up.
         const resident = (ratio: number): string => rowFacts(row(0, { ratio }))[1]!;
@@ -501,7 +653,7 @@ describe("the words of the view", () => {
         expect(resident(0.999)).toBe("resident 99% (90% or more resident)");
         expect(resident(1)).toBe("resident 100% (90% or more resident)");
         // A layer cell (layers mode) has no type, size or group to state.
-        expect(rowFacts(row(0, { type: "", bytes: null, group: "", ratio: 1, faults: 0, faultBytes: null }))).toEqual(["resident 100% (90% or more resident)", "hard faults 0"]);
+        expect(rowFacts(row(0, { type: "", bytes: null, group: "", ratio: 1, faults: 0, faultBytes: null }))).toEqual(["resident 100% (90% or more resident)", "hard faults 0", "GPU placement not reported"]);
     });
 });
 
@@ -527,6 +679,19 @@ describe("scene labels that fit", () => {
         // The layout lists caps first (tests/xray3d/layout.test.ts): the row label that would lie on the cap's is dropped.
         const kept = cullLabels([label("cap:embd", "cap", 100, 100, "embeddings"), label("row:attn", "row", 110, 104, "attn"), label("row:ffn", "row", 110, 160, "ffn")], 400, 300);
         expect(kept.map((l) => l.id)).toEqual(["cap:embd", "row:ffn"]);
+    });
+
+    it("a model's name with a note that fits nowhere is shown without the note, and with it where there is room", () => {
+        const noted: ProjectedLabel = { ...label("model:1", "model", 390, 100, "m.gguf · xr-b · placement not reported"), short: "m.gguf · xr-b" };
+        // 38 characters are estimated 276 px wide: no room in 250 px, room in 400.
+        expect(cullLabels([noted], 400, 300).map((l) => l.text)).toEqual(["m.gguf · xr-b · placement not reported"]);
+        const narrow = cullLabels([{ ...noted, x: 240 }], 250, 300);
+        expect(narrow.map((l) => [l.id, l.text])).toEqual([["model:1", "m.gguf · xr-b"]]);
+        // Without a shorter text the label is dropped, as before.
+        expect(cullLabels([{ ...label("model:1", "model", 240, 100, noted.text) }], 250, 300)).toEqual([]);
+        // The shorter text is held to the same rules: it does not lie on a label placed before it.
+        const taken = label("model:0", "model", 240, 100, "m.gguf · xr-a");
+        expect(cullLabels([taken, { ...noted, x: 240 }], 250, 300).map((l) => l.id)).toEqual(["model:0"]);
     });
 
     it("a label that does not fit at its anchor is tried at its other anchors, in order, before it is dropped", () => {
@@ -605,6 +770,11 @@ describe("the table's count line and the note in the canvas", () => {
         expect(tableCountText(111, "tensors", false, true)).toBe("111 tensors · file order · scroll sideways for layer, group and type");
         expect(tableCountText(111, "tensors", true, true)).toBe("111 tensors · scroll sideways for layer, group and type");
         expect(tableCountText(111, "tensors", true, false)).toBe("111 tensors");
+        // With the "GPU / CPU" column the cue names it: at a narrow width it is the column furthest out of sight.
+        expect(TABLE_SCROLL_CUE_PLACEMENT).toBe(" · scroll sideways for layer, group, type and GPU / CPU");
+        expect(tableCountText(111, "tensors", false, true, true)).toBe("111 tensors · file order · scroll sideways for layer, group, type and GPU / CPU");
+        expect(tableCountText(111, "tensors", true, false, true)).toBe("111 tensors");
+        expect(tableCountText(12, "layers", false, true, true)).toBe("12 layer cells · file order");
         expect(tableCountText(1, "tensors", true, false)).toBe("1 tensor");
         // The three columns of layers mode are not the ones the cue names.
         expect(tableCountText(12, "layers", false, true)).toBe("12 layer cells · file order");

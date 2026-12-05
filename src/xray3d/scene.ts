@@ -94,6 +94,15 @@ export interface MemoryState {
     faulted: readonly number[];
     /** Per GPU column: the share of the adapter's dedicated memory the process holds (0..1); null when the total is not reported. */
     gpuFill: readonly (number | null)[];
+    /** Global block indices and the share of each cell's layers placed on GPU (one for an offloaded tensor). */
+    gpuBlocks?: readonly { index: number; share: number }[];
+    /** Global block indices where a layer's reported execution device disagrees with load-time placement. */
+    disagreements?: readonly number[];
+    /**
+     * A tone whose blocks carry no finding in the mode shown ("none" of Hard faults): marks on them are drawn in a
+     * quieter ink, so they do not outweigh the few blocks the mode colours. Absent or null: every mark in full ink.
+     */
+    quietTone?: number | null;
 }
 
 export type SceneHit = { kind: "block"; index: number } | { kind: "gpu"; index: number };
@@ -136,7 +145,20 @@ const SHADE_SIDE = 0.45;
 const SHADE_BOTTOM = 0.3;
 
 const IDENTITY = new Quaternion();
+const CROSS_ARMS = [-1, 1].map((sign) => new Quaternion().setFromAxisAngle(new Vector3(0, 1, 0), (sign * Math.PI) / 4));
+/** How far a quiet mark's ink is taken from its block's colour towards the full ink (`MemoryState.quietTone`). */
+const QUIET_INK = 0.55;
+/** Marks of several models, one per layer: the stripe's share of the column's width, and the X's span in column widths. */
+const LAYER_STRIPE_WIDTH = 0.3;
+/** Where that stripe begins, in column widths left of the column's middle. */
+const LAYER_STRIPE_LEFT = 0.37;
+const LAYER_CROSS_SPAN = 1.6;
+/** How far a stripe's edge reaches past the stripe on each side, in column widths. */
+const STRIPE_EDGE = 0.1;
+/** How far the X over a column in the quiet tone is taken from the surface colour towards the text colour. */
+const QUIET_CROSS = 0.6;
 const tmp = new Vector3();
+const tmpInk = new Color();
 const tmpScale = new Vector3();
 const tmpMatrix = new Matrix4();
 
@@ -199,6 +221,7 @@ export class MemoryScene {
     private readonly blockMaterial = new MeshBasicMaterial({ vertexColors: true });
     private readonly outlineMaterial = new MeshBasicMaterial({ side: BackSide });
     private readonly pinMaterial = new MeshBasicMaterial({ vertexColors: true });
+    private readonly markMaterial = new MeshBasicMaterial();
     private readonly flashMaterial = new MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false });
     private readonly selectMaterial = new MeshBasicMaterial({ side: BackSide });
     private readonly selectEdgeMaterial = new LineBasicMaterial({ depthTest: false });
@@ -210,6 +233,7 @@ export class MemoryScene {
         this.blockMaterial,
         this.outlineMaterial,
         this.pinMaterial,
+        this.markMaterial,
         this.flashMaterial,
         this.selectMaterial,
         this.selectEdgeMaterial,
@@ -230,10 +254,16 @@ export class MemoryScene {
     private blockCapacity = 0;
     private pins: InstancedMesh | null = null;
     private flashes: InstancedMesh | null = null;
+    private marks: InstancedMesh | null = null;
+    private stripeCount = 0;
+    private crossCount = 0;
+    /** The theme's text colour: the ink of an X that stands over a layer (`placeMarks`). */
+    private readonly textInk = new Color();
     private pinCapacity = 0;
     private readonly gpuObjects: { shell: LineSegments; fill: Mesh }[] = [];
 
     private readonly toneColor: Color[] = TONES.map(() => new Color());
+    private readonly markInk: Color[] = TONES.map(() => new Color());
     /** Tone last written per block (-1: none yet). */
     private toneOf = new Int8Array(0);
     private layout: MemoryLayout | null = null;
@@ -242,7 +272,7 @@ export class MemoryScene {
     private state: MemoryState = { tones: [], faulted: [], gpuFill: [] };
     private faultKey = "";
     private faultCount = 0;
-    private labels: { id: string; text: string; kind: ProjectedLabel["kind"]; at: Vector3; alt: Vector3[] }[] = [];
+    private labels: { id: string; text: string; short?: string; kind: ProjectedLabel["kind"]; at: Vector3; alt: Vector3[] }[] = [];
     private labelsDirty = true;
     private selected: number | null = null;
     private hover: SceneHit | null = null;
@@ -261,6 +291,8 @@ export class MemoryScene {
     private sizeDirty = true;
     private clientW = 0;
     private clientH = 0;
+    /** CSS pixels at the bottom of the canvas left out of the frame (`setBottomInset`). */
+    private bottomInset = 0;
     private readonly resizeObserver: ResizeObserver | null;
     readonly stats: MemorySceneStats = { allocations: 0, layouts: 0, colorWrites: 0 };
 
@@ -371,6 +403,15 @@ export class MemoryScene {
 
     private applyPalette(palette: MemoryPalette): void {
         TONES.forEach((tone, i) => this.toneColor[i]!.set(palette.tones[tone]));
+        // Both inks come from the theme. Select the one with higher contrast against each block's top face.
+        const text = this.textInk.set(palette.hover);
+        const surface = this.toneColor[0]!;
+        const luminance = (c: Color): number => 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        const contrast = (a: number, b: number): number => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+        this.toneColor.forEach((color, i) => {
+            const l = luminance(color);
+            this.markInk[i]!.copy(contrast(l, luminance(text)) >= contrast(l, luminance(surface)) ? text : surface);
+        });
         this.outlineMaterial.color.set(palette.outline);
         this.pinMaterial.color.set(palette.fault);
         this.flashMaterial.color.set(palette.flash);
@@ -432,10 +473,11 @@ export class MemoryScene {
         if (this.disposed) {
             return;
         }
-        if (layout !== this.layout) {
+        const moved = layout !== this.layout;
+        if (moved) {
             this.applyLayout(layout);
         }
-        this.applyState(state);
+        this.applyState(state, moved);
         this.syncLoop();
         this.requestRender();
     }
@@ -529,7 +571,7 @@ export class MemoryScene {
         });
 
         this.framed = framePoints(layout);
-        this.labels = layout.labels.map((l) => ({ id: l.id, text: l.text, kind: l.kind, at: new Vector3(l.x, l.y, l.z), alt: (l.alt ?? []).map((p) => new Vector3(p[0], p[1], p[2])) }));
+        this.labels = layout.labels.map((l) => ({ id: l.id, text: l.text, ...(l.short !== undefined ? { short: l.short } : {}), kind: l.kind, at: new Vector3(l.x, l.y, l.z), alt: (l.alt ?? []).map((p) => new Vector3(p[0], p[1], p[2])) }));
         this.labelsDirty = true;
 
         // The indices of the old layout mean nothing in the new one; the panel selects again after `show`.
@@ -547,12 +589,13 @@ export class MemoryScene {
         }
     }
 
-    private applyState(state: MemoryState): void {
+    private applyState(state: MemoryState, moved = false): void {
+        const previous = this.state;
         this.state = state;
         const layout = this.layout;
         const n = layout ? layout.blocks.length : 0;
+        let changed = false;
         if (this.blocks && n > 0) {
-            let changed = false;
             for (let i = 0; i < n; i += 1) {
                 const tone = state.tones[i] ?? 0;
                 if (tone !== this.toneOf[i]) {
@@ -574,6 +617,14 @@ export class MemoryScene {
         }
 
         if (layout) {
+            const gpu = state.gpuBlocks ?? [];
+            const crosses = state.disagreements ?? [];
+            const replace = moved
+                || gpu.length !== (previous.gpuBlocks?.length ?? 0)
+                || crosses.length !== (previous.disagreements?.length ?? 0)
+                || gpu.some((g, i) => g.index !== previous.gpuBlocks?.[i]?.index || g.share !== previous.gpuBlocks?.[i]?.share)
+                || crosses.some((index, i) => index !== previous.disagreements?.[i]);
+            if (replace || changed || (state.quietTone ?? null) !== (previous.quietTone ?? null)) this.placeMarks(layout, state, gpu, crosses, replace);
             layout.gpu.forEach((g, i) => {
                 const fill = this.gpuObjects[i]?.fill;
                 if (!fill) {
@@ -589,6 +640,179 @@ export class MemoryScene {
                 }
             });
         }
+    }
+
+    /**
+     * One draw call for all static stripes and crosses, regardless of how many models or tensors are shown.
+     *
+     * One model: a stripe and an X per block. Several models stand one behind another and the camera frames them
+     * all, so a block is a few pixels wide and a mark on it a speck: there the marks are drawn per layer, at the
+     * size of a layer's column. A stripe runs along the left of the column through each row's blocks (one piece per
+     * row, at that row's height, across the gaps between its tensors, with a sliver of the blocks left of it so it
+     * is not taken for the gap between two columns). One X stands over the column, wider than it, on a plate of
+     * the surface colour in the text colour: it reaches past the blocks, so it has to read on the canvas behind
+     * them as on any tone. `placementMarkCounts` then counts those pieces and Xs.
+     */
+    private placeMarks(layout: MemoryLayout, state: MemoryState, gpu: NonNullable<MemoryState["gpuBlocks"]>, crosses: readonly number[], moved: boolean): void {
+        const perLayer = layout.models.filter((m) => m.count > 0).length > 1;
+        const quiet = state.quietTone ?? null;
+        const inkOfTone = (tone: number): Color => {
+            const full = this.markInk[tone] ?? this.markInk[0]!;
+            return tone === quiet ? tmpInk.copy(this.toneColor[tone] ?? full).lerp(full, QUIET_INK) : full;
+        };
+        const ink = (block: number): Color => inkOfTone(state.tones[block] ?? 0);
+        // The tone most of a group's blocks have: one mark over several blocks takes the ink that reads on most of them.
+        const commonTone = (blocks: readonly number[]): number => {
+            const seen = [0, 0, 0, 0, 0];
+            let best = 0;
+            for (const index of blocks) {
+                const tone = state.tones[index] ?? 0;
+                seen[tone] = (seen[tone] ?? 0) + 1;
+                if ((seen[tone] ?? 0) > (seen[best] ?? 0)) best = tone;
+            }
+            return best;
+        };
+        // Per layer: the offloaded blocks of each row of a column, and the blocks of each column with a disagreement.
+        const bands = new Map<string, { blocks: number[]; share: number }>();
+        const columns = new Map<number, number[]>();
+        if (perLayer) {
+            for (const { index, share } of gpu) {
+                const b = layout.blocks[index];
+                if (!b || !(share > 0 && share <= 1)) continue;
+                const key = `${b.column}:${b.row}`;
+                const band = bands.get(key);
+                if (band) band.blocks.push(index);
+                else bands.set(key, { blocks: [index], share });
+            }
+            for (const index of crosses) {
+                const b = layout.blocks[index];
+                if (!b) continue;
+                const list = columns.get(b.column);
+                if (list) list.push(index);
+                else columns.set(b.column, [index]);
+            }
+        }
+        // Every stripe has an edge under it, a little wider and longer: where the stripe's ink is the surface colour
+        // (a dark stripe on a bright block in the dark theme, the colour of the gaps between blocks) the edge is in
+        // the text colour, so the stripe cannot be taken for a gap. Elsewhere the edge has the stripe's own ink. The
+        // edges come after every stripe and X, so their places do not depend on the tones.
+        const edgeInk = (tone: number): Color => {
+            const full = this.markInk[tone] ?? this.markInk[0]!;
+            return tone !== quiet && full.equals(this.toneColor[0]!) && !full.equals(this.textInk) ? this.textInk : inkOfTone(tone);
+        };
+        const stripes = perLayer ? bands.size : gpu.filter(({ index, share }) => !!layout.blocks[index] && share > 0 && share <= 1).length;
+        const edgeBase = perLayer ? stripes + columns.size * 3 : stripes + crosses.filter((index) => !!layout.blocks[index]).length * 2;
+        const count = edgeBase + stripes;
+        if (count > (this.marks?.instanceMatrix.count ?? 0)) {
+            this.release(this.marks);
+            this.marks = this.instanced(this.markMaterial, capacityFor(count));
+            // After the selection's edges (renderOrder 2, no depth test): a mark on the selected block stays in sight.
+            if (this.marks) this.marks.renderOrder = 3;
+            moved = true;
+        }
+        const mesh = this.marks;
+        if (!mesh) return;
+        let k = 0;
+        if (perLayer) {
+            for (const { blocks, share } of bands.values()) {
+                if (moved) {
+                    let x = 0;
+                    let sx = 0;
+                    let top = -Infinity;
+                    let back = Infinity;
+                    let front = -Infinity;
+                    for (const index of blocks) {
+                        const b = layout.blocks[index]!;
+                        x = b.x;
+                        sx = b.sx;
+                        top = Math.max(top, b.y + b.sy / 2);
+                        back = Math.min(back, b.z - b.sz / 2);
+                        front = Math.max(front, b.z + b.sz / 2);
+                    }
+                    // A lone cell that is partly offloaded keeps its shorter stripe, from the front as for one model.
+                    const length = (front - back) * (blocks.length === 1 ? share : 1);
+                    const width = sx * LAYER_STRIPE_WIDTH;
+                    tmp.set(x - sx * LAYER_STRIPE_LEFT + width / 2, top + 0.02, front - length / 2);
+                    mesh.setMatrixAt(k, tmpMatrix.compose(tmp, IDENTITY, tmpScale.set(width, 0.04, length)));
+                    tmp.y -= 0.01;
+                    mesh.setMatrixAt(edgeBase + k, tmpMatrix.compose(tmp, IDENTITY, tmpScale.set(width + sx * STRIPE_EDGE * 2, 0.02, length + sx * STRIPE_EDGE * 2)));
+                }
+                const tone = commonTone(blocks);
+                mesh.setColorAt(edgeBase + k, edgeInk(tone));
+                mesh.setColorAt(k++, inkOfTone(tone));
+            }
+            this.stripeCount = k;
+            for (const marked of columns.values()) {
+                // Over the whole column: every block of it, marked or not, is under the X.
+                const column = layout.blocks[marked[0]!]!.column;
+                const model = layout.models.find((m) => marked[0]! >= m.first && marked[0]! < m.first + m.count)!;
+                const all: number[] = [];
+                let top = -Infinity;
+                let back = Infinity;
+                let front = -Infinity;
+                let x = 0;
+                let sx = 0;
+                for (let index = model.first; index < model.first + model.count; index += 1) {
+                    const b = layout.blocks[index]!;
+                    if (b.column !== column) continue;
+                    all.push(index);
+                    x = b.x;
+                    sx = b.sx;
+                    top = Math.max(top, b.y + b.sy / 2);
+                    back = Math.min(back, b.z - b.sz / 2);
+                    front = Math.max(front, b.z + b.sz / 2);
+                }
+                const span = sx * LAYER_CROSS_SPAN;
+                if (moved) {
+                    tmp.set(x, top + 0.3, (back + front) / 2);
+                    mesh.setMatrixAt(k, tmpMatrix.compose(tmp, IDENTITY, tmpScale.set(span, 0.04, span)));
+                }
+                mesh.setColorAt(k++, this.toneColor[0]!);
+                // On a column in the quiet tone the X is drawn softer, like the stripes there.
+                const colour = commonTone(all) === quiet ? tmpInk.copy(this.toneColor[0]!).lerp(this.textInk, QUIET_CROSS) : this.textInk;
+                for (const arm of CROSS_ARMS) {
+                    if (moved) {
+                        tmp.set(x, top + 0.35, (back + front) / 2);
+                        mesh.setMatrixAt(k, tmpMatrix.compose(tmp, arm, tmpScale.set(span * 0.2, 0.06, span * 1.12)));
+                    }
+                    mesh.setColorAt(k++, colour);
+                }
+            }
+            this.crossCount = columns.size;
+        } else {
+            for (const { index, share } of gpu) {
+                const b = layout.blocks[index];
+                if (!b || !(share > 0 && share <= 1)) continue;
+                if (moved) {
+                    const length = b.sz * 0.92 * share;
+                    tmp.set(b.x - b.sx * 0.33, b.y + b.sy / 2 + 0.02, b.z + b.sz * 0.46 - length / 2);
+                    mesh.setMatrixAt(k, tmpMatrix.compose(tmp, IDENTITY, tmpScale.set(b.sx * 0.23, 0.04, length)));
+                    tmp.y -= 0.01;
+                    mesh.setMatrixAt(edgeBase + k, tmpMatrix.compose(tmp, IDENTITY, tmpScale.set(b.sx * (0.23 + STRIPE_EDGE), 0.02, length + b.sx * STRIPE_EDGE)));
+                }
+                mesh.setColorAt(edgeBase + k, edgeInk(state.tones[index] ?? 0));
+                mesh.setColorAt(k++, ink(index));
+            }
+            this.stripeCount = k;
+            for (const index of crosses) {
+                const b = layout.blocks[index];
+                if (!b) continue;
+                const span = Math.min(b.sx * 0.55, b.sz * 0.96);
+                for (const arm of CROSS_ARMS) {
+                    if (moved) {
+                        tmp.set(b.x + b.sx * 0.19, b.y + b.sy / 2 + 0.02, b.z);
+                        mesh.setMatrixAt(k, tmpMatrix.compose(tmp, arm, tmpScale.set(span * 0.27, 0.04, span * 1.08)));
+                    }
+                    mesh.setColorAt(k++, ink(index));
+                }
+            }
+            this.crossCount = (k - this.stripeCount) / 2;
+        }
+        k = edgeBase + this.stripeCount;
+        mesh.count = k;
+        mesh.visible = k > 0;
+        if (moved) mesh.instanceMatrix.needsUpdate = true;
+        if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
     }
 
     /** A pin above each faulting block (always), and a shell around it whose opacity is the flash (hidden with reduced motion). */
@@ -756,9 +980,47 @@ export class MemoryScene {
 
     // -------------------------------------------------------------- camera
 
+    /**
+     * Leaves `px` CSS pixels at the bottom of the canvas out of the frame: what is drawn is fitted into the part
+     * above them and the picture is moved up by half of them. The panel gives the height of the key's rows after
+     * its first (the frame's own air is enough for one row), so a key that wraps does not cover the nearest model.
+     * A camera the user moved keeps its place and is only shifted. Main thread, like every call here.
+     */
+    setBottomInset(px: number): void {
+        const inset = Number.isFinite(px) ? Math.max(0, Math.round(px)) : 0;
+        if (inset === this.bottomInset) {
+            return;
+        }
+        this.bottomInset = inset;
+        this.applyInset();
+        if (!this.userMoved) {
+            this.frameCamera();
+        } else {
+            this.labelsDirty = true;
+            this.requestRender();
+        }
+    }
+
+    /** The share of the canvas height that is framed: all of it without an inset. */
+    private framedShare(): number {
+        return this.bottomInset > 0 && this.clientH > this.bottomInset * 2 ? (this.clientH - this.bottomInset) / this.clientH : 1;
+    }
+
+    /** Moves the picture up by half the inset (a view offset: picking and the labels project through the same matrix). */
+    private applyInset(): void {
+        if (this.framedShare() < 1) {
+            this.camera.setViewOffset(this.clientW, this.clientH, 0, this.bottomInset / 2, this.clientW, this.clientH);
+        } else if (this.camera.view?.enabled) {
+            this.camera.clearViewOffset();
+        }
+    }
+
     /** Frames everything drawn from in front and above, at the smallest distance that shows all of it. */
     private frameCamera(): void {
-        const fit = fitCamera(this.framed, VIEW_DIRECTION, this.camera.fov, this.camera.aspect, FIT_MARGIN);
+        // With an inset the frame is shorter: the same horizontal view, a smaller vertical one.
+        const share = this.framedShare();
+        const fov = share === 1 ? this.camera.fov : (Math.atan(Math.tan((this.camera.fov * Math.PI) / 360) * share) * 360) / Math.PI;
+        const fit = fitCamera(this.framed, VIEW_DIRECTION, fov, this.camera.aspect / share, FIT_MARGIN);
         const distance = Math.max(4, fit.distance);
         this.home.distance = distance;
         this.home.target.set(fit.target[0], fit.target[1], fit.target[2]);
@@ -823,6 +1085,11 @@ export class MemoryScene {
         return { blocks: this.blocks?.count ?? 0, faults: this.faultCount };
     }
 
+    /** Stripes drawn and crosses drawn (two instances per cross). */
+    get placementMarkCounts(): { gpu: number; disagreements: number } {
+        return { gpu: this.stripeCount, disagreements: this.crossCount };
+    }
+
     /** Projects the labels again at the next frame: something over the canvas that they keep clear of changed its size. */
     invalidateLabels(): void {
         this.labelsDirty = true;
@@ -854,6 +1121,7 @@ export class MemoryScene {
         this.renderer.setSize(w, h, false);
         this.camera.aspect = w / h;
         this.camera.updateProjectionMatrix();
+        this.applyInset();
         this.labelsDirty = true;
         return true;
     }
@@ -935,6 +1203,9 @@ export class MemoryScene {
                     if (l.alt.length > 0) {
                         label.alt = l.alt.map(project);
                     }
+                    if (l.short !== undefined) {
+                        label.short = l.short;
+                    }
                     return label;
                 }),
                 w,
@@ -966,10 +1237,14 @@ export class MemoryScene {
         this.release(this.outlines);
         this.release(this.pins);
         this.release(this.flashes);
+        this.release(this.marks);
         this.blocks = null;
         this.outlines = null;
         this.pins = null;
         this.flashes = null;
+        this.marks = null;
+        this.stripeCount = 0;
+        this.crossCount = 0;
         this.blockCapacity = 0;
         this.pinCapacity = 0;
         this.gpuObjects.length = 0;

@@ -110,7 +110,7 @@ first output to the end of the request), never by session wall time.
 ### Model/backend
 
 - `model.load.started`
-- `model.load.completed`
+- `model.load.completed` (metrics, Sonder Inference contract). `attributes.model` names the model. When placement is known, `total_layers` (int) counts transformer blocks including NextN/MTP, and optional positive `nextn_layers` (int) counts those final blocks. `gpu_layers` (int) counts GPU blocks, excluding the output layer. Their zero-based indices run from `first_gpu_layer` (int) through `total_layers - 1`. A CPU-only load reports zero GPU blocks and a first index of `total_layers`. `output_on_gpu` (bool) covers output separately. `gpu_layers_requested` (int) is the count passed to llama.cpp, with -1 meaning all. When `tensor_overrides` (bool) is true, per-tensor overrides, MoE host caching or a mixed CPU/GPU device list make the count an approximate upper bound. `offload_source` (str) is `requested` for a calculation from load options or `observed` for backend readback. Optional `split_mode` (str) is `none`, `layer` or `row`. For one pinned and identified adapter, optional `devices` (array of str) contains its health `gpus[].id`, such as `gpu:0`. Optional `main_gpu` (str) gives that ID when `split_mode` is `none`. Placement describes the load independently of memory usage. Native llamacpp reports it. Ollama and a llamaserver child omit the offload fields. A resident model's health entry exposes the same facts in `models[].offload`.
 - `model.unload`
 - `model.adapter.attached`
 - `model.adapter.detached`

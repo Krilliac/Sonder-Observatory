@@ -13,8 +13,7 @@
  * list and the tensor table (the text alternative of the canvas and the whole
  * view without WebGL).
  *
- * It displays only what the visible X-ray events carry (model.ts) and never
- * talks to X-ray itself.
+ * It reads the visible X-ray events and the linked Inference load and timing events.
  */
 import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
@@ -40,17 +39,19 @@ import {
     faultLegendText,
     faultsTraced,
     FILE_ORDER,
+    hasPlacementColumn,
     labelsStamp,
     memoryNotices,
     modelFacts,
     modelOptionLabels,
     nextSort,
+    placementKey,
+    placementLegend,
     resolveColourBy,
     rowFacts,
     rowTone,
     sortRows,
     summaryText,
-    TABLE_SCROLL_CUE,
     tableCountText,
     UNTRACED_TEXT,
     XRAY3D_HINT,
@@ -145,6 +146,7 @@ export interface Xray3dTestHook {
     frameStats(): { calls: number; triangles: number; frames: number } | null;
     /** How often instance buffers were made, layouts applied and colours written (null without WebGL). */
     sceneStats(): MemorySceneStats | null;
+    placementMarkCounts(): { gpu: number; disagreements: number } | null;
     /** The colours the scene was last given (null without WebGL). */
     palette(): MemoryPalette | null;
     /** What the blocks are coloured by at the cursor: the user's choice, or "resident" while the choice's data is not in view. */
@@ -259,6 +261,8 @@ export class Xray3dPanel {
     /** The key's five entries in the order shown: each one's list item, swatch and text follow the mode (`renderKey`). */
     private readonly keyItems: { item: HTMLElement; swatch: HTMLElement; text: Text }[];
     private readonly keyNote: HTMLElement;
+    /** The key's entries for the marks on the blocks (`placementKey`); hidden while the scene draws none. */
+    private readonly keyMarks: HTMLElement;
     private readonly hoverLabel: HTMLElement;
     private readonly canvasNote: HTMLElement;
     private readonly legend: HTMLElement;
@@ -457,12 +461,15 @@ export class Xray3dPanel {
             return { item: h("li", { "data-tone": tone }, swatch, text), swatch, text };
         });
         this.keyNote = h("span", { class: "x3d-key-note", hidden: true });
+        // The marks drawn on the blocks (GPU placement, execution elsewhere), beside the tones while the scene has any.
+        this.keyMarks = h("ul", { class: "x3d-key-tones x3d-key-marks", hidden: true });
         this.key = h(
             "div",
             { class: "x3d-key", role: "group", "aria-label": key.label, "data-colour": this.scale.by, hidden: true },
             this.keyTitle,
             h("ul", { class: "x3d-key-tones" }, ...this.keyItems.map((k) => k.item)),
             this.keyNote,
+            this.keyMarks,
         );
         this.canvasWrap = h("div", { class: "x3d-canvas-wrap" }, this.canvas, this.labels, this.key, this.canvasNote, this.hoverLabel);
         this.legend = h("ul", { class: "legend x3d-legend", "aria-label": "3D Memory legend" });
@@ -584,6 +591,7 @@ export class Xray3dPanel {
             reducedMotion: () => this.reducedMotion(),
             frameStats: () => this.scene?.frameStats ?? null,
             sceneStats: () => (this.scene ? { ...this.scene.stats } : null),
+            placementMarkCounts: () => this.scene?.placementMarkCounts ?? null,
             palette: () => (this.palette ? { ...this.palette, tones: { ...this.palette.tones } } : null),
             colourBy: () => this.scale.by,
             blockTones: () => this.scene?.blockTones ?? [],
@@ -634,17 +642,14 @@ export class Xray3dPanel {
             this.hoverLabel.hidden = true;
         }
         this.renderCanvasNote();
-        if (this.showState.mode === "all") {
-            // What is said of the scene ("drawn one behind another", the legend's axes) is said only while there is one.
-            this.renderSummary();
-            this.renderLegend();
-        }
+        if (this.showState.mode === "all") this.renderSummary();
+        this.renderLegend();
     }
 
     /**
      * Shows the events at the replay cursor. Nothing is derived or drawn again
-     * while the last visible X-ray event and the number of visible X-ray
-     * events are the same (`xray3dStamp`); the first visible event's identity
+     * while the relevant X-ray and Inference events are the same
+     * (`xray3dStamp`); the first visible event's identity
      * is part of the check so another recording with the same ids is seen.
      * Another recording is told by `input.session` alone: a live session that
      * was trimmed, or got an event that sorts first, is the same recording.
@@ -741,13 +746,24 @@ export class Xray3dPanel {
         if (this.scene) {
             const tones = new Uint8Array(this.rows.length);
             const faulted: number[] = [];
+            const gpuBlocks: { index: number; share: number }[] = [];
+            const disagreements: number[] = [];
             for (const row of this.rows) {
                 tones[row.index] = rowTone(row, this.scaleOf(row));
                 if (row.faultedNow) {
                     faulted.push(row.index);
                 }
+                const share = row.placement?.gpuShare;
+                if (share != null && share > 0) {
+                    gpuBlocks.push({ index: row.index, share });
+                }
+                if (row.placement?.disagreement) {
+                    disagreements.push(row.index);
+                }
             }
-            const state: MemoryState = { tones, faulted, gpuFill: all ? this.gpuShown.map((g) => gpuShare(g.adapter)) : gpu.map(gpuShare) };
+            // In Hard faults the tone of "none" is most of the picture: marks on it are drawn quieter (`quietTone`).
+            const quietTone = this.scale.by === "faults" ? 0 : null;
+            const state: MemoryState = { tones, faulted, gpuBlocks, disagreements, quietTone, gpuFill: all ? this.gpuShown.map((g) => gpuShare(g.adapter)) : gpu.map(gpuShare) };
             this.scene.show(this.layout, state);
             this.scene.setSelected(this.selectedRow()?.index ?? null);
         }
@@ -777,6 +793,10 @@ export class Xray3dPanel {
     /** The scale a row's tone is fitted to: its own model's while several models are shown, else the model's. */
     private scaleOf(row: MemoryRow): ColourScale {
         return (row.model ? this.shown[row.model.slot]?.scale : undefined) ?? this.scale;
+    }
+
+    private factsOf(row: MemoryRow): string[] {
+        return this.showState.mode === "all" ? this.words().rowFacts(row) : rowFacts(row, this.scale);
     }
 
     /** The models whose rows are drawn and listed, in drawn order: every model shown, or the one model shown, or none. */
@@ -951,6 +971,9 @@ export class Xray3dPanel {
      * is away (its mode's data is not in view).
      */
     private shownSort(): SortState {
+        if (this.sort.key === "placement" && !hasPlacementColumn(this.activeFilter()?.rows ?? this.rows)) {
+            return FILE_ORDER;
+        }
         if (this.sort.key === "model" && this.showState.mode !== "all") {
             // As for "Last change": the "Model" column is away while one model is shown.
             return FILE_ORDER;
@@ -1022,7 +1045,8 @@ export class Xray3dPanel {
     /** The key inside the canvas frame in the mode shown: its name, heading, five entries (swatch and text) and note. */
     private renderKey(): void {
         const key = this.showState.mode === "all" ? this.words().key : colourKey(this.scale);
-        const stamp = `${this.scale.by}\u0001${key.label}\u0001${key.title}\u0001${key.note}\u0001${key.entries.map((e) => `${e.tone}:${e.text}`).join("\u0001")}`;
+        const marks = this.showState.mode === "all" ? this.words().keyMarks : this.webgl && !this.contextLost ? placementKey(this.rows) : [];
+        const stamp = `${this.scale.by}\u0001${key.label}\u0001${key.title}\u0001${key.note}\u0001${key.entries.map((e) => `${e.tone}:${e.text}`).join("\u0001")}\u0001${marks.map((m) => `${m.what}:${m.text}`).join("\u0001")}`;
         if (stamp === this.keyStamp) {
             return;
         }
@@ -1042,12 +1066,13 @@ export class Xray3dPanel {
         });
         this.keyNote.textContent = key.note;
         this.keyNote.hidden = key.note === "";
+        this.keyMarks.hidden = marks.length === 0;
+        this.keyMarks.replaceChildren(...marks.map((m) => h("li", { "data-mark": m.what }, h("span", { class: `swatch x3d-sw ${m.what}`, "aria-hidden": "true" }), m.text)));
         // The key has another size now: its box is measured again when the labels next need it.
         this.keyBox = null;
-        if (this.showState.mode === "all") {
-            // The labels of several models keep clear of the key (`placeLabels`), and the key has another size now.
-            this.scene?.invalidateLabels();
-        }
+        // The labels of several models keep clear of the key, and the scene is framed above a key that wraps
+        // (`placeLabels`): the key has another size now.
+        this.scene?.invalidateLabels();
     }
 
     /** "All models": the words of the state shown. Read by every part of the page that says something in that view. */
@@ -1146,7 +1171,8 @@ export class Xray3dPanel {
         // are coloured, so an empty layout has neither.
         const words = colourLegend(this.scale);
         const coloured = layout.mode !== "empty";
-        const stamp = `${this.webgl}|${layout.mode}|${rows}|${layout.gpu.length}|${reduced}|${this.model?.layerBucket ?? 1}|${traced}|${words.lead}|${words.note}|${words.tones.map((t) => `${t.tone}:${t.text}`).join("|")}`;
+        const placement = this.webgl && !this.contextLost ? placementLegend(this.rows) : [];
+        const stamp = `${this.webgl}|${layout.mode}|${rows}|${layout.gpu.length}|${reduced}|${this.model?.layerBucket ?? 1}|${traced}|${words.lead}|${words.note}|${words.tones.map((t) => `${t.tone}:${t.text}`).join("|")}|${placement.map((p) => p.text).join("|")}`;
         if (stamp === this.legendStamp) {
             return;
         }
@@ -1187,6 +1213,7 @@ export class Xray3dPanel {
             items.push(item("x3d-sw-gpu", `${where}: the process's VRAM (fill) against the adapter's dedicated memory (outline)`));
         }
         if (this.webgl && layout.blocks.length > 0) {
+            items.push(...placement.map((p) => item(p.what, p.text)));
             items.push(item("x3d-sw-selected", "Outline: the selected block"));
         }
         this.legend.hidden = items.length === 0;
@@ -1273,6 +1300,7 @@ export class Xray3dPanel {
             colour: this.scale,
             colourOf: (row) => this.scaleOf(row),
             changeSample: words.changeSample,
+            placementText: words.placementText,
             modelColumn: true,
             ...(words.nameHead === null ? {} : { nameHead: words.nameHead }),
             caption: words.caption,
@@ -1332,9 +1360,9 @@ export class Xray3dPanel {
         let text: string;
         if (this.showState.mode === "all") {
             const words = this.words().table;
-            text = words.count !== "" && this.tableOverflows && words.rows.some((r) => r.bytes !== null) ? `${words.count}${TABLE_SCROLL_CUE}` : words.count;
+            text = words.count !== "" && this.tableOverflows && words.rows.some((r) => r.bytes !== null) ? `${words.count}${words.scrollCue}` : words.count;
         } else {
-            text = tableCountText(this.rows.length, this.layout.mode === "layers" ? "layers" : "tensors", this.shownSort().key !== "file", this.tableOverflows);
+            text = tableCountText(this.rows.length, this.layout.mode === "layers" ? "layers" : "tensors", this.shownSort().key !== "file", this.tableOverflows, hasPlacementColumn(this.rows));
         }
         if (this.tableCount.textContent !== text) {
             this.tableCount.textContent = text;
@@ -1362,12 +1390,13 @@ export class Xray3dPanel {
         const gone = this.outcome.kind === "not-in-models" ? "not-in-models" : "not-in-model";
         // A selection of one model says which mapping it is of while its row is away: a tensor of that name may be on screen.
         const of = selected?.pinned ? selected.of : null;
+        const facts = row ? this.factsOf(row).join(" · ") : "";
         const stamp =
             selected === null || this.outcome.kind === "none"
                 ? "none"
                 : !row
                   ? `gone|${gone}|${selected.id}|${of === null ? "" : mappingNameText(of)}`
-                  : `${row.id}|${rowFacts(row, this.scaleOf(row)).join("|")}|${event?.event_id ?? ""}`;
+                  : `${row.id}|${facts}|${event?.event_id ?? ""}`;
         if (stamp === this.selectionStamp) {
             return;
         }
@@ -1392,7 +1421,7 @@ export class Xray3dPanel {
         }
         this.selection.replaceChildren(
             // While several models are shown the first fact is the model the tensor belongs to (`rowFacts`).
-            h("p", {}, h("strong", { class: "x3d-selected-name", text: `Selected ${row.name}` }), ` · ${rowFacts(row, this.scaleOf(row)).join(" · ")}`),
+            h("p", {}, h("strong", { class: "x3d-selected-name", text: `Selected ${row.name}` }), ` · ${facts}`),
             h("p", { class: "x3d-selection-actions" }, h("span", { class: "muted small", text: "Evidence: " }), open, clear),
         );
     }
@@ -1460,7 +1489,7 @@ export class Xray3dPanel {
             if (row) {
                 name = row.name;
                 // While several models are shown the first line names the row's model (`rowFacts`).
-                lines = rowFacts(row, this.scaleOf(row));
+                lines = this.factsOf(row);
                 // The swatch beside the name is the block's colour in the mode shown.
                 tone = TONES[rowTone(row, this.scaleOf(row))] ?? "";
             }
@@ -1497,12 +1526,20 @@ export class Xray3dPanel {
     private placeLabels(labels: ProjectedLabel[], width: number, height: number): void {
         const key = this.key;
         let avoid: { left: number; top: number; width: number; height: number }[] = [];
-        if (this.showState.mode === "all" && !key.hidden) {
-            const size = `${width}x${height}`;
-            if (this.keyBox === null || this.keyBoxFor !== size) {
-                this.keyBox = { left: key.offsetLeft, top: key.offsetTop, width: key.offsetWidth, height: key.offsetHeight };
-                this.keyBoxFor = size;
-            }
+        const size = `${width}x${height}`;
+        if (key.hidden) {
+            this.scene?.setBottomInset(0);
+        } else if (this.keyBox === null || this.keyBoxFor !== size) {
+            this.keyBox = { left: key.offsetLeft, top: key.offsetTop, width: key.offsetWidth, height: key.offsetHeight };
+            this.keyBoxFor = size;
+            // A key that wraps (the marks beside the tones in a narrow canvas) covers more of the scene's foot: the
+            // scene is framed above the rows after the first. One row is one entry's height.
+            const style = getComputedStyle(key);
+            const rows = key.clientHeight - (parseFloat(style.paddingTop) || 0) - (parseFloat(style.paddingBottom) || 0);
+            const row = this.keyItems[0]?.item.offsetHeight ?? 0;
+            this.scene?.setBottomInset(row > 0 && rows - row >= row / 2 ? rows - row : 0);
+        }
+        if (this.showState.mode === "all" && !key.hidden && this.keyBox) {
             avoid = [this.keyBox];
         }
         const kept = cullLabels(labels, width, height, avoid);
