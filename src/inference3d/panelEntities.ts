@@ -209,14 +209,16 @@ export function focusPlace(model: PipelineModel, focus: Focus | null): { target:
 
 /**
  * The focus a selection in 3D Inference sets. A model's row or a plane of a linked model: that model, and the
- * plane's layer. A model no model file of 3D Memory names: null, which clears the focus. A request of a linked
+ * plane's layer. A request of a linked
  * model: that model as a whole. An operator, or a request of no linked model: the model of the focus there is,
- * as a whole. Anything else (a stage, a KV pool, a token, an output event, a layer of no known model):
- * undefined, which leaves the focus as it is.
+ * as a whole. Anything else (a model no model file of 3D Memory names or one of its planes, a stage, a KV pool,
+ * a token, an output event, a layer of no known model): undefined, which leaves the focus as it is. A pick never
+ * clears the focus: the chip, another recording and the "One model" picker of 3D Memory do.
  */
-export function focusOfEntity(model: PipelineModel, id: string, current: Focus | null): Focus | null | undefined {
-    const linkedFocus = (index: number, layer: number | null): Focus | null =>
-        model.modelLinks[index] != null ? { model: modelFocus(model.models[index]!), layer, from: "inference" } : null;
+export function focusOfEntity(model: PipelineModel, id: string, current: Focus | null): Focus | undefined {
+    // A pick sets a focus when it can and never clears one: a model no model file names leaves the focus as it is.
+    const linkedFocus = (index: number, layer: number | null): Focus | undefined =>
+        model.modelLinks[index] != null ? { model: modelFocus(model.models[index]!), layer, from: "inference" } : undefined;
     const asModel = model.models.findIndex((m) => m.id === id);
     if (asModel >= 0) {
         return linkedFocus(asModel, null);

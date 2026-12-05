@@ -8,7 +8,7 @@
  * table) and opens its newest evidence event in the Inspector.
  */
 import { sameFocus, type Focus } from "../focus/focus";
-import { focusWords, type FocusWords } from "../focus/words";
+import { FOCUS_CLEARED, focusWords, type FocusWords } from "../focus/words";
 import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
 import { derivePipeline } from "./derive";
@@ -180,10 +180,14 @@ export class Inference3DPanel {
     private readonly probabilities: HTMLElement;
     private readonly legend: HTMLElement;
     private readonly selection: HTMLElement;
-    /** The linked focus: the chip that shows and clears it, and the readout line under the selection. */
+    /**
+     * The shared focus and the model link, in one row above the scene (`linkRow`): the readout line of the model
+     * link, the chip that shows the focus and clears it, and a live region that says when it was cleared.
+     */
     private readonly focusChip: HTMLButtonElement;
     private readonly linkLine: HTMLElement;
     private readonly linkRow: HTMLElement;
+    private readonly focusStatus: HTMLElement;
     /** The focus last given (`Inference3DInput.focus`), where it is here (`focusPlace`) and its words. */
     private focus: Focus | null = null;
     private focusEntity: string | null = null;
@@ -252,7 +256,9 @@ export class Inference3DPanel {
         this.focusChip.addEventListener("click", () => this.clearFocus());
         // Focusable from script only: the keyboard lands here when the chip it was on goes away.
         this.linkLine = h("p", { class: "muted small i3d-link", "data-testid": "focus-readout", tabindex: -1, hidden: true });
-        this.linkRow = h("div", { class: "i3d-link-row" }, this.linkLine, this.focusChip);
+        // Visually hidden and out of the flow: it moves nothing, and is read out when the chip clears the focus.
+        this.focusStatus = h("p", { class: "sr-only", role: "status", "aria-live": "polite", "data-testid": "focus-status" });
+        this.linkRow = h("div", { class: "i3d-link-row" }, this.linkLine, this.focusChip, this.focusStatus);
         this.table = h("div", { class: "i3d-table-wrap", tabindex: 0, role: "region", "aria-label": "Scene entities (text alternative)" });
         this.ridge = createTokenRidgeSection();
         this.summary = h("p", { id: "i3d-summary", class: "muted small i3d-summary" });
@@ -570,6 +576,8 @@ export class Inference3DPanel {
     private clearFocus(): void {
         const held = document.activeElement === this.focusChip;
         this.cb.onFocus?.(null);
+        // The line the keyboard goes to names the model link, which stands: the clear itself is announced.
+        this.focusStatus.textContent = FOCUS_CLEARED;
         // The chip is hidden now; a hidden control cannot keep the keyboard, which would fall to the page.
         if (held || document.activeElement === document.body) {
             (this.linkLine.hidden ? this.element : this.linkLine).focus({ preventScroll: true });
@@ -580,6 +588,10 @@ export class Inference3DPanel {
         this.placeFocus();
         const words = this.focusText;
         this.focusChip.hidden = words.chip === "";
+        if (words.chip !== "" && this.focusStatus.textContent !== "") {
+            // A focus again: the next clear is announced anew.
+            this.focusStatus.textContent = "";
+        }
         if (this.focusChip.textContent !== words.chip) {
             this.focusChip.textContent = words.chip;
             this.focusChip.setAttribute("aria-label", words.chipLabel);

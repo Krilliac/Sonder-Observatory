@@ -360,20 +360,27 @@ shown request has a single row or the scene cannot draw.
   also carry the model instance ID. An event without `model` keeps the layer id of stream and index. After
   `model.unload`, timing that names the model does not list it again; a new load does.
 - **Setting it here.** Selecting a plane or the model's row of a linked model sets the focus; selecting one of
-  a model that is not linked clears it. A request of a linked model sets the model as a whole.
+  a model that is not linked leaves the focus as it is. A request of a linked model sets the model as a whole.
 - **Receiving it.** The plane of the layer gets two frames, one inside the other, in the text colour; its
-  button in the stage rail and its row in "Scene entities" carry the word "linked", and the legend names the
+  button in the stage rail and its row in "Scene entities" carry the words "in focus", and the legend names the
   frame. Nothing is derived or laid out again for a focus change, the camera does not move and this tab's
   selection stays.
 - **When nothing can be framed** the chip says why. "not in this model: it has 28 layers" only for a layer at
   or beyond the `total_layers` the load reports, never from the number of planes drawn; "this model has no
   plane for it here" when timing covers other layers, names no model, or the load reports no count; or the
   model is not shown at the cursor.
-- **The chip** is beside the readout line, in a row directly above the scene that is always one row high: in
-  sight without scrolling, and the canvas does not move when it comes or goes. The row is there only in a
-  recording with X-ray events. Activating the chip leaves the keyboard on the readout line.
-- **Clearing.** The chip clears the focus in both tabs; so does selecting a plane or the row of a model that is
-  not linked, and another recording. Escape clears this tab's selection only.
+- **The row above the scene.** The readout line of the model link ("Model link: by name, synthetic-llama in
+  3D Memory.", the kind of link first) and, at its right, the chip of the focus ("Focus: layer 12"). Always
+  two text lines high, so the canvas does not move when the chip comes, goes or changes; in sight without
+  scrolling. The row is there only in a recording with X-ray events, so in a live session it appears with the
+  first X-ray event.
+- **Clearing.** The same rule as in 3D Memory: a pick never clears the focus. The chip clears it in both tabs
+  ("Focus cleared" is announced, and the keyboard goes to the readout line); so does another recording, and
+  the "One model" picker of 3D Memory. Escape clears this tab's selection only.
+- **Timing of one model.** Events that name the model land on one plane per layer in either order, with or
+  without the model instance ID, also when the load carries no ID or is not in view. Timing that names the
+  model under another model instance ID than the loaded one's is of an earlier load and draws nothing.
+  `model.unload` is read by the model's name, else by its model instance ID.
 
 Tests: `tests/inference3d/structure-planes.test.ts` (with the model of commit 868b60a as a baseline for
 recordings without `total_layers`), `tests/inference3d/linked-plane.test.ts`, `e2e/linked-focus.spec.ts`.

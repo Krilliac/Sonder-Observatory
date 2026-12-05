@@ -745,13 +745,13 @@ export const RULES: Rule[] = [
                     const where = `linked focus on ${layer === null ? "the model" : `layer ${layer}`} of ${s.label}`;
                     const chip: Said = { where: `${where}, chip`, text: words.chip };
                     [chip, { where: `${where}, chip label`, text: words.chipLabel }, { where: `${where}, readout`, text: words.readout }, { where: `${where}, legend`, text: words.legend }].forEach(keyed);
-                    if (words.readout !== "Linked to linked-model in 3D Inference (matched by model name only).") {
+                    if (words.readout !== "Model link: by name, linked-model in 3D Inference.") {
                         out.push(broke({ where: `${where}, readout`, text: words.readout }, "the model file is linked, by its name alone"));
                     }
                     const target = place.target;
                     const has = layer !== null && s.rows.length > 0 && layer < model.layerCount;
                     if (layer === null) {
-                        if (target?.kind !== "model" || words.chip !== "linked: model linked-model" || place.blocks.length > 0) {
+                        if (target?.kind !== "model" || words.chip !== "Focus: model linked-model" || place.blocks.length > 0) {
                             out.push(broke(chip, "a focus on the model as a whole names the model and frames nothing"));
                         }
                     } else if (!has) {
@@ -759,15 +759,15 @@ export const RULES: Rule[] = [
                         // file with no rows in view and no count may have the layer, and is not said to lack it.
                         const beyond = model.layerCount > 0 && layer >= model.layerCount;
                         const want = beyond
-                            ? `linked: layer ${layer} (not in this model: it has ${model.layerCount} ${model.layerCount === 1 ? "layer" : "layers"})`
-                            : `linked: layer ${layer} (no blocks for it in view)`;
+                            ? `Focus: layer ${layer} (not in this model: it has ${model.layerCount} ${model.layerCount === 1 ? "layer" : "layers"})`
+                            : `Focus: layer ${layer} (no blocks for it in view)`;
                         if (target?.kind !== (beyond ? "no-layer" : "no-place") || place.blocks.length > 0 || words.chip !== want) {
                             out.push(broke(chip, beyond ? `${s.label} reports ${model.layerCount} layers` : `${s.label} reports no layer count that rules layer ${layer} out`));
                         }
                     } else if (target?.kind !== "layer" || !slot) {
                         out.push(broke(chip, `${s.label} has layer ${layer} and blocks for it`));
                     } else {
-                        if (target.from > layer || target.to < layer || target.to >= model.layerCount || words.chip !== `linked: ${layerRangeText(target.from, target.to)}`) {
+                        if (target.from > layer || target.to < layer || target.to >= model.layerCount || words.chip !== `Focus: ${layerRangeText(target.from, target.to)}`) {
                             out.push(broke(chip, `layer ${layer} is not in the layers named`));
                         }
                         if ((target.to > target.from) !== (model.mode === "layers" && model.layerBucket > 1)) {

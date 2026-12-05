@@ -16,7 +16,7 @@
  * It reads the visible X-ray events and the linked Inference load and timing events.
  */
 import { loadedModels, sameFocus, type Focus, type LoadedModel } from "../focus/focus";
-import { focusWords, LINKED_MARK, type FocusWords } from "../focus/words";
+import { FOCUS_CLEARED, focusWords, LINKED_MARK, type FocusWords } from "../focus/words";
 import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
 import { fmtBytes, xrayMappingSuffix, xrayMappingTitle, type XrayGpuAdapter } from "../xray/model";
@@ -293,10 +293,14 @@ export class Xray3dPanel {
     private readonly legend: HTMLElement;
     private readonly summary: HTMLElement;
     private readonly selection: HTMLElement;
-    /** The linked focus: the chip that shows and clears it, and the readout line under the selection. */
+    /**
+     * The shared focus and the model link, in one row above the scene (`linkRow`): the readout line of the model
+     * link, the chip that shows the focus and clears it, and a live region that says when it was cleared.
+     */
     private readonly focusChip: HTMLButtonElement;
     private readonly linkLine: HTMLElement;
     private readonly linkRow: HTMLElement;
+    private readonly focusStatus: HTMLElement;
     private readonly gpuSection: HTMLElement;
     private readonly gpuList: HTMLElement;
     private readonly tableTitle: HTMLElement;
@@ -520,7 +524,9 @@ export class Xray3dPanel {
         this.focusChip.addEventListener("click", () => this.clearFocus());
         // Focusable from script only: the keyboard lands here when the chip it was on goes away.
         this.linkLine = h("p", { class: "muted small x3d-link", "data-testid": "focus-readout", tabindex: -1, hidden: true });
-        this.linkRow = h("div", { class: "x3d-link-row" }, this.linkLine, this.focusChip);
+        // Visually hidden and out of the flow: it moves nothing, and is read out when the chip clears the focus.
+        this.focusStatus = h("p", { class: "sr-only", role: "status", "aria-live": "polite", "data-testid": "focus-status" });
+        this.linkRow = h("div", { class: "x3d-link-row" }, this.linkLine, this.focusChip, this.focusStatus);
         this.gpuList = h("ul", { class: "x3d-gpu-list" });
         this.gpuTitle = h("h3", { id: "x3d-gpu-title", text: "GPU memory of the process" });
         this.gpuSection = h("section", { class: "x3d-gpu", "aria-labelledby": "x3d-gpu-title", hidden: true }, this.gpuTitle, this.gpuList);
@@ -827,6 +833,10 @@ export class Xray3dPanel {
         });
         const words = this.focusText;
         this.focusChip.hidden = words.chip === "";
+        if (words.chip !== "" && this.focusStatus.textContent !== "") {
+            // A focus again: the next clear is announced anew.
+            this.focusStatus.textContent = "";
+        }
         if (this.focusChip.textContent !== words.chip) {
             this.focusChip.textContent = words.chip;
             this.focusChip.setAttribute("aria-label", words.chipLabel);
@@ -844,6 +854,8 @@ export class Xray3dPanel {
     private clearFocus(): void {
         const held = document.activeElement === this.focusChip;
         this.cb.onFocus?.(null);
+        // The line the keyboard goes to names the model link, which stands: the clear itself is announced.
+        this.focusStatus.textContent = FOCUS_CLEARED;
         // The chip is hidden now; a hidden control cannot keep the keyboard, which would fall to the page.
         if (held || document.activeElement === document.body) {
             (this.linkLine.hidden ? this.element : this.linkLine).focus({ preventScroll: true });

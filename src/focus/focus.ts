@@ -278,10 +278,19 @@ export function createLoadedModels() {
             }
             return { model, dropped };
         },
-        /** A `model.unload` event (it carries the model's name). */
+        /** A `model.unload` event: the model by its name, else by its model instance ID. */
         unload(e: ObservatoryEvent, stream: string): LoadedChange {
-            const name = text(e.attributes.model);
             const names = byStream.get(stream);
+            let name = text(e.attributes.model);
+            if (name === null) {
+                // The protocol gives the name; an unload that carries the model instance ID alone is still read.
+                const id = text(e.model_instance_id);
+                for (const model of names?.values() ?? []) {
+                    if (id !== null && model.modelInstanceId === id) {
+                        name = model.name;
+                    }
+                }
+            }
             const dropped = name !== null ? (names?.get(name) ?? null) : null;
             if (dropped && name !== null) {
                 names!.delete(name);
@@ -316,6 +325,9 @@ export function createLoadedModels() {
                     }
                     model = make(e, stream, name);
                     names.set(name, model);
+                } else if (model.modelInstanceId === null && id !== null) {
+                    // The load gave no model instance ID (or is not in view): the model's own events tell it.
+                    model.modelInstanceId = id;
                 }
                 return model;
             }

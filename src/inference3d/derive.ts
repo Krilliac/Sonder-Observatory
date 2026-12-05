@@ -366,6 +366,8 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     const loaded = createLoadedModels();
     const memory = createMemoryLinks();
     const layerOwner = new Map<string, LoadedModel>();
+    /** Models whose planes are keyed by the name, no model instance ID being known yet. */
+    const nameKeyed = new Set<LoadedModel>();
     /**
      * A model that was unloaded, or replaced by a reload, takes the planes of the layer events that name it with
      * it. Planes of events that name no model stay, as they always did, and belong to no model from then on.
@@ -530,17 +532,35 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             f.layerEvents += 1;
             // SI emits `layer_index` (backend.layer.timing); `layer` is the legacy/proposed name.
             const index = int(e.attributes.layer_index) ?? int(e.attributes.layer);
-            if (index !== null && index >= 0) {
-                // An event that names its model keeps that model's planes apart from another model's on the stream.
-                const named = str(e.attributes.model);
-                const eventInstanceId = str(e.model_instance_id);
-                const owner = loaded.of(e, stream);
+            // An event that names its model keeps that model's planes apart from another model's on the stream.
+            const named = str(e.attributes.model);
+            const eventInstanceId = str(e.model_instance_id);
+            // The loaded model the event is about. A model known without a model instance ID takes the event's.
+            const owner = loaded.of(e, stream);
+            // Timing that names a loaded model under another model instance ID is of an earlier load of the name,
+            // which is no longer loaded: it draws nothing, and takes nothing from the model loaded now.
+            const stale = named !== null && owner !== null && eventInstanceId !== null && owner.modelInstanceId !== null && eventInstanceId !== owner.modelInstanceId;
+            if (index !== null && index >= 0 && !stale) {
                 // Timing that names a loaded model is that model's whether or not the event also carries the model
-                // instance ID: both kinds land on one plane per layer, under the id a structure plane has. An
-                // event whose ID is another one than the loaded model's (an earlier load of the name) keeps its own.
-                const ofOwner = named !== null && owner !== null && (eventInstanceId === null || owner.modelInstanceId === null || eventInstanceId === owner.modelInstanceId);
-                const modelInstanceId = ofOwner ? (owner.modelInstanceId ?? eventInstanceId) : eventInstanceId;
+                // instance ID: both kinds land on one plane per layer, under the id a structure plane has.
+                const modelInstanceId = named !== null && owner !== null ? owner.modelInstanceId : eventInstanceId;
+                if (owner !== null && owner.modelInstanceId !== null && nameKeyed.delete(owner)) {
+                    // Its planes so far were told by the name alone (no ID was known): they are the same planes.
+                    for (const [oldId, o] of [...layerOwner]) {
+                        const old = o === owner ? layers.get(oldId) : undefined;
+                        if (old && old.model !== null && old.modelInstanceId === null) {
+                            const newId = tupleKey("layer", stream, owner.modelInstanceId, String(old.layer));
+                            layers.delete(oldId);
+                            layerOwner.delete(oldId);
+                            layers.set(newId, { ...old, id: newId, modelInstanceId: owner.modelInstanceId });
+                            layerOwner.set(newId, owner);
+                        }
+                    }
+                }
                 const id = named === null ? tupleKey("layer", stream, String(index)) : tupleKey("layer", stream, modelInstanceId ?? named, String(index));
+                if (named !== null && owner !== null && modelInstanceId === null) {
+                    nameKeyed.add(owner);
+                }
                 let l = layers.get(id);
                 if (!l) {
                     l = {

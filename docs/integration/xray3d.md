@@ -1033,16 +1033,20 @@ events at the replay cursor, so the link works when the other tab has not been o
   producer instance (`si_instance_id`) it decides, and the model instance IDs are then not compared: the same
   producer with another model instance ID is a reload of the name and still that model (the rule of
   `resolveLoads`). Without a producer instance on a side the model instance IDs decide where both have one.
-  Otherwise the link is by the name alone, which the readout says ("matched by model name only"). Two loaded
-  models of that name and no ID to decide: no link ("No linked model: 2 models are named ..."). The line above
-  the scene always says which case holds.
+  Otherwise the link is by the name alone. Two loaded models of that name and no ID to decide: no link. The
+  readout line above the scene always says which case holds, with the kind of link first: "Model link: by
+  name, synthetic-llama in 3D Inference.", "Model link: by instance, ...", "Model link: none. 2 models are
+  named ...".
+- **Two things, two words.** "Model link" is the standing link between a model file and a loaded model; it
+  does not change when the focus is set or cleared. "Focus" is the shared focus: the chip ("Focus: layer 12"),
+  the words "in focus" on table rows and in the legend.
 - **Setting it here.** Selecting a block or a table row of a linked model file sets the focus to that model and
   the row's layer (a layer cell: its first layer; a tensor outside the layers: the model as a whole). Choosing
   a linked model file in the picker ("One model") sets the model as a whole. A row picked in a model file that
   is not linked leaves the focus as it is.
 - **Receiving it.** A layer set in 3D Inference gets two frames, one inside the other, around all of its blocks
-  (in "layers" mode around the layer cell that contains it; the chip then reads "linked: layers 12–15"). Its
-  table rows carry the word "linked", the table scrolls to the first of them, and the legend names the frame.
+  (in "layers" mode around the layer cell that contains it; the chip then reads "Focus: layers 12–15"). Its
+  table rows carry the words "in focus", the table scrolls to the first of them, and the legend names the frame.
   In "One model" the view goes to the linked model file; in "All models" a table filter on another model is
   removed. The camera, this tab's selection and the Inspector are not touched.
 - **When nothing can be framed** the chip stays and says why. "not in this model: it has 12 layers" only for a
@@ -1050,13 +1054,17 @@ events at the replay cursor, so the link works when the other tab has not been o
   when the file may have the layer and nothing is drawn for it (its tensor list has not arrived); unmapped at
   the cursor; not shown. Two model files shown that link to the one model: the first is framed and the chip
   says so.
-- **The chip** ("linked: layer 12") is beside the readout line, in a row directly above the scene that is
-  always one row high: it is in sight without scrolling and the scene does not move when it comes or goes.
-  The readout line is cut where the row has no room (its tooltip has all of it); the chip is not. Activating
-  the chip leaves the keyboard on the readout line.
-- **Clearing.** Three things clear the focus: the chip (the one control for it, in both tabs), choosing a
-  model file that is not linked in the picker of "One model", and another recording. Escape clears this tab's
-  selection only.
+- **The chip** ("Focus: layer 12") is at the right of the readout line, in a row directly above the scene
+  that is always two text lines high: it is in sight without scrolling and the scene does not move when it
+  comes, goes or changes. The readout line wraps onto the second line and a long chip wraps too; at
+  1024x768 and 1440x1000 neither is cut, also with the longest chip. In a view under about 640 px, or with a
+  very long model name, the line ends in an ellipsis after two lines: the kind of link is its first words and
+  stays, and its tooltip has all of it.
+- **Clearing.** One rule in both tabs: a pick sets a focus when it can and never clears one. Three things
+  clear the focus: the chip (in both tabs), choosing a model file that is not linked in the picker of "One
+  model", and another recording. Escape clears this tab's selection only. When the chip clears it, "Focus
+  cleared" is announced through a polite live region (visually hidden, so nothing moves) and the keyboard
+  goes to the readout line, which still names the model link.
 
 Every sentence comes from `focusWords` (`src/focus/words.ts`). Tests: `tests/focus`,
 `tests/xray3d/linked-layer.test.ts`, the linked-focus rule of `tests/xray3d/words-grid.ts`, and

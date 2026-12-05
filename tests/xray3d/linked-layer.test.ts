@@ -120,7 +120,7 @@ describe("memoryFocusPlace: a focus among the model files shown", () => {
         const place = memoryFocusPlace(focus(5), [LOADED], [side(waiting)], [waiting], false, empty);
         expect(place).toEqual({ target: { kind: "no-place" }, model: waiting, blocks: [] });
         const chip = focusWords({ tab: "memory", focus: focus(5), target: place.target, link: memoryLinkState([side(waiting)], [LOADED]), outlined: false }).chip;
-        expect(chip).toBe("linked: layer 5 (no blocks for it in view)");
+        expect(chip).toBe("Focus: layer 5 (no blocks for it in view)");
         // The count still rules out a layer beyond it.
         expect(memoryFocusPlace(focus(12), [LOADED], [side(waiting)], [waiting], false, empty).target).toEqual({ kind: "no-layer", layers: 12 });
     });
@@ -472,7 +472,7 @@ describe("the grid's rule for the linked focus sees a sentence that breaks it", 
     it("refuses a sentence of the linked focus that carries a model's key", () => {
         const c = state();
         const key = c.shown[0]!.model.key;
-        const broken = rule.check({ ...c, said: [...c.said, { where: "linked focus chip", text: `linked: layer 1 of ${key}` }] });
+        const broken = rule.check({ ...c, said: [...c.said, { where: "linked focus chip", text: `Focus: layer 1 of ${key}` }] });
         expect(broken).toHaveLength(1);
         expect(broken[0]).toContain("it carries the key");
     });

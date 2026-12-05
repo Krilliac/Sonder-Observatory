@@ -788,17 +788,18 @@
 /* ------------------------------------------------------------ linked focus */
 
 /*
- * The readout line of the link and, beside it, the chip that shows the shared focus and clears it. Directly above
- * the scene and always one row high: the height is the chip's whether or not the chip is there, and nothing wraps,
- * so the scene does not move when the chip comes, goes or changes. The line is cut where it has no room (its
- * `title` and the accessibility tree have all of it); the chip is never cut.
+ * The readout line of the model link and, at the right, the chip that shows the shared focus and clears it.
+ * Directly above the scene and always two text lines high, whatever it holds: the line wraps onto the second
+ * line and so does a long chip, and the scene does not move when the chip comes, goes or changes. A line that
+ * needs more than two lines (a view under about 640 px, a very long model name) ends in an ellipsis; it starts
+ * with the kind of link ("Model link: by name"), which therefore stays, and its `title` has all of it.
  */
 .i3d-link-row {
     display: flex;
     flex-wrap: nowrap;
     align-items: center;
     gap: var(--space-4);
-    height: 2rem;
+    height: 3rem;
     min-width: 0;
     margin-bottom: var(--space-2);
     overflow: hidden;
@@ -810,18 +811,26 @@
 }
 
 .i3d-link {
-    flex: 0 1 auto;
+    flex: 1 1 0;
     min-width: 0;
     margin: 0;
+    line-height: 1.35;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
     overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
+    overflow-wrap: anywhere;
 }
 
+/* The chip keeps its words: it wraps onto a second line before the readout line gives up its half. */
 .i3d-focus-chip {
     flex: none;
-    max-width: 100%;
-    white-space: nowrap;
+    max-width: 50%;
+    max-height: 100%;
+    white-space: normal;
+    text-align: left;
+    line-height: 1.2;
 }
 
 /* `button { display: inline-flex }` of the page would otherwise show a [hidden] chip. */

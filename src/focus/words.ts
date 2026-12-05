@@ -65,14 +65,22 @@ export interface FocusWords {
     chipLabel: string;
     /** The chip's `title`. */
     chipTitle: string;
-    /** The readout line under the scene; "" for none. */
+    /**
+     * The readout line above the scene: the standing link between the models ("Model link: by name, ..."), with
+     * the kind of link first so that it is what stays when the line has little room. "" for none.
+     */
     readout: string;
     /** The legend's entry for the outline; "" while none is drawn. */
     legend: string;
 }
 
-/** Beside a table row of the linked layer (3D Memory) and in the state of a linked entity row (3D Inference). */
-export const LINKED_MARK = "linked";
+/**
+ * Beside a table row of the layer the shared focus is on (3D Memory) and beside the plane's button and row
+ * (3D Inference). The focus has its own words ("Focus", "in focus"); "Model link" is the standing link of models.
+ */
+export const LINKED_MARK = "in focus";
+/** Announced (a polite live region) when the chip clears the focus: the readout line still names the model link. */
+export const FOCUS_CLEARED = "Focus cleared";
 /** The "Kind" of a model's row in the "Scene entities" table of 3D Inference. */
 export const MODEL_KIND = "model";
 /** The state of a layer plane that is drawn from the model's layer count alone. */
@@ -89,7 +97,7 @@ export function structureClause(planes: number): string {
     return planes === 0 ? "" : ` (${planes} from a model's layer count alone, without timing)`;
 }
 /** The chip's `title` in both tabs. */
-export const CHIP_TITLE = "Clear the link in 3D Inference and 3D Memory";
+export const CHIP_TITLE = "Clear the focus in 3D Inference and 3D Memory";
 
 /** "layer 12", or "layers 12–15" for a layer cell of several layers. */
 export function layerRangeText(from: number, to: number): string {
@@ -114,18 +122,18 @@ function chipText(input: FocusWordsInput): string {
     const what = focus.layer === null ? `model ${focus.model.name}` : `layer ${focus.layer}`;
     switch (target.kind) {
         case "model":
-            return `linked: ${what}`;
+            return `Focus: ${what}`;
         case "layer":
-            return `linked: ${layerRangeText(target.from, target.to)}${target.files !== undefined && target.files > 1 ? ` (framed in the first of ${target.files} model files linked to this model)` : ""}`;
+            return `Focus: ${layerRangeText(target.from, target.to)}${target.files !== undefined && target.files > 1 ? ` (first of ${target.files} linked model files framed)` : ""}`;
         case "no-layer":
-            return `linked: ${what} (not in this model: it has ${target.layers} ${target.layers === 1 ? "layer" : "layers"})`;
+            return `Focus: ${what} (not in this model: it has ${target.layers} ${target.layers === 1 ? "layer" : "layers"})`;
         case "no-place":
             // True whatever else is drawn: planes that name no model, or blocks of other layers, are not this layer's.
-            return input.tab === "inference" ? `linked: ${what} (this model has no plane for it here)` : `linked: ${what} (no blocks for it in view)`;
+            return input.tab === "inference" ? `Focus: ${what} (this model has no plane for it here)` : `Focus: ${what} (no blocks for it in view)`;
         case "away":
-            return `linked: ${focus.layer === null ? what : `${what} of ${focus.model.name}`} (model not shown at the replay cursor)`;
+            return `Focus: ${focus.layer === null ? what : `${what} of ${focus.model.name}`} (model not shown at the cursor)`;
         case "unmapped":
-            return `linked: ${what} (model file unmapped at the replay cursor)`;
+            return `Focus: ${what} (model file unmapped at the cursor)`;
     }
 }
 
@@ -136,19 +144,18 @@ function readoutText(input: FocusWordsInput): string {
         case "hidden":
             return "";
         case "ambiguous":
-            return `No linked model: ${link.count} models are named ${link.name}.`;
-        case "linked": {
-            const by = link.byName ? " (matched by model name only)" : "";
-            return input.tab === "memory" ? `Linked to ${link.names.join("; ")} in ${other}${by}.` : `Linked to ${other}: ${link.names.join("; ")}${by}.`;
-        }
+            return `Model link: none. ${link.count} models are named ${link.name}.`;
+        case "linked":
+            // The kind of link first: by the model's name alone, or by a producer or model instance ID.
+            return `Model link: ${link.byName ? "by name" : "by instance"}, ${link.names.join("; ")} in ${other}.`;
         case "none":
             if (input.tab === "inference") {
-                return `No linked model: no model file in ${other} names a model loaded here.`;
+                return `Model link: none. No model file in ${other} names a model loaded here.`;
             }
             if (link.siModel !== null) {
-                return `No linked model: no load of ${link.siModel} by Sonder Inference is in view on this node.`;
+                return `Model link: none. No load of ${link.siModel} by Sonder Inference is in view on this node.`;
             }
-            return `No linked model: X-ray names no Sonder Inference model for ${input.several ? "the model files shown" : "this model file"}.`;
+            return `Model link: none. X-ray names no Sonder Inference model for ${input.several ? "the model files shown" : "this model file"}.`;
     }
 }
 
@@ -160,11 +167,11 @@ export function focusWords(input: FocusWordsInput): FocusWords {
     const legend = !input.outlined || input.target?.kind !== "layer"
         ? ""
         : input.tab === "memory"
-          ? `Double frame: the linked ${cell ? "layer cell" : "layer"}, shared with ${other}`
-          : `Double frame around a plane: the linked layer, shared with ${other}`;
+          ? `Double frame: the ${cell ? "layer cell" : "layer"} in focus, shared with ${other}`
+          : `Double frame around a plane: the layer in focus, shared with ${other}`;
     return {
         chip,
-        chipLabel: chip === "" ? "" : `${chip}. Clear the link in both tabs.`,
+        chipLabel: chip === "" ? "" : `${chip}. Clear the focus in both tabs.`,
         chipTitle: CHIP_TITLE,
         readout: readoutText(input),
         legend,
