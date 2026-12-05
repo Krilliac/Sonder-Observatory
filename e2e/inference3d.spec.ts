@@ -242,6 +242,32 @@ test.describe("3D Inference", () => {
         await expect(page.locator("#inspector")).toContainText("inference.");
     });
 
+    for (const theme of ["dark", "light"] as const) {
+        test(`the KV pool row says who owns the sequence, in the ${theme} theme`, async ({ page }) => {
+            const events = ollamaPoolFixture({ synthetic: true });
+            const lastKv = [...events].reverse().find((e) => e.event_type.startsWith("kv."))!;
+            const last = events[events.length - 1]!;
+            const owner = {
+                ...lastKv,
+                event_id: "tel-kv-sequence-usage-1",
+                sequence: last.sequence + 1,
+                mono_ns: last.mono_ns + 1,
+                event_type: "kv.sequence.usage",
+                attributes: {
+                    scope: "physical", backend: "llamacpp", model_id: 1, model: "qwen3:14b", observed_ms: 1000,
+                    n_ctx: 4096, n_ctx_seq: 4096, n_seq: 1, kv_unified: true, shared_possible: false, delivery: "direct",
+                    sequences: [{ seq_id: 0, state: "active", cells: 120, pos_min: 0, pos_max: 119, request_id: "req-owner-1" }],
+                    sequences_truncated: false,
+                },
+            };
+            await openRecording(page, "kv-owner.ndjson", toNdjson([...events, owner]), `theme=${theme}`);
+            await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+            const row = page.locator(".i3d-table tbody tr").filter({ has: page.getByRole("cell", { name: "KV pool", exact: true }) }).filter({ hasText: "Sequence 0" });
+            await expect(row).toHaveCount(1);
+            await expect(row).toContainText("Sequence 0: in use by request req-owner-1");
+        });
+    }
+
     test("the scene follows the replay cursor", async ({ page }) => {
         await openRecording(page, "ollama-pool.ndjson", toNdjson(ollamaPoolFixture({ synthetic: true })));
         const output = page.locator('.i3d-stage-btn[data-entity="stage:output"]');

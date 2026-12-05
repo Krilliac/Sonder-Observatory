@@ -55,6 +55,27 @@ classes outside request lifecycle, stages, KV and scheduler do not contribute
 parent/run facts to this view. Inference's supported parent metadata is on
 the five request lifecycle types.
 
+### Who owns the KV cache (`kv.sequence.usage`)
+
+Sonder Inference sends `kv.sequence.usage` (physical, standard level): one snapshot of every sequence
+(slot) of a model's context, with `state` active, idle or empty, the request that holds it (or held it
+last) and how long it has been idle. The tab shows it as text in the KV pool row of the entity table
+(and so in the selection facts), after the physical gauge, one model at a time. No box, line or link
+is drawn for it, and the request id is text only.
+
+- One sequence: "Sequence 0: in use by request req-1", "Sequence 0: in use, request not reported",
+  "Sequence 0: idle 42 s at last report (last request req-1)" ("idle at last report" without an idle
+  time), "Sequence 0: empty".
+- More than one: "4 sequences: 2 in use, 1 idle, 1 empty; in use by requests a, b" (at most 3 ids, then
+  "and N more"). "no sequences reported" for an empty list.
+- "updates up to 10 s apart" when `delivery` is `batched`; "sequences share cells, so their lengths add
+  up to more than the pool" when the cells add up to more than `n_ctx`.
+
+The newest snapshot per `model_id` is kept (at most 64 sequences; malformed entries are dropped). A
+batched snapshot older by `observed_ms` than the direct one held does not replace it, a later
+`kv.pool.configured` clears it, and `model.unload` drops it. Without the event the row is unchanged.
+Tests: `tests/inference3d/kv-sequence-owner.test.ts`, `e2e/inference3d.spec.ts`.
+
 ## Availability ("Capabilities")
 
 Each producer stream gets a row with one chip per concept panel (Stage

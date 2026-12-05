@@ -33,7 +33,7 @@ describe("Sonder Inference real telemetry names", () => {
         expect(m.kvPools).toHaveLength(1);
         expect(m.kvPools[0]!.physical).toEqual([{
             modelId: "-", model: null, evictions: 0, evictedTokens: 0, evictedBytes: 0, lastEvictReason: null,
-            shifts: 0, shiftedTokens: 0, shiftedBytes: 0,
+            shifts: 0, shiftedTokens: 0, shiftedBytes: 0, sequences: null,
             nCtx: 4096, typeK: "f16", typeV: "q8_0", bytesPerToken: 1000, device: "gpu",
             cellsUsed: 1024, cellsTotal: 4096, bytesUsed: 1024000, bytesTotal: 4096000, occupancy: 0.25,
         }]);

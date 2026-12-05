@@ -8,7 +8,7 @@ import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
 import { layerOfModel, layerRunNumbers, MAX_CHUNKS, streamLabel } from "./derive";
 import { requestLabel, requestLabelsAt } from "./labels";
-import type { KvPhysical, KvPool, ModelEntity, PipelineModel } from "./model";
+import type { KvPhysical, KvPool, KvSequenceSnapshot, ModelEntity, PipelineModel } from "./model";
 import { STAGES } from "./model";
 import { fmtBytes, fmtMs, fmtProbabilityBasis, fmtRate } from "./panelViews";
 import type { TokenRidgeRow } from "./model";
@@ -592,9 +592,46 @@ function physicalOne(p: KvPhysical, label: boolean): string {
     if (p.shifts > 0) {
         parts.push(`${p.shifts} shifts (${p.shiftedTokens} tokens discarded, ${fmtBytes(p.shiftedBytes)})`);
     }
-    if (parts.length === 0) {
-        return "";
-    }
     const who = label ? `model ${p.model ?? p.modelId}: ` : "";
-    return ` · ${who}${parts.join(", ")}`;
+    const seq = p.sequences ? sequenceOwnerText(p.sequences) : [];
+    const head = parts.length === 0 ? "" : ` · ${who}${parts.join(", ")}`;
+    return head + seq.map((s) => ` · ${label && parts.length === 0 ? who : ""}${s}`).join("");
+}
+
+/** Who owns the sequences of the KV context, as plain sentences (one to three). Empty for no snapshot. */
+export function sequenceOwnerText(snap: KvSequenceSnapshot): string[] {
+    const list = snap.sequences;
+    const out: string[] = [];
+    if (list.length === 0) {
+        out.push("no sequences reported");
+    } else if (list.length === 1) {
+        const s = list[0]!;
+        if (s.state === "active") {
+            out.push(s.requestId !== null ? `Sequence ${s.seqId}: in use by request ${s.requestId}` : `Sequence ${s.seqId}: in use, request not reported`);
+        } else if (s.state === "idle") {
+            const idle = s.idleMs !== null ? `idle ${Math.round(s.idleMs / 1000)} s at last report` : "idle at last report";
+            out.push(`Sequence ${s.seqId}: ${idle}${s.lastRequestId !== null ? ` (last request ${s.lastRequestId})` : ""}`);
+        } else {
+            out.push(`Sequence ${s.seqId}: empty`);
+        }
+    } else {
+        const count = (state: string) => list.filter((s) => s.state === state).length;
+        const tally = [["in use", count("active")], ["idle", count("idle")], ["empty", count("empty")]]
+            .filter(([, n]) => (n as number) > 0)
+            .map(([label, n]) => `${n} ${label}`);
+        let text = `${list.length} sequences: ${tally.join(", ")}`;
+        const ids = list.filter((s) => s.state === "active" && s.requestId !== null).map((s) => s.requestId as string);
+        if (ids.length > 0) {
+            const shown = ids.slice(0, 3).join(", ");
+            text += `; in use by ${ids.length === 1 ? "request" : "requests"} ${shown}${ids.length > 3 ? ` and ${ids.length - 3} more` : ""}`;
+        }
+        out.push(text);
+    }
+    if (snap.delivery === "batched") {
+        out.push("updates up to 10 s apart");
+    }
+    if (snap.nCtx !== null && list.reduce((n, s) => n + s.cells, 0) > snap.nCtx) {
+        out.push("sequences share cells, so their lengths add up to more than the pool");
+    }
+    return out;
 }

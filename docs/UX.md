@@ -275,6 +275,7 @@ Every mapping needs a visible legend.
 The 3D Inference tab applies these to the reported request pipeline (depth =
 stages, rows = model × node, size = backend tokens, pulse = stage event rate,
 opacity = age); see [3D Inference notes](integration/inference3d.md).
+The KV pool row also says, in words, who holds each KV sequence (`kv.sequence.usage`), with no extra drawing.
 Beside Output it draws the probability bars of the newest token that has a
 candidates event, as before. The "Token alternatives" button in the camera
 row cuts to a close view of the last 32 such tokens of one request: one row
