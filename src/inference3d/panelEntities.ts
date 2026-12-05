@@ -21,6 +21,8 @@ export interface EntityRow {
     where: string;
     state: string;
     measures: string;
+    /** The measures with every request id in full, when `measures` shortens one; shown as the cell's and the selection's title. */
+    title?: string;
     evidence: string[];
 }
 
@@ -130,13 +132,18 @@ export function buildEntityRows(
     }
     for (const k of model.kvPools) {
         const frac = k.totalBlocks ? ` of ${k.totalBlocks}` : "";
+        const measuresWith = (full: boolean) =>
+            `${k.usedBlocks}${frac} blocks in use${k.occupancy !== null ? ` · occupancy ${(k.occupancy * 100).toFixed(0)}%` : ""} · ${k.reusedTokens} reused tokens${physicalReadout(k.physical, model.nowNs, full)}${k.logicalEvictions !== null ? ` · ${k.logicalEvictions} logical evictions` : ""}`;
+        const shortText = measuresWith(false);
+        const fullText = measuresWith(true);
         add({
             id: k.id,
             kind: "KV pool",
             label: streamLabel(k.stream),
             where: k.nodeId,
             state: k.level ?? "no pressure report",
-            measures: `${k.usedBlocks}${frac} blocks in use${k.occupancy !== null ? ` · occupancy ${(k.occupancy * 100).toFixed(0)}%` : ""} · ${k.reusedTokens} reused tokens${physicalReadout(k.physical)}${k.logicalEvictions !== null ? ` · ${k.logicalEvictions} logical evictions` : ""}`,
+            measures: shortText,
+            ...(fullText !== shortText ? { title: fullText } : {}),
             evidence: k.evidence,
         });
     }
@@ -481,7 +488,7 @@ export function renderEntityTable(
                 r.id === linked ? h("td", {}, btn, h("span", { class: "tag i3d-linked", text: LINKED_MARK })) : h("td", {}, btn),
                 h("td", { text: r.where }),
                 h("td", { text: r.state }),
-                h("td", { text: r.measures }),
+                h("td", { text: r.measures, ...(r.title ? { title: r.title } : {}) }),
                 h("td", { class: "mono", text: String(r.evidence.length) }),
             ),
         );
@@ -521,7 +528,7 @@ export function renderSelectionPanel(
     }
     const evidence = [...row.evidence].reverse().slice(0, 12);
     container.replaceChildren(
-        h("p", {}, h("strong", { text: `Selected ${row.kind} ${row.label}` }), ` · ${row.where} · ${row.state} · ${row.measures}`),
+        h("p", row.title ? { title: row.title } : {}, h("strong", { text: `Selected ${row.kind} ${row.label}` }), ` · ${row.where} · ${row.state} · ${row.measures}`),
         // What the pick means for the link (words.ts): it belongs to the selection, not to the readout line above the scene.
         ...(note === "" ? [] : [h("p", { class: "small i3d-selection-note", text: note })]),
         h(
@@ -563,11 +570,11 @@ export function renderFallbackTable(container: HTMLElement, model: PipelineModel
     container.replaceChildren(table);
 }
 
-function physicalReadout(list: KvPool["physical"]): string {
-    return list.map((p) => physicalOne(p, list.length > 1)).join("");
+function physicalReadout(list: KvPool["physical"], nowNs: number | null, fullIds: boolean): string {
+    return list.map((p) => physicalOne(p, list.length > 1, nowNs, fullIds)).join("");
 }
 
-function physicalOne(p: KvPhysical, label: boolean): string {
+function physicalOne(p: KvPhysical, label: boolean, nowNs: number | null, fullIds: boolean): string {
     const parts: string[] = [];
     if (p.cellsTotal !== null) {
         parts.push(`physical ${p.cellsUsed ?? 0}/${p.cellsTotal} cells`);
@@ -593,39 +600,71 @@ function physicalOne(p: KvPhysical, label: boolean): string {
         parts.push(`${p.shifts} shifts (${p.shiftedTokens} tokens discarded, ${fmtBytes(p.shiftedBytes)})`);
     }
     const who = label ? `model ${p.model ?? p.modelId}: ` : "";
-    const seq = p.sequences ? sequenceOwnerText(p.sequences) : [];
+    const seq = p.sequences ? sequenceOwnerText(p.sequences, nowNs, fullIds) : [];
     const head = parts.length === 0 ? "" : ` · ${who}${parts.join(", ")}`;
     return head + seq.map((s) => ` · ${label && parts.length === 0 ? who : ""}${s}`).join("");
 }
 
-/** Who owns the sequences of the KV context, as plain sentences (one to three). Empty for no snapshot. */
-export function sequenceOwnerText(snap: KvSequenceSnapshot): string[] {
+const ID_SHOWN = 24;
+
+/** A request id as the tab shows it: at most 24 characters, cut in the middle with an ellipsis. The full id is in the title. */
+export function shortRequestId(id: string): string {
+    const chars = [...id];
+    if (chars.length <= ID_SHOWN) {
+        return id;
+    }
+    const head = Math.ceil((ID_SHOWN - 1) / 2);
+    return `${chars.slice(0, head).join("")}…${chars.slice(chars.length - (ID_SHOWN - 1 - head)).join("")}`;
+}
+
+/** A span of milliseconds in the unit that reads best: seconds under a minute, then minutes, then hours. */
+function spanText(ms: number): string {
+    const s = Math.round(ms / 1000);
+    if (s < 60) {
+        return `${s} s`;
+    }
+    const min = Math.round(s / 60);
+    return min < 60 ? `${min} min` : `${Math.round(min / 60)} h`;
+}
+
+/**
+ * Who owns the sequences of the KV context, as plain sentences. Empty for no snapshot. `nowNs` is the replay cursor
+ * (mono_ns): an idle sequence says how long ago it was reported. `fullIds` keeps request ids whole (for the title).
+ */
+export function sequenceOwnerText(snap: KvSequenceSnapshot, nowNs: number | null = null, fullIds = false): string[] {
     const list = snap.sequences;
+    const id = (v: string) => (fullIds ? v : shortRequestId(v));
     const out: string[] = [];
+    const exact = !snap.truncated && snap.dropped === 0;
     if (list.length === 0) {
-        out.push("no sequences reported");
-    } else if (list.length === 1) {
+        out.push(snap.dropped > 0 ? "no sequence could be read" : "no sequences reported");
+    } else if (list.length === 1 && exact) {
         const s = list[0]!;
         if (s.state === "active") {
-            out.push(s.requestId !== null ? `Sequence ${s.seqId}: in use by request ${s.requestId}` : `Sequence ${s.seqId}: in use, request not reported`);
+            out.push(s.requestId !== null ? `Sequence ${s.seqId}: in use by request ${id(s.requestId)}` : `Sequence ${s.seqId}: in use, request not reported`);
         } else if (s.state === "idle") {
-            const idle = s.idleMs !== null ? `idle ${Math.round(s.idleMs / 1000)} s at last report` : "idle at last report";
-            out.push(`Sequence ${s.seqId}: ${idle}${s.lastRequestId !== null ? ` (last request ${s.lastRequestId})` : ""}`);
+            const age = nowNs !== null && nowNs - snap.atNs >= 1_000_000_000 ? `, ${spanText((nowNs - snap.atNs) / 1e6)} ago` : "";
+            const idle = s.idleMs !== null && s.idleMs >= 1000 ? `idle ${spanText(s.idleMs)} at last report` : "idle at last report";
+            out.push(`Sequence ${s.seqId}: ${idle}${age}`);
         } else {
             out.push(`Sequence ${s.seqId}: empty`);
         }
-    } else {
+    } else if (list.length > 0) {
         const count = (state: string) => list.filter((s) => s.state === state).length;
         const tally = [["in use", count("active")], ["idle", count("idle")], ["empty", count("empty")]]
             .filter(([, n]) => (n as number) > 0)
             .map(([label, n]) => `${n} ${label}`);
-        let text = `${list.length} sequences: ${tally.join(", ")}`;
+        const atLeast = snap.truncated || snap.dropped > 0 ? "at least " : "";
+        let text = `${atLeast}${list.length} ${list.length === 1 ? "sequence" : "sequences"}: ${tally.join(", ")}`;
         const ids = list.filter((s) => s.state === "active" && s.requestId !== null).map((s) => s.requestId as string);
         if (ids.length > 0) {
-            const shown = ids.slice(0, 3).join(", ");
+            const shown = ids.slice(0, 3).map(id).join(", ");
             text += `; in use by ${ids.length === 1 ? "request" : "requests"} ${shown}${ids.length > 3 ? ` and ${ids.length - 3} more` : ""}`;
         }
         out.push(text);
+    }
+    if (snap.dropped > 0) {
+        out.push(`${snap.dropped} ${snap.dropped === 1 ? "entry" : "entries"} could not be read`);
     }
     if (snap.delivery === "batched") {
         out.push("updates up to 10 s apart");

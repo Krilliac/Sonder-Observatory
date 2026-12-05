@@ -559,7 +559,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         // ----- KV pool (logical blocks + physical backend KV)
         if (t.startsWith("kv.")) {
             f.kvEvents += 1;
-            const isPhysicalKv = t === "kv.pool.configured" || t === "kv.usage" || t === "kv.shifted" || e.attributes.scope === "physical";
+            const isPhysicalKv = t === "kv.pool.configured" || t === "kv.usage" || t === "kv.sequence.usage" || t === "kv.shifted" || e.attributes.scope === "physical";
             if (isPhysicalKv) {
                 f.kvPhysicalEvents += 1;
             } else if (!t.startsWith("kv.checkpoint.")) {
@@ -1298,6 +1298,10 @@ function physFor(pool: KvPool, e: ObservatoryEvent): KvPhysical {
 
 const MAX_SEQUENCES = 64;
 
+function nonNegative(n: number | null): number | null {
+    return n !== null && n >= 0 ? n : null;
+}
+
 /** The snapshot an event gives, or the stored one when a batched event is older than a direct one already held. */
 function sequenceSnapshot(e: ObservatoryEvent, phys: KvPhysical): KvSequenceSnapshot | null {
     const a = e.attributes;
@@ -1308,7 +1312,7 @@ function sequenceSnapshot(e: ObservatoryEvent, phys: KvPhysical): KvSequenceSnap
         return held;
     }
     const raw = Array.isArray(a.sequences) ? (a.sequences as unknown[]) : [];
-    const sequences: KvSequence[] = [];
+    const sequences = new Map<number, KvSequence>();
     let dropped = 0;
     let past = false;
     for (const item of raw) {
@@ -1318,25 +1322,26 @@ function sequenceSnapshot(e: ObservatoryEvent, phys: KvPhysical): KvSequenceSnap
         const state = o?.state;
         if (!o || seqId === null || seqId < 0 || cells === null || cells < 0 || (state !== "active" && state !== "idle" && state !== "empty")) {
             dropped += 1;
-        } else if (sequences.length >= MAX_SEQUENCES) {
+        } else if (!sequences.has(seqId) && sequences.size >= MAX_SEQUENCES) {
             past = true;
         } else {
-            sequences.push({
+            // One entry per seq_id: a repeat replaces the earlier one.
+            sequences.set(seqId, {
                 seqId,
                 state,
                 cells,
                 requestId: state === "active" ? str(o.request_id) : null,
-                lastRequestId: state === "idle" ? str(o.last_request_id) : null,
-                idleMs: state === "idle" ? int(o.idle_ms) : null,
+                idleMs: state === "idle" ? nonNegative(int(o.idle_ms)) : null,
             });
         }
     }
     return {
         observedMs,
+        atNs: e.mono_ns,
         delivery,
         nCtx: int(a.n_ctx),
         sharedPossible: typeof a.shared_possible === "boolean" ? a.shared_possible : null,
-        sequences,
+        sequences: [...sequences.values()].sort((x, y) => x.seqId - y.seqId),
         dropped,
         truncated: a.sequences_truncated === true || past,
     };

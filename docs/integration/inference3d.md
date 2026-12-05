@@ -64,14 +64,19 @@ last) and how long it has been idle. The tab shows it as text in the KV pool row
 is drawn for it, and the request id is text only.
 
 - One sequence: "Sequence 0: in use by request req-1", "Sequence 0: in use, request not reported",
-  "Sequence 0: idle 42 s at last report (last request req-1)" ("idle at last report" without an idle
-  time), "Sequence 0: empty".
+  "Sequence 0: idle at last report" and "Sequence 0: empty". An idle sequence adds how long ago the
+  report was, from the event to the replay cursor (", 12 s ago", ", 5 min ago", ", 2 h ago"), and its
+  `idle_ms` when that is one second or more ("idle 42 s at last report"). With one slot the idle report
+  comes at release, so `idle_ms` alone is about 0. `last_request_id` is not sent and not read.
 - More than one: "4 sequences: 2 in use, 1 idle, 1 empty; in use by requests a, b" (at most 3 ids, then
-  "and N more"). "no sequences reported" for an empty list.
+  "and N more"). When the list was cut or entries were left out the count says "at least 64 sequences",
+  plus "N entries could not be read" for malformed ones; "no sequences reported" only for an empty list.
+- A request id over 24 characters is cut in the middle ("req-xxxxxxxx…xxxxxxxxxxx"); the whole id is
+  in the title of the cell and of the selection line, and long text wraps.
 - "updates up to 10 s apart" when `delivery` is `batched`; "sequences share cells, so their lengths add
   up to more than the pool" when the cells add up to more than `n_ctx`.
 
-The newest snapshot per `model_id` is kept (at most 64 sequences; malformed entries are dropped). A
+The newest snapshot per `model_id` is kept (at most 64 sequences, one per `seq_id`; malformed entries and a negative `idle_ms` are dropped). A
 batched snapshot older by `observed_ms` than the direct one held does not replace it, a later
 `kv.pool.configured` clears it, and `model.unload` drops it. Without the event the row is unchanged.
 Tests: `tests/inference3d/kv-sequence-owner.test.ts`, `e2e/inference3d.spec.ts`.

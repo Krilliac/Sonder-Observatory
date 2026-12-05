@@ -175,18 +175,19 @@ export interface KvSequence {
     state: "active" | "idle" | "empty";
     cells: number;
     requestId: string | null;
-    lastRequestId: string | null;
     idleMs: number | null;
 }
 
 /** The newest `kv.sequence.usage` of one model: the sequences as reported (at most 64) and how the event arrived. */
 export interface KvSequenceSnapshot {
     observedMs: number | null;
+    /** `mono_ns` of the event, to age the report against the replay cursor. */
+    atNs: number;
     delivery: "direct" | "batched" | null;
     nCtx: number | null;
     sharedPossible: boolean | null;
     sequences: KvSequence[];
-    /** Entries of the newest event that were malformed (or past 64) and left out. */
+    /** Entries of the newest event that were malformed and left out (entries past 64 are not counted here: see `truncated`). */
     dropped: number;
     /** The producer cut its list (`sequences_truncated`) or more than 64 entries came. */
     truncated: boolean;

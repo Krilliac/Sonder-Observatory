@@ -44,11 +44,27 @@ describe("kv.sequence.usage: owner text", () => {
         expect(lines([usage(1, [active(0, undefined)])])).toContain("Sequence 0: in use, request not reported");
     });
 
-    it("one idle sequence with and without idle time and last request", () => {
-        expect(lines([usage(1, [idle(0, { idle_ms: 42000, last_request_id: "req-3" })])])).toContain("Sequence 0: idle 42 s at last report (last request req-3)");
-        expect(lines([usage(1, [idle(0, { last_request_id: "req-3" })])])).toContain("Sequence 0: idle at last report (last request req-3)");
-        expect(lines([usage(1, [idle(0, { idle_ms: 5000 })])])).toContain("Sequence 0: idle 5 s at last report");
-        expect(lines([usage(1, [idle(0)])])).not.toContain("last request");
+    it("one idle sequence says idle at last report, with the report's age and a long idle time scaled", () => {
+        const rowAt = (ms: number, extra: Seq, nowMs?: number) => {
+            const events = [usage(ms, [idle(0, extra)])];
+            const m = derivePipeline(events, nowMs === undefined ? {} : { nowNs: nowMs * 1_000_000 });
+            return [...buildEntityRows(m, events, () => "0s").values()].find((r) => r.kind === "KV pool")!.measures;
+        };
+        // At the report itself: no age, and a 0 s idle time is left out.
+        expect(rowAt(1, { idle_ms: 0 })).toContain("Sequence 0: idle at last report");
+        expect(rowAt(1, { idle_ms: 0 })).not.toContain(" ago");
+        expect(rowAt(1, { idle_ms: 0 })).not.toContain("0 s");
+        // The cursor 12 s later.
+        expect(rowAt(1000, {}, 13000)).toContain("Sequence 0: idle at last report, 12 s ago");
+        expect(rowAt(1000, {}, 1000 + 5 * 60_000)).toContain("idle at last report, 5 min ago");
+        expect(rowAt(1000, {}, 1000 + 2 * 3600_000)).toContain("idle at last report, 2 h ago");
+        // A real idle time stays, in a readable unit.
+        expect(rowAt(1, { idle_ms: 42000 })).toContain("Sequence 0: idle 42 s at last report");
+        expect(rowAt(1, { idle_ms: 7_200_000 })).toContain("idle 2 h at last report");
+        expect(rowAt(1, { idle_ms: -3000 })).toContain("Sequence 0: idle at last report");
+        // The producer no longer sends last_request_id: it is not read.
+        expect(rowAt(1, { last_request_id: "req-secret" })).not.toContain("req-secret");
+        expect(rowAt(1, { last_request_id: "req-secret" })).not.toContain("last request");
     });
 
     it("one empty sequence", () => {
@@ -61,6 +77,39 @@ describe("kv.sequence.usage: owner text", () => {
         const many = lines([usage(1, [0, 1, 2, 3, 4].map((i) => active(i, `r${i}`, 10)))]);
         expect(many).toContain("5 sequences: 5 in use; in use by requests r0, r1, r2 and 2 more");
         expect(lines([usage(1, [active(0, "solo"), empty(1)])])).toContain("2 sequences: 1 in use, 1 empty; in use by request solo");
+    });
+
+    it("a cut list or dropped entries never read as the whole list", () => {
+        const n = (count: number) => Array.from({ length: count }, (_, i) => empty(i));
+        expect(lines([usage(1, n(65))])).toContain("at least 64 sequences: 64 empty");
+        expect(lines([usage(1, n(65))])).not.toContain("; 64 sequences");
+        expect(lines([usage(1, [empty(0), empty(1)], { sequences_truncated: true })])).toContain("at least 2 sequences: 2 empty");
+        expect(lines([usage(1, [null, { seq_id: 0 }])])).toContain("no sequence could be read");
+        expect(lines([usage(1, [null, { seq_id: 0 }])])).toContain("2 entries could not be read");
+        expect(lines([usage(1, [null, { seq_id: 0 }])])).not.toContain("no sequences reported");
+        const one = lines([usage(1, [active(0, "req-1"), null])]);
+        expect(one).toContain("at least 1 sequence: 1 in use; in use by request req-1");
+        expect(one).toContain("1 entry could not be read");
+        expect(one).not.toContain("Sequence 0:");
+    });
+
+    it("a request id over 24 characters is cut in the middle, with the full id in the title", () => {
+        const long = "req-" + "x".repeat(236);
+        const events = [usage(1, [active(0, long)])];
+        const row = rowOf(events);
+        expect(row.measures).toContain("Sequence 0: in use by request req-xxxxxxxx…xxxxxxxxxxx");
+        expect(row.measures).not.toContain(long);
+        expect(row.title).toContain(long);
+        const short = rowOf([usage(1, [active(0, "req-short")])]);
+        expect(short.title).toBeUndefined();
+        const many = rowOf([usage(1, [active(0, long), active(1, "b")])]);
+        expect(many.measures).not.toContain(long);
+        expect(many.title).toContain(long);
+    });
+
+    it("one entry per seq_id: the newest of a repeat wins", () => {
+        const snap = pool([usage(1, [active(0, "a"), active(0, "b"), empty(1)])]).physical[0]!.sequences!;
+        expect(snap.sequences.map((x) => [x.seqId, x.requestId])).toEqual([[0, "b"], [1, null]]);
     });
 
     it("batched delivery says updates are up to 10 s apart; direct does not", () => {
@@ -123,11 +172,11 @@ describe("kv.sequence.usage: derive", () => {
     it("two models keep their own snapshots, labelled by model", () => {
         const events = [
             usage(1, [active(0, "chat-req")]),
-            usage(2, [idle(0, { idle_ms: 3000, last_request_id: "emb-req" })], { model_id: 2, model: "embed.gguf" }),
+            usage(2, [idle(0, { idle_ms: 3000 })], { model_id: 2, model: "embed.gguf" }),
         ];
         const m = lines(events);
         expect(m).toContain("model chat.gguf: Sequence 0: in use by request chat-req");
-        expect(m).toContain("model embed.gguf: Sequence 0: idle 3 s at last report (last request emb-req)");
+        expect(m).toContain("model embed.gguf: Sequence 0: idle 3 s at last report");
     });
 
     it("a stale lower model_id of the same model is ignored", () => {
@@ -154,7 +203,7 @@ describe("kv.sequence.usage: derive", () => {
         const snap = pool([usage(1, [active(0, "ok"), null, "x", { seq_id: 1, state: "weird", cells: 1 }, { seq_id: "2", state: "idle", cells: 1 }, { seq_id: 3, state: "idle" }, empty(4)])]).physical[0]!.sequences!;
         expect(snap.sequences.map((s) => s.seqId)).toEqual([0, 4]);
         expect(snap.dropped).toBe(5);
-        expect(lines([usage(1, [active(0, "ok"), null])])).toContain("Sequence 0: in use by request ok");
+        expect(lines([usage(1, [active(0, "ok"), null])])).toContain("in use by request ok");
     });
 
     it("a missing sequences array is an empty snapshot, not a crash", () => {

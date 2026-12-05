@@ -7,7 +7,7 @@ import { themeVariables, type ThemeName } from "../src/design/tokens";
 import { deepSyntheticFixture, ollamaPoolFixture, tokenRidgeFixture, toNdjson } from "../src/inference3d/fixtures";
 import type { RidgeDrawn, RidgeScreenBox, ScenePalette } from "../src/inference3d/scene";
 import { ridgeRowTone } from "../src/inference3d/tokenRidge";
-import { inspectorEventId, openFixture, scrubTo, shot } from "./helpers";
+import { inspectorEventId, openFixture, scrubTo, shot, wideFont } from "./helpers";
 
 /**
  * 3D Inference tab (src/inference3d). Two recordings are uploaded as files:
@@ -242,29 +242,66 @@ test.describe("3D Inference", () => {
         await expect(page.locator("#inspector")).toContainText("inference.");
     });
 
+    /** The ollama pool plus one kv.sequence.usage naming `requestId` as the owner of sequence 0. */
+    const kvOwnerRecording = (requestId: string): string => {
+        const events = ollamaPoolFixture({ synthetic: true });
+        const lastKv = [...events].reverse().find((e) => e.event_type.startsWith("kv."))!;
+        const last = events[events.length - 1]!;
+        const owner = {
+            ...lastKv,
+            event_id: "tel-kv-sequence-usage-1",
+            sequence: last.sequence + 1,
+            mono_ns: last.mono_ns + 1,
+            event_type: "kv.sequence.usage",
+            attributes: {
+                scope: "physical", backend: "llamacpp", model_id: 1, model: "qwen3:14b", observed_ms: 1000,
+                n_ctx: 4096, n_ctx_seq: 4096, n_seq: 1, kv_unified: true, shared_possible: false, delivery: "direct",
+                sequences: [{ seq_id: 0, state: "active", cells: 120, pos_min: 0, pos_max: 119, request_id: requestId }],
+                sequences_truncated: false,
+            },
+        };
+        return toNdjson([...events, owner]);
+    };
+    const kvOwnerRow = (page: Page) =>
+        page.locator(".i3d-table tbody tr").filter({ has: page.getByRole("cell", { name: "KV pool", exact: true }) }).filter({ hasText: "Sequence 0" });
+
     for (const theme of ["dark", "light"] as const) {
         test(`the KV pool row says who owns the sequence, in the ${theme} theme`, async ({ page }) => {
-            const events = ollamaPoolFixture({ synthetic: true });
-            const lastKv = [...events].reverse().find((e) => e.event_type.startsWith("kv."))!;
-            const last = events[events.length - 1]!;
-            const owner = {
-                ...lastKv,
-                event_id: "tel-kv-sequence-usage-1",
-                sequence: last.sequence + 1,
-                mono_ns: last.mono_ns + 1,
-                event_type: "kv.sequence.usage",
-                attributes: {
-                    scope: "physical", backend: "llamacpp", model_id: 1, model: "qwen3:14b", observed_ms: 1000,
-                    n_ctx: 4096, n_ctx_seq: 4096, n_seq: 1, kv_unified: true, shared_possible: false, delivery: "direct",
-                    sequences: [{ seq_id: 0, state: "active", cells: 120, pos_min: 0, pos_max: 119, request_id: "req-owner-1" }],
-                    sequences_truncated: false,
-                },
-            };
-            await openRecording(page, "kv-owner.ndjson", toNdjson([...events, owner]), `theme=${theme}`);
+            await openRecording(page, "kv-owner.ndjson", kvOwnerRecording("req-owner-1"), `theme=${theme}`);
             await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
-            const row = page.locator(".i3d-table tbody tr").filter({ has: page.getByRole("cell", { name: "KV pool", exact: true }) }).filter({ hasText: "Sequence 0" });
+            const row = kvOwnerRow(page);
             await expect(row).toHaveCount(1);
             await expect(row).toContainText("Sequence 0: in use by request req-owner-1");
+        });
+    }
+
+    for (const width of [1024, 320]) {
+        test(`a 240-character request id stays inside the KV row and the selection at ${width} px in a wide font`, async ({ page }) => {
+            const long = `req-${"x".repeat(236)}`;
+            await wideFont(page);
+            await page.setViewportSize({ width, height: 768 });
+            await openRecording(page, "kv-owner-long.ndjson", kvOwnerRecording(long));
+            const row = kvOwnerRow(page);
+            await expect(row).toHaveCount(1);
+            await expect(row).toContainText("Sequence 0: in use by request req-");
+            await expect(row).not.toContainText(long);
+            await row.getByRole("button").click();
+            const selection = page.locator(".i3d-selection p").first();
+            await expect(selection).toContainText("Sequence 0: in use by request req-");
+            await expect(selection).toHaveAttribute("title", new RegExp(long));
+            // Row and selection stay inside their own boxes, and the page does not scroll sideways.
+            const fits = await page.evaluate(() => {
+                const cell = [...document.querySelectorAll<HTMLElement>(".i3d-table tbody tr td")].find((c) => c.textContent?.includes("Sequence 0"))!;
+                const p = document.querySelector<HTMLElement>(".i3d-selection p")!;
+                const wrap = document.querySelector<HTMLElement>(".i3d-table-wrap")!;
+                return {
+                    cellFits: cell.scrollWidth <= cell.clientWidth + 1,
+                    tableFits: wrap.scrollWidth <= wrap.clientWidth + 1,
+                    selectionFits: p.scrollWidth <= p.clientWidth + 1,
+                    pageFits: document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1,
+                };
+            });
+            expect(fits).toEqual({ cellFits: true, tableFits: true, selectionFits: true, pageFits: true });
         });
     }
 
