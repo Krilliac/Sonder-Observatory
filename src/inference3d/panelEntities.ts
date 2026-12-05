@@ -3,7 +3,7 @@
  * fallback table for the 3D Inference tab.
  */
 import { matchFocus, type Focus, type FocusModel } from "../focus/focus";
-import { LINKED_MARK, MODEL_KIND, modelRowLink, modelRowState, STRUCTURE_STATE, type FocusLinkState, type FocusTarget } from "../focus/words";
+import { LINKED_MARK, MODEL_KIND, modelRowLink, modelRowState, STRUCTURE_MEASURES, STRUCTURE_STATE, type FocusLinkState, type FocusTarget } from "../focus/words";
 import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
 import { layerOfModel, MAX_CHUNKS, streamLabel } from "./derive";
@@ -70,7 +70,7 @@ export function buildEntityRows(
                 label: `L${l.layer}${l.layerCount !== null ? ` of ${l.layerCount}` : ""}`,
                 where: l.model !== null ? `${l.model} · ${streamLabel(l.stream)}` : streamLabel(l.stream),
                 state: STRUCTURE_STATE,
-                measures: "no layer events",
+                measures: STRUCTURE_MEASURES,
                 evidence: l.evidence,
             });
             continue;
@@ -202,7 +202,9 @@ export function focusPlace(model: PipelineModel, focus: Focus | null): { target:
     if (layer) {
         return { target: { kind: "layer", from: layer.layer, to: layer.layer }, entity: layer.id, plane: layer.id };
     }
-    return { target: own.length === 0 ? { kind: "no-planes" } : { kind: "no-layer", layers: owner.totalLayers ?? own.length }, entity: null, plane: null };
+    // "Not in this model" only against the count the load reports; the number of planes drawn is not a layer count.
+    const beyond = owner.totalLayers !== null && focus.layer >= owner.totalLayers;
+    return { target: beyond ? { kind: "no-layer", layers: owner.totalLayers! } : { kind: "no-place" }, entity: null, plane: null };
 }
 
 /**

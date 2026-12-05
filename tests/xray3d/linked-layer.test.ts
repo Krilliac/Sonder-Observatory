@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BufferGeometry, InstancedMesh, Material, Vector2, type Mesh, type Object3D, type PerspectiveCamera, type WebGLRenderer } from "three";
 import { linkedBlocks, type Focus, type FocusModel } from "../../src/focus/focus";
+import { focusWords } from "../../src/focus/words";
 import { layoutModel, layoutModels, type MemoryLayout } from "../../src/xray3d/layout";
 import type { Xray3dModel } from "../../src/xray3d/model";
 import { focusOfMemoryPick, memoryFocusModel, memoryFocusPlace, memoryLink, memoryLinkState, type LinkedSide } from "../../src/xray3d/readout";
@@ -104,10 +105,48 @@ describe("memoryFocusPlace: a focus among the model files shown", () => {
         expect(place.blocks).toEqual([3]);
     });
 
-    it("outlines nothing for a layer the model file does not have, and says how many it has", () => {
-        const place = memoryFocusPlace(focus(40), [LOADED], [side(model)], [model], false, layout);
-        expect(place.target).toEqual({ kind: "no-layer", layers: 12 });
-        expect(place.blocks).toEqual([]);
+    it("outlines nothing for a layer at or beyond the count X-ray reports, and says that count", () => {
+        for (const layer of [12, 40]) {
+            const place = memoryFocusPlace(focus(layer), [LOADED], [side(model)], [model], false, layout);
+            expect(place.target).toEqual({ kind: "no-layer", layers: 12 });
+            expect(place.blocks).toEqual([]);
+        }
+    });
+
+    it("does not say a mapped file lacks a layer it has when its tensor list is not in view (12 layers reported)", () => {
+        // Mapped, 12 layers reported, no sample and no table yet: nothing to draw.
+        const waiting = tensorModel([], linkedTo({ mode: "none", layerCount: 12, tableSeq: null, tableComplete: false, tableState: "awaited", lastSampleNs: 0 }));
+        const empty = layoutModel(waiting, []);
+        const place = memoryFocusPlace(focus(5), [LOADED], [side(waiting)], [waiting], false, empty);
+        expect(place).toEqual({ target: { kind: "no-place" }, model: waiting, blocks: [] });
+        const chip = focusWords({ tab: "memory", focus: focus(5), target: place.target, link: memoryLinkState([side(waiting)], [LOADED]), outlined: false }).chip;
+        expect(chip).toBe("linked: layer 5 (no blocks for it in view)");
+        // The count still rules out a layer beyond it.
+        expect(memoryFocusPlace(focus(12), [LOADED], [side(waiting)], [waiting], false, empty).target).toEqual({ kind: "no-layer", layers: 12 });
+    });
+
+    it("does not give a count for a file that reports none", () => {
+        const waiting = tensorModel([], linkedTo({ mode: "none", layerCount: 0, tableSeq: null, lastSampleNs: 0 }));
+        expect(memoryFocusPlace(focus(400), [LOADED], [side(waiting)], [waiting], false, layoutModel(waiting, [])).target).toEqual({ kind: "no-place" });
+    });
+
+    it("frames the first of two model files shown that link to the one model, and says there are two", () => {
+        const a = mappedModel("xr-1", 1, 12, linkedTo());
+        const b = mappedModel("xr-1", 2, 12, linkedTo());
+        const several = layoutModels(
+            [
+                { model: a, label: "a", process: "p" },
+                { model: b, label: "b", process: "p" },
+            ],
+            new Map(),
+        );
+        const place = memoryFocusPlace(focus(7), [LOADED], [side(a), side(b)], [a, b], true, several);
+        const slot = several.models.find((m) => m.key === a.key)!;
+        expect(place.model).toBe(a);
+        expect(place.target).toEqual({ kind: "layer", from: 7, to: 7, files: 2 });
+        expect(place.blocks).toEqual(inColumn(several, 7, slot.first, slot.count));
+        // One of them shown: nothing to say about a second.
+        expect(memoryFocusPlace(focus(7), [LOADED], [side(a), side(b)], [b], false, layoutModel(b, [])).target).toEqual({ kind: "layer", from: 7, to: 7 });
     });
 
     it("outlines nothing for a focus on the model as a whole", () => {

@@ -5,8 +5,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BufferGeometry, Material, Vector2, type Mesh, type Object3D, type PerspectiveCamera, type WebGLRenderer } from "three";
-import type { Focus, FocusModel } from "../../src/focus/focus";
-import { LINKED_MARK, MODEL_KIND, STRUCTURE_STATE } from "../../src/focus/words";
+import { loadedModels, type Focus, type FocusModel } from "../../src/focus/focus";
+import { focusWords, LINKED_MARK, MODEL_KIND, STRUCTURE_MEASURES, STRUCTURE_STATE } from "../../src/focus/words";
 import { derivePipeline } from "../../src/inference3d/derive";
 import { deepSyntheticFixture } from "../../src/inference3d/fixtures";
 import { UpdateMemo, type Inference3DInput } from "../../src/inference3d/inference3dPanel";
@@ -37,6 +37,13 @@ function linked(): PipelineModel {
 
 const focusOn = (model: PipelineModel, layer: number | null, from: Focus["from"] = "memory"): Focus => ({ model: modelFocus(model.models[0]!), layer, from });
 const planeOf = (model: PipelineModel, layer: number): string => model.layers.find((l) => l.layer === layer)!.id;
+/** Timing that does not name its model: by the model instance ID alone, or by nothing. */
+const idTiming = (layer: number, id?: string): ObservatoryEvent => ev("backend.layer.timing", SI, { layer_index: layer, duration_ms: 1.5 }, id === undefined ? {} : { model_instance_id: id });
+/** The chip 3D Inference shows for a focus on a layer of the first loaded model. */
+const chipOf = (model: PipelineModel, layer: number): string => {
+    const focus = focusOn(model, layer);
+    return focusWords({ tab: "inference", focus, target: focusPlace(model, focus).target, link: inferenceLinkState(model), outlined: false }).chip;
+};
 
 describe("focusPlace: a focus among the entities of 3D Inference", () => {
     it("is nothing without a focus", () => {
@@ -59,10 +66,56 @@ describe("focusPlace: a focus among the entities of 3D Inference", () => {
         expect(focusPlace(model, focusOn(model, 40))).toEqual({ target: { kind: "no-layer", layers: 28 }, entity: null, plane: null });
     });
 
-    it("says there are no planes for a model whose load reports no layer count", () => {
+    it("says there is no plane for the layer when the load reports no layer count", () => {
         const model = derivePipeline([load("m"), mapped("m")]);
         expect(model.layers).toEqual([]);
-        expect(focusPlace(model, focusOn(model, 12))).toEqual({ target: { kind: "no-planes" }, entity: null, plane: null });
+        expect(focusPlace(model, focusOn(model, 12))).toEqual({ target: { kind: "no-place" }, entity: null, plane: null });
+        expect(chipOf(model, 12)).toBe("linked: layer 12 (this model has no plane for it here)");
+    });
+
+    it("does not say the model lacks a layer that its timing does not cover (28 reported, L0 to L5 timed)", () => {
+        const model = derivePipeline([load("m", { total_layers: 28 }), mapped("m"), ...[0, 1, 2, 3, 4, 5].map((i) => timing(i, "m"))]);
+        expect(model.layers).toHaveLength(6);
+        expect(focusPlace(model, focusOn(model, 12))).toEqual({ target: { kind: "no-place" }, entity: null, plane: null });
+        expect(chipOf(model, 12)).toBe("linked: layer 12 (this model has no plane for it here)");
+        // At or beyond the count the load reports, the model does not have the layer.
+        expect(focusPlace(model, focusOn(model, 27)).target).toEqual({ kind: "no-place" });
+        expect(focusPlace(model, focusOn(model, 28)).target).toEqual({ kind: "no-layer", layers: 28 });
+        expect(chipOf(model, 28)).toBe("linked: layer 28 (not in this model: it has 28 layers)");
+    });
+
+    it("never gives the number of planes drawn as the model's layer count (no total_layers, three planes)", () => {
+        const model = derivePipeline([load("m"), mapped("m"), ...[0, 1, 2].map((i) => timing(i, "m"))]);
+        expect(model.layers).toHaveLength(3);
+        expect(model.models[0]!.totalLayers).toBeNull();
+        for (const layer of [3, 12, 400]) {
+            expect(focusPlace(model, focusOn(model, layer)).target).toEqual({ kind: "no-place" });
+            expect(chipOf(model, layer)).not.toMatch(/not in this model|it has/);
+        }
+    });
+
+    it("timing carried by the model instance ID alone: a layer it does not cover is not said to be missing (8 reported)", () => {
+        const model = derivePipeline([load("m", { total_layers: 8 }), mapped("m"), idTiming(0, "mdl-m"), idTiming(1, "mdl-m")]);
+        expect(model.layers).toHaveLength(2);
+        expect(focusPlace(model, focusOn(model, 1)).target).toEqual({ kind: "layer", from: 1, to: 1 });
+        expect(focusPlace(model, focusOn(model, 5)).target).toEqual({ kind: "no-place" });
+        expect(chipOf(model, 5)).toBe("linked: layer 5 (this model has no plane for it here)");
+        expect(focusPlace(model, focusOn(model, 8)).target).toEqual({ kind: "no-layer", layers: 8 });
+    });
+
+    it("timing that names no model at all: planes are drawn, none is this model's, and the chip says only that", () => {
+        const model = derivePipeline([load("m", { total_layers: 8 }), mapped("m"), idTiming(0), idTiming(1)]);
+        // Two planes of the stream; no structure planes beside them.
+        expect(model.layers.map((l) => [l.layer, l.structure, l.model, l.modelInstanceId])).toEqual([
+            [0, false, null, null],
+            [1, false, null, null],
+        ]);
+        for (const layer of [0, 5]) {
+            expect(focusPlace(model, focusOn(model, layer))).toEqual({ target: { kind: "no-place" }, entity: null, plane: null });
+            expect(chipOf(model, layer)).toBe(`linked: layer ${layer} (this model has no plane for it here)`);
+        }
+        // A pick of such a plane is of no known model: the focus is left as it is.
+        expect(focusOfEntity(model, model.layers[0]!.id, null)).toBeUndefined();
     });
 
     it("says the model is not shown for a model that is not loaded at the cursor", () => {
@@ -78,8 +131,46 @@ describe("focusPlace: a focus among the entities of 3D Inference", () => {
         const place = focusPlace(model, focusOn(model, 1));
         expect(place.target).toEqual({ kind: "layer", from: 1, to: 1 });
         expect(model.layers.find((l) => l.id === place.plane)).toMatchObject({ layer: 1, structure: false });
-        // Timing replaced the structure planes: the model has the layers that were timed.
-        expect(focusPlace(model, focusOn(model, 3)).target).toEqual({ kind: "no-layer", layers: 4 });
+        // Timing replaced the structure planes. Layer 3 has no plane, and the model (4 layers reported) has it.
+        expect(focusPlace(model, focusOn(model, 3)).target).toEqual({ kind: "no-place" });
+        expect(focusPlace(model, focusOn(model, 4)).target).toEqual({ kind: "no-layer", layers: 4 });
+    });
+});
+
+describe("derivePipeline: one plane per layer of a model, and no model after its unload", () => {
+    it("timing that names a model with and without the model instance ID lands on one plane", () => {
+        const model = derivePipeline([
+            load("m"),
+            mapped("m"),
+            ev("backend.layer.timing", SI, { layer_index: 3, duration_ms: 1.5, model: "m" }),
+            timing(3, "m"),
+            ev("backend.layer.timing", SI, { layer_index: 3, duration_ms: 1.5, model: "m" }),
+        ]);
+        expect(model.layers.map((l) => [l.layer, l.events, l.model, l.modelInstanceId])).toEqual([[3, 3, "m", "mdl-m"]]);
+        expect(focusPlace(model, focusOn(model, 3)).target).toEqual({ kind: "layer", from: 3, to: 3 });
+    });
+
+    it("timing of an earlier load of the name (another model instance ID) keeps a plane of its own", () => {
+        const model = derivePipeline([load("m"), mapped("m"), timing(3, "m"), ev("backend.layer.timing", SI, { layer_index: 3, duration_ms: 1.5, model: "m" }, { model_instance_id: "mdl-earlier" })]);
+        expect(model.layers.map((l) => [l.layer, l.events, l.modelInstanceId])).toEqual([
+            [3, 1, "mdl-m"],
+            [3, 1, "mdl-earlier"],
+        ]);
+    });
+
+    it("timing after model.unload does not bring the model back; a new load does", () => {
+        const events = [load("m", { total_layers: 4 }), mapped("m"), ev("model.unload", SI, { model: "m" }), timing(0, "m")];
+        const gone = derivePipeline(events);
+        expect(gone.models).toEqual([]);
+        expect(gone.modelLinks).toEqual([]);
+        expect(loadedModels(events)).toEqual([]);
+        // The timing is still drawn, as a plane of no known model.
+        expect(gone.layers.map((l) => [l.layer, l.structure])).toEqual([[0, false]]);
+        expect(focusOfEntity(gone, gone.layers[0]!.id, null)).toBeUndefined();
+        const again = derivePipeline([...events, load("m", { total_layers: 4 }), timing(1, "m")]);
+        expect(again.models.map((m) => [m.name, m.totalLayers])).toEqual([["m", 4]]);
+        expect(again.modelLinks).toEqual(["identity"]);
+        expect(focusPlace(again, focusOn(again, 1)).target).toEqual({ kind: "layer", from: 1, to: 1 });
     });
 });
 
@@ -137,6 +228,7 @@ describe("the words 3D Inference has for a linked model", () => {
         expect(row.state).toBe("28 layers");
         const plane = rows.get(planeOf(model, 12))!;
         expect(plane.state).toBe(STRUCTURE_STATE);
+        expect(plane.measures).toBe(STRUCTURE_MEASURES);
         // No row's words carry the ids the rows are keyed by.
         for (const [id, r] of rows) {
             expect(`${r.label} ${r.kind} ${r.where} ${r.state} ${r.measures}`, id).not.toContain("mdl-m");

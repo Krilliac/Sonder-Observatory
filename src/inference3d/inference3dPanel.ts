@@ -183,6 +183,7 @@ export class Inference3DPanel {
     /** The linked focus: the chip that shows and clears it, and the readout line under the selection. */
     private readonly focusChip: HTMLButtonElement;
     private readonly linkLine: HTMLElement;
+    private readonly linkRow: HTMLElement;
     /** The focus last given (`Inference3DInput.focus`), where it is here (`focusPlace`) and its words. */
     private focus: Focus | null = null;
     private focusEntity: string | null = null;
@@ -248,8 +249,10 @@ export class Inference3DPanel {
         this.selection = h("div", { class: "i3d-selection", "aria-live": "polite" });
         // The one control that clears the shared focus (Escape clears this tab's own selection only).
         this.focusChip = h("button", { type: "button", class: "small i3d-focus-chip", "data-testid": "focus-chip", hidden: true });
-        this.focusChip.addEventListener("click", () => this.cb.onFocus?.(null));
-        this.linkLine = h("p", { class: "muted small i3d-link", "data-testid": "focus-readout", hidden: true });
+        this.focusChip.addEventListener("click", () => this.clearFocus());
+        // Focusable from script only: the keyboard lands here when the chip it was on goes away.
+        this.linkLine = h("p", { class: "muted small i3d-link", "data-testid": "focus-readout", tabindex: -1, hidden: true });
+        this.linkRow = h("div", { class: "i3d-link-row" }, this.linkLine, this.focusChip);
         this.table = h("div", { class: "i3d-table-wrap", tabindex: 0, role: "region", "aria-label": "Scene entities (text alternative)" });
         this.ridge = createTokenRidgeSection();
         this.summary = h("p", { id: "i3d-summary", class: "muted small i3d-summary" });
@@ -314,14 +317,15 @@ export class Inference3DPanel {
                     "div",
                     { class: "i3d-stage" },
                     this.notices,
+                    // Directly above the scene, one row high whatever it holds: the readout line of the link and,
+                    // beside it, the chip. In sight without scrolling; the scene does not move when the chip comes or goes.
+                    this.linkRow,
                     h("div", { class: "i3d-canvas-wrap" }, this.canvas, this.labels, this.fallback, cameraButtons),
                     this.legend,
                     this.summary,
                 ),
             ),
             this.selection,
-            // Under the scene, like the selection: the chip coming and going moves nothing above it.
-            h("div", { class: "i3d-link-row" }, this.linkLine, this.focusChip),
             this.caps,
             this.ridge.section,
             h(
@@ -562,6 +566,16 @@ export class Inference3DPanel {
      * legend, the stage rail and "Scene entities" (a full render writes those itself). It never changes this
      * tab's selection, the Inspector, the evidence highlight or the camera, and gives the scene no new drawing.
      */
+    /** The chip was activated: the focus is cleared in both tabs, and the keyboard stays in this tab. */
+    private clearFocus(): void {
+        const held = document.activeElement === this.focusChip;
+        this.cb.onFocus?.(null);
+        // The chip is hidden now; a hidden control cannot keep the keyboard, which would fall to the page.
+        if (held || document.activeElement === document.body) {
+            (this.linkLine.hidden ? this.element : this.linkLine).focus({ preventScroll: true });
+        }
+    }
+
     private showFocus(lists: boolean): void {
         this.placeFocus();
         const words = this.focusText;
@@ -574,6 +588,8 @@ export class Inference3DPanel {
         this.linkLine.hidden = words.readout === "";
         if (this.linkLine.textContent !== words.readout) {
             this.linkLine.textContent = words.readout;
+            // The line is one row high and cut where it has no room; the whole sentence is its tooltip.
+            this.linkLine.title = words.readout;
         }
         this.scene?.setLinked(this.focusPlane);
         const model = this.model;

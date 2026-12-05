@@ -755,11 +755,14 @@ export const RULES: Rule[] = [
                             out.push(broke(chip, "a focus on the model as a whole names the model and frames nothing"));
                         }
                     } else if (!has) {
-                        if (target?.kind !== "no-layer" || place.blocks.length > 0 || !words.chip.startsWith(`linked: layer ${layer} (not in this model`)) {
-                            out.push(broke(chip, `${s.label} has no layer ${layer}`));
-                        }
-                        if (target?.kind === "no-layer" && (target.layers === null) !== (model.layerCount === 0)) {
-                            out.push(broke(chip, `${s.label} has ${model.layerCount} layers`));
+                        // "Not in this model" is said only against the layer count X-ray reports for the file; a
+                        // file with no rows in view and no count may have the layer, and is not said to lack it.
+                        const beyond = model.layerCount > 0 && layer >= model.layerCount;
+                        const want = beyond
+                            ? `linked: layer ${layer} (not in this model: it has ${model.layerCount} ${model.layerCount === 1 ? "layer" : "layers"})`
+                            : `linked: layer ${layer} (no blocks for it in view)`;
+                        if (target?.kind !== (beyond ? "no-layer" : "no-place") || place.blocks.length > 0 || words.chip !== want) {
+                            out.push(broke(chip, beyond ? `${s.label} reports ${model.layerCount} layers` : `${s.label} reports no layer count that rules layer ${layer} out`));
                         }
                     } else if (target?.kind !== "layer" || !slot) {
                         out.push(broke(chip, `${s.label} has layer ${layer} and blocks for it`));

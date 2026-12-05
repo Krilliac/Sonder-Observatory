@@ -296,6 +296,7 @@ export class Xray3dPanel {
     /** The linked focus: the chip that shows and clears it, and the readout line under the selection. */
     private readonly focusChip: HTMLButtonElement;
     private readonly linkLine: HTMLElement;
+    private readonly linkRow: HTMLElement;
     private readonly gpuSection: HTMLElement;
     private readonly gpuList: HTMLElement;
     private readonly tableTitle: HTMLElement;
@@ -516,8 +517,10 @@ export class Xray3dPanel {
         this.selection = h("div", { class: "x3d-selection", "aria-live": "polite" });
         // The one control that clears the shared focus (Escape clears this tab's own selection only).
         this.focusChip = h("button", { type: "button", class: "small x3d-focus-chip", "data-testid": "focus-chip", hidden: true });
-        this.focusChip.addEventListener("click", () => this.cb.onFocus?.(null));
-        this.linkLine = h("p", { class: "muted small x3d-link", "data-testid": "focus-readout", hidden: true });
+        this.focusChip.addEventListener("click", () => this.clearFocus());
+        // Focusable from script only: the keyboard lands here when the chip it was on goes away.
+        this.linkLine = h("p", { class: "muted small x3d-link", "data-testid": "focus-readout", tabindex: -1, hidden: true });
+        this.linkRow = h("div", { class: "x3d-link-row" }, this.linkLine, this.focusChip);
         this.gpuList = h("ul", { class: "x3d-gpu-list" });
         this.gpuTitle = h("h3", { id: "x3d-gpu-title", text: "GPU memory of the process" });
         this.gpuSection = h("section", { class: "x3d-gpu", "aria-labelledby": "x3d-gpu-title", hidden: true }, this.gpuTitle, this.gpuList);
@@ -566,12 +569,13 @@ export class Xray3dPanel {
                 this.camera,
             ),
             this.notices,
+            // Directly above the scene, one row high whatever it holds: the readout line of the link and, beside
+            // it, the chip. In sight without scrolling, and the scene does not move when the chip comes or goes.
+            this.linkRow,
             this.canvasWrap,
             // Directly under the canvas: a click in the scene shows its result without scrolling.
             this.selection,
             this.legend,
-            // Under the scene and its legend (which names the frame): the chip coming and going moves nothing above it.
-            h("div", { class: "x3d-link-row" }, this.linkLine, this.focusChip),
             this.summary,
             this.gpuSection,
             h(
@@ -831,6 +835,18 @@ export class Xray3dPanel {
         this.linkLine.hidden = words.readout === "";
         if (this.linkLine.textContent !== words.readout) {
             this.linkLine.textContent = words.readout;
+            // The line is one row high and cut where it has no room; the whole sentence is its tooltip.
+            this.linkLine.title = words.readout;
+        }
+    }
+
+    /** The chip was activated: the focus is cleared in both tabs, and the keyboard stays in this tab. */
+    private clearFocus(): void {
+        const held = document.activeElement === this.focusChip;
+        this.cb.onFocus?.(null);
+        // The chip is hidden now; a hidden control cannot keep the keyboard, which would fall to the page.
+        if (held || document.activeElement === document.body) {
+            (this.linkLine.hidden ? this.element : this.linkLine).focus({ preventScroll: true });
         }
     }
 
@@ -1616,11 +1632,13 @@ export class Xray3dPanel {
         if (event) {
             this.cb.onInspect(event);
         }
-        // The user's own pick sets the shared focus: the linked model and the row's layer, or nothing for a model
-        // file no Sonder Inference model is linked to. Clearing the selection (Escape) does not touch it.
+        // The user's own pick in a linked model file sets the shared focus: that model and the row's layer. A pick
+        // in a model file that is not linked leaves the focus as it is (in "All models" it may be on another model
+        // shown); choosing such a model in the picker is what clears it. Escape does not touch it either.
         const owner = picked ? (picked.model ? this.shown.find((s) => s.model.key === picked.model!.key)?.model : this.model) : null;
-        if (picked && owner) {
-            this.cb.onFocus?.(focusOfMemoryPick(this.sideOf(owner), picked, this.loaded));
+        const focus = picked && owner ? focusOfMemoryPick(this.sideOf(owner), picked, this.loaded) : null;
+        if (focus !== null) {
+            this.cb.onFocus?.(focus);
         }
     }
 

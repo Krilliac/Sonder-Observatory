@@ -533,7 +533,13 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             if (index !== null && index >= 0) {
                 // An event that names its model keeps that model's planes apart from another model's on the stream.
                 const named = str(e.attributes.model);
-                const modelInstanceId = str(e.model_instance_id);
+                const eventInstanceId = str(e.model_instance_id);
+                const owner = loaded.of(e, stream);
+                // Timing that names a loaded model is that model's whether or not the event also carries the model
+                // instance ID: both kinds land on one plane per layer, under the id a structure plane has. An
+                // event whose ID is another one than the loaded model's (an earlier load of the name) keeps its own.
+                const ofOwner = named !== null && owner !== null && (eventInstanceId === null || owner.modelInstanceId === null || eventInstanceId === owner.modelInstanceId);
+                const modelInstanceId = ofOwner ? (owner.modelInstanceId ?? eventInstanceId) : eventInstanceId;
                 const id = named === null ? tupleKey("layer", stream, String(index)) : tupleKey("layer", stream, modelInstanceId ?? named, String(index));
                 let l = layers.get(id);
                 if (!l) {
@@ -555,7 +561,6 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                     };
                     layers.set(id, l);
                 }
-                const owner = loaded.of(e, stream);
                 if (owner) {
                     layerOwner.set(id, owner);
                 }

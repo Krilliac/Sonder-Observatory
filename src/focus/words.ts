@@ -12,12 +12,24 @@ import type { Focus } from "./focus";
 export type FocusTarget =
     /** The model is here; a focus on the model as a whole outlines nothing. */
     | { kind: "model" }
-    /** The layer is here and outlined: one layer (`from` = `to`) or the layer cell that contains it. */
-    | { kind: "layer"; from: number; to: number }
-    /** The model is here but has no such layer. `layers`: how many it has, when that is known. */
-    | { kind: "no-layer"; layers: number | null }
-    /** 3D Inference: the model is here but no layer planes are drawn for it. */
-    | { kind: "no-planes" }
+    /**
+     * The layer is here and outlined: one layer (`from` = `to`) or the layer cell that contains it. `files`: in
+     * 3D Memory, how many of the model files shown are linked to the model, when more than one is (the first is
+     * the one outlined).
+     */
+    | { kind: "layer"; from: number; to: number; files?: number }
+    /**
+     * The model is here and the layer is at or beyond the layer count the telemetry reports for it (`total_layers`
+     * of the load in 3D Inference, X-ray's `layer_count` in 3D Memory). `layers`: that reported count, never a
+     * number of planes or blocks drawn.
+     */
+    | { kind: "no-layer"; layers: number }
+    /**
+     * The model is here and nothing is drawn for the layer, although no reported count rules the layer out: no
+     * plane of the model for it (timing covers other layers only, or names no model, or the load reports no
+     * count), no blocks for it in view (the tensor list has not arrived).
+     */
+    | { kind: "no-place" }
     /** The model is not shown in this tab at the replay cursor. */
     | { kind: "away" }
     /** 3D Memory: the model's file is unmapped at the replay cursor. */
@@ -69,6 +81,13 @@ export const STRUCTURE_STATE = "structure only, no timing at this level";
 export const STRUCTURE_SHORT = "structure only";
 /** The legend's entry for such planes. */
 export const STRUCTURE_LEGEND = "Plane outline with no fill: a layer the loaded model has, from its layer count; no timing at this telemetry level";
+/** The measures of such a plane's row in "Scene entities". */
+export const STRUCTURE_MEASURES = "no layer events";
+
+/** In the canvas summary of 3D Inference: how many of the layer planes are drawn from a layer count alone; "" for none. */
+export function structureClause(planes: number): string {
+    return planes === 0 ? "" : ` (${planes} from a model's layer count alone, without timing)`;
+}
 /** The chip's `title` in both tabs. */
 export const CHIP_TITLE = "Clear the link in 3D Inference and 3D Memory";
 
@@ -97,11 +116,12 @@ function chipText(input: FocusWordsInput): string {
         case "model":
             return `linked: ${what}`;
         case "layer":
-            return `linked: ${layerRangeText(target.from, target.to)}`;
+            return `linked: ${layerRangeText(target.from, target.to)}${target.files !== undefined && target.files > 1 ? ` (framed in the first of ${target.files} model files linked to this model)` : ""}`;
         case "no-layer":
-            return `linked: ${what} (not in this model${target.layers === null ? "" : `: it has ${target.layers} ${target.layers === 1 ? "layer" : "layers"}`})`;
-        case "no-planes":
-            return `linked: ${what} (no layer planes for this model here)`;
+            return `linked: ${what} (not in this model: it has ${target.layers} ${target.layers === 1 ? "layer" : "layers"})`;
+        case "no-place":
+            // True whatever else is drawn: planes that name no model, or blocks of other layers, are not this layer's.
+            return input.tab === "inference" ? `linked: ${what} (this model has no plane for it here)` : `linked: ${what} (no blocks for it in view)`;
         case "away":
             return `linked: ${focus.layer === null ? what : `${what} of ${focus.model.name}`} (model not shown at the replay cursor)`;
         case "unmapped":

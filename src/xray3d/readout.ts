@@ -1239,19 +1239,27 @@ export function memoryFocusPlace(
     if (focus.layer === null) {
         return { target: { kind: "model" }, model, blocks: [] };
     }
+    // "Not in this model" only against the layer count X-ray reports for the file.
+    if (model.layerCount > 0 && focus.layer >= model.layerCount) {
+        return { target: { kind: "no-layer", layers: model.layerCount }, model, blocks: [] };
+    }
     const cell = memoryLayerTarget(model, focus.layer);
     const blocks = cell ? linkedBlocks(layout, several ? model.key : null, cell.from) : [];
     if (cell === null || blocks.length === 0) {
-        return { target: { kind: "no-layer", layers: model.layerCount > 0 ? model.layerCount : null }, model, blocks: [] };
+        // The file may well have the layer: its tensor list is not in view, or nothing is drawn for the layer.
+        return { target: { kind: "no-place" }, model, blocks: [] };
     }
-    return { target: { kind: "layer", from: cell.from, to: cell.to }, model, blocks };
+    // Two mapped model files shown can link to the one model: the first is framed, and the chip says so.
+    const files = shown.filter((m) => linked.includes(m) && !m.unmapped).length;
+    return { target: files > 1 ? { kind: "layer", from: cell.from, to: cell.to, files } : { kind: "layer", from: cell.from, to: cell.to }, model, blocks };
 }
 
 /**
  * The focus a pick in 3D Memory sets. A row of a linked model file: the Sonder Inference model it links to, and
  * the row's layer (a tensor inside the blocks, or a layer cell: its first layer); the model as a whole for a
  * tensor outside the blocks, and for `row` null (the user's own pick of a model). A model file that is not
- * linked: null, which clears the focus.
+ * linked: null. The panel clears the focus with it for a model chosen in the picker, and leaves the focus as it
+ * is for a row picked in such a file.
  */
 export function focusOfMemoryPick(side: LinkedSide, row: Pick<MemoryRow, "layer"> | null, loaded: readonly FocusModel[]): Focus | null {
     const link = memoryLink(side, loaded);

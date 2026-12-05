@@ -56,6 +56,11 @@ describe("matchFocus: which model a focus is on", () => {
         expect(matchFocus(model({ instance: null }), [model({ modelInstanceId: "mi-9" }), model()])).toEqual({ index: 1, match: "identity" });
     });
 
+    it("takes the same producer instance as the same model although the model instance IDs differ (a reload)", () => {
+        // The producer instance decides where both sides have one; the rule of `resolveLoads` (src/xray3d/placement.ts).
+        expect(matchFocus(model(), [model({ modelInstanceId: "mi-2" })])).toEqual({ index: 0, match: "identity" });
+    });
+
     it("is a link by name when the IDs cannot be compared", () => {
         expect(matchFocus(model({ instance: null, modelInstanceId: null }), [model()])).toEqual({ index: 0, match: "name" });
     });
@@ -197,6 +202,19 @@ describe("the models Sonder Inference has loaded, read from the events", () => {
         const gone = event("model.unload", { model: "qwen" });
         expect(loadedModels([a, b]).map((m) => m.name)).toEqual(["qwen"]);
         expect(loadedModels([a, b, gone])).toEqual([]);
+    });
+
+    it("does not bring an unloaded model back for a late timing that names it; a new load does", () => {
+        const a = load("qwen", { total_layers: 8 }, { model_instance_id: "mi-1" });
+        const gone = event("model.unload", { model: "qwen" });
+        const late = event("backend.layer.timing", { model: "qwen", layer_index: 3 }, { model_instance_id: "mi-1" });
+        expect(loadedModels([a, gone, late])).toEqual([]);
+        const models = createLoadedModels();
+        models.load(a, streamKey(a));
+        models.unload(gone, streamKey(gone));
+        expect(models.of(late, streamKey(late))).toBeNull();
+        const again = load("qwen", {}, { model_instance_id: "mi-2" });
+        expect(loadedModels([a, gone, late, again, late]).map((m) => m.modelInstanceId)).toEqual(["mi-2"]);
     });
 
     it("keeps the models of two producers apart", () => {

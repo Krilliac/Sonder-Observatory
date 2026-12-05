@@ -2,7 +2,7 @@
  * HUD, side-rail, capabilities, notices, legend, camera-control, and projected
  * label DOM renderers for the 3D Inference tab.
  */
-import { LINKED_MARK, STRUCTURE_LEGEND, STRUCTURE_SHORT } from "../focus/words";
+import { LINKED_MARK, STRUCTURE_LEGEND, STRUCTURE_SHORT, structureClause } from "../focus/words";
 import { h } from "../renderer/dom";
 import type { PanelAvailability, PipelineModel, ProbabilityBasis, ProducerCapabilities } from "./model";
 import type { PipelineCore } from "./model";
@@ -422,12 +422,6 @@ export function renderLegend(container: HTMLElement, model: PipelineCore, ridge:
     );
 }
 
-/** How many of the layer planes are drawn from a model's layer count alone; "" when none is. */
-function structureClause(model: PipelineCore): string {
-    const structure = model.layers.filter((l) => l.structure).length;
-    return structure === 0 ? "" : ` (${structure} from a model's layer count alone, without timing)`;
-}
-
 /** The canvas summary. `ridgeClause` is the finished clause of the "Token alternatives" view (`ridgeWords`), empty in any other view. */
 export function renderPipelineSummary(summaryEl: HTMLElement, canvasEl: HTMLCanvasElement, model: PipelineCore, ridgeClause = ""): void {
     const active = model.requests.filter((r) => r.state === "active").length;
@@ -435,7 +429,7 @@ export function renderPipelineSummary(summaryEl: HTMLElement, canvasEl: HTMLCanv
         `${model.lanes.length} lane(s) on ${model.nodes.length} node(s); ${active} request(s) in flight, ` +
         model.stages.map((s) => `${s.label} ${s.requests}`).join(", ") +
         `; ${model.chunks.length} recent output event(s); ${model.kvPools.length} KV pool(s)` +
-        (model.hasLayers ? `; ${model.layers.length} layer plane(s)${structureClause(model)}` : "; layer internals not reported") +
+        (model.hasLayers ? `; ${model.layers.length} layer plane(s)${structureClause(model.layers.filter((l) => l.structure).length)}` : "; layer internals not reported") +
         ridgeClause +
         (model.omittedFinished > 0 ? `; ${model.omittedFinished} older finished request(s) not drawn` : "") +
         ". The table below lists every entity.";

@@ -1029,22 +1029,34 @@ synthetic banner).
 events at the replay cursor, so the link works when the other tab has not been opened.
 
 - **When a model file is linked.** X-ray names a Sonder Inference model for it (`si_model`), and exactly one
-  model loaded on the same node with the same synthetic flag matches (`matchFocus`): by the producer instance
-  (`si_instance_id`) or the model instance ID where both sides have one, else by the name alone, which the
-  readout says ("matched by model name only"). Two loaded models of that name and no ID to decide: no link
-  ("No linked model: 2 models are named ..."). The line under the scene always says which case holds.
+  model loaded on the same node with the same synthetic flag matches (`matchFocus`). Where both sides give a
+  producer instance (`si_instance_id`) it decides, and the model instance IDs are then not compared: the same
+  producer with another model instance ID is a reload of the name and still that model (the rule of
+  `resolveLoads`). Without a producer instance on a side the model instance IDs decide where both have one.
+  Otherwise the link is by the name alone, which the readout says ("matched by model name only"). Two loaded
+  models of that name and no ID to decide: no link ("No linked model: 2 models are named ..."). The line above
+  the scene always says which case holds.
 - **Setting it here.** Selecting a block or a table row of a linked model file sets the focus to that model and
   the row's layer (a layer cell: its first layer; a tensor outside the layers: the model as a whole). Choosing
-  a linked model file in the picker sets the model. Selecting in a model file that is not linked clears it.
+  a linked model file in the picker ("One model") sets the model as a whole. A row picked in a model file that
+  is not linked leaves the focus as it is.
 - **Receiving it.** A layer set in 3D Inference gets two frames, one inside the other, around all of its blocks
   (in "layers" mode around the layer cell that contains it; the chip then reads "linked: layers 12–15"). Its
   table rows carry the word "linked", the table scrolls to the first of them, and the legend names the frame.
   In "One model" the view goes to the linked model file; in "All models" a table filter on another model is
   removed. The camera, this tab's selection and the Inspector are not touched.
-- **When nothing can be framed** the chip stays and says why: the model file has no such layer, is unmapped at
-  the cursor, or is not shown.
-- **Clearing.** The chip ("linked: layer 12") is the one control that clears the focus, in both tabs. Escape
-  clears this tab's selection only. Another recording clears it.
+- **When nothing can be framed** the chip stays and says why. "not in this model: it has 12 layers" only for a
+  layer at or beyond the layer count X-ray reports for the file (`layer_count`); "no blocks for it in view"
+  when the file may have the layer and nothing is drawn for it (its tensor list has not arrived); unmapped at
+  the cursor; not shown. Two model files shown that link to the one model: the first is framed and the chip
+  says so.
+- **The chip** ("linked: layer 12") is beside the readout line, in a row directly above the scene that is
+  always one row high: it is in sight without scrolling and the scene does not move when it comes or goes.
+  The readout line is cut where the row has no room (its tooltip has all of it); the chip is not. Activating
+  the chip leaves the keyboard on the readout line.
+- **Clearing.** Three things clear the focus: the chip (the one control for it, in both tabs), choosing a
+  model file that is not linked in the picker of "One model", and another recording. Escape clears this tab's
+  selection only.
 
 Every sentence comes from `focusWords` (`src/focus/words.ts`). Tests: `tests/focus`,
 `tests/xray3d/linked-layer.test.ts`, the linked-focus rule of `tests/xray3d/words-grid.ts`, and

@@ -89,7 +89,10 @@ function matchOne(a: FocusModel, b: FocusModel): "identity" | "name" | null {
         return null;
     }
     if (a.instance !== null && b.instance !== null) {
-        // One producer owns its reloads of a name, each of which gets a new model instance ID.
+        // The producer instance decides where both sides have one, and the model instance IDs are then not
+        // compared: one producer owns its reloads of a name, each of which gets a new model instance ID, so the
+        // same producer with another model instance ID is still that producer's model of the name ("identity").
+        // The same rule as `resolveLoads` of src/xray3d/placement.ts.
         return a.instance === b.instance ? "identity" : null;
     }
     if (a.modelInstanceId !== null && b.modelInstanceId !== null) {
@@ -100,7 +103,8 @@ function matchOne(a: FocusModel, b: FocusModel): "identity" | "name" | null {
 
 /**
  * Finds `focus` among `candidates`. A candidate on another node or with another synthetic flag never matches.
- * IDs are compared where both sides have them, and a conflict is no match. One match by ID wins over matches by
+ * IDs are compared where both sides have them, and a conflict is no match: the producer instance first, and the
+ * model instance ID only when a side has no producer instance (see `matchOne`). One match by ID wins over matches by
  * name; one match by name alone is a link by name; several are "ambiguous" (index -1), which links nothing.
  */
 export function matchFocus(focus: FocusModel, candidates: readonly FocusModel[]): { index: number; match: FocusMatch } {
@@ -215,12 +219,15 @@ export interface LoadedChange {
  * Reads the models Sonder Inference has loaded from the events in replay order. One model per producer stream
  * and name: a load of the same name with another `model_instance_id` is a reload and replaces it, a repeated
  * load report updates it, `model.unload` removes it. A layer timing that names a model no load in view names
- * (the load rotated out of the producer's ring) makes a model without a layer count.
+ * (the load rotated out of the producer's ring) makes a model without a layer count; a timing that names a model
+ * after its `model.unload` does not bring it back (only a new load does).
  *
  * Allocates one small object per model; nothing per event.
  */
 export function createLoadedModels() {
     const byStream = new Map<string, Map<string, LoadedModel>>();
+    /** Per stream, the names unloaded and not loaded again: a late timing of such a model makes no model. */
+    const unloaded = new Map<string, Set<string>>();
     const namesOf = (stream: string): Map<string, LoadedModel> => {
         let names = byStream.get(stream);
         if (!names) {
@@ -247,6 +254,7 @@ export function createLoadedModels() {
                 return { model: null, dropped: null };
             }
             const names = namesOf(stream);
+            unloaded.get(stream)?.delete(name);
             const id = text(e.model_instance_id);
             let model = names.get(name);
             let dropped: LoadedModel | null = null;
@@ -278,11 +286,20 @@ export function createLoadedModels() {
             if (dropped && name !== null) {
                 names!.delete(name);
             }
+            if (name !== null) {
+                let gone = unloaded.get(stream);
+                if (!gone) {
+                    gone = new Set();
+                    unloaded.set(stream, gone);
+                }
+                gone.add(name);
+            }
             return { model: null, dropped };
         },
         /**
          * The model a layer or operator event is about: by `attributes.model`, else by its `model_instance_id`
-         * among the stream's models. Null when the event names no model, or one by an ID no model here has.
+         * among the stream's models. Null when the event names no model, one by an ID no model here has, or one
+         * that was unloaded and not loaded again.
          */
         of(e: ObservatoryEvent, stream: string): LoadedModel | null {
             const name = text(e.attributes.model);
@@ -294,6 +311,9 @@ export function createLoadedModels() {
                 const names = namesOf(stream);
                 let model = names.get(name);
                 if (!model) {
+                    if (unloaded.get(stream)?.has(name)) {
+                        return null;
+                    }
                     model = make(e, stream, name);
                     names.set(name, model);
                 }

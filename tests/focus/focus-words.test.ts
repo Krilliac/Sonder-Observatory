@@ -9,6 +9,8 @@ import {
     modelRowLink,
     modelRowState,
     STRUCTURE_LEGEND,
+    STRUCTURE_MEASURES,
+    structureClause,
     STRUCTURE_SHORT,
     STRUCTURE_STATE,
     type FocusLinkState,
@@ -49,14 +51,27 @@ describe("the chip of the linked focus", () => {
         expect(words("inference", focus(null, "memory"), { kind: "model" }).chip).toBe("linked: model qwen2.5:7b");
     });
 
-    it("says that the model here does not have the layer, and how many it has when known", () => {
+    it("says that the model here does not have the layer, with the count the telemetry reports", () => {
         expect(words("memory", focus(40), { kind: "no-layer", layers: 32 }).chip).toBe("linked: layer 40 (not in this model: it has 32 layers)");
         expect(words("memory", focus(1), { kind: "no-layer", layers: 1 }).chip).toBe("linked: layer 1 (not in this model: it has 1 layer)");
-        expect(words("memory", focus(40), { kind: "no-layer", layers: null }).chip).toBe("linked: layer 40 (not in this model)");
     });
 
-    it("says why nothing is outlined when the model has no planes, is not shown, or is unmapped", () => {
-        expect(words("inference", focus(12, "memory"), { kind: "no-planes" }).chip).toBe("linked: layer 12 (no layer planes for this model here)");
+    it("says that nothing is drawn for the layer here, without saying the model lacks it", () => {
+        const plane = words("inference", focus(12, "memory"), { kind: "no-place" }).chip;
+        const blocks = words("memory", focus(12), { kind: "no-place" }).chip;
+        expect(plane).toBe("linked: layer 12 (this model has no plane for it here)");
+        expect(blocks).toBe("linked: layer 12 (no blocks for it in view)");
+        for (const chip of [plane, blocks]) {
+            expect(chip).not.toMatch(/not in this model|it has \d+ layers?/);
+        }
+    });
+
+    it("says which model file is framed when two of the files shown are linked to the model", () => {
+        expect(words("memory", focus(5), { kind: "layer", from: 5, to: 5, files: 2 }).chip).toBe("linked: layer 5 (framed in the first of 2 model files linked to this model)");
+        expect(words("memory", focus(5), { kind: "layer", from: 5, to: 5, files: 1 }).chip).toBe("linked: layer 5");
+    });
+
+    it("says why nothing is outlined when the model is not shown or is unmapped", () => {
         expect(words("inference", focus(12, "memory"), { kind: "away" }).chip).toBe("linked: layer 12 of qwen2.5:7b (model not shown at the replay cursor)");
         expect(words("memory", focus(null), { kind: "away" }).chip).toBe("linked: model qwen2.5:7b (model not shown at the replay cursor)");
         expect(words("memory", focus(12), { kind: "unmapped" }).chip).toBe("linked: layer 12 (model file unmapped at the replay cursor)");
@@ -122,8 +137,8 @@ describe("every word of the linked focus", () => {
         { kind: "layer", from: 12, to: 12 },
         { kind: "layer", from: 12, to: 15 },
         { kind: "no-layer", layers: 32 },
-        { kind: "no-layer", layers: null },
-        { kind: "no-planes" },
+        { kind: "layer", from: 5, to: 5, files: 2 },
+        { kind: "no-place" },
         { kind: "away" },
         { kind: "unmapped" },
     ];
@@ -149,7 +164,7 @@ describe("every word of the linked focus", () => {
             }
         }
     }
-    const fixed = [LINKED_MARK, MODEL_KIND, STRUCTURE_STATE, STRUCTURE_SHORT, STRUCTURE_LEGEND, CHIP_TITLE, modelRowState(null), modelRowState(1), modelRowState(32), modelRowLink("identity"), modelRowLink("name"), modelRowLink(null)];
+    const fixed = [LINKED_MARK, MODEL_KIND, STRUCTURE_STATE, STRUCTURE_SHORT, STRUCTURE_LEGEND, STRUCTURE_MEASURES, structureClause(0), structureClause(28), CHIP_TITLE, modelRowState(null), modelRowState(1), modelRowState(32), modelRowLink("identity"), modelRowLink("name"), modelRowLink(null)];
 
     it("carries no internal ID", () => {
         expect(all.length).toBeGreaterThan(1000);
@@ -182,5 +197,8 @@ describe("every word of the linked focus", () => {
         expect(modelRowLink(null)).toBe("no linked model file in 3D Memory");
         expect(STRUCTURE_STATE).toBe("structure only, no timing at this level");
         expect(LINKED_MARK).toBe("linked");
+        expect(STRUCTURE_MEASURES).toBe("no layer events");
+        expect(structureClause(0)).toBe("");
+        expect(structureClause(28)).toBe(" (28 from a model's layer count alone, without timing)");
     });
 });

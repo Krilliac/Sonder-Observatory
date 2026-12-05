@@ -356,16 +356,24 @@ shown request has a single row or the scene cannot draw.
   pulse, with the state "structure only, no timing at this level". Its evidence is the load event. A model no
   model file names, and a recording without `total_layers`, is drawn exactly as before.
 - **Layer ownership.** A `backend.layer.timing` event that carries `model` belongs to that loaded model, and
-  each model's planes are a run of their own; an event without it keeps the layer id of stream and index.
+  each model's planes are a run of their own; such events land on one plane per layer whether or not they
+  also carry the model instance ID. An event without `model` keeps the layer id of stream and index. After
+  `model.unload`, timing that names the model does not list it again; a new load does.
 - **Setting it here.** Selecting a plane or the model's row of a linked model sets the focus; selecting one of
   a model that is not linked clears it. A request of a linked model sets the model as a whole.
 - **Receiving it.** The plane of the layer gets two frames, one inside the other, in the text colour; its
   button in the stage rail and its row in "Scene entities" carry the word "linked", and the legend names the
   frame. Nothing is derived or laid out again for a focus change, the camera does not move and this tab's
   selection stays.
-- **When nothing can be framed** the chip says why: no layer planes for the model here, no such layer, or the
+- **When nothing can be framed** the chip says why. "not in this model: it has 28 layers" only for a layer at
+  or beyond the `total_layers` the load reports, never from the number of planes drawn; "this model has no
+  plane for it here" when timing covers other layers, names no model, or the load reports no count; or the
   model is not shown at the cursor.
-- **Clearing.** The chip clears the focus in both tabs; Escape clears this tab's selection only.
+- **The chip** is beside the readout line, in a row directly above the scene that is always one row high: in
+  sight without scrolling, and the canvas does not move when it comes or goes. The row is there only in a
+  recording with X-ray events. Activating the chip leaves the keyboard on the readout line.
+- **Clearing.** The chip clears the focus in both tabs; so does selecting a plane or the row of a model that is
+  not linked, and another recording. Escape clears this tab's selection only.
 
 Tests: `tests/inference3d/structure-planes.test.ts` (with the model of commit 868b60a as a baseline for
 recordings without `total_layers`), `tests/inference3d/linked-plane.test.ts`, `e2e/linked-focus.spec.ts`.
