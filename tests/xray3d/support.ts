@@ -128,6 +128,25 @@ export function mergedXraySessions(sessions: readonly Record<string, unknown>[])
 }
 
 /**
+ * SYNTHETIC: the events with every `pid` attribute set to `pid`, or taken out for null (an X-ray that does not
+ * report the process id). For two X-ray instances attached to one process, and for instances without a pid.
+ */
+export function withPid(events: readonly ObservatoryEvent[], pid: number | null): ObservatoryEvent[] {
+    return events.map((e) => {
+        const attributes = { ...(e.attributes as Record<string, unknown>) };
+        if (!("pid" in attributes)) {
+            return e;
+        }
+        if (pid === null) {
+            delete attributes.pid;
+        } else {
+            attributes.pid = pid;
+        }
+        return { ...e, attributes } as ObservatoryEvent;
+    });
+}
+
+/**
  * A hand-written model for the views of several models: `transformer(layers, 9)` in "tensors" mode, of producer
  * instance `instance` with X-ray's mapping number `mapping`, keyed as the read model keys it.
  */

@@ -50,6 +50,18 @@ const MIB = 1024 * 1024;
 const LUID = "0x00000000_0x0000C3F2";
 const TARGET_PID = 4242;
 
+/** The pid of the process an instance watches: TARGET_PID for the default instance, another fixed number for every other id. */
+function pidOf(instance) {
+    if (instance === DEFAULT_INSTANCE_ID) {
+        return TARGET_PID;
+    }
+    let hash = 2166136261;
+    for (let i = 0; i < instance.length; i += 1) {
+        hash = Math.imul(hash ^ instance.charCodeAt(i), 16777619) >>> 0;
+    }
+    return TARGET_PID + 1 + (hash % 20000);
+}
+
 /** Per-layer tensors in file order: [suffix, group, type, bytes]. */
 const LAYER_TENSORS = [
     ["attn_norm", "norm", "F32", 16 * 1024],
@@ -174,6 +186,8 @@ export function xrayFixtureSession(options = {}) {
     }
     const tracing = options.hardFaultTracing ?? true;
     const instance = options.instanceId ?? DEFAULT_INSTANCE_ID;
+    // Another X-ray instance watches another process: every instance id but the default one has its own pid.
+    const pid = pidOf(instance);
     const startNs = intOption(options.startMonoNs, DEFAULT_START_MONO_NS, 0, Number.MAX_SAFE_INTEGER - 10 ** 15, "startMonoNs");
     const synthetic = options.synthetic ?? true;
     const rand = rng(options.seed ?? DEFAULT_SEED);
@@ -261,7 +275,7 @@ export function xrayFixtureSession(options = {}) {
             model: m.model,
             model_file: m.modelFile,
             mapping: m.mapping,
-            pid: TARGET_PID,
+            pid,
             file_bytes: m.totalBytes + 4096,
             view_bytes: m.totalBytes + 4096,
             view_offset: 0,
@@ -394,9 +408,9 @@ export function xrayFixtureSession(options = {}) {
         }
     };
 
-    emit("xray.attached", { pid: TARGET_PID, process_name: "sonder-infer.exe", platform: "windows", page_size: 4096, large_page_minimum: 2 * MIB });
+    emit("xray.attached", { pid, process_name: "sonder-infer.exe", platform: "windows", page_size: 4096, large_page_minimum: 2 * MIB });
     if (tracing) {
-        emit("xray.fault_tracing", { pid: TARGET_PID, hard_fault_tracing: "on" });
+        emit("xray.fault_tracing", { pid, hard_fault_tracing: "on" });
     }
     for (const m of models) {
         newMapping(m);
@@ -543,7 +557,7 @@ export function xrayFixtureSession(options = {}) {
         emit(
             "xray.process.sample",
             {
-                pid: TARGET_PID,
+                pid,
                 page_faults: tickFaultsAll + 40,
                 page_faults_total: pageFaultsAll,
                 working_set_bytes: residentAll + 300 * MIB,
@@ -557,7 +571,7 @@ export function xrayFixtureSession(options = {}) {
         emit(
             "xray.gpu.sample",
             {
-                pid: TARGET_PID,
+                pid,
                 adapters: [
                     {
                         luid: LUID,

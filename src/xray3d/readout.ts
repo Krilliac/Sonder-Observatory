@@ -664,6 +664,21 @@ export function colourLegend(scale: ColourScale): { lead: string; tones: ToneEnt
     return { lead: "", tones: order.map((tone) => ({ tone, text: capital(TONE_TEXT[TONES[tone]!]) })), note: "" };
 }
 
+/** The "Last change" cell of a row whose model reports no change times (a layer cell beside a model with a tensor list). */
+export const CHANGE_NOT_REPORTED = "not reported";
+
+/** The tooltip of that cell. */
+export const CHANGE_NOT_REPORTED_TITLE = "X-ray reports no residency changes for this row: its model has no per-tensor list in view";
+
+/**
+ * Whether the "Last change" column has a value for `row`, whose own model is on `scale`. Change times exist per
+ * tensor only: a layer cell has none, and a model that cannot be coloured by the last change (its scale is another
+ * mode's) has none either. "no change in view" is a value; for these rows nothing is known.
+ */
+export function changeReported(row: Pick<MemoryRow, "bytes">, scale: ColourScale): boolean {
+    return scale.by === "recency" && row.bytes !== null;
+}
+
 /** The value of the table's "Last change" column: "12 s ago" (rounded down, `fmtAge`), or that no change is in view. */
 export function changeText(row: Pick<MemoryRow, "lastChangeNs">, scale: ColourScale): string {
     return row.lastChangeNs === null ? RECENCY_TEXT[0] : `${fmtAge(scale.nowNs - row.lastChangeNs)} ago`;
@@ -767,6 +782,15 @@ export interface ProjectedLabel {
     visible: boolean;
     /** Other anchors the label may use, in order of preference, when it does not fit at `x`, `y` (`LabelAnchor.alt`). */
     alt?: { x: number; y: number; visible: boolean }[];
+}
+
+/**
+ * What the labels on the page are made from: the panel writes them again only when this changes. The text is part
+ * of it: in a layout of several models an id names a slot ("model:0", "m0:row:attn"), not a model, so two models
+ * of one shape that change places leave every id and every position as it was and only the names differ.
+ */
+export function labelsStamp(labels: readonly ProjectedLabel[]): string {
+    return labels.map((l) => `${l.id}\u0001${Math.round(l.x)},${Math.round(l.y)}\u0001${l.text}`).join("\u0002");
 }
 
 /**

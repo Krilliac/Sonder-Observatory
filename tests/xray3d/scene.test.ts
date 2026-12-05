@@ -826,7 +826,7 @@ describe("3D Memory scene: several models in one layout", () => {
     function layoutOfThree(): MemoryLayout {
         const models = [mappedModel("xr-a", 1, 12), mappedModel("xr-a", 2, 6), mappedModel("xr-b", 1, 4)];
         return layoutModels(
-            models.map((model, i) => ({ model, label: `model ${i}` })),
+            models.map((model, i) => ({ model, label: `model ${i}`, process: model.instance })),
             new Map([["xr-a", [adapter("gpu-0")]], ["xr-b", [adapter("gpu-0")]]]),
         );
     }

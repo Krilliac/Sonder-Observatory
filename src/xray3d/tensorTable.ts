@@ -23,7 +23,19 @@
  */
 import { fmtBytes, residencyTone } from "../xray/model";
 import { h } from "../renderer/dom";
-import { changeText, FAULTING_NOW, faultsText, rowTone, type ColourScale, type MemoryRow, type SortKey, type SortState } from "./readout";
+import {
+    CHANGE_NOT_REPORTED,
+    CHANGE_NOT_REPORTED_TITLE,
+    changeReported,
+    changeText,
+    FAULTING_NOW,
+    faultsText,
+    rowTone,
+    type ColourScale,
+    type MemoryRow,
+    type SortKey,
+    type SortState,
+} from "./readout";
 import { FAULT_TEXT, fmtResident, RECENCY_TEXT, TONE_TEXT, TONES, type ResidencyTone } from "./tones";
 
 export type TableMode = "tensors" | "layers";
@@ -316,12 +328,19 @@ export class TensorTable {
             shown.faultsTitle = faultsTitle;
         }
         if (els.change) {
-            const change = changeText(row, colour);
+            // Several models in one table: a row whose model has no change times (a layer cell) says so. With one
+            // model the column is only there in Last change, whose rows are tensors, so every row is reported.
+            const reported = changeReported(row, colour);
+            const change = reported ? changeText(row, colour) : CHANGE_NOT_REPORTED;
             if (change !== shown.change) {
                 els.change.textContent = change;
                 shown.change = change;
             }
-            const changeTitle = row.lastChangeNs === null ? "No residency change of this tensor is in view" : `Last residency change, before X-ray's latest sample: ${RECENCY_TEXT[index]}`;
+            const changeTitle = !reported
+                ? CHANGE_NOT_REPORTED_TITLE
+                : row.lastChangeNs === null
+                  ? "No residency change of this tensor is in view"
+                  : `Last residency change, before X-ray's latest sample: ${RECENCY_TEXT[index]}`;
             if (changeTitle !== shown.changeTitle) {
                 els.change.title = changeTitle;
                 shown.changeTitle = changeTitle;

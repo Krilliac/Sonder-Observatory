@@ -7,11 +7,12 @@
  * carries, through the one-model functions of readout.ts.
  */
 import { xrayMappingSuffix, type XrayGpuAdapter } from "../xray/model";
-import { MAX_MODELS_SHOWN, type GpuSlot } from "./layout";
-import type { Xray3dModel } from "./model";
+import { MAX_MODELS_SHOWN, type GpuSlot, type ModelPart } from "./layout";
+import { instanceProcessKey, type Xray3dModel, type Xray3dProcess } from "./model";
 import {
     buildRows,
     COLOUR_LABEL,
+    COLOUR_LEDE,
     colourKey,
     colourLegend,
     colourScale,
@@ -77,11 +78,15 @@ export interface ShowState {
  * `MAX_MODELS_SHOWN` models. The choice is not changed by this: while it cannot be shown the view is "one" and
  * `fallback` says so, and "all" is shown again as soon as the cursor is where it can be. With no model in view
  * nothing is said (there is nothing to show either way).
+ *
+ * `seenSeveral` is whether more than one model was in view at any cursor of this recording so far. Until then
+ * there is no second model to wait for, so a choice of "all" says nothing: a recording that only ever has one
+ * model reads as it did before the control existed.
  */
-export function resolveShow(chosen: Xray3dShow, inView: number): ShowState {
+export function resolveShow(chosen: Xray3dShow, inView: number, seenSeveral = true): ShowState {
     const present = inView > 1;
     const disabled = inView > MAX_MODELS_SHOWN ? TOO_MANY_MODELS : null;
-    if (chosen === "one" || inView === 0) {
+    if (chosen === "one" || inView === 0 || (inView === 1 && !seenSeveral)) {
         return { present, mode: "one", disabled, fallback: "" };
     }
     const away = `${SHOW_LABEL.all} is not available at the replay cursor`;
@@ -99,20 +104,45 @@ export function showReasonText(reason: string): string {
     return `${SHOW_LABEL.all}: ${lowerFirst(reason)}.`;
 }
 
+/** `labels` with `add(i)` appended to every label that another entry also has; the others are left as they are. */
+function apart(labels: readonly string[], add: (index: number) => string): string[] {
+    const count = new Map<string, number>();
+    for (const l of labels) {
+        count.set(l, (count.get(l) ?? 0) + 1);
+    }
+    return labels.map((l, i) => ((count.get(l) ?? 0) > 1 ? `${l}${add(i)}` : l));
+}
+
 /**
  * A short name per listed model, by model key, for the gap labels of the scene, the table's Model column, the
  * legend and the readout: the file, " · mapping N" where two models of one producer share a name (as the picker
  * says it), and the node or, on one node, the producer instance where two names would still read the same (two
  * X-ray instances watching the same file).
+ *
+ * No two models get the same name. Names that still read the same after that (one `model_file` under two `model`
+ * names in one process, which the picker tells apart by neither) get the mapping number, and where there is none,
+ * or it does not help, the model's key.
  */
 export function modelShortLabels(models: readonly Xray3dModel[]): Map<string, string> {
     const base = models.map((m) => `${m.modelFile}${xrayMappingSuffix(m, models)}`);
-    const out = new Map<string, string>();
-    models.forEach((m, i) => {
+    let labels = models.map((m, i) => {
         const twins = models.filter((_, j) => j !== i && base[j] === base[i]);
-        const apart = twins.length === 0 ? "" : twins.every((t) => t.node !== m.node) ? ` · ${m.node}` : ` · ${m.instance}`;
-        out.set(m.key, `${base[i]!}${apart}`);
+        if (twins.length === 0) {
+            return base[i]!;
+        }
+        if (twins.every((t) => t.node !== m.node)) {
+            return `${base[i]!} · ${m.node}`;
+        }
+        // A twin in the same instance is not told apart by the instance: left to the mapping number below.
+        return twins.every((t) => t.instance !== m.instance) ? `${base[i]!} · ${m.instance}` : base[i]!;
     });
+    labels = apart(labels, (i) => {
+        const m = models[i]!;
+        return m.mapping !== null && xrayMappingSuffix(m, models) === "" ? ` · mapping ${m.mapping}` : "";
+    });
+    labels = apart(labels, (i) => ` · ${models[i]!.key}`);
+    const out = new Map<string, string>();
+    models.forEach((m, i) => out.set(m.key, labels[i]!));
     return out;
 }
 
@@ -138,9 +168,24 @@ export interface ShownModels {
     fallback: string;
 }
 
-/** The id of a row of model `key` among several models. */
+/**
+ * The id of a row of model `key` among several models: the length of the key, the key, and the row's own id
+ * (`6:xr-a#2/token_embd.weight`). A key and a tensor name are any text a producer sends, so no separator is safe
+ * between them; with the length in front the id reads one way only, whatever the two contain.
+ */
 export function shownRowId(key: string, id: string): string {
-    return `${key}/${id}`;
+    return `${key.length}:${key}/${id}`;
+}
+
+/** The model key and the row's own id of a `shownRowId`; null for any other text (a row id of the one-model view). */
+export function shownRowParts(rowId: string): { key: string; id: string } | null {
+    const colon = rowId.indexOf(":");
+    const length = colon > 0 && /^\d+$/.test(rowId.slice(0, colon)) ? Number(rowId.slice(0, colon)) : -1;
+    const slash = colon + 1 + length;
+    if (length < 0 || rowId[slash] !== "/") {
+        return null;
+    }
+    return { key: rowId.slice(colon + 1, slash), id: rowId.slice(slash + 1) };
 }
 
 function distinct(reasons: readonly string[]): string {
@@ -265,10 +310,50 @@ export function shownModelLines(by: Xray3dColourBy, shown: readonly ShownModel[]
     return [...lines, ...unmapped.map((label) => `${label}: unmapped, not shown`)];
 }
 
-/** The canvas's description while several models are shown: how many, then each model's own summary. */
-export function shownSummary(shown: readonly ShownModel[], synthetic: (model: Xray3dModel) => boolean, all: readonly Xray3dModel[]): string {
+/**
+ * The canvas's description while several models are shown: how many, then each model's own summary. "Drawn" is said
+ * only where there is a scene (`webgl`), and only of the models that have something to draw.
+ */
+export function shownSummary(shown: readonly ShownModel[], synthetic: (model: Xray3dModel) => boolean, all: readonly Xray3dModel[], webgl = true): string {
     const each = shown.map((s) => summaryText(s.model, s.rows, synthetic(s.model), xrayMappingSuffix(s.model, all), s.scale));
-    return `${shown.length} models at the replay cursor, drawn one behind another. ${each.join(" ")}`;
+    const n = shown.length;
+    const drawn = shown.filter((s) => s.rows.length > 0).length;
+    const how = !webgl ? "listed together in the table" : drawn === n ? "drawn one behind another" : `${drawn} drawn (${n - drawn} ${n - drawn === 1 ? "has" : "have"} nothing to draw)`;
+    return `${n} models at the replay cursor, ${how}. ${each.join(" ")}`;
+}
+
+/**
+ * The line beside the picker while several models are shown: how many. A mapped model that has nothing to draw yet
+ * (no sample, no table) is in view and listed in the legend, but it is not counted as shown.
+ */
+export function shownFactsText(shown: readonly ShownModel[]): string {
+    const n = shown.length;
+    const drawn = shown.filter((s) => s.rows.length > 0).length;
+    return drawn === n ? `${n} models shown` : `${drawn} of ${n} models shown, ${n - drawn} with nothing to draw`;
+}
+
+/**
+ * The sentence under the tab's title while several models are shown: the one-model sentence of the mode, about
+ * every model file, and, where a model is drawn in the Resident tones because the mode has no data for it, that.
+ */
+export function shownLede(by: Xray3dColourBy, shown: readonly ShownModel[]): string {
+    const lede = COLOUR_LEDE[by].replace("of the model file", "of each model file shown");
+    return shown.some((s) => s.reason !== null) ? `${lede} A model without that data is coloured by its resident share (see the legend).` : lede;
+}
+
+/**
+ * What the five tones mean for the models drawn in the Resident tones while another mode is shown: the key in the
+ * canvas frame and the legend's tones are the mode's, so these models would have no key. Null when no model is.
+ */
+export function shownResidentTones(shown: readonly ShownModel[]): { lead: string; entries: ToneEntry[] } | null {
+    const names = shown.filter((s) => s.reason !== null && s.rows.length > 0).map((s) => s.label);
+    if (names.length === 0) {
+        return null;
+    }
+    return {
+        lead: `Resident tones (${names.join("; ")}): the same five colours, by the share that is resident in RAM`,
+        entries: colourLegend(colourScale("resident", null, [])).tones,
+    };
 }
 
 /** The line beside the table's title while several models are shown; `rows` are the rows listed (after the filter). "" for no rows. */
@@ -294,24 +379,81 @@ export function shownNotices(shown: readonly ShownModel[], webgl: boolean): (Mem
     return items;
 }
 
-/** A GPU column of the scene with the adapter it shows and whose process it is. */
-export interface ShownGpu {
-    adapter: XrayGpuAdapter;
-    /** Producer instance of the process. */
-    instance: string;
-    /** Names of the models shown that this process has mapped. */
+/**
+ * Whose GPU memory a set of columns shows: a process, with the models shown that it has mapped. X-ray reports VRAM
+ * per process, so the models of one process share one set. A process is told by node and pid; where the pid is not
+ * reported (`pid` null) the X-ray instance stands for it, and the words say that.
+ */
+export interface GpuOwner {
+    /** `Xray3dProcess.key`. */
+    key: string;
+    /** The process id, or null when the owner is an X-ray instance whose process id is not reported. */
+    pid: number | null;
+    gpu: readonly XrayGpuAdapter[];
+    /** Names of the models shown that it has mapped. */
     models: string[];
 }
 
-/** Per GPU column of a layout of several models, in column order: its adapter and the models of its process. */
-export function shownGpu(slots: readonly GpuSlot[], shown: readonly ShownModel[], gpuByInstance: ReadonlyMap<string, readonly XrayGpuAdapter[]>): ShownGpu[] {
+/** The owners of the GPU columns of the models shown, in the order of the models: one per process. */
+export function gpuOwners(shown: readonly ShownModel[], processOf: ReadonlyMap<string, Xray3dProcess>): GpuOwner[] {
+    const out = new Map<string, GpuOwner>();
+    for (const s of shown) {
+        const process = processOf.get(s.model.instance);
+        const key = process?.key ?? instanceProcessKey(s.model.instance);
+        const owner = out.get(key) ?? { key, pid: process?.pid ?? null, gpu: process?.gpu ?? [], models: [] };
+        owner.models.push(s.label);
+        out.set(key, owner);
+    }
+    return [...out.values()];
+}
+
+/** The models shown as `layoutModels` takes them: each with its name and the key of its process. */
+export function modelParts(shown: readonly ShownModel[], processOf: ReadonlyMap<string, Xray3dProcess>): ModelPart[] {
+    return shown.map((s) => ({ model: s.model, label: s.label, process: processOf.get(s.model.instance)?.key ?? instanceProcessKey(s.model.instance) }));
+}
+
+/** A GPU column of the scene with the adapter it shows and whose it is. */
+export interface ShownGpu {
+    adapter: XrayGpuAdapter;
+    owner: GpuOwner;
+}
+
+/** Per GPU column of a layout of several models, in column order: its adapter and its owner. */
+export function shownGpu(slots: readonly GpuSlot[], owners: readonly GpuOwner[]): ShownGpu[] {
     const out: ShownGpu[] = [];
     for (const slot of slots) {
-        const instance = slot.instance ?? "";
-        const adapter = (gpuByInstance.get(instance) ?? []).find((g) => g.luid === slot.luid);
-        if (adapter) {
-            out.push({ adapter, instance, models: shown.filter((s) => s.model.instance === instance).map((s) => s.label) });
+        const owner = owners.find((o) => o.key === slot.process);
+        const adapter = owner?.gpu.find((g) => g.luid === slot.luid);
+        if (owner && adapter) {
+            out.push({ adapter, owner });
         }
     }
     return out;
+}
+
+/** "process of A and B", or, where the process id is not reported, "X-ray instance of A and B (process id not reported)". */
+export function gpuOwnerText(owner: Pick<GpuOwner, "pid" | "models">): string {
+    const models = owner.models.join(" and ");
+    return owner.pid !== null ? `process of ${models}` : `X-ray instance of ${models} (process id not reported)`;
+}
+
+/** The title of the GPU list while several models are shown: what one entry is the memory of. */
+export function gpuListTitle(owners: readonly Pick<GpuOwner, "pid">[]): string {
+    const known = owners.filter((o) => o.pid !== null).length;
+    if (known === owners.length) {
+        return "GPU memory per process";
+    }
+    return known === 0 ? "GPU memory per X-ray instance (process id not reported)" : "GPU memory per process, or per X-ray instance where the process id is not reported";
+}
+
+/** The legend's line about the GPU columns while several models are shown. */
+export function gpuLegendText(owners: readonly Pick<GpuOwner, "pid">[]): string {
+    const known = owners.filter((o) => o.pid !== null).length;
+    if (known === owners.length) {
+        return "Column beside a model: the VRAM of its process (fill) against the adapter's dedicated memory (outline); the models of one process share one set of columns";
+    }
+    if (known === 0) {
+        return "Column beside a model: the VRAM its X-ray instance reports (fill) against the adapter's dedicated memory (outline); one set of columns per X-ray instance (process id not reported)";
+    }
+    return "Column beside a model: the VRAM of its process (fill) against the adapter's dedicated memory (outline); one set of columns per process, or per X-ray instance where the process id is not reported";
 }

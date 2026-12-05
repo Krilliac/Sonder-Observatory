@@ -145,6 +145,28 @@ export interface Xray3dModel {
     latestEventId: string;
 }
 
+/** The key of the process of an X-ray instance whose process id is not known here: the instance stands for it. */
+export function instanceProcessKey(instance: string): string {
+    return `instance:${instance}`;
+}
+
+/**
+ * A process X-ray watches, as far as the events in view tell it. A process is told by its node and its pid: two
+ * X-ray instances attached to one pid on one node watch one process. An instance whose pid is not in view (no
+ * `xray.attached` or `xray.process.sample` with a `pid`), or none of whose models is listed (its node is then not
+ * known here), stands for its own process.
+ */
+export interface Xray3dProcess {
+    /** `pid:<node>|<pid>`, or `instanceProcessKey` of the one instance. */
+    key: string;
+    /** The process id; null when the process is told by its X-ray instance only. */
+    pid: number | null;
+    /** The producer instances that watch it, in the order first seen. */
+    instances: string[];
+    /** Its adapters, each once: those of a live instance before those of an exited one. */
+    gpu: XrayGpuAdapter[];
+}
+
 export interface Xray3dView {
     /** True when any xray.* event is visible. */
     present: boolean;
@@ -153,11 +175,12 @@ export interface Xray3dView {
     /** GPU adapters of the X-ray target processes, deduplicated by luid. */
     gpu: XrayGpuAdapter[];
     /**
-     * GPU adapters per X-ray target process, by producer instance (one X-ray instance watches one process), in the
-     * order the processes were first seen. VRAM is reported per process, so the view of several models draws one
-     * set of columns per entry. A process without a GPU sample in view has no entry.
+     * The processes X-ray watches, in the order they were first seen. VRAM is reported per process, so the view of
+     * several models draws one set of GPU columns per entry.
      */
-    gpuByInstance: Map<string, XrayGpuAdapter[]>;
+    processes: Xray3dProcess[];
+    /** The process of each producer instance that has a process event in view. */
+    processOf: Map<string, Xray3dProcess>;
     /** Evidence events by id, for every evidenceId and latestEventId above. */
     events: Map<string, ObservatoryEvent>;
 }
@@ -762,10 +785,31 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
     const ordered = [...base.processes].sort((x, y) => Number(x.exited) - Number(y.exited));
     for (const p of ordered) for (const g of p.gpu) if (!gpu.has(g.luid)) gpu.set(g.luid, g);
 
-    const gpuByInstance = new Map<string, XrayGpuAdapter[]>();
-    for (const p of base.processes) if (p.gpu.length > 0) gpuByInstance.set(p.instance, p.gpu);
+    // One entry per process: by node and pid where the pid is in view, else by the instance that reports it.
+    const nodeOf = new Map<string, string>();
+    for (const m of out) if (!nodeOf.has(m.instance)) nodeOf.set(m.instance, m.node);
+    const processes: Xray3dProcess[] = [];
+    const processOf = new Map<string, Xray3dProcess>();
+    const processByKey = new Map<string, Xray3dProcess>();
+    for (const p of base.processes) {
+        const node = nodeOf.get(p.instance);
+        const known = p.pid !== null && node !== undefined;
+        const key = known ? `pid:${node}|${p.pid}` : instanceProcessKey(p.instance);
+        let process = processByKey.get(key);
+        if (!process) {
+            process = { key, pid: known ? p.pid : null, instances: [], gpu: [] };
+            processByKey.set(key, process);
+            processes.push(process);
+        }
+        process.instances.push(p.instance);
+        processOf.set(p.instance, process);
+    }
+    for (const p of ordered) {
+        const process = processOf.get(p.instance);
+        for (const g of p.gpu) if (process && !process.gpu.some((x) => x.luid === g.luid)) process.gpu.push(g);
+    }
 
-    return { present: base.present, models: out, gpu: [...gpu.values()], gpuByInstance, events: evidence };
+    return { present: base.present, models: out, gpu: [...gpu.values()], processes, processOf, events: evidence };
 }
 
 /**

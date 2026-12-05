@@ -36,10 +36,13 @@ import {
     shownColourLegend,
     shownColourReasons,
     shownCountText,
+    gpuOwners,
+    modelParts,
     shownGpu,
     shownModelLines,
     shownNotices,
     shownRowId,
+    shownRowParts,
     shownSummary,
     showModels,
     showReasonText,
@@ -52,7 +55,8 @@ const NO_GPU = new Map<string, never[]>();
 
 function parts(models: readonly Xray3dModel[]): ModelPart[] {
     const labels = modelShortLabels(models);
-    return models.map((model) => ({ model, label: labels.get(model.key)! }));
+    // Hand-written models have no process events: the X-ray instance stands for the process, and is its key here.
+    return models.map((model) => ({ model, label: labels.get(model.key)!, process: model.instance }));
 }
 
 /** `count` hand-written models of one process, with 12, 6, 9 and 4 layers and different file names. */
@@ -268,7 +272,7 @@ describe("layoutModels: the models one behind another", () => {
 
     it("a long name is cut in the scene label only", () => {
         const long = "a-very-long-model-file-name-that-would-cross-the-whole-canvas-at-any-size.gguf";
-        const layout = layoutModels([{ model: family(1)[0]!, label: long }, { model: family(2)[1]!, label: "b.gguf" }], NO_GPU);
+        const layout = layoutModels([{ model: family(1)[0]!, label: long, process: "xr-a" }, { model: family(2)[1]!, label: "b.gguf", process: "xr-a" }], NO_GPU);
         const text = layout.labels.find((l) => l.id === "model:0")!.text;
         expect(text).toHaveLength(MODEL_LABEL_MAX);
         expect(text.endsWith("…")).toBe(true);
@@ -310,7 +314,7 @@ describe("layoutModels: the models one behind another", () => {
 });
 
 describe("layoutModels: GPU columns are per process", () => {
-    const gpuOf = (layout: MemoryLayout): [string | undefined, string][] => layout.gpu.map((g) => [g.instance, g.luid]);
+    const gpuOf = (layout: MemoryLayout): [string | undefined, string][] => layout.gpu.map((g) => [g.process, g.luid]);
 
     it("two models of one process share one set of columns, beside both", () => {
         const models = family(2);
@@ -345,7 +349,8 @@ describe("layoutModels: GPU columns are per process", () => {
         expect([layout.gpu[1]!.x, layout.gpu[1]!.y, layout.gpu[1]!.sy]).toEqual([alone.gpu[0]!.x, alone.gpu[0]!.y, alone.gpu[0]!.sy]);
         // The panel reads each column's own process numbers.
         const shown = showModels([a, b], modelShortLabels([a, b]), "resident").shown;
-        expect(shownGpu(layout.gpu, shown, byInstance).map((g) => [g.instance, g.adapter.processDedicated, g.models])).toEqual([
+        const owners = ["xr-a", "xr-b"].map((key) => ({ key, pid: null, gpu: byInstance.get(key)!, models: shown.filter((s) => s.model.instance === key).map((s) => s.label) }));
+        expect(shownGpu(layout.gpu, owners).map((g) => [g.owner.key, g.adapter.processDedicated, g.owner.models])).toEqual([
             ["xr-a", 1, ["m.gguf · xr-a"]],
             ["xr-b", 2, ["m.gguf · xr-b"]],
         ]);
@@ -364,11 +369,16 @@ describe("layoutModels: GPU columns are per process", () => {
         const one = buildXray3dView(mergedXraySessions([{ models: 2, ticks: 6 }]));
         const oneModels = modelsInView(one.models);
         expect(oneModels).toHaveLength(2);
-        expect(layoutModels(parts(oneModels), one.gpuByInstance).gpu).toHaveLength(1);
+        const columns = (view: typeof one, models: readonly Xray3dModel[]) => {
+            const shown = showModels(models, modelShortLabels(view.models), "resident").shown;
+            return layoutModels(modelParts(shown, view.processOf), new Map(gpuOwners(shown, view.processOf).map((o) => [o.key, o.gpu]))).gpu;
+        };
+        expect(columns(one, oneModels)).toHaveLength(1);
         const two = buildXray3dView(mergedXraySessions([{ ticks: 6 }, { instanceId: "xr-0000000000b2", layers: 6, ticks: 6 }]));
         const twoModels = modelsInView(two.models);
-        expect([...two.gpuByInstance.keys()].sort()).toEqual(["xr-0000000000b2", "xr-5f3a9c1d2e44"]);
-        expect(layoutModels(parts(twoModels), two.gpuByInstance).gpu.map((g) => g.instance)).toEqual(["xr-0000000000b2", "xr-5f3a9c1d2e44"]);
+        // The fixture gives every instance its own pid: two processes.
+        expect(two.processes.map((p) => p.instances).flat().sort()).toEqual(["xr-0000000000b2", "xr-5f3a9c1d2e44"]);
+        expect(columns(two, twoModels).map((g) => g.process)).toEqual(twoModels.map((m) => two.processOf.get(m.instance)!.key));
         // The one-model view's list is still one entry per adapter.
         expect(two.gpu).toHaveLength(1);
     });
@@ -391,7 +401,7 @@ describe("showModels: rows and colour scales of the models shown together", () =
         expect(rows.map((r) => r.index)).toEqual(rows.map((_, i) => i));
         expect(new Set(rows.map((r) => r.id)).size).toBe(rows.length);
         expect(rows[0]!.id).toBe(shownRowId("xr-a#1", "token_embd.weight"));
-        expect(shown[1]!.rows[0]!.id).toBe("xr-a#2/token_embd.weight");
+        expect(shown[1]!.rows[0]!.id).toBe("6:xr-a#2/token_embd.weight");
         expect(shown.map((s) => s.rows[0]!.model)).toEqual([
             { key: "xr-a#1", label: "m.gguf · mapping 1", slot: 0 },
             { key: "xr-a#2", label: "m.gguf · mapping 2", slot: 1 },
@@ -487,10 +497,10 @@ describe("one selection across the models: the readout and the hover label name 
 
     it("the same tensor name in two models is two rows, each found by its own id", () => {
         const ids = shown.map((s) => s.rows.find((r) => r.name === "blk.0.attn_q.weight")!.id);
-        expect(ids).toEqual(["xr-a#1/blk.0.attn_q.weight", "xr-a#2/blk.0.attn_q.weight"]);
+        expect(ids).toEqual(["6:xr-a#1/blk.0.attn_q.weight", "6:xr-a#2/blk.0.attn_q.weight"]);
         // What the panel keeps of a selection: the model's key and the row's own id.
         const picked = shown[1]!.rows.find((r) => r.id === ids[1])!;
-        expect([picked.model!.key, picked.id.slice(picked.model!.key.length + 1)]).toEqual(["xr-a#2", "blk.0.attn_q.weight"]);
+        expect([picked.model!.key, shownRowParts(picked.id)]).toEqual(["xr-a#2", { key: "xr-a#2", id: "blk.0.attn_q.weight" }]);
     });
 
     it("the table sorts by model in the order shown, the file's order inside a model", () => {

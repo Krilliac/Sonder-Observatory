@@ -113,8 +113,8 @@ export interface RowSlot {
 export interface GpuSlot extends Box {
     luid: string;
     name: string;
-    /** Only in a layout of several models (`layoutModels`): the producer instance of the process the column belongs to. */
-    instance?: string;
+    /** Only in a layout of several models (`layoutModels`): the key of the process the column belongs to (`ModelPart.process`). */
+    process?: string;
 }
 
 export interface Bounds {
@@ -677,22 +677,28 @@ export function modelGap(drawn: number): number {
 /** A model's name in the scene is cut to this many characters. */
 export const MODEL_LABEL_MAX = 48;
 
-/** One model of a layout of several: the model and the name its gap label carries. */
+/** One model of a layout of several: the model, the name its gap label carries and whose GPU columns it shares. */
 export interface ModelPart {
     model: Xray3dModel;
     label: string;
+    /**
+     * The key of the model's process (`Xray3dProcess.key`): models with the same key share one set of GPU columns.
+     * It is the caller's: by node and pid where X-ray reports the pid, else the X-ray instance.
+     */
+    process: string;
 }
 
 /**
- * Identity of a layout of several models (`layoutModels`): the names and, per model, its own `layoutKey` with the
- * adapters of its process. As for one model, it does not change when only residency or faults do.
+ * Identity of a layout of several models (`layoutModels`): the names, which models share a process and, per model,
+ * its own `layoutKey` with the adapters of its process. As for one model, it does not change when only residency
+ * or faults do.
  */
-export function layoutModelsKey(parts: readonly ModelPart[], gpuByInstance: ReadonlyMap<string, readonly XrayGpuAdapter[]>): string {
+export function layoutModelsKey(parts: readonly ModelPart[], gpuByProcess: ReadonlyMap<string, readonly XrayGpuAdapter[]>): string {
     let names = 2166136261;
     for (const p of parts) {
-        names = hashText(names, p.label);
+        names = hashText(hashText(names, p.label), `\u0001${p.process}\u0001`);
     }
-    return `all|${names.toString(16)}|${parts.map((p) => layoutKey(p.model, gpuByInstance.get(p.model.instance) ?? [])).join("||")}`;
+    return `all|${names.toString(16)}|${parts.map((p) => layoutKey(p.model, gpuByProcess.get(p.process) ?? [])).join("||")}`;
 }
 
 /** Order of the label kinds in a layout of several models, most important first. */
@@ -708,11 +714,11 @@ const KIND_ORDER: readonly LabelAnchor["kind"][] = ["model", "cap", "row", "gpu"
  * its back right corner (the text ends there).
  *
  * GPU columns are per process, not per model, because X-ray reports VRAM per
- * process: `gpuByInstance` has the adapters of each producer instance, and the
- * models of one instance share one set of columns, which stands beside them
- * (right of the widest, in the middle of their span on z) by the rule
- * `layoutModel` uses for one model. Models of another instance get their own
- * set. A process none of whose models has blocks gets no column.
+ * process: `gpuByProcess` has the adapters of each process by its key, and the
+ * models with one `ModelPart.process` share one set of columns, which stands
+ * beside them (right of the widest, in the middle of their span on z) by the
+ * rule `layoutModel` uses for one model. Models of another process get their
+ * own set. A process none of whose models has blocks gets no column.
  *
  * The labels of a model are those of its one-model layout, with one
  * difference: the layer numbers of a model that has another model in front of
@@ -722,7 +728,7 @@ const KIND_ORDER: readonly LabelAnchor["kind"][] = ["model", "cap", "row", "gpu"
  * takes no room: it has a `ModelSlot` with `count` 0 and no label. Block
  * indices run through the models in the order given.
  */
-export function layoutModels(parts: readonly ModelPart[], gpuByInstance: ReadonlyMap<string, readonly XrayGpuAdapter[]>): MemoryLayout {
+export function layoutModels(parts: readonly ModelPart[], gpuByProcess: ReadonlyMap<string, readonly XrayGpuAdapter[]>): MemoryLayout {
     const subs = parts.map((p) => layoutModel(p.model, []));
     const depthOf = (b: Bounds): number => b.max[2] - b.min[2];
     const drawn = subs.filter((s) => s.blockBounds !== null);
@@ -783,12 +789,12 @@ export function layoutModels(parts: readonly ModelPart[], gpuByInstance: Readonl
     const besideOf = new Map<string, Bounds[]>();
     models.forEach((slot, i) => {
         if (slot.bounds) {
-            const instance = parts[i]!.model.instance;
-            besideOf.set(instance, [...(besideOf.get(instance) ?? []), slot.bounds]);
+            const process = parts[i]!.process;
+            besideOf.set(process, [...(besideOf.get(process) ?? []), slot.bounds]);
         }
     });
-    for (const [instance, list] of besideOf) {
-        const adapters = gpuByInstance.get(instance) ?? [];
+    for (const [process, list] of besideOf) {
+        const adapters = gpuByProcess.get(process) ?? [];
         const beside: Bounds = {
             min: [Math.min(...list.map((b) => b.min[0])), Math.min(...list.map((b) => b.min[1])), Math.min(...list.map((b) => b.min[2]))],
             max: [Math.max(...list.map((b) => b.max[0])), Math.max(...list.map((b) => b.max[1])), Math.max(...list.map((b) => b.max[2]))],
@@ -798,7 +804,7 @@ export function layoutModels(parts: readonly ModelPart[], gpuByInstance: Readonl
             const slot: GpuSlot = {
                 luid: g.luid,
                 name: g.name,
-                instance,
+                process,
                 x: beside.max[0] + GPU_GAP + GPU_SIZE / 2 + k * GPU_PITCH,
                 y: beside.min[1] + height / 2,
                 z: (beside.min[2] + beside.max[2]) / 2,
@@ -815,7 +821,7 @@ export function layoutModels(parts: readonly ModelPart[], gpuByInstance: Readonl
     const ordered = KIND_ORDER.flatMap((kind) => labels.filter((l) => l.kind === kind));
     const blockBounds = boundsOf(blocks);
     return {
-        key: layoutModelsKey(parts, gpuByInstance),
+        key: layoutModelsKey(parts, gpuByProcess),
         modelKey: `all:${parts.map((p) => p.model.key).join(",")}`,
         mode: blocks.length === 0 ? "empty" : subs.some((s) => s.mode === "tensors") ? "tensors" : "layers",
         blocks,
