@@ -534,15 +534,29 @@ for (const theme of ["dark", "light"] as const) {
         expect(await readoutFit(memory(page))).toEqual({ ...WHOLE, text: line });
         expect(await chipWhole(memory(page))).toBe(true);
         expect(await canvasBox(memory(page))).toEqual(before);
-        // The unmapped chip of a layer, written into the chip directly (a scrubbed recording with the unmap at the
-        // cursor is not needed to measure the chip's own box). The unmapped chip of a whole model with this name
-        // needs three lines in a two-line row at any width of the chip that leaves the readout whole: not covered.
-        await chip(memory(page)).evaluate((el, text) => {
-            el.textContent = text;
-        }, "Focus: layer 3 (model file unmapped at the cursor)");
+        // The whole model with its model file unmapped at the cursor: one real xray.model.unmapped event at the end of
+        // the recording. The chip says "model" and not the 33-character name; the name is in its accessible name.
+        const last = events[events.length - 1]!;
+        const mapped = events.filter((e) => e.event_type === "xray.model.mapped").pop()!;
+        const unmapped: ObservatoryEvent = { ...mapped, event_id: "unmap-at-end", sequence: (last.sequence ?? 0) + 1, mono_ns: last.mono_ns + 1, wall_time: last.wall_time, event_type: "xray.model.unmapped" };
+        // The model file is unmapped at the end, so the Memory tab has no rows to wait for: open on 3D Inference.
+        await open(page, [...events, unmapped], "3d", theme);
+        const showMemory = async (): Promise<void> => {
+            await page.getByRole("tab", { name: "3D Memory", exact: true }).click();
+            await expect(memory(page).locator(".x3d")).toBeVisible();
+        };
+        await showMemory();
+        const beforeUnmapped = await canvasBox(memory(page));
+        await toInference(page);
+        const row = inference(page).getByRole("region", { name: "Scene entities (text alternative)" }).locator("tr", { hasText: LONG_NAME }).filter({ hasText: "linked to 3D Memory" });
+        await row.first().getByRole("button").first().evaluate((b: HTMLElement) => b.click());
+        await showMemory();
+        await page.evaluate(() => window.scrollTo(0, 0));
+        await expect(chip(memory(page))).toHaveText("Focus: model (model file unmapped at the cursor)");
+        await expect(chip(memory(page))).toHaveAttribute("aria-label", new RegExp(LONG_NAME));
         expect(await readoutFit(memory(page))).toEqual({ ...WHOLE, text: line });
         expect(await chipWhole(memory(page))).toBe(true);
-        expect(await canvasBox(memory(page))).toEqual(before);
+        expect(await canvasBox(memory(page))).toEqual(beforeUnmapped);
     });
 }
 

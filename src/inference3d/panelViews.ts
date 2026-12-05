@@ -3,7 +3,7 @@
  * label DOM renderers for the 3D Inference tab.
  */
 import { instanceMark, LINKED_MARK, RUN_LEGEND, STRUCTURE_LEGEND, STRUCTURE_SHORT, structureClause } from "../focus/words";
-import { hasLinkedModel, layerRunNumbers } from "./derive";
+import { hasLinkedRuns, layerRunNumbers } from "./derive";
 import { h } from "../renderer/dom";
 import type { PanelAvailability, PipelineModel, ProbabilityBasis, ProducerCapabilities } from "./model";
 import type { PipelineCore } from "./model";
@@ -415,7 +415,7 @@ export function renderLegend(container: HTMLElement, model: PipelineCore, ridge:
             item("i3d-sw-age", "Opacity: age since the request finished (fades over 60 s)"),
             item("i3d-sw-kv", "Box: logical KV pool per producer; fill = blocks in use / total (amber high, red critical)"),
             model.layers.some((l) => !l.structure) ? item("i3d-sw-layer", "Thin planes L0…Ln: backend.layer.* events; brightness = activation RMS when reported") : null,
-            hasLinkedModel(model) && layerRunNumbers(model.layers).size > 0 ? item("i3d-sw-run", RUN_LEGEND) : null,
+            hasLinkedRuns(model) ? item("i3d-sw-run", RUN_LEGEND) : null,
             model.layers.some((l) => l.structure) ? item("i3d-sw-structure", STRUCTURE_LEGEND) : null,
             model.operators.length > 0 ? item("i3d-sw-op", "Cube above a layer: backend.operator.* (purple attention, cyan MLP, grey other)") : null,
             model.tokens.some((t) => t.alternatives)

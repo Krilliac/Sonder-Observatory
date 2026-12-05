@@ -103,4 +103,26 @@ describe("the legend's line for run numbers", () => {
         expect(inferenceLinkState(model).kind).toBe("linked");
         expect(runLine(model)).toBeUndefined();
     });
+
+    /** Loads of `name` under the given model instance IDs, each with timing for two layers. */
+    const runsOf = (name: string, ids: string[]): ObservatoryEvent[] => [
+        ...ids.map((id) => ev("model.load.completed", SI, { model: name, total_layers: 2 }, { model_instance_id: id })),
+        ...ids.flatMap((id) => [0, 1].map((layer) => ev("backend.layer.timing", SI, { layer_index: layer, duration_ms: 1.5, model: name }, { model_instance_id: id }))),
+    ];
+    const mappedName = (name: string): ObservatoryEvent => ev("xray.model.mapped", XRAY, { model: "file-1", model_file: "file-1.gguf", mapping: 1, si_model: name });
+
+    it("two runs of an unlinked name beside one linked other name: no run line", () => {
+        const model = derivePipeline([...runsOf("m", ["A", "B"]), ...runsOf("n", ["C"]), mappedName("n")]);
+        expect(inferenceLinkState(model).kind).toBe("linked");
+        expect(new Set([...layerRunNumbers(model.layers)].map(([id]) => model.layers.find((l) => l.id === id)!.model))).toEqual(new Set(["m"]));
+        expect(new Set(layerRunNumbers(model.layers).values())).toEqual(new Set([1, 2]));
+        expect(runLine(model)).toBeUndefined();
+    });
+
+    it("two runs of a linked name beside one unlinked other name: the run line is shown", () => {
+        const model = derivePipeline([...runsOf("m", ["A", "B"]), ...runsOf("n", ["C"]), mappedName("m")]);
+        expect(inferenceLinkState(model).kind).toBe("linked");
+        expect(new Set(layerRunNumbers(model.layers).values())).toEqual(new Set([1, 2]));
+        expect(runLine(model)?.textContent).toBe(RUN_LEGEND);
+    });
 });

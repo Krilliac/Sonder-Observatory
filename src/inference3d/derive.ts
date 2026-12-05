@@ -116,11 +116,28 @@ export function layerRunNumbers(layers: readonly LayerEntity[]): Map<string, num
 }
 
 /**
- * True when a focus can be set from a model's planes: the recording has a 3D Memory view and at least one loaded
- * model is linked to a model file of it (the readout's "Model link: by ID" or "by name"; not "none", "ambiguous" or hidden).
+ * True when numbered runs ("L0 · #2") are drawn for a model name whose listed model is linked to a model file of
+ * 3D Memory (the readout's "Model link: by instance" or "by name"): then a pick on one run sets a focus and on the
+ * others does not, which is what the legend's run line says. Runs of an unlinked name do not count. The listed
+ * model of a run is found as `otherInstanceOf` (panelEntities.ts) finds it: same stream and name, first listed.
  */
-export function hasLinkedModel(model: { memoryPresent: boolean; modelLinks: readonly unknown[] }): boolean {
-    return model.memoryPresent && model.modelLinks.some((link) => link != null);
+export function hasLinkedRuns(model: {
+    memoryPresent: boolean;
+    models: readonly { stream: string; name: string }[];
+    modelLinks: readonly unknown[];
+    layers: readonly LayerEntity[];
+}): boolean {
+    if (!model.memoryPresent) {
+        return false;
+    }
+    const runs = layerRunNumbers(model.layers);
+    return model.layers.some((l) => {
+        if (!runs.has(l.id)) {
+            return false;
+        }
+        const listed = model.models.findIndex((m) => m.stream === l.stream && m.name === l.model);
+        return listed >= 0 && model.modelLinks[listed] != null;
+    });
 }
 
 export interface DeriveOptions {

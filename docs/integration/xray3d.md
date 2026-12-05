@@ -1058,6 +1058,8 @@ events at the replay cursor, so the link works when the other tab has not been o
   ("Focus: layer 3 of synthetic-llama (model not shown at the cursor)"), and the readout line reads "Model
   link: none. No load of synthetic-llama on this node.". A model file for which X-ray names no model reads
   "Model link: none. X-ray names no model for this model file.".
+  A chip with a reason shows "model" in place of the model's name for a whole-model focus ("Focus: model (model
+  file unmapped at the cursor)"); its accessible name and its title carry the name.
 - **The chip** ("Focus: layer 12") is at the right of the readout line, in a row directly above the scene
   that is always two text lines high: it is in sight without scrolling and the scene does not move when it
   comes, goes or changes. The readout line wraps onto the second line and a long chip wraps too; at
