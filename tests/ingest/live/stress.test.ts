@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { describe, expect, it, vi } from "vitest";
 import { startFakeLiveProducer } from "../../../scripts/fake-live-producer.mjs";
 import { openHttpStream, type TransportCallbacks } from "../../../src/ingest/live/transports";
 import { LiveIngestClient } from "../../../src/ingest/live/client";
@@ -152,27 +153,47 @@ describe("live transport stress with bounded retention", () => {
 
     it.each(["sse", "ndjson"] as const)("retains the live edge without transport loss across repeated %s resumes", async (transport) => {
         const count = 60_000;
-        const producer = await startFakeLiveProducer({
-            events: events(count) as unknown as Record<string, unknown>[],
-            batch: 128,
-            disconnectAfter: 15_000,
-            retryMs: 10,
-        });
-        const store = new SessionStore({ maxLiveEvents: 4096 });
-        store.reset("live", producer.urls[transport]);
-        let maxBuffered = 0;
-        const client = new LiveIngestClient({
-            url: producer.urls[transport],
-            bufferCapacity: 256,
-            batchSize: 128,
-            flushIntervalMs: 1,
-            backoff: { initialMs: 10, maxMs: 20, jitter: 0 },
-            onStatus: (status) => { maxBuffered = Math.max(maxBuffered, status.buffered); },
-            sink: { append: (batch) => { store.append(batch); } },
-        });
+        // Fake only setTimeout/clearTimeout so the ~470 burst yields and 1 ms flush timers
+        // do not block on Windows 15.6 ms OS timer ticks while loopback HTTP I/O stays real.
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        let producer: Awaited<ReturnType<typeof startFakeLiveProducer>> | null = null;
+        let client: LiveIngestClient | null = null;
         try {
+            producer = await startFakeLiveProducer({
+                events: events(count) as unknown as Record<string, unknown>[],
+                batch: 128,
+                disconnectAfter: 15_000,
+                retryMs: 10,
+            });
+            const store = new SessionStore({ maxLiveEvents: 4096 });
+            store.reset("live", producer.urls[transport]);
+            let maxBuffered = 0;
+            client = new LiveIngestClient({
+                url: producer.urls[transport],
+                bufferCapacity: 256,
+                batchSize: 128,
+                flushIntervalMs: 1,
+                backoff: { initialMs: 10, maxMs: 20, jitter: 0 },
+                onStatus: (status) => { maxBuffered = Math.max(maxBuffered, status.buffered); },
+                sink: { append: (batch) => { store.append(batch); } },
+            });
             client.start();
-            await expect.poll(() => client.status.appended + client.status.dropped, { timeout: 25_000, interval: 20 }).toBe(count);
+            const deadline = Date.now() + 25_000;
+            while (client.status.appended + client.status.dropped < count) {
+                if (Date.now() > deadline) {
+                    throw new Error(`timed out waiting for ${count} ${transport} events (got ${client.status.appended + client.status.dropped})`);
+                }
+                const status = client.status;
+                // Do not advance fake timers during an in-flight connect handshake so slow OS I/O
+                // cannot prematurely trip the client's 30 s connect timeout watchdog.
+                const awaitingHandshake =
+                    status.retryInMs === null && (status.state === "connecting" || status.state === "reconnecting");
+                if (!awaitingHandshake) {
+                    await vi.advanceTimersByTimeAsync(1);
+                }
+                await nextTurn();
+            }
+            expect(client.status.appended + client.status.dropped).toBe(count);
             expect(client.status.received).toBe(count);
             expect(client.status.dropped).toBe(0);
             expect(client.status.rejected).toBe(0);
@@ -189,8 +210,9 @@ describe("live transport stress with bounded retention", () => {
             expect(store.gaps).toEqual([]);
             expect(store.synthetic).toBe(true);
         } finally {
-            await client.stop();
-            await producer.close();
+            await client?.stop();
+            await producer?.close();
+            vi.useRealTimers();
         }
         expect(client.status.state).toBe("closed");
         expect(client.status.buffered).toBe(0);
