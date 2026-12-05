@@ -71,14 +71,11 @@ import {
 } from "./scene";
 import {
     byName,
-    gpuLegendText,
-    gpuListTitle,
     gpuOwners,
     gpuOwnerText,
     mappingNameOf,
     mappingNameText,
     modelParts,
-    modelsListed,
     modelShortLabels,
     modelsInView,
     resolveSelection,
@@ -90,20 +87,8 @@ import {
     SHOW_MODES,
     SHOW_REASON_ID,
     SHOW_STATUS_ID,
-    shownColourKey,
-    shownColourLegend,
-    shownColourReasons,
-    shownCountText,
-    shownEmptyText,
-    shownFactsText,
     shownGpu,
-    shownLede,
-    shownModelLines,
-    shownNotices,
-    shownResidentTones,
     shownRowId,
-    shownSummary,
-    shownTableOf,
     showModels,
     showReasonText,
     type GpuOwner,
@@ -115,7 +100,8 @@ import {
     type ShowState,
     type Xray3dShow,
 } from "./showAll";
-import { TensorTable, type TableMode } from "./tensorTable";
+import { shownWords, type ShownWords } from "./showWords";
+import { TensorTable } from "./tensorTable";
 import { COLOUR_MODES, fmtPercent, TONES, type Xray3dColourBy } from "./tones";
 import "./xray3d.css";
 
@@ -212,9 +198,8 @@ function cameraControls(onAction: (action: CameraAction) => void): HTMLElement {
 /** Models whose last drawn extent is remembered (a re-map is a new model, so a long live session sees many). */
 const EXTENTS_KEPT = 32;
 
-/** The `title` of the "File order" button: what the order is with one model shown, and with several. */
+/** The `title` of the "File order" button with one model shown (`FILE_ORDER_TITLE_ALL` of showWords.ts with several). */
 const FILE_ORDER_TITLE = "Sort the table in the order of the model file";
-const FILE_ORDER_TITLE_ALL = "Sort the table by model, and each model in the order of its file";
 
 function isSynthetic(view: Xray3dView, model: Xray3dModel): boolean {
     return view.events.get(model.latestEventId)?.producer.synthetic === true;
@@ -361,6 +346,14 @@ export class Xray3dPanel {
     private hoverStamp = "";
     private labelStamp = "";
     private legendStamp = "";
+    /**
+     * "All models": every sentence of the view (`shownWords`), kept for the state it was built for. `wordsKey` has
+     * what the words depend on and what changes outside `render()`: the lost context, the table filter, the sort
+     * and reduced motion. Everything else they depend on is assigned in `render()` only, which counts `shownStates`.
+     */
+    private wordsCache: ShownWords | null = null;
+    private wordsKey = "";
+    private shownStates = 0;
     private noticeStamp = "";
     private gpuStamp = "";
     private selectionStamp = "";
@@ -640,8 +633,9 @@ export class Xray3dPanel {
         }
         this.renderCanvasNote();
         if (this.showState.mode === "all") {
-            // "Drawn one behind another" is said only while there is a scene to draw them in.
+            // What is said of the scene ("drawn one behind another", the legend's axes) is said only while there is one.
             this.renderSummary();
+            this.renderLegend();
         }
     }
 
@@ -712,6 +706,8 @@ export class Xray3dPanel {
                 this.layout = layoutModels(parts, gpuByProcess);
             }
             this.gpuShown = shownGpu(this.layout.gpu, this.owners);
+            // The models, scales, owners and layout of this state are all set: its words are built from here on.
+            this.shownStates += 1;
         } else {
             const model = view.present ? chooseModel(view.models, this.userKey) : null;
             this.shown = [];
@@ -806,12 +802,6 @@ export class Xray3dPanel {
         return this.filterKey === null ? null : (this.shown.find((s) => s.model.key === this.filterKey) ?? null);
     }
 
-    /** The rows the table lists: all of them, or in "All models" with a filter only that model's. */
-    private tableRows(): MemoryRow[] {
-        const only = this.activeFilter();
-        return only ? only.rows : this.rows;
-    }
-
     /**
      * The picker. In "One model" it chooses the model shown, among all listed models. In "All models" it is a filter
      * of the table: "All" and each model shown, by the short names the scene and the table's Model column use; the
@@ -856,7 +846,7 @@ export class Xray3dPanel {
         this.unmappedTag.hidden = !(model && model.unmapped);
         // Several models: how many are drawn. The same whatever the table is filtered to, so the filter moves nothing
         // above the canvas; each model's own facts are in the legend and the summary.
-        const facts = all ? shownFactsText(this.shown) : model ? modelFacts(model).join(" · ") : "";
+        const facts = all ? this.words().facts : model ? modelFacts(model).join(" · ") : "";
         if (this.facts.textContent !== facts) {
             this.facts.textContent = facts;
         }
@@ -976,9 +966,9 @@ export class Xray3dPanel {
     private renderColour(fallback: string): void {
         const by = this.scale.by;
         // Several models: a mode is disabled only when none of them has its data.
-        const reasons = this.showState.mode === "all" ? shownColourReasons(this.shown) : COLOUR_MODES.map((mode) => colourUnavailable(mode, this.model, this.rows));
+        const reasons = this.showState.mode === "all" ? this.words().colourReasons : COLOUR_MODES.map((mode) => colourUnavailable(mode, this.model, this.rows));
         // The sentence under the title: about every model file while several are shown. For one model it follows from the mode.
-        const lede = this.showState.mode === "all" ? shownLede(by, this.shown) : COLOUR_LEDE[by];
+        const lede = this.showState.mode === "all" ? this.words().lede : COLOUR_LEDE[by];
         const stamp = `${by}\u0001${reasons.map((r) => r ?? "").join("\u0001")}\u0001${fallback}\u0001${lede}`;
         if (stamp === this.colourStamp) {
             return;
@@ -1028,7 +1018,7 @@ export class Xray3dPanel {
 
     /** The key inside the canvas frame in the mode shown: its name, heading, five entries (swatch and text) and note. */
     private renderKey(): void {
-        const key = this.showState.mode === "all" ? shownColourKey(this.scale.by, this.shown) : colourKey(this.scale);
+        const key = this.showState.mode === "all" ? this.words().key : colourKey(this.scale);
         const stamp = `${this.scale.by}\u0001${key.label}\u0001${key.title}\u0001${key.note}\u0001${key.entries.map((e) => `${e.tone}:${e.text}`).join("\u0001")}`;
         if (stamp === this.keyStamp) {
             return;
@@ -1057,9 +1047,34 @@ export class Xray3dPanel {
         }
     }
 
+    /** "All models": the words of the state shown. Read by every part of the page that says something in that view. */
+    private words(): ShownWords {
+        const sorted = this.shownSort().key !== "file";
+        const reducedMotion = this.reducedMotion();
+        const key = `${this.shownStates}|${this.contextLost}|${this.filterKey ?? ""}|${sorted}|${reducedMotion}`;
+        if (this.wordsCache === null || key !== this.wordsKey) {
+            this.wordsKey = key;
+            this.wordsCache = shownWords({
+                shown: this.shown,
+                by: this.scale.by,
+                listed: this.view.models,
+                labels: modelShortLabels(this.view.models),
+                synthetic: (m) => isSynthetic(this.view, m),
+                scene: !this.webgl ? "none" : this.contextLost ? "lost" : "webgl",
+                only: this.activeFilter(),
+                sorted,
+                owners: this.owners,
+                gpuShown: this.gpuShown,
+                layout: this.layout,
+                reducedMotion,
+            });
+        }
+        return this.wordsCache;
+    }
+
     private renderNotices(): void {
         // Several models: each model's own notice, led by its name.
-        const items = this.showState.mode === "all" ? shownNotices(this.shown, this.webgl, this.activeFilter()?.label ?? null) : memoryNotices(this.model, this.webgl);
+        const items = this.showState.mode === "all" ? this.words().notices : memoryNotices(this.model, this.webgl);
         const stamp = items.map((i) => `${i.id}|${i.strong}|${i.text}`).join("\u0001");
         if (stamp === this.noticeStamp) {
             return;
@@ -1069,14 +1084,15 @@ export class Xray3dPanel {
     }
 
     private renderCanvasNote(): void {
-        const text = canvasNoteText({
-            contextLost: this.contextLost,
-            blocks: this.layout.blocks.length,
-            gpu: this.layout.gpu.length,
-            unmapped: this.model?.unmapped ?? false,
-            // "All models": the model the table is filtered to; none in "One model".
-            filtered: this.activeFilter()?.label ?? null,
-        });
+        const text =
+            this.showState.mode === "all"
+                ? this.words().canvasNote
+                : canvasNoteText({
+                      contextLost: this.contextLost,
+                      blocks: this.layout.blocks.length,
+                      gpu: this.layout.gpu.length,
+                      unmapped: this.model?.unmapped ?? false,
+                  });
         this.canvasNote.hidden = text === "";
         if (this.canvasNote.textContent !== text) {
             this.canvasNote.textContent = text;
@@ -1090,82 +1106,17 @@ export class Xray3dPanel {
      * so the legend carries the view when there is no scene.
      */
     private renderLegendAll(): void {
-        const layout = this.layout;
-        const shown = this.shown;
-        const by = this.scale.by;
-        const words = shownColourLegend(by, shown);
-        const coloured = layout.mode !== "empty";
-        this.key.hidden = !coloured;
-        const names = modelShortLabels(this.view.models);
-        const unmapped = this.view.models.filter((m) => m.unmapped).map((m) => names.get(m.key) ?? m.modelFile);
-        const drawn = shown.filter((s) => s.rows.length > 0);
-        const tensors = drawn.filter((s) => s.model.mode === "tensors");
-        const cells = drawn.filter((s) => s.model.mode === "layers");
-        const untraced = drawn.filter((s) => !faultsTraced(s.model));
-        const rowsOf = layout.models.filter((m) => m.mode === "tensors").map((m) => m.rows.join(", "));
-        const sameRows = rowsOf.every((r) => r === rowsOf[0]);
-        // Each entry: "text" (a sentence, with what it is about), "swatch" (with the swatch's class) or "resident" (a
-        // Resident tone, with the tone's name), and its words.
-        const texts: [string, string, string][] = [];
-        const item = (swatch: string, text: string): void => void texts.push(["swatch", swatch, text]);
-        const sentence = (what: string, text: string): void => void texts.push(["text", what, text]);
-        if (coloured && words.lead !== "") {
-            sentence("colour", words.lead);
-        }
-        for (const line of shownModelLines(by, shown, unmapped)) {
-            sentence("model", line);
-        }
-        // A model the mode has no data for is drawn in the Resident tones, which the key does not list in this mode.
-        const residentTones = coloured ? shownResidentTones(shown) : null;
-        if (residentTones) {
-            sentence("resident-tones", residentTones.lead);
-            for (const t of residentTones.entries) {
-                texts.push(["resident", TONES[t.tone]!, t.text]);
-            }
-        }
-        if (!this.webgl) {
-            // Without the canvas there is no key in its frame: the tones (the table uses them) are listed here.
-            for (const t of words.tones) {
-                item(`xray-${TONES[t.tone]!}`, t.text);
-            }
-            if (coloured && words.note !== "") {
-                sentence("colour-note", words.note);
-            }
-        }
-        if (this.webgl && drawn.length > 0) {
-            item("x3d-sw-models", `Back to front: the models one behind another (${drawn.map((s) => s.label).join("; ")})`);
-        }
-        if (this.webgl && tensors.length > 0) {
-            item("x3d-sw-size", "Block length, front to back: tensor size (16× the bytes = 2× the length); 1 MiB or less is the shortest, 1 GiB or more the longest");
-            item("x3d-sw-axis", "Left to right in each model: embeddings, then the layers in order, then output");
-            item("x3d-sw-rows", sameRows ? `Rows of each model, back to front: ${rowsOf[0] ?? ""}` : `Rows, back to front: ${tensors.map((s, i) => `${s.label}: ${rowsOf[i] ?? ""}`).join("; ")}`);
-            if (untraced.length < drawn.length) {
-                item("x3d-sw-fault", faultLegendText(this.reducedMotion()));
-            }
-        }
-        if (this.webgl && cells.length > 0) {
-            item("x3d-sw-axis", `Left to right in ${cells.map((s) => s.label).join(" and ")}: one slab per layer cell, in order`);
-        }
-        if (drawn.length > 0 && untraced.length === drawn.length) {
-            // Said with or without WebGL, as for one model. No swatch: nothing is drawn for it.
-            sentence("untraced", UNTRACED_TEXT);
-        } else if (untraced.length > 0) {
-            sentence("untraced", `Hard faults: not traced for ${untraced.map((s) => s.label).join(" and ")}. Start that sonder-xray elevated with --hard-faults to mark faulting blocks.`);
-        }
-        if (this.webgl && layout.gpu.length > 0) {
-            item("x3d-sw-gpu", gpuLegendText(this.gpuShown.map((g) => g.owner)));
-        }
-        if (this.webgl && layout.blocks.length > 0) {
-            item("x3d-sw-selected", "Outline: the selected block");
-        }
-        const stamp = `all\u0002${texts.map((t) => t.join("\u0001")).join("\u0002")}`;
+        const words = this.words();
+        this.key.hidden = !words.keyShown;
+        const texts = words.legend;
+        const stamp = `all\u0002${texts.map((t) => `${t.kind}\u0001${t.what}\u0001${t.text}`).join("\u0002")}`;
         if (stamp === this.legendStamp) {
             return;
         }
         this.legendStamp = stamp;
         this.legend.hidden = texts.length === 0;
         this.legend.replaceChildren(
-            ...texts.map(([kind, what, text]) =>
+            ...texts.map(({ kind, what, text }) =>
                 kind === "text"
                     ? h("li", { class: "x3d-legend-text", "data-legend": what, text })
                     : kind === "resident"
@@ -1241,10 +1192,10 @@ export class Xray3dPanel {
 
     private renderSummary(): void {
         if (this.showState.mode === "all") {
-            const said = shownSummary(this.shown, (m) => isSynthetic(this.view, m), this.view.models, this.webgl && !this.contextLost, this.activeFilter());
-            if (this.summary.textContent !== said) {
-                this.summary.textContent = said;
-                this.canvas.setAttribute("aria-label", `3D memory map of ${this.shown.length} models`);
+            const words = this.words();
+            if (this.summary.textContent !== words.summary) {
+                this.summary.textContent = words.summary;
+                this.canvas.setAttribute("aria-label", words.canvasLabel);
             }
             return;
         }
@@ -1268,13 +1219,9 @@ export class Xray3dPanel {
         const entries: { g: XrayGpuAdapter; of: string }[] = [];
         let title = "GPU memory of the process";
         if (all) {
-            const reporting = this.owners.filter((o) => o.gpu.length > 0);
-            for (const owner of reporting) {
-                for (const g of owner.gpu) {
-                    entries.push({ g, of: gpuOwnerText(owner) });
-                }
-            }
-            title = gpuListTitle(reporting);
+            const words = this.words();
+            entries.push(...words.gpu.map(({ adapter, of }) => ({ g: adapter, of })));
+            title = words.gpuTitle;
         } else {
             entries.push(...this.view.gpu.map((g) => ({ g, of: "" })));
         }
@@ -1307,27 +1254,25 @@ export class Xray3dPanel {
      * tensor list): the columns are then the tensor table's, and a layer cell's size, group and type read "not reported".
      */
     private renderTableAll(): void {
-        const rows = this.tableRows();
+        const words = this.words().table;
+        const rows = words.rows;
         const only = this.activeFilter();
-        const cells = rows.some((r) => r.bytes === null);
-        const tensors = rows.some((r) => r.bytes !== null);
-        const mode: TableMode = cells && !tensors ? "layers" : "tensors";
-        const title = cells && tensors ? "Tensors and layers" : mode === "layers" ? "Layers" : "Tensors";
-        this.tableTitle.textContent = title;
+        this.tableTitle.textContent = words.title;
         const sort = this.shownSort();
         this.fileOrder.hidden = sort.key === "file" || rows.length === 0;
-        this.setFileOrderTitle(FILE_ORDER_TITLE_ALL);
+        this.setFileOrderTitle(words.fileOrderTitle);
         this.table.render({
             structureKey: `${this.layout.key}|${only ? only.model.key : ""}`,
-            mode,
+            mode: words.mode,
             rows: sortRows(rows, sort),
             sort,
             selectedId: this.outcome.kind === "row" ? this.outcome.rowId : null,
             colour: this.scale,
             colourOf: (row) => this.scaleOf(row),
             modelColumn: true,
-            caption: `${title} of ${shownTableOf(rows, only ? only.label : null)} at the replay cursor. Activate a row to open its evidence event in the Inspector; Up and Down move between rows.`,
-            emptyText: shownEmptyText(only ? only.label : null),
+            ...(words.nameHead === null ? {} : { nameHead: words.nameHead }),
+            caption: words.caption,
+            emptyText: words.empty,
         });
         if (this.tableObserver) {
             this.renderTableCount();
@@ -1382,9 +1327,8 @@ export class Xray3dPanel {
     private renderTableCount(): void {
         let text: string;
         if (this.showState.mode === "all") {
-            const rows = this.tableRows();
-            const said = shownCountText(rows, modelsListed(rows), this.shownSort().key !== "file");
-            text = said !== "" && this.tableOverflows && rows.some((r) => r.bytes !== null) ? `${said}${TABLE_SCROLL_CUE}` : said;
+            const words = this.words().table;
+            text = words.count !== "" && this.tableOverflows && words.rows.some((r) => r.bytes !== null) ? `${words.count}${TABLE_SCROLL_CUE}` : words.count;
         } else {
             text = tableCountText(this.rows.length, this.layout.mode === "layers" ? "layers" : "tensors", this.shownSort().key !== "file", this.tableOverflows);
         }

@@ -20,6 +20,8 @@ import {
     changeText,
     COLOUR_LEDE,
     labelsStamp,
+    naturalCompare,
+    sortRows,
     summaryText,
     type ProjectedLabel,
 } from "../../src/xray3d/readout";
@@ -32,6 +34,7 @@ import {
     modelsListed,
     modelShortLabels,
     modelsInView,
+    namesList,
     resolveShow,
     shownCountText,
     shownEmptyText,
@@ -270,46 +273,86 @@ describe("what is counted as shown and as drawn", () => {
 
     it("the line beside the picker counts the models with something to draw apart from those without", () => {
         expect(shownFactsText(bothShown)).toBe("2 models shown");
-        expect(shownFactsText(shown)).toBe("1 of 2 models shown, 1 with nothing to draw");
+        expect(shownFactsText(shown)).toBe("1 of 2 models shown, 1 with nothing to show");
     });
 
     it("the summary says 'drawn' only where there is a scene, and only of the models that have blocks", () => {
-        expect(shownSummary(bothShown, () => false, both).startsWith("2 models at the replay cursor, drawn one behind another. ")).toBe(true);
-        expect(shownSummary(bothShown, () => false, both, false).startsWith("2 models at the replay cursor, listed together in the table. ")).toBe(true);
-        expect(shownSummary(shown, () => false, models).startsWith("2 models at the replay cursor, 1 drawn (1 has nothing to draw). ")).toBe(true);
+        expect(shownSummary(bothShown, () => false).startsWith("2 models at the replay cursor, drawn one behind another. ")).toBe(true);
+        expect(shownSummary(bothShown, () => false, false).startsWith("2 models at the replay cursor, listed together in the table. ")).toBe(true);
+        expect(shownSummary(shown, () => false).startsWith("2 models at the replay cursor, 1 drawn (1 has nothing to draw). ")).toBe(true);
+        // Without a scene the table is counted the same way: a model without rows is not "listed together" with the other.
+        expect(shownSummary(shown, () => false, false).startsWith("2 models at the replay cursor, 1 listed in the table (1 has nothing to list). ")).toBe(true);
+        expect(shownSummary(shown, () => false, false)).toContain("late.gguf on host: nothing to show at the replay cursor. No residency sample at the replay cursor yet.");
+        const none = showModels([waiting, { ...waiting, key: "xr-a#3", mapping: 3 }], modelShortLabels([waiting, { ...waiting, key: "xr-a#3", mapping: 3 }]), "resident").shown;
+        expect(shownSummary(none, () => false, false).startsWith("2 models at the replay cursor. late.gguf · mapping 2 on host: nothing to show")).toBe(true);
+        expect(shownSummary(none, () => false).startsWith("2 models at the replay cursor, with nothing to draw yet. ")).toBe(true);
+    });
+
+    it("the summary calls a model what the rest of the page does", () => {
+        // Two instances on one file and one node: the picker's name and mapping would read the same for both.
+        const twins = [mappedModel("xr-a", 1, 2), mappedModel("xr-b", 1, 2)];
+        const twinsShown = showModels(twins, modelShortLabels(twins), "resident").shown;
+        expect(twinsShown.map((s) => s.label)).toEqual(["m.gguf · xr-a", "m.gguf · xr-b"]);
+        const said = shownSummary(twinsShown, () => false, true, twinsShown[1]!);
+        expect(said.startsWith("2 models at the replay cursor, drawn one behind another; the table is filtered to m.gguf · xr-b. m.gguf · xr-a on host: 21 tensors")).toBe(true);
+        expect(said).toContain(" m.gguf · xr-b on host: 21 tensors");
+    });
+
+    it("names in a sentence: 'A', 'A and B', 'A, B and C'", () => {
+        expect([namesList([]), namesList(["A"]), namesList(["A", "B"]), namesList(["A", "B", "C"]), namesList(["A", "B", "C", "D"])]).toEqual(["", "A", "A and B", "A, B and C", "A, B, C and D"]);
+        expect(gpuOwnerText({ pid: 7, models: ["A", "B", "C"] })).toBe("process of A, B and C");
+        expect(gpuOwnerText({ pid: null, models: ["A", "B", "C"] })).toBe("X-ray instance of A, B and C (process id not in view)");
+    });
+
+    it("a layer cell among tensors sorts last by group and by type, in both directions", () => {
+        const slabs = layersModel([1, 0.2], { key: "xr-b|old.gguf", instance: "xr-b", modelFile: "old.gguf" });
+        const mixed = [slabs, mappedModel("xr-a", 1, 2)];
+        const rows = showModels(mixed, modelShortLabels(mixed), "resident").shown.flatMap((s) => s.rows);
+        const cells = rows.filter((r) => r.bytes === null).map((r) => r.id);
+        expect(cells.length).toBe(2);
+        for (const key of ["group", "type"] as const) {
+            for (const dir of ["asc", "desc"] as const) {
+                const sorted = sortRows(rows, { key, dir });
+                expect(sorted.slice(-2).map((r) => r.id)).toEqual(cells);
+                const values = sorted.slice(0, -2).map((r) => r[key]);
+                expect(values).toEqual([...values].sort((a, b) => (dir === "asc" ? 1 : -1) * naturalCompare(a, b)));
+            }
+        }
     });
 
     it("the table filtered to one model: the summary says so, and says 'lists every tensor' only of the model whose rows are in the table", () => {
         const listed = (text: string, what = "tensor"): number => text.split(`The table below lists every ${what}.`).length - 1;
         const only = bothShown[1]!;
         // No filter: as before.
-        expect(listed(shownSummary(bothShown, () => false, both))).toBe(2);
-        expect(shownSummary(bothShown, () => false, both, true, null)).toBe(shownSummary(bothShown, () => false, both));
+        expect(listed(shownSummary(bothShown, () => false))).toBe(2);
+        expect(shownSummary(bothShown, () => false, true, null)).toBe(shownSummary(bothShown, () => false));
         // With a scene.
-        const drawn = shownSummary(bothShown, () => false, both, true, only);
+        const drawn = shownSummary(bothShown, () => false, true, only);
         expect(drawn.startsWith(`2 models at the replay cursor, drawn one behind another; the table is filtered to ${only.label}. `)).toBe(true);
         expect(listed(drawn)).toBe(1);
-        expect(drawn.endsWith(`${summaryText(only.model, only.rows, false, " · mapping 2", only.scale)}`)).toBe(true);
-        expect(drawn).toContain(`${summaryText(bothShown[0]!.model, bothShown[0]!.rows, false, " · mapping 1", bothShown[0]!.scale, false)} `);
+        expect(drawn.endsWith(`${summaryText(only.model, only.rows, false, "", only.scale, true, only.label)}`)).toBe(true);
+        expect(drawn).toContain(`${summaryText(bothShown[0]!.model, bothShown[0]!.rows, false, "", bothShown[0]!.scale, false, bothShown[0]!.label)} `);
+        // The name among several models reads as the file and mapping did: nothing else of the sentence differs.
+        expect(summaryText(only.model, only.rows, false, "", only.scale, true, only.label)).toBe(summaryText(only.model, only.rows, false, " · mapping 2", only.scale));
         // Without one (no WebGL 2, or a lost context): never "listed together in the table" above a table of one model.
-        const flat = shownSummary(bothShown, () => false, both, false, only);
+        const flat = shownSummary(bothShown, () => false, false, only);
         expect(flat.startsWith(`2 models at the replay cursor; the table is filtered to ${only.label}. `)).toBe(true);
         expect(flat).not.toContain("listed together in the table");
         expect(listed(flat)).toBe(1);
         // Filtered to the first model: the sentence is the first model's, not the second's.
-        const first = shownSummary(bothShown, () => false, both, true, bothShown[0]!);
+        const first = shownSummary(bothShown, () => false, true, bothShown[0]!);
         expect(listed(first)).toBe(1);
         expect(first.endsWith("The table below lists every tensor.")).toBe(false);
         // A model with nothing to draw beside the one the table is filtered to.
-        expect(shownSummary(shown, () => false, models, true, shown[0]!).startsWith(`2 models at the replay cursor, 1 drawn (1 has nothing to draw); the table is filtered to ${shown[0]!.label}. `)).toBe(true);
+        expect(shownSummary(shown, () => false, true, shown[0]!).startsWith(`2 models at the replay cursor, 1 drawn (1 has nothing to draw); the table is filtered to ${shown[0]!.label}. `)).toBe(true);
         // A layers-mode model filtered away: "lists every cell" is not said of it.
         const slabs = layersModel([1, 0.2], { key: "xr-b|old.gguf", instance: "xr-b", modelFile: "old.gguf" });
         const mixed = [mappedModel("xr-a", 1, 2), slabs];
         const mixedShown = showModels(mixed, modelShortLabels(mixed), "resident").shown;
-        expect(listed(shownSummary(mixedShown, () => false, mixed), "cell")).toBe(1);
-        expect(listed(shownSummary(mixedShown, () => false, mixed, true, mixedShown[0]!), "cell")).toBe(0);
-        expect(listed(shownSummary(mixedShown, () => false, mixed, true, mixedShown[1]!), "cell")).toBe(1);
-        expect(listed(shownSummary(mixedShown, () => false, mixed, true, mixedShown[1]!), "tensor")).toBe(0);
+        expect(listed(shownSummary(mixedShown, () => false), "cell")).toBe(1);
+        expect(listed(shownSummary(mixedShown, () => false, true, mixedShown[0]!), "cell")).toBe(0);
+        expect(listed(shownSummary(mixedShown, () => false, true, mixedShown[1]!), "cell")).toBe(1);
+        expect(listed(shownSummary(mixedShown, () => false, true, mixedShown[1]!), "tensor")).toBe(0);
     });
 
     it("summaryText without its last sentence is the same text less 'The table below lists every tensor.'", () => {
@@ -324,7 +367,8 @@ describe("what is counted as shown and as drawn", () => {
 
     it("the table filtered to one model: the no-WebGL notice, the lost-context note and the empty table say so", () => {
         const only = bothShown[1]!.label;
-        const whole = "The table below is the whole view: it lists every tensor with the numbers the 3D scene would show.";
+        // Not "the whole view: it lists every tensor": a model shown may have layer cells, or nothing to list.
+        const whole = "The table below has the numbers the 3D scene would show.";
         expect(shownNotices(bothShown, false)[0]).toMatchObject({ id: "webgl", text: whole });
         expect(shownNotices(bothShown, false, null)[0]).toMatchObject({ id: "webgl", text: whole });
         expect(shownNotices(bothShown, false, only)[0]).toMatchObject({

@@ -30,13 +30,14 @@ import {
     changeText,
     FAULTING_NOW,
     faultsText,
+    faultsTitleText,
     rowTone,
     type ColourScale,
     type MemoryRow,
     type SortKey,
     type SortState,
 } from "./readout";
-import { FAULT_TEXT, fmtResident, RECENCY_TEXT, TONE_TEXT, TONES, type ResidencyTone } from "./tones";
+import { fmtResident, RECENCY_TEXT, TONE_TEXT, TONES, type ResidencyTone } from "./tones";
 
 export type TableMode = "tensors" | "layers";
 
@@ -74,8 +75,9 @@ const MODEL_COLUMN: Column = { key: "model", title: "Model", numeric: false };
  * The columns of a table: the mode's, with "Last change" after the name in a tensor table coloured by it, and
  * "Model" before them all while several models are shown.
  */
-function columnsFor(mode: TableMode, withChange: boolean, withModel: boolean): readonly Column[] {
-    const columns = COLUMNS[mode];
+function columnsFor(mode: TableMode, withChange: boolean, withModel: boolean, nameHead: string | null): readonly Column[] {
+    const named = COLUMNS[mode];
+    const columns = nameHead === null ? named : [{ ...named[0]!, title: nameHead }, ...named.slice(1)];
     const own = withChange ? [columns[0]!, CHANGE_COLUMN, ...columns.slice(1)] : columns;
     return withModel ? [MODEL_COLUMN, ...own] : own;
 }
@@ -125,6 +127,11 @@ export interface TensorTableInput {
     emptyText: string;
     /** True while several models are shown: the table has a "Model" column, filled from `MemoryRow.model`. Absent or false: no such column. */
     modelColumn?: boolean;
+    /**
+     * The head of the first column of the mode where it is not the mode's own ("Tensor", "Layers"): "Tensor or
+     * layer" while the rows of several models are tensors and layer cells. Absent: the mode's own.
+     */
+    nameHead?: string;
 }
 
 /** Owns its DOM subtree and listeners (they go with the element). Main thread only. */
@@ -144,6 +151,8 @@ export class TensorTable {
     private withChange = false;
     /** Whether the table has the "Model" column. */
     private withModel = false;
+    /** The head of the first column of the mode where it is not the mode's own; null for the mode's own. */
+    private nameHead: string | null = null;
     private order: string[] = [];
     /** The row whose button is the table's Tab stop. */
     private tabStop: string | null = null;
@@ -224,9 +233,9 @@ export class TensorTable {
         }
     }
 
-    private buildHead(mode: TableMode, withChange: boolean, withModel: boolean): void {
+    private buildHead(mode: TableMode, withChange: boolean, withModel: boolean, nameHead: string | null): void {
         this.head.replaceChildren(
-            ...columnsFor(mode, withChange, withModel).map((c) =>
+            ...columnsFor(mode, withChange, withModel, nameHead).map((c) =>
                 h(
                     "th",
                     { scope: "col", class: c.numeric ? "x3d-num" : "", "data-column": c.key },
@@ -317,14 +326,7 @@ export class TensorTable {
             shown.faults = faults;
         }
         // Beside the swatch (Hard faults) the tooltip also says the tone in words, as the Resident cell's does.
-        const faultsTitle =
-            row.faults === null
-                ? row.faultsUnreported
-                    ? "X-ray's per-layer fault totals have no entry for this cell"
-                    : "Hard-fault tracing is off: X-ray reports no total for this row"
-                : colour.by === "faults"
-                  ? `Cumulative hard faults: ${FAULT_TEXT[index]}${row.faults > 0 ? ` of ${colour.faultMax}` : ""}`
-                  : "Cumulative hard faults";
+        const faultsTitle = faultsTitleText(row, colour);
         if (faultsTitle !== shown.faultsTitle) {
             els.faults.title = faultsTitle;
             shown.faultsTitle = faultsTitle;
@@ -370,8 +372,10 @@ export class TensorTable {
         // Layer cells have no change times, so only the tensor table gets the column.
         const withChange = mode === "tensors" && input.colour.by === "recency";
         const withModel = input.modelColumn === true;
-        if (mode !== this.mode || withChange !== this.withChange || withModel !== this.withModel) {
+        const nameHead = input.nameHead ?? null;
+        if (mode !== this.mode || withChange !== this.withChange || withModel !== this.withModel || nameHead !== this.nameHead) {
             this.mode = mode;
+            this.nameHead = nameHead;
             this.withChange = withChange;
             this.withModel = withModel;
             this.structure = "";
@@ -387,7 +391,7 @@ export class TensorTable {
             } else {
                 delete this.table.dataset.models;
             }
-            this.buildHead(mode, withChange, withModel);
+            this.buildHead(mode, withChange, withModel, nameHead);
         }
         for (const th of this.head.children) {
             const key = (th as HTMLElement).dataset.column;

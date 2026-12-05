@@ -11,6 +11,7 @@ import {
     FAULT_KEY,
     FAULT_KEY_UNKNOWN,
     FAULT_TEXT,
+    FAULT_TEXT_SEVERAL,
     FAULT_TEXT_UNKNOWN,
     faultTone,
     fmtAge,
@@ -200,8 +201,9 @@ export function naturalCompare(a: string, b: string): number {
 }
 
 /**
- * A sorted copy. Ties keep file order in both directions; rows without a value (bytes of a layer cell, hard
- * faults that are not traced, no residency change in view) sort last in both, in file order among themselves.
+ * A sorted copy. Ties keep file order in both directions; rows without a value (the size, group and type of a
+ * layer cell, hard faults that are not traced, no residency change in view) sort last in both, in file order
+ * among themselves.
  */
 export function sortRows(rows: readonly MemoryRow[], sort: SortState): MemoryRow[] {
     const out = [...rows];
@@ -217,11 +219,18 @@ export function sortRows(rows: readonly MemoryRow[], sort: SortState): MemoryRow
         return sign * (a - b);
     };
     const text = (a: string, b: string): number => sign * naturalCompare(a, b);
+    // A layer cell (the row without a size) has no group and no type: its cells read "not reported".
+    const ofTensor = (a: MemoryRow, b: MemoryRow, of: (row: MemoryRow) => string): number => {
+        if (a.bytes === null || b.bytes === null) {
+            return a.bytes === b.bytes ? 0 : a.bytes === null ? 1 : -1;
+        }
+        return text(of(a), of(b));
+    };
     const by: Record<Exclude<SortKey, "file">, (a: MemoryRow, b: MemoryRow) => number> = {
         name: (a, b) => text(a.name, b.name),
         layer: (a, b) => sign * (a.layer - b.layer),
-        group: (a, b) => text(a.group, b.group),
-        type: (a, b) => text(a.type, b.type),
+        group: (a, b) => ofTensor(a, b, (row) => row.group),
+        type: (a, b) => ofTensor(a, b, (row) => row.type),
         bytes: (a, b) => numeric(a.bytes, b.bytes),
         ratio: (a, b) => sign * (a.ratio - b.ratio),
         faults: (a, b) => numeric(a.faults, b.faults),
@@ -317,16 +326,20 @@ export function modelFacts(model: Xray3dModel): string[] {
  * they spread over that mode's tones. `listed` false leaves out the last
  * sentence ("The table below lists every tensor."): several models are shown
  * and the table is filtered to another one, so this model's rows are not in it.
+ * `name`: the model's name while several models are shown (`modelShortLabels`),
+ * in place of the file name and `mapping`, so the summary calls it what the rest
+ * of the page does; a model without rows then has "nothing to show", because
+ * the sentence is also said where there is no scene to draw in.
  */
-export function summaryText(model: Xray3dModel, rows: readonly MemoryRow[], synthetic: boolean, mapping = "", scale?: ColourScale, listed = true): string {
-    const who = `${model.modelFile}${mapping} on ${model.node}${synthetic ? " (synthetic data)" : ""}`;
+export function summaryText(model: Xray3dModel, rows: readonly MemoryRow[], synthetic: boolean, mapping = "", scale?: ColourScale, listed = true, name: string | null = null): string {
+    const who = `${name ?? `${model.modelFile}${mapping}`} on ${model.node}${synthetic ? " (synthetic data)" : ""}`;
     if (model.unmapped) {
         return `${who}: unmapped at the replay cursor, so no tensors are drawn.`;
     }
     const resident = residentText(model);
     const share = resident ? `X-ray's last sample: ${resident}.` : "No residency sample at the replay cursor yet.";
     if (rows.length === 0) {
-        return `${who}: nothing to draw at the replay cursor. ${share}`;
+        return `${who}: nothing to ${name === null ? "draw" : "show"} at the replay cursor. ${share}`;
     }
     const counts = toneCounts(rows);
     const spread = TONES.map((tone, i) => `${counts[i]!} ${SUMMARY_TONE[tone]}`).join(", ");
@@ -399,9 +412,31 @@ export function canvasNoteText(scene: { contextLost: boolean; blocks: number; gp
 /** What a row that faulted since X-ray's latest sample is tagged with (hover label, selection readout, table). */
 export const FAULTING_NOW = "faulting now";
 
-/** The legend entry of the fault pin; the flash is named only while it is shown (not with reduced motion). */
-export function faultLegendText(reducedMotion: boolean): string {
-    return `Pin above a block: hard page faults since X-ray's latest sample at the cursor${reducedMotion ? "" : "; the block also flashes"}`;
+/**
+ * The legend entry of the fault pin; the flash is named only while it is shown (not with reduced motion). `of`:
+ * the names of the models whose blocks can have a pin, while several models are shown and not all of them can.
+ */
+export function faultLegendText(reducedMotion: boolean, of = ""): string {
+    return `Pin above a block${of === "" ? "" : ` of ${of}`}: hard page faults since X-ray's latest sample at the cursor${reducedMotion ? "" : "; the block also flashes"}`;
+}
+
+/**
+ * The tooltip of a row's "Hard faults" cell: why there is no total, or, beside the swatch (Hard faults), the tone
+ * in words, as the Resident cell's tooltip has it. `scale` is the scale of the row's own model.
+ */
+export function faultsTitleText(row: MemoryRow, scale: ColourScale): string {
+    if (row.faults === null) {
+        return row.faultsUnreported ? "X-ray's per-layer fault totals have no entry for this cell" : "Hard-fault tracing is off: X-ray reports no total for this row";
+    }
+    if (scale.by !== "faults") {
+        return "Cumulative hard faults";
+    }
+    return `Cumulative hard faults: ${faultToneText(row, scale)}${row.faults > 0 ? ` of ${scale.faultMax}` : ""}`;
+}
+
+/** A row's tone of Hard faults in words: against "the model's maximum", or "its model's" among several models. */
+function faultToneText(row: MemoryRow, scale: ColourScale): string {
+    return (row.model ? FAULT_TEXT_SEVERAL : FAULT_TEXT)[rowTone(row, scale)];
 }
 
 /** "12 (768.0 KiB)", "0", "not traced" or "not reported". */
@@ -441,7 +476,7 @@ export function rowFacts(row: MemoryRow, scale?: ColourScale): string[] {
     }
     // The percentage is the tone's own (fmtResident), so the number and the words in the brackets never disagree.
     lines.push(`resident ${fmtResident(row.ratio)} (${TONE_TEXT[residencyTone(row.ratio)]})`);
-    const against = scale && scale.by === "faults" && row.faults !== null && row.faults > 0 ? `, ${FAULT_TEXT[faultTone(row.faults, scale.faultMax)]} of ${scale.faultMax}` : "";
+    const against = scale && scale.by === "faults" && row.faults !== null && row.faults > 0 ? `, ${(row.model ? FAULT_TEXT_SEVERAL : FAULT_TEXT)[faultTone(row.faults, scale.faultMax)]} of ${scale.faultMax}` : "";
     lines.push(`hard faults ${faultsText(row)}${against}${row.faultedNow ? ` · ${FAULTING_NOW}` : ""}`);
     if (scale && scale.perTensor) {
         const tone = recencyTone(row.lastChangeNs, scale.nowNs);
@@ -643,7 +678,7 @@ export function colourKey(scale: ColourScale): ColourKey {
     return { label: "Block colour: resident share", title: "Resident", entries: order.map((tone) => ({ tone, text: TONE_KEY[TONES[tone]!] })), note: "" };
 }
 
-function capital(text: string): string {
+export function capital(text: string): string {
     return text === "" ? text : `${text[0]!.toUpperCase()}${text.slice(1)}`;
 }
 

@@ -11,6 +11,7 @@ import { MAX_MODELS_SHOWN, type GpuSlot, type ModelPart } from "./layout";
 import { instanceProcessKey, type Xray3dModel, type Xray3dProcess } from "./model";
 import {
     buildRows,
+    capital,
     COLOUR_LABEL,
     COLOUR_LEDE,
     colourKey,
@@ -26,7 +27,7 @@ import {
     type MemoryRow,
     type ToneEntry,
 } from "./readout";
-import { COLOUR_MODES, FAULT_KEY_UNKNOWN, type Xray3dColourBy } from "./tones";
+import { COLOUR_MODES, FAULT_KEY_UNKNOWN, FAULT_TEXT_SEVERAL, FAULT_TEXT_UNKNOWN, KEY_ORDER, type Xray3dColourBy } from "./tones";
 
 export type Xray3dShow = "one" | "all";
 
@@ -331,6 +332,11 @@ export function selectionGoneText(was: { name: string; what: string } | null, ki
     return `${what} is not in the ${kind === "not-in-models" ? "models" : "model"} shown at the replay cursor.`;
 }
 
+/** "A", "A and B", "A, B and C": the names of models in a sentence. */
+export function namesList(names: readonly string[]): string {
+    return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]!}`;
+}
+
 function distinct(reasons: readonly string[]): string {
     return [...new Set(reasons)].map((r, i) => (i === 0 ? r : lowerFirst(r))).join("; ");
 }
@@ -389,20 +395,32 @@ function colouredBy(by: Xray3dColourBy, shown: readonly ShownModel[]): ShownMode
 
 /**
  * The key inside the canvas frame while several models are shown. The five tones are the one-model key's; what
- * differs is said in words: in Hard faults every model is on its own scale, so the heading reads "Hard faults (max
- * per model)" and the legend names each maximum; a model the mode has no data for is drawn in the Resident tones,
- * and the note says how many are.
+ * differs is said in words. In Hard faults every model is on its own scale: with every drawn model coloured by its
+ * faults the heading reads "Hard faults (max per model)" and the legend names each maximum; where only some are
+ * (the others have no totals and are drawn in the Resident tones) the key names the ones that are, and one model
+ * alone has its maximum in the heading, as in the one-model view. A model the mode has no data for is drawn in the
+ * Resident tones, and the note says how many are.
  */
 export function shownColourKey(by: Xray3dColourBy, shown: readonly ShownModel[]): ColourKey {
     const resident = inResidentNote(shown);
     const base = colourKey({ by, faultMax: 0, faultsUnknown: 0, nowNs: 0, perTensor: true });
     if (by === "faults") {
         const coloured = colouredBy("faults", shown);
+        const every = coloured.length === shown.filter((s) => s.rows.length > 0).length;
+        const names = namesList(coloured.map((s) => s.label));
         const unknown = coloured.some((s) => s.scale.faultsUnknown > 0);
         const none = coloured.length > 0 && coloured.every((s) => s.scale.faultMax === 0) ? "no hard faults recorded" : "";
+        const [label, title] =
+            coloured.length === 0
+                ? ["Block colour: hard faults", "Hard faults"]
+                : coloured.length === 1
+                  ? [`Block colour: hard faults against the maximum of ${names}`, `Hard faults (max ${coloured[0]!.scale.faultMax})`]
+                  : every
+                    ? ["Block colour: hard faults against each model's own maximum", "Hard faults (max per model)"]
+                    : [`Block colour: hard faults of ${names}, each against its own maximum`, "Hard faults (each against its own max)"];
         return {
-            label: "Block colour: hard faults against each model's own maximum",
-            title: "Hard faults (max per model)",
+            label,
+            title,
             entries: base.entries.map((e): ToneEntry => (e.tone === 0 && unknown ? { tone: 0, text: FAULT_KEY_UNKNOWN } : e)),
             note: [none, resident].filter((t) => t !== "").join("; "),
         };
@@ -410,17 +428,31 @@ export function shownColourKey(by: Xray3dColourBy, shown: readonly ShownModel[])
     return { ...base, note: resident };
 }
 
-/** The legend's words about the colour while several models are shown (`colourLegend` for one). */
+/**
+ * The legend's words about the colour while several models are shown (`colourLegend` for one). In Hard faults the
+ * lead says "each model" only while every drawn model is coloured by its faults; otherwise it names the ones that
+ * are. The tones stand against "its model's maximum": there is no one model.
+ */
 export function shownColourLegend(by: Xray3dColourBy, shown: readonly ShownModel[]): { lead: string; tones: ToneEntry[]; note: string } {
     if (by === "faults") {
         const coloured = colouredBy("faults", shown);
-        const words = colourLegend({ by, faultMax: 0, faultsUnknown: coloured.some((s) => s.scale.faultsUnknown > 0) ? 1 : 0, nowNs: 0, perTensor: true });
+        const every = coloured.length === shown.filter((s) => s.rows.length > 0).length;
+        const names = namesList(coloured.map((s) => s.label));
+        const unknown = coloured.some((s) => s.scale.faultsUnknown > 0);
         const cells = coloured.some((s) => !s.scale.perTensor);
         const tensors = coloured.some((s) => s.scale.perTensor);
         const busiest = cells && tensors ? "busiest tensor or layer cell" : cells ? "busiest layer cell" : "busiest tensor";
+        const lead =
+            coloured.length === 0
+                ? ""
+                : coloured.length === 1
+                  ? `Colour of ${names}: hard faults against its ${busiest} (max ${coloured[0]!.scale.faultMax})`
+                  : every
+                    ? `Colour: hard faults against each model's own ${busiest}; the maximum of each model is listed with it below`
+                    : `Colour of ${names}: hard faults, each against its own ${busiest}; the maximum of each is listed with it below`;
         return {
-            lead: `Colour: hard faults against each model's own ${busiest}; the maximum of each model is listed with it below`,
-            tones: words.tones,
+            lead,
+            tones: KEY_ORDER.faults.map((tone) => ({ tone, text: capital(tone === 0 && unknown ? FAULT_TEXT_UNKNOWN : FAULT_TEXT_SEVERAL[tone]) })),
             note: coloured.length > 0 && coloured.every((s) => s.scale.faultMax === 0) ? "No hard faults recorded" : "",
         };
     }
@@ -432,19 +464,20 @@ function count(n: number, one: string, many: string): string {
 }
 
 /**
- * One line of the legend per model shown: its name, how much of it is drawn and whatever differs from the others.
- * A layers-mode model says so, in Hard faults each model names its own maximum, and a model drawn in the Resident
- * tones because the mode shown has no data for it gives the reason. `unmapped` are the names of the listed models
+ * One line of the legend per model shown: its name, how much of it is shown and whatever differs from the others.
+ * A layers-mode model says so, in Hard faults each model names its own maximum, and a model in the Resident tones
+ * because the mode shown has no data for it gives the reason. Nothing here says "drawn": the lines are the same
+ * where there is no scene. `unmapped` are the names of the listed models
  * that are not shown because their file is not mapped.
  */
 export function shownModelLines(by: Xray3dColourBy, shown: readonly ShownModel[], unmapped: readonly string[] = []): string[] {
     const lines = shown.map((s) => {
         if (s.rows.length === 0) {
-            return `${s.label}: nothing to draw at the replay cursor`;
+            return `${s.label}: nothing to show at the replay cursor`;
         }
         const parts = [s.model.mode === "layers" ? `per-layer residency only, ${count(s.rows.length, "layer cell", "layer cells")}` : count(s.rows.length, "tensor", "tensors")];
         if (s.reason !== null) {
-            parts.push(`drawn in the Resident tones (${COLOUR_LABEL[by]}: ${lowerFirst(s.reason)})`);
+            parts.push(`in the Resident tones (${COLOUR_LABEL[by]}: ${lowerFirst(s.reason)})`);
         } else if (by === "faults") {
             parts.push(`largest hard-fault total ${s.scale.faultMax}`);
         }
@@ -454,47 +487,54 @@ export function shownModelLines(by: Xray3dColourBy, shown: readonly ShownModel[]
 }
 
 /**
- * The canvas's description while several models are shown: how many, then each model's own summary. "Drawn" is said
- * only where there is a scene (`webgl`), and only of the models that have something to draw.
+ * The canvas's description while several models are shown: how many, then each model's own summary under the name
+ * the rest of the page gives it (`ShownModel.label`). `webgl`: whether there is a scene. With one, the first
+ * sentence says how many models are drawn; without one, how many the table lists. Both count the models that have
+ * rows: "drawn one behind another" and "listed together in the table" are said only when every model has.
  *
  * `only`: the model the table is filtered to (null: the table lists every model). What is said of the table is
- * what the table lists: with a filter the first sentence says "the table is filtered to <name>" (and, without a
- * scene, no longer "listed together in the table"), and "The table below lists every tensor." is said only of the
- * model whose rows are in the table.
+ * what the table lists: with a filter the first sentence says "the table is filtered to <name>" and nothing else
+ * of the table, and "The table below lists every tensor." is said only of the model whose rows are in the table.
  */
-export function shownSummary(
-    shown: readonly ShownModel[],
-    synthetic: (model: Xray3dModel) => boolean,
-    all: readonly Xray3dModel[],
-    webgl = true,
-    only: Pick<ShownModel, "model" | "label"> | null = null,
-): string {
-    const each = shown.map((s) => summaryText(s.model, s.rows, synthetic(s.model), xrayMappingSuffix(s.model, all), s.scale, only === null || only.model.key === s.model.key));
+export function shownSummary(shown: readonly ShownModel[], synthetic: (model: Xray3dModel) => boolean, webgl = true, only: Pick<ShownModel, "model" | "label"> | null = null): string {
+    const each = shown.map((s) => summaryText(s.model, s.rows, synthetic(s.model), "", s.scale, only === null || only.model.key === s.model.key, s.label));
     const n = shown.length;
     const drawn = shown.filter((s) => s.rows.length > 0).length;
-    const scene = !webgl ? "" : drawn === n ? "drawn one behind another" : `${drawn} drawn (${n - drawn} ${n - drawn === 1 ? "has" : "have"} nothing to draw)`;
-    const table = only === null ? (webgl ? "" : "listed together in the table") : `the table is filtered to ${only.label}`;
+    const without = `${n - drawn} ${n - drawn === 1 ? "has" : "have"} nothing to`;
+    const scene = !webgl ? "" : drawn === n ? "drawn one behind another" : drawn === 0 ? "with nothing to draw yet" : `${drawn} drawn (${without} draw)`;
+    const table =
+        only !== null ? `the table is filtered to ${only.label}` : webgl || drawn === 0 ? "" : drawn === n ? "listed together in the table" : `${drawn} listed in the table (${without} list)`;
     // ", drawn one behind another; the table is filtered to X" with both, "; the table is filtered to X" with a filter alone.
-    const how = scene !== "" && table !== "" ? `, ${scene}; ${table}` : scene !== "" ? `, ${scene}` : only === null ? `, ${table}` : `; ${table}`;
+    const how = scene !== "" && table !== "" ? `, ${scene}; ${table}` : scene !== "" ? `, ${scene}` : table === "" ? "" : only === null ? `, ${table}` : `; ${table}`;
     return `${n} models at the replay cursor${how}. ${each.join(" ")}`;
 }
 
 /**
- * The line beside the picker while several models are shown: how many. A mapped model that has nothing to draw yet
- * (no sample, no table) is in view and listed in the legend, but it is not counted as shown.
+ * The line beside the picker while several models are shown: how many. A mapped model that has nothing to show yet
+ * (no sample, no table) is in view and listed in the legend, but it is not counted as shown. "Show" and not
+ * "draw": the line is the same where there is no scene.
  */
 export function shownFactsText(shown: readonly ShownModel[]): string {
     const n = shown.length;
     const drawn = shown.filter((s) => s.rows.length > 0).length;
-    return drawn === n ? `${n} models shown` : `${drawn} of ${n} models shown, ${n - drawn} with nothing to draw`;
+    return drawn === n ? `${n} models shown` : `${drawn} of ${n} models shown, ${n - drawn} with nothing to show`;
 }
 
 /**
- * The sentence under the tab's title while several models are shown: the one-model sentence of the mode, about
- * every model file, and, where a model is drawn in the Resident tones because the mode has no data for it, that.
+ * The sentence under the tab's title while several models are shown: the one-model sentence of the mode, about the
+ * model files shown, and, where a model is drawn in the Resident tones because the mode has no data for it, that.
+ * What a block is follows the models that have blocks: a tensor of each, a layer cell of each, or either.
  */
 export function shownLede(by: Xray3dColourBy, shown: readonly ShownModel[]): string {
-    const lede = COLOUR_LEDE[by].replace("of the model file", "of each model file shown");
+    const drawn = shown.filter((s) => s.rows.length > 0);
+    const cells = drawn.filter((s) => s.model.mode !== "tensors").length;
+    const block =
+        cells === 0
+            ? "One block per tensor of each model file shown"
+            : cells === drawn.length
+              ? "One block per layer cell of each model file shown"
+              : "One block per tensor, or per layer cell of a model file with per-layer residency only";
+    const lede = COLOUR_LEDE[by].replace("One block per tensor of the model file", block);
     return shown.some((s) => s.reason !== null) ? `${lede} A model without that data is coloured by its resident share (see the legend).` : lede;
 }
 
@@ -545,17 +585,53 @@ export function shownCountText(rows: readonly MemoryRow[], models: number, sorte
 }
 
 /**
- * The notices above the scene while several models are shown: each model's own (`memoryNotices`), led by its name.
- * `only`: the name of the model the table is filtered to (null: none). Without WebGL 2 the table is the view, and
- * the notice does not call a filtered table the whole view.
+ * What a model's own notice says while several models are shown, by the id of its one-model notice: the same fact,
+ * said of that model only ("it", "its X-ray") and of what is shown, not drawn, because the other models may be on
+ * screen and there may be no scene. Null for a notice that is not about a model in view.
+ */
+function shownNoticeText(id: MemoryNotice["id"], model: Xray3dModel): Pick<MemoryNotice, "strong" | "text"> | null {
+    switch (id) {
+        case "table-reset":
+            return {
+                strong: "Waiting for a complete tensor list from X-ray. ",
+                text: "It was re-mapped, events were dropped, or the list is still arriving, so its per-tensor detail is not shown until X-ray sends the full list (every 60 s by default; in a recording, move the cursor forward).",
+            };
+        case "waiting":
+            return { strong: "No residency sample at the replay cursor yet. ", text: "It has nothing to show until X-ray reports one." };
+        case "table-waiting":
+            return { strong: "Waiting for X-ray's tensor list. ", text: "Its per-layer residency is shown until the list arrives (X-ray repeats the list every 60 s by default)." };
+        case "layers":
+            return {
+                strong: "Per-tensor detail needs Sonder X-ray 0.2.0 or newer. ",
+                text: `Its X-ray reports per-layer residency only: one layer cell per ${model.layerBucket > 1 ? `${model.layerBucket} layers` : "layer"}.`,
+            };
+        default:
+            return null;
+    }
+}
+
+/**
+ * The notices above the scene while several models are shown: each model's own, led by its name. Which notice a
+ * model has is the one-model rule (`memoryNotices`); the words are `shownNoticeText`.
+ * `only`: the name of the model the table is filtered to (null: none). Without WebGL 2 the table has the numbers,
+ * and the notice says when it is filtered.
  */
 export function shownNotices(shown: readonly ShownModel[], webgl: boolean, only: string | null = null): (MemoryNotice & { model?: string })[] {
     const items: (MemoryNotice & { model?: string })[] = memoryNotices(null, webgl)
         .filter((n) => n.id === "webgl")
-        .map((n) => (only === null ? n : { ...n, text: `The table below has the numbers the 3D scene would show. It is filtered to ${only}: choose "All" under "Table rows" to list every model.` }));
+        .map((n) => ({
+            ...n,
+            text:
+                only === null
+                    ? "The table below has the numbers the 3D scene would show."
+                    : `The table below has the numbers the 3D scene would show. It is filtered to ${only}: choose "All" under "Table rows" to list every model.`,
+        }));
     for (const s of shown) {
         for (const n of memoryNotices(s.model, true)) {
-            items.push({ ...n, strong: `${s.label}: ${n.strong}`, model: s.model.key });
+            const words = shownNoticeText(n.id, s.model);
+            if (words) {
+                items.push({ id: n.id, strong: `${s.label}: ${words.strong}`, text: words.text, model: s.model.key });
+            }
         }
     }
     return items;
@@ -614,12 +690,12 @@ export function shownGpu(slots: readonly GpuSlot[], owners: readonly GpuOwner[])
 }
 
 /**
- * "process of A and B", or, where no event at the cursor carries the process id, "X-ray instance of A and B
- * (process id not in view)". "Not in view" and not "not reported": the pid is read from `xray.attached` and
+ * "process of A and B" ("A, B and C"), or, where no event at the cursor carries the process id, "X-ray instance
+ * of A and B (process id not in view)". "Not in view" and not "not reported": the pid is read from `xray.attached` and
  * `xray.process.sample`, and one of those may still come, or lie before a trimmed start.
  */
 export function gpuOwnerText(owner: Pick<GpuOwner, "pid" | "models">): string {
-    const models = owner.models.join(" and ");
+    const models = namesList(owner.models);
     return owner.pid !== null ? `process of ${models}` : `X-ray instance of ${models} (process id not in view)`;
 }
 

@@ -258,7 +258,7 @@ one-model view but has nothing to show, so it does not count; the legend of
 | GPU columns | One set per process, not per model, because X-ray reports VRAM per process. A process is told by its node and its pid (`Xray3dView.processes`): the models of one process share one set, which stands right of the widest of them in the middle of their span on z, also when two X-ray instances are attached to that one pid. Models of another process have their own set, also when it is the same adapter. Where no event at the cursor carries a pid for an instance (the pid is read from `xray.attached` and `xray.process.sample`), the instance stands for its process, and the legend, the GPU list and the hover label say "X-ray instance ... (process id not in view)" instead of "process"; "not in view" because a later event may carry it. A process none of whose models has blocks gets no column |
 | Plate | One plate under each model |
 | Camera | The fit holds every model, name and GPU column. "Reset view" returns to that fit. Going from one model to all, or to another set of models, frames the scene again |
-| A model without blocks | A mapped model with nothing to draw yet (no sample, no complete list and no layers) takes no room. The legend lists it with "nothing to draw at the replay cursor" and its notice stands above the scene |
+| A model without blocks | A mapped model with nothing to draw yet (no sample, no complete list and no layers) takes no room. The legend lists it with "nothing to show at the replay cursor" and its notice stands above the scene |
 
 The cap is four models (`MAX_MODELS_SHOWN`). With more than four in view "All
 models" is disabled. The reason is on the page as a line under the control
@@ -282,7 +282,11 @@ What else follows the view:
   is not counted. The one-model table has no such column.
   A model in layers mode beside one with a tensor list puts layer cells and
   tensors in one table ("Tensors and layers"); a layer cell has no size,
-  group or type, and each of those cells reads "not reported". With a filter
+  group or type, and each of those cells reads "not reported" and sorts
+  after every tensor in both directions, as a row without a size or a fault
+  total does. The first column of such a table is headed "Tensor or layer"
+  ("Tensor" while every row is a tensor, "Layers" while every row is a layer
+  cell). With a filter
   set ("Table rows"), the caption names the model, the count line counts one
   model, and a filtered table without rows says "No tensors or layers of
   <model> to list at the replay cursor." The "File order" button's title is
@@ -293,8 +297,18 @@ What else follows the view:
   a layer cell); "no change in view" is said only of a tensor.
 - **"Colour by"** applies to every model shown, each on its own scale
   (`showModels`). Hard faults stays relative to each model's own busiest
-  tensor or layer cell, so the key's heading reads "Hard faults (max per
-  model)" and the legend names each model's maximum. A mode that some model has
+  tensor or layer cell. While every model with blocks is coloured by its
+  faults the key's heading reads "Hard faults (max per model)" and the legend
+  names each model's maximum. While only some are, nothing says "each
+  model": one coloured model has its maximum in the heading ("Hard faults
+  (max 40)", key name "Block colour: hard faults against the maximum of
+  <model>", legend "Colour of <model>: hard faults against its busiest tensor
+  (max 40)"), and several are named ("Colour of A and B: hard faults, each
+  against its own busiest tensor; the maximum of each is listed with it
+  below", heading "Hard faults (each against its own max)"). A row's tone
+  reads "90% or more of its model's maximum" in the readout, the hover
+  label, the table's tooltip and the legend ("the model's maximum" in the
+  one-model view). A mode that some model has
   no data for stays available: that model is drawn in the Resident tones, its
   row swatches stand beside the resident share, the legend gives the reason in
   one line per model, and the key says how many models are in the Resident
@@ -303,15 +317,36 @@ What else follows the view:
   Resident for all with the usual status line.
 - **The legend** lists the models shown, one line each, with what differs:
   "m.gguf: 111 tensors, largest hard-fault total 40", "old.gguf: per-layer
-  residency only, 12 layer cells", "b.gguf: 57 tensors, drawn in the Resident
-  tones (Hard faults: needs X-ray started with --hard-faults)". These lines
-  are there with and without WebGL. While a model is drawn in the Resident
+  residency only, 12 layer cells", "b.gguf: 57 tensors, in the Resident
+  tones (Hard faults: needs X-ray started with --hard-faults)", "late.gguf:
+  nothing to show at the replay cursor". These lines
+  are there with and without WebGL, and none of them says "drawn". The lines
+  about the scene (how the models stand, block length, the two axes, the
+  fault pin, the GPU columns, the outline) are listed only while there is a
+  scene: not without WebGL 2 and not while the 3D context is lost. "Back to
+  front: the models one behind another (A; B)" needs two models with blocks.
+  An axis is "each model's" only while every model with blocks has a tensor
+  list and there is more than one; otherwise the line names the models it is
+  true of: "Left to right in A: embeddings, then the layers in order, then
+  output", "Rows of A, back to front: attn, ffn, norm", "Block length in A,
+  front to back: ...", and for the models with layer cells "Left to right in
+  B: one slab per layer, in order" ("one slab per layer cell (2 layers
+  each)" where a cell covers two layers, one line per cell size). The fault
+  pin is listed while a model with a tensor list is traced (a layer cell has
+  no pin), and names those models when they are not all the models with
+  blocks ("Pin above a block of A: ..."). Models without hard-fault tracing
+  are named too: "Hard faults: not traced for B. Start its sonder-xray
+  elevated with --hard-faults to mark faulting blocks." While a model is drawn in the Resident
   tones beside models in another mode, the legend also lists what the five
   tones mean for it ("Resident tones (b.gguf): the same five colours, by the
   share that is resident in RAM", then the five tones with their swatches),
   because the key in the canvas frame lists the tones of the mode shown. The
   sentence under the tab's title then speaks of "each model file shown" and
-  says that a model without the data is coloured by its resident share.
+  says that a model without the data is coloured by its resident share. What
+  it calls a block follows the models that have blocks: "One block per
+  tensor of each model file shown", "One block per layer cell of each model
+  file shown", or, with both kinds, "One block per tensor, or per layer cell
+  of a model file with per-layer residency only".
 - **One selection** across all models. The readout names the model of the
   selected tensor as its first fact ("Selected blk.0.attn_q.weight · model
   m.gguf · mapping 2 · ..."), and the hover label has the model as its first
@@ -362,11 +397,19 @@ What else follows the view:
   not in the model shown at the replay cursor", "models" while all are
   shown) is the by-name one and reads as it did before the control existed.
 - **The summary** (the canvas's description) says how many models are in
-  view and then gives each model's own summary. It says "drawn one behind
-  another" only where there is a scene and every model has blocks; without
-  WebGL, and while the 3D context is lost, it says "listed together in the
-  table", and with a model that has
-  nothing to draw "1 drawn (1 has nothing to draw)". What it says of the
+  view and then gives each model's own summary, under the short name the
+  legend, the table, the filter and the notices use ("m.gguf · xr-a on host:
+  21 tensors ..."; the one-model summary keeps the file name and mapping).
+  It says "drawn one behind
+  another" only where there is a scene and every model has blocks; with a
+  model that has nothing to draw "1 drawn (1 has nothing to draw)", and with
+  none that has ", with nothing to draw yet". Without
+  WebGL, and while the 3D context is lost, it counts what the table lists
+  the same way: "listed together in the table" only when every model has
+  rows, "1 listed in the table (1 has nothing to list)" when some have, and
+  nothing about the table when none has (the table then says "No tensors or
+  layers to list at the replay cursor."). A model without rows reads
+  "<model> on <node>: nothing to show at the replay cursor." What it says of the
   table is what the table lists, so the table filter is an input of
   `shownSummary`. With a filter set the first sentence reads "2 models at
   the replay cursor, drawn one behind another; the table is filtered to
@@ -378,14 +421,52 @@ What else follows the view:
   from ends the filter, and the summary follows. Two more texts follow the
   filter: without WebGL 2 the notice reads "The table below has the numbers
   the 3D scene would show. It is filtered to <model>: choose "All" under
-  "Table rows" to list every model." in place of "The table below is the
-  whole view ...", and after a lost context the note in the canvas reads
+  "Table rows" to list every model." in place of "The table below has the
+  numbers the 3D scene would show." (the one-model notice, "The table below
+  is the whole view: it lists every tensor ...", is not used here: a model
+  shown may have layer cells or nothing to list), and after a lost context
+  the note in the canvas reads
   "The table below is filtered to <model>; without the filter it has the
-  same data." The line beside the
+  same data." Without WebGL 2 there is no note in the canvas. The line beside the
   picker counts the same way ("2 models shown", or "1 of 2 models shown, 1
-  with nothing to draw"). The GPU list is per process ("GPU memory per
-  process") and names the models of each process; see "GPU columns" above for
-  an X-ray that reports no pid.
+  with nothing to show"). The GPU list is per process ("GPU memory per
+  process") and names the models of each process ("process of A, B and C");
+  see "GPU columns" above for an X-ray that reports no pid.
+- **The notices** are each model's own, led by its name, and say what is
+  true of that model while the others are on screen: "<model>: Per-tensor
+  detail needs Sonder X-ray 0.2.0 or newer. Its X-ray reports per-layer
+  residency only: one layer cell per layer." (not "This session carries
+  ..."), "<model>: No residency sample at the replay cursor yet. It has
+  nothing to show until X-ray reports one." (not "Nothing is drawn ..."),
+  "<model>: Waiting for X-ray's tensor list. Its per-layer residency is
+  shown until the list arrives ...", and "<model>: Waiting for a complete
+  tensor list from X-ray. It was re-mapped, events were dropped, or the list
+  is still arriving, so its per-tensor detail is not shown until ...". Which
+  notice a model has is the one-model rule (`memoryNotices`); the words are
+  `shownNoticeText` in `showAll.ts`.
+- **Every sentence of this view comes from one pure function**, `shownWords`
+  (`showWords.ts`): the sentence under the title, the reasons of "Colour
+  by", the line beside the picker, the notices, the canvas's name and note,
+  the key, the legend, the summary, the GPU list's title and owners, and the
+  table's title, caption, count line, empty text, name column and "File
+  order" title. The panel writes those and has no All-only wording of its
+  own. Its input is the state: the models shown with their rows and scales,
+  the mode shown, the scene ("webgl", "none", "lost"), the table filter, the
+  sort, the GPU owners and the layout. Six rules hold for all of that text
+  together in every state (`tests/xray3d/words-grid.ts`):
+  1. "Each model", "every model" and "per model" are said only of what holds
+     for every model with blocks; otherwise the models are named.
+  2. No sentence says "this session", "the model file" or "the model": there
+     is more than one.
+  3. What is said of the table is what the table lists (the rows, the
+     filter, the counts, the title, the caption, the name column).
+  4. What is said of the scene is said only where there is one, and counts
+     the models that have blocks.
+  5. A model has one name everywhere (summary, filter phrase, legend,
+     notices, the table's Model cell, the scene), no two models share one,
+     and a sentence that lists models lists exactly the ones it is true of.
+  6. No number, and no "none" or "no change", for what a model does not
+     report.
 - **Scene labels** of several models also keep clear of the colour key
   (`cullLabels` is given the key's box): a label that would be under it moves
   to its other anchor or is left out. The legend therefore lists the models
@@ -394,6 +475,18 @@ What else follows the view:
   (`labelsStamp` includes the text, and the notices' stamp their lead-in);
   this also holds in the one-model view, where such a label used to keep its
   old text.
+
+The one-model view is what it was before the control, with three accepted
+differences, each a text that used to stay stale and is now written again:
+
+- a scene label whose text changes while its place stays the same
+  (`labelsStamp` includes the text);
+- a notice whose lead-in changes while its id and text stay the same (the
+  notices' stamp includes the lead-in);
+- the colour key's `aria-label`: the key's stamp includes `key.label`, so a
+  model that goes from layers to tensors with the same maximum, note and
+  entries gets "Block colour: hard faults against the model's busiest
+  tensor" where the label used to stay "... busiest layer cell".
 
 State follows the cursor (`resolveShow`). When the models in view drop to one
 (a scrub to before a second model was mapped), the view falls back to one
@@ -768,6 +861,7 @@ synthetic banner).
 | `model.ts` | Read model (pure): the per-tensor rule above (tables, changes, fault totals, pulses, last change, resets), evidence ids |
 | `layout.ts` | Pure layout: positions and sizes of blocks, GPU columns and labels, the layout key, the camera fit and ray picking, for one model (`layoutModel`) and for several one behind another (`layoutModels`). No three.js |
 | `showAll.ts` | Pure: "Show" (which models are in view, the cap of four, the fallback), the rows, scales and names of the models shown together, and the texts that differ from the one-model view (key, legend, summary, table count) |
+| `showWords.ts` | Pure: `shownWords`, every sentence of the view of several models for one state, composed from `showAll.ts` and `readout.ts`. The panel writes its result; the one-model view does not come through it |
 | `tones.ts`, `readout.ts` | Pure: tone colours from tokens, the tones of the three "Colour by" modes (`toneIndex`, `faultTone`, `recencyTone`); table rows, sorting, model choice, which modes are available and what is shown (`colourUnavailable`, `resolveColourBy`, `colourScale`, `colourKey`, `KEY_ORDER`), summary and hover text, label culling |
 | `scene.ts` | three.js scene. The only module that imports three |
 | `tensorTable.ts` | The sortable, keyboard-operable table |
@@ -830,6 +924,32 @@ synthetic banner).
 - In "All models" a GPU column is drawn only for a process that has a model
   with blocks. The GPU list under the scene still gives every shown process's
   numbers.
+- Two X-ray instances that report one pid share one set of GPU numbers per
+  adapter, and those are the numbers of the instance listed first (a running
+  one before an exited one), not of whichever sampled last.
+- In "All models", a sort by "Last change" has no column to show its arrow
+  once the table is filtered to a model in layers mode (the column is the
+  tensor table's). That model's rows have no change times, so they stand in
+  file order, but the sort is still the chosen one: no column head shows it
+  and the count line does not read "model and file order" until the user
+  sorts by something else or presses "File order".
+- The reason of a disabled "Colour by" option joins the different reasons of
+  the models shown ("Needs X-ray started with --hard-faults; needs the
+  per-tensor list (X-ray 0.2.0 or newer)") without saying which model each
+  is about.
+- When "All models" falls back to one model, the model shown is `chooseModel`'s
+  (the user's pick, else the most recently sampled listed model). That can be
+  a listed model that is unmapped and was not among the models in view.
+- The "synthetic" tag in the toolbar is shown in "All models" while any
+  model shown is from a synthetic producer; it does not say which. The
+  summary says "(synthetic data)" per model.
+- Events of one producer that carry a mapping number for some mappings and
+  none for others (an X-ray upgraded between two mappings in one recording)
+  are not covered by a test: the names and the selection's mapping sentence
+  are checked with all mappings numbered and with none numbered.
+- The screenshots of "All models" in `test-results/shots` were not judged
+  again after the wording changes of 2026-12-04; no layout changed, and the
+  1024x768 overlap assertions still pass.
 - A model's name in the scene is placed by the same width estimate as the
   other labels. A long name above a narrow model can cost that model's GPU
   column its label; the legend, the hover label and the GPU list still name
@@ -963,7 +1083,27 @@ npx playwright test e2e/xray3d.spec.ts
   would collide; row ids that cannot be read two ways; what counts as shown
   and as drawn; the table's count and caption for a model shown without rows;
   the summary, the no-WebGL notice, the lost-context note and the empty
-  table with the table filtered to one model.
+  table with the table filtered to one model; the summary's count of what
+  the table lists without a scene; the summary under the models' short
+  names; names in a list ("A, B and C"); a layer cell sorted last by group
+  and type.
+- `tests/xray3d/show-words.test.ts` with `tests/xray3d/words-grid.ts`: every
+  sentence of "All models" in a grid of 3,888 synthetic states, held to the
+  six rules of "Every sentence of this view comes from one pure function"
+  above. The grid has every list of two and three model states (tensor
+  list, layer cells only, mapped without rows) and twelve of four, in the
+  three scenes (WebGL, none, lost), with no table filter, a filter on a
+  drawn model and a filter on a model without rows, the three modes of
+  "Colour by", hard-fault totals for all, none or one model, and, turning
+  with a counter, four ways the models are told apart (files, mappings,
+  instances, nodes) and five ways the GPU memory is owned (one process, one
+  each, no pid, a pid for one, no report). Each rule is one test that
+  collects its breaks over the whole grid and asserts once. A second group
+  gives each rule one sentence it must refuse, so a rule that stopped
+  looking cannot pass, and a third asserts whole sentences in the states the
+  reviews found untrue ones in. The grid builds its states as the panel does
+  (`modelsInView`, `showModels`, `gpuOwners`, `layoutModels`, `shownGpu`) and
+  reads `shownWords`, the function the panel writes its text from.
 - `tests/xray3d/selection.test.ts`: the selection. A table of 25 cases
   (mode, models shown, selection, where it is found, what it remembers),
   the last four for a selection of one model whose mapping is away while the
@@ -1046,7 +1186,14 @@ the canvas labels over nothing, in every mode); two X-ray instances attached
 to one pid (one set of GPU columns) and two without a pid (a set per X-ray
 instance, worded so); Last change with a tensors-mode model beside a
 layers-mode one (the table's "Last change" cells, "not reported" for a layer
-cell); a one-model recording opened after "All models" was chosen in another
+cell, the "Tensor or layer" column, the whole notice of the older X-ray's
+model, and the legend's axis, rows and block-length lines naming the model
+they are of); a second instance that is mapped and not sampled yet, without
+WebGL 2 (the whole summary with "1 listed in the table (1 has nothing to
+list)", the caption, the count line, the notices, no sentence about
+drawing, and the empty table when filtered to that model) and with a scene
+("1 drawn (1 has nothing to draw)", no "one behind another", the axes named
+for the one model); a one-model recording opened after "All models" was chosen in another
 recording (no control, no status line); the Resident tones listed in the
 legend; the focus when the control leaves the page; a selection that stays
 with its model through the fallback and goes along with the picker; a re-map

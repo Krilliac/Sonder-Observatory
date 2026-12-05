@@ -426,7 +426,7 @@ describe("showModels: rows and colour scales of the models shown together", () =
         // The legend names each model's maximum.
         expect(shownModelLines("faults", shown)).toEqual(["xr-a.gguf: 3 tensors, largest hard-fault total 40", "xr-b.gguf: 3 tensors, largest hard-fault total 4"]);
         // The readout says where a total stands against its own model's maximum.
-        expect(rowFacts(shown[1]!.rows[0]!, shown[1]!.scale)).toContain("hard faults 4 (16.0 KiB), 90% or more of the model's maximum of 4");
+        expect(rowFacts(shown[1]!.rows[0]!, shown[1]!.scale)).toContain("hard faults 4 (16.0 KiB), 90% or more of its model's maximum of 4");
     });
 
     it("a mode one model has no data for: that model is drawn in the Resident tones with its reason, and the key says so", () => {
@@ -440,7 +440,7 @@ describe("showModels: rows and colour scales of the models shown together", () =
         expect(shownColourKey("faults", shown).note).toBe("1 model in the Resident tones (see the legend)");
         expect(shownModelLines("faults", shown)).toEqual([
             "xr-a.gguf: 2 tensors, largest hard-fault total 8",
-            "xr-b.gguf: 2 tensors, drawn in the Resident tones (Hard faults: needs X-ray started with --hard-faults)",
+            "xr-b.gguf: 2 tensors, in the Resident tones (Hard faults: needs X-ray started with --hard-faults)",
         ]);
         // The option stays enabled: one model has the data.
         expect(shownColourReasons(shown)).toEqual([null, null, null]);
@@ -452,7 +452,7 @@ describe("showModels: rows and colour scales of the models shown together", () =
         const { shown, by } = showModels(models, modelShortLabels(models), "recency");
         expect(by).toBe("recency");
         expect(shown.map((s) => [s.scale.by, s.reason])).toEqual([["recency", null], ["resident", NEEDS_TENSOR_LIST]]);
-        expect(shownModelLines("recency", shown)[1]).toBe("old.gguf: per-layer residency only, 2 layer cells, drawn in the Resident tones (Last change: needs the per-tensor list (X-ray 0.2.0 or newer))");
+        expect(shownModelLines("recency", shown)[1]).toBe("old.gguf: per-layer residency only, 2 layer cells, in the Resident tones (Last change: needs the per-tensor list (X-ray 0.2.0 or newer))");
         expect(shownModelLines("resident", showModels(models, modelShortLabels(models), "resident").shown)).toEqual(["m.gguf: 21 tensors", "old.gguf: per-layer residency only, 2 layer cells"]);
     });
 
@@ -522,13 +522,15 @@ describe("one selection across the models: the readout and the hover label name 
         const slabs = layersModel([1, 0.2], { key: "xr-b|old.gguf", instance: "xr-b", modelFile: "old.gguf" });
         const mixed = showModels([models[0]!, slabs], modelShortLabels([models[0]!, slabs]), "resident").shown;
         expect(shownCountText(mixed.flatMap((s) => s.rows), 2, false)).toBe("21 tensors and 2 layer cells of 2 models · model and file order");
-        const summary = shownSummary(shown, () => true, models);
+        const summary = shownSummary(shown, () => true);
         expect(summary.startsWith("2 models at the replay cursor, drawn one behind another. m.gguf · mapping 1 on host (synthetic data): 21 tensors")).toBe(true);
         expect(summary).toContain("m.gguf · mapping 2 on host (synthetic data): 21 tensors");
         // Each model's own notice, led by its name; the WebGL note once.
         const notices = shownNotices(mixed, false);
         expect(notices.map((n) => n.id)).toEqual(["webgl", "layers"]);
         expect(notices[1]!.strong).toBe("old.gguf: Per-tensor detail needs Sonder X-ray 0.2.0 or newer. ");
+        // Of that model's X-ray, not of "this session": the other model's tensors are on screen.
+        expect(notices[1]!.text).toBe("Its X-ray reports per-layer residency only: one layer cell per layer.");
         expect(shownNotices(shown, true)).toEqual([]);
     });
 });

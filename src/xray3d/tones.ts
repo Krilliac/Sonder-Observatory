@@ -100,6 +100,18 @@ export const FAULT_TEXT: FiveTexts = [
     "under 25% of the model's maximum",
 ];
 
+/**
+ * The same while several models are shown ("Show: All models"): every row stands against the maximum of its own
+ * model, and "the model" would be none of them. By tone index.
+ */
+export const FAULT_TEXT_SEVERAL: FiveTexts = [
+    "no hard faults",
+    "90% or more of its model's maximum",
+    "50% to under 90% of its model's maximum",
+    "25% to under 50% of its model's maximum",
+    "under 25% of its model's maximum",
+];
+
 /** What tone 0 of Hard faults reads while a row in view has no fault total: unknown is not zero. */
 export const FAULT_KEY_UNKNOWN = "none or no total";
 export const FAULT_TEXT_UNKNOWN = "no hard faults, or no total";

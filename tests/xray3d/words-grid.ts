@@ -1,0 +1,541 @@
+/**
+ * The state grid of the view of several models ("Show: All models") and the rules every sentence of a state is held
+ * to. Not a test file: tests/xray3d/show-words.test.ts runs it.
+ *
+ * A state is built as the panel builds it (`modelsInView`, `showModels`, `gpuOwners`, `layoutModels`, `shownGpu`)
+ * from hand-written models, and its words come from `shownWords`, the function the panel writes its text from.
+ * SYNTHETIC: the models are written out here; no recording is read.
+ */
+import type { XrayGpuAdapter } from "../../src/xray/model";
+import { layoutModels, type MemoryLayout } from "../../src/xray3d/layout";
+import { instanceProcessKey, type Xray3dModel, type Xray3dProcess } from "../../src/xray3d/model";
+import { changeReported, changeText, faultsTitleText, faultsTraced, rowFacts, type MemoryRow } from "../../src/xray3d/readout";
+import { gpuOwners, modelParts, modelShortLabels, modelsInView, showModels, shownGpu, type ShownModel } from "../../src/xray3d/showAll";
+import { shownWords, type ShownScene, type ShownWords } from "../../src/xray3d/showWords";
+import type { Xray3dColourBy } from "../../src/xray3d/tones";
+import { adapter, layersModel, tensorModel, transformer } from "./support";
+
+/** A model's state: a tensor list ("T"), per-layer residency only ("L"), or mapped with nothing to show yet ("N"). */
+export type Mode = "T" | "L" | "N";
+/** How the first two models are told apart: by file, by mapping number, by X-ray instance, by node. */
+export type Names = "files" | "mappings" | "instances" | "nodes";
+/** Whose GPU memory: one process for all, a process per instance, no pid in view, pid for the first only, no report. */
+export type Procs = "one" | "each" | "nopid" | "mixed" | "nogpu";
+/** Which models have hard-fault totals. */
+export type Faults = "all" | "none" | "first";
+export type Filter = "none" | "first" | "last" | "empty";
+
+export interface Spec {
+    modes: Mode[];
+    names: Names;
+    procs: Procs;
+    chosen: Xray3dColourBy;
+    faults: Faults;
+    scene: ShownScene;
+    filter: Filter;
+    sorted: boolean;
+}
+
+/** One sentence of a state: where it stands, and the model it is about when it is one model's own. */
+export interface Said {
+    where: string;
+    text: string;
+    of?: string;
+}
+
+export interface Case {
+    name: string;
+    spec: Spec;
+    shown: ShownModel[];
+    /** The models that have rows. */
+    drawn: ShownModel[];
+    only: ShownModel | null;
+    layout: MemoryLayout;
+    /** The status line of "Colour by" (`showModels`), "" for none. */
+    colourFallback: string;
+    words: ShownWords;
+    said: Said[];
+    /** The part of the summary that is about each model, by model key; absent when the summary does not name the model. */
+    segments: Map<string, string>;
+}
+
+const SECOND = 1_000_000_000;
+
+function buildModel(mode: Mode, i: number, names: Names, traced: boolean): Xray3dModel {
+    const twin = i < 2 && names !== "files";
+    const instance = i === 1 && (names === "instances" || names === "nodes") ? "xr-b" : "xr-a";
+    const mapping = names === "instances" || names === "nodes" ? (i < 2 ? 1 : i + 1) : i + 1;
+    const own = {
+        key: `${instance}#${mapping}`,
+        instance,
+        mapping,
+        node: i === 1 && names === "nodes" ? "host-2" : "host",
+        modelFile: twin ? "m.gguf" : `m${i}.gguf`,
+        model: `model-${i}`,
+        hardFaultTracing: traced ? "on" : null,
+        lastSampleNs: 100 * SECOND,
+    };
+    if (mode === "T") {
+        // Some tensors with a change time and some without; with tracing, totals from 0 up.
+        const tensors = transformer(2, 9).map((t, n) => ({
+            ...t,
+            ratio: n % 5 === 0 ? 0.4 : 1,
+            lastChangeNs: n % 3 === 0 ? 40 * SECOND : null,
+            faultsTotal: traced ? n % 4 : null,
+            faultBytesTotal: traced ? (n % 4) * 4096 : null,
+        }));
+        return tensorModel(tensors, own);
+    }
+    if (mode === "L") {
+        // An older X-ray, or (every other model) a newer one whose tensor list has not arrived.
+        return layersModel([1, 0.2, 0.6], { ...own, tableState: i % 2 === 0 ? "unsupported" : "awaited", layerBucket: i % 2 === 0 ? 1 : 2, faultLayers: traced ? [3, 0, 1] : null });
+    }
+    // No sample yet, or (every other model) a tensor list that was reset.
+    return tensorModel([], { ...own, mode: "none", tableState: i % 2 === 0 ? "complete" : "interrupted", tableComplete: i % 2 === 0, tableSeq: null, lastSampleNs: 0 });
+}
+
+function processes(models: readonly Xray3dModel[], procs: Procs): Map<string, Xray3dProcess> {
+    const out = new Map<string, Xray3dProcess>();
+    if (procs === "nogpu") {
+        return out;
+    }
+    const instances = [...new Set(models.map((m) => m.instance))];
+    const gpu = (n: number): XrayGpuAdapter[] => [adapter(`${n + 1}`)];
+    instances.forEach((instance, n) => {
+        const known = procs === "one" || procs === "each" || (procs === "mixed" && n === 0);
+        const pid = procs === "one" ? 4242 : 4242 + n;
+        const shared = procs === "one" ? out.get(instances[0]!) : undefined;
+        out.set(instance, shared ?? { key: known ? `pid:host|${pid}` : instanceProcessKey(instance), pid: known ? pid : null, instances: procs === "one" ? instances : [instance], gpu: gpu(n) });
+    });
+    return out;
+}
+
+function nameOf(spec: Spec): string {
+    return `${spec.modes.join("")} ${spec.names} ${spec.procs} ${spec.chosen} faults:${spec.faults} ${spec.scene} filter:${spec.filter}${spec.sorted ? " sorted" : ""}`;
+}
+
+export function buildCase(spec: Spec): Case | null {
+    const models = spec.modes.map((mode, i) => buildModel(mode, i, spec.names, spec.faults === "all" || (spec.faults === "first" && i === 0)));
+    const inView = modelsInView(models);
+    const labels = modelShortLabels(models);
+    const together = showModels(inView, labels, spec.chosen);
+    const shown = together.shown;
+    const drawn = shown.filter((s) => s.rows.length > 0);
+    const empty = shown.find((s) => s.rows.length === 0) ?? null;
+    if (spec.filter === "empty" && empty === null) {
+        return null;
+    }
+    const only = spec.filter === "none" ? null : spec.filter === "first" ? (drawn[0] ?? shown[0]!) : spec.filter === "last" ? shown[shown.length - 1]! : empty;
+    const processOf = processes(models, spec.procs);
+    const owners = gpuOwners(shown, processOf);
+    const layout = layoutModels(modelParts(shown, processOf), new Map(owners.map((o) => [o.key, o.gpu])));
+    const words = shownWords({
+        shown,
+        by: together.by,
+        listed: models,
+        labels,
+        synthetic: () => true,
+        scene: spec.scene,
+        only,
+        sorted: spec.sorted,
+        owners,
+        gpuShown: shownGpu(layout.gpu, owners),
+        layout,
+        reducedMotion: false,
+    });
+    const said: Said[] = [
+        { where: "lede", text: words.lede },
+        { where: "facts", text: words.facts },
+        { where: "colour status", text: together.fallback },
+        ...words.colourReasons.map((r, i) => ({ where: `colour reason ${i}`, text: r ?? "" })),
+        ...words.notices.map((n) => ({ where: `notice ${n.id}`, text: `${n.strong}${n.text}`, of: n.model })),
+        { where: "canvas label", text: words.canvasLabel },
+        { where: "canvas note", text: words.canvasNote },
+        ...(words.keyShown && spec.scene !== "none"
+            ? [
+                  { where: "key label", text: words.key.label },
+                  { where: "key title", text: words.key.title },
+                  { where: "key note", text: words.key.note },
+                  ...words.key.entries.map((e) => ({ where: "key entry", text: e.text })),
+              ]
+            : []),
+        ...words.legend.map((e) => ({ where: `legend ${e.kind} ${e.what}`, text: e.text })),
+        { where: "summary", text: words.summary },
+        { where: "gpu title", text: words.gpu.length > 0 ? words.gpuTitle : "" },
+        ...words.gpu.map((g) => ({ where: "gpu entry", text: `${g.adapter.name}, ${g.of}` })),
+        { where: "table title", text: words.table.title },
+        { where: "table caption", text: words.table.caption },
+        { where: "table count", text: words.table.count },
+        { where: "table empty", text: words.table.rows.length === 0 ? words.table.empty : "" },
+        { where: "table name head", text: words.table.nameHead ?? "" },
+        { where: "file order title", text: words.table.fileOrderTitle },
+        // The scene's own names, where there is a scene.
+        ...(spec.scene === "webgl" ? layout.labels.filter((l) => l.kind === "model").map((l) => ({ where: "scene name", text: l.text })) : []),
+    ];
+    // The readout and the hover label of a row, and its "Last change" cell: the first and the last row of each model.
+    for (const s of shown) {
+        for (const row of new Set([s.rows[0], s.rows[s.rows.length - 1]])) {
+            if (row) {
+                said.push({ where: "row facts", text: rowFacts(row, s.scale).join(" · "), of: s.model.key });
+                said.push({ where: "faults tooltip", text: faultsTitleText(row, s.scale), of: s.model.key });
+                if (together.by === "recency") {
+                    said.push({ where: "last change cell", text: changeReported(row, s.scale) ? changeText(row, s.scale) : "not reported", of: s.model.key });
+                }
+            }
+        }
+    }
+    // The summary after its first sentence, cut where each model's own part begins.
+    const segments = new Map<string, string>();
+    const starts = shown.map((s) => words.summary.indexOf(`${s.label} on ${s.model.node}`));
+    if (starts.every((at, i) => at >= 0 && (i === 0 || at > starts[i - 1]!))) {
+        shown.forEach((s, i) => segments.set(s.model.key, words.summary.slice(starts[i]!, starts[i + 1] ?? words.summary.length)));
+    }
+    return { name: nameOf(spec), spec, shown, drawn, only, layout, colourFallback: together.fallback, words, said: said.filter((t) => t.text !== ""), segments };
+}
+
+const FOUR: Mode[][] = ["TTTT", "LLLL", "NNNN", "TTLN", "TLNT", "NTTL", "LNTT", "TTTN", "TLTL", "NNTL", "LLLT", "TNNN"].map((m) => [...m] as Mode[]);
+
+function modeLists(): Mode[][] {
+    const modes: Mode[] = ["T", "L", "N"];
+    const two = modes.flatMap((a) => modes.map((b) => [a, b]));
+    const three = two.flatMap((pair) => modes.map((c) => [...pair, c]));
+    return [...two, ...three, ...FOUR];
+}
+
+const NAMES: Names[] = ["files", "mappings", "instances", "nodes"];
+const PROCS: Procs[] = ["one", "each", "nopid", "mixed", "nogpu"];
+
+/**
+ * The grid: every list of two and three model states and twelve of four, in every scene, with no filter and two
+ * filters, every chosen mode of "Colour by" and three spreads of hard-fault totals. How the models are told apart
+ * and whose GPU memory is reported turn with a counter, so every pair of those two meets every other value many
+ * times without multiplying the grid by twenty.
+ */
+export function buildGrid(): Case[] {
+    const cases: Case[] = [];
+    let turn = 0;
+    for (const modes of modeLists()) {
+        for (const scene of ["webgl", "none", "lost"] as const) {
+            for (const filter of ["none", "first", modes.includes("N") ? "empty" : "last"] as const) {
+                for (const chosen of ["resident", "faults", "recency"] as const) {
+                    for (const faults of ["all", "none", "first"] as const) {
+                        const built = buildCase({ modes, names: NAMES[turn % NAMES.length]!, procs: PROCS[Math.floor(turn / NAMES.length) % PROCS.length]!, chosen, faults, scene, filter, sorted: turn % 2 === 1 });
+                        turn += 1;
+                        if (built) {
+                            cases.push(built);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return cases;
+}
+
+// ---------------------------------------------------------------------------------------------------- the rules
+
+/** A rule: the sentences of one state that break it, each as "where: text (why)". */
+export interface Rule {
+    name: string;
+    check(c: Case): string[];
+}
+
+const broke = (t: Said, why: string): string => `${t.where}: "${t.text.length > 160 ? `${t.text.slice(0, 160)}...` : t.text}" (${why})`;
+const tensorsMode = (s: ShownModel): boolean => s.model.mode === "tensors";
+const count = (text: string, part: string): number => text.split(part).length - 1;
+const sameSet = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && [...a].sort().join("\u0001") === [...b].sort().join("\u0001");
+/** "A", "A and B", "A, B and C": the names a sentence gives. */
+const listed = (names: readonly string[]): string => (names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]!}`);
+
+/**
+ * What a sentence says of every model, and when that is true. A sentence with "each model" or "every model" that
+ * none of these knows is itself a break, so a new one cannot be added without its rule.
+ */
+const OF_EVERY: { said: RegExp; holds(c: Case): boolean; why: string }[] = [
+    { said: /Left to right in each model: embeddings/, holds: (c) => c.drawn.length > 1 && c.drawn.every(tensorsMode), why: "not every drawn model has a tensor list" },
+    {
+        said: /Rows of each model, back to front: /,
+        holds: (c) => c.drawn.length > 1 && c.drawn.every(tensorsMode) && new Set(c.layout.models.filter((m) => m.mode === "tensors").map((m) => m.rows.join(", "))).size === 1,
+        why: "not every drawn model has those rows",
+    },
+    { said: /each model's own|max per model|the maximum of each model/, holds: (c) => c.drawn.length > 1 && c.drawn.every((s) => s.scale.by === "faults"), why: "not every drawn model is coloured by hard faults" },
+    { said: /One block per tensor of each model file shown/, holds: (c) => c.drawn.every(tensorsMode), why: "not every drawn model has a block per tensor" },
+    { said: /One block per layer cell of each model file shown/, holds: (c) => c.drawn.length > 0 && c.drawn.every((s) => !tensorsMode(s)), why: "not every drawn model has a block per layer cell" },
+    { said: /each model in the order of its file/, holds: () => true, why: "" },
+    { said: /to list every model\./, holds: (c) => c.only !== null, why: "said without a filter" },
+];
+
+export const RULES: Rule[] = [
+    {
+        name: "what is said of each or every model holds for every model drawn",
+        check(c) {
+            const out: string[] = [];
+            for (const t of c.said) {
+                const known = OF_EVERY.filter((r) => r.said.test(t.text));
+                for (const r of known) {
+                    if (!r.holds(c)) {
+                        out.push(broke(t, r.why));
+                    }
+                }
+                if (known.length === 0 && /\b(each|every|all) models?\b/i.test(t.text.replace(/"All"/g, ""))) {
+                    out.push(broke(t, "a sentence about every model that no rule knows"));
+                }
+            }
+            return out;
+        },
+    },
+    {
+        name: "no sentence speaks of one model, one model file or one session",
+        check(c) {
+            return c.said.filter((t) => /\bthis session\b|\bthe model file\b|\bthe model\b|\bthis model\b/i.test(t.text)).map((t) => broke(t, "the singular, with several models in view"));
+        },
+    },
+    {
+        name: "what is said of the table is what the table lists",
+        check(c) {
+            const out: string[] = [];
+            const rows = c.words.table.rows;
+            const inTable = (s: ShownModel): boolean => s.rows.length > 0 && (c.only === null || c.only.model.key === s.model.key);
+            const listedModels = c.shown.filter(inTable);
+            const want = c.only ? c.only.rows : c.shown.flatMap((s) => s.rows);
+            if (rows.length !== want.length || rows.some((r, i) => r !== want[i])) {
+                out.push("table rows: not the rows of the models listed");
+            }
+            for (const t of c.said) {
+                if (/filtered to /.test(t.text) && (c.only === null || !t.text.includes(`filtered to ${c.only.label}`))) {
+                    out.push(broke(t, c.only === null ? "no filter is set" : `the filter is ${c.only.label}`));
+                }
+                if (/listed together in the table/.test(t.text) && !(c.only === null && listedModels.length === c.shown.length)) {
+                    out.push(broke(t, `${listedModels.length} of ${c.shown.length} models have rows in the table`));
+                }
+                const some = /(\d+) listed in the table \((\d+) ha(?:s|ve) nothing to list\)/.exec(t.text);
+                if (some && !(c.only === null && Number(some[1]) === listedModels.length && Number(some[2]) === c.shown.length - listedModels.length && listedModels.length > 0)) {
+                    out.push(broke(t, `${listedModels.length} of ${c.shown.length} models have rows in the table`));
+                }
+                if (/is the whole view|has the same data;|lists every tensor with/.test(t.text) && c.only !== null) {
+                    out.push(broke(t, "the table is filtered"));
+                }
+            }
+            // Per model: "The table below lists every tensor." exactly for a model whose tensors are in the table.
+            const tensors = listedModels.filter(tensorsMode).length;
+            const cells = listedModels.length - tensors;
+            if (count(c.words.summary, "The table below lists every tensor.") !== tensors || count(c.words.summary, "The table below lists every cell.") !== cells) {
+                out.push(broke({ where: "summary", text: c.words.summary }, `the table lists the tensors of ${tensors} and the cells of ${cells} models`));
+            }
+            for (const [key, part] of c.segments) {
+                const s = c.shown.find((m) => m.model.key === key)!;
+                if (/The table below lists every/.test(part) !== inTable(s)) {
+                    out.push(broke({ where: "summary", text: part }, inTable(s) ? "its rows are in the table and it does not say so" : "its rows are not in the table"));
+                }
+            }
+            // The caption, the count line and the empty table.
+            const ofWhom = c.only ? c.only.label : listedModels.length === 1 ? listedModels[0]!.label : listedModels.length === 0 ? "the models shown" : `the ${listedModels.length} models shown`;
+            if (!c.words.table.caption.includes(` of ${ofWhom} at the replay cursor.`)) {
+                out.push(broke({ where: "table caption", text: c.words.table.caption }, `the table lists ${ofWhom}`));
+            }
+            const t = rows.filter((r) => r.bytes !== null).length;
+            const l = rows.length - t;
+            const counted = /^(?:(\d+) tensors?)?(?: and )?(?:(\d+) layer cells?)? of (\d+) models?/.exec(c.words.table.count);
+            if (rows.length === 0 ? c.words.table.count !== "" : !counted || Number(counted[1] ?? 0) !== t || Number(counted[2] ?? 0) !== l || Number(counted[3]) !== listedModels.length) {
+                out.push(broke({ where: "table count", text: c.words.table.count }, `the table lists ${t} tensors and ${l} layer cells of ${listedModels.length} models`));
+            }
+            if (c.words.table.count.includes("model and file order") === c.spec.sorted && rows.length > 0) {
+                out.push(broke({ where: "table count", text: c.words.table.count }, c.spec.sorted ? "the table is sorted" : "the table is in model and file order"));
+            }
+            const title = t > 0 && l > 0 ? "Tensors and layers" : l > 0 ? "Layers" : "Tensors";
+            if (c.words.table.title !== title) {
+                out.push(broke({ where: "table title", text: c.words.table.title }, `the table lists ${t} tensors and ${l} layer cells`));
+            }
+            if (c.words.table.nameHead !== (t > 0 && l > 0 ? "Tensor or layer" : null)) {
+                out.push(`table name head: "${c.words.table.nameHead ?? "the mode's own"}" (the table lists ${t} tensors and ${l} layer cells)`);
+            }
+            if (c.words.table.empty.includes(" of ") !== (c.only !== null) || (c.only !== null && !c.words.table.empty.includes(` of ${c.only.label} `))) {
+                out.push(broke({ where: "table empty", text: c.words.table.empty }, "it names the filter exactly when one is set"));
+            }
+            return out;
+        },
+    },
+    {
+        name: "what is said of the scene is said where there is a scene, and counts the models that have blocks",
+        check(c) {
+            const out: string[] = [];
+            const scene = c.spec.scene === "webgl";
+            const n = c.shown.length;
+            const drawn = c.drawn.length;
+            for (const t of c.said) {
+                if (t.where === "lede") {
+                    continue; // What a block is: the tab's own sentence, the same with and without a picture.
+                }
+                if (!scene && /\bdraw(?:n|s)?\b|one behind another|back to front|Outline: |Pin above|Block length|Left to right|Column beside|\bslab\b|\bblocks? (?:are|is) hidden\b/i.test(t.text)) {
+                    out.push(broke(t, `said of a scene, and there is none (${c.spec.scene})`));
+                }
+                if (/drawn one behind another/.test(t.text) && !(drawn === n && n > 1)) {
+                    out.push(broke(t, `${drawn} of ${n} models have blocks`));
+                }
+                const some = /(\d+) drawn \((\d+) ha(?:s|ve) nothing to draw\)/.exec(t.text);
+                if (some && !(Number(some[1]) === drawn && Number(some[2]) === n - drawn && drawn > 0)) {
+                    out.push(broke(t, `${drawn} of ${n} models have blocks`));
+                }
+                const behind = /the models one behind another \((.+)\)/.exec(t.text);
+                if (behind && !(drawn > 1 && behind[1] === c.drawn.map((s) => s.label).join("; "))) {
+                    out.push(broke(t, `the models with blocks are ${c.drawn.map((s) => s.label).join("; ") || "none"}`));
+                }
+                const shownOf = /^(\d+) of (\d+) models shown, (\d+) with nothing to (?:draw|show)$/.exec(t.text);
+                if (t.where === "facts" && !(drawn === n ? t.text === `${n} models shown` : shownOf && Number(shownOf[1]) === drawn && Number(shownOf[2]) === n && Number(shownOf[3]) === n - drawn)) {
+                    out.push(broke(t, `${drawn} of ${n} models have rows`));
+                }
+                if (/in the Resident tones/.test(t.text) && t.where.startsWith("key")) {
+                    const inResident = c.drawn.filter((s) => s.reason !== null).length;
+                    if (!new RegExp(`^(?:.*; )?${inResident} models? in the Resident tones`).test(t.text) || inResident === 0) {
+                        out.push(broke(t, `${inResident} models with blocks are in the Resident tones`));
+                    }
+                }
+            }
+            // The fault pin is listed exactly while a block can have one: a scene, and a traced model with a tensor list.
+            const pinned = c.drawn.filter((s) => tensorsMode(s) && faultsTraced(s.model));
+            if (c.words.legend.some((e) => e.text.startsWith("Pin above a block")) !== (scene && pinned.length > 0)) {
+                out.push(`legend: the pin line is ${scene && pinned.length > 0 ? "missing" : "listed"} (${pinned.length} models with blocks can have a pin, scene ${c.spec.scene})`);
+            }
+            if (c.spec.scene === "none" && c.words.canvasNote !== "") {
+                out.push(broke({ where: "canvas note", text: c.words.canvasNote }, "there is no canvas to put a note in"));
+            }
+            // With a scene the legend says how the models with blocks stand, when there is more than one.
+            if (scene && drawn > 1 && !c.words.legend.some((e) => e.text.startsWith("Back to front: the models one behind another"))) {
+                out.push("legend: nothing says how the models stand");
+            }
+            if (c.words.canvasLabel !== `3D memory map of ${n} models`) {
+                out.push(broke({ where: "canvas label", text: c.words.canvasLabel }, `${n} models are in view`));
+            }
+            return out;
+        },
+    },
+    {
+        name: "a model has one name everywhere, and no two models have the same",
+        check(c) {
+            const out: string[] = [];
+            const labels = c.shown.map((s) => s.label);
+            if (new Set(labels).size !== labels.length) {
+                out.push(`names: ${labels.join(" | ")} (two models with one name)`);
+            }
+            for (const s of c.shown) {
+                const label = s.label;
+                if (!c.segments.has(s.model.key)) {
+                    out.push(broke({ where: "summary", text: c.words.summary }, `it does not call the model ${label}`));
+                }
+                if (!c.words.legend.some((e) => e.what === "model" && e.text.startsWith(`${label}: `))) {
+                    out.push(`legend: no line of ${label}`);
+                }
+                if (s.rows.some((r) => r.model?.label !== label)) {
+                    out.push(`table: a Model cell of ${label} under another name`);
+                }
+                for (const t of c.said.filter((x) => x.of === s.model.key && x.where.startsWith("notice"))) {
+                    if (!t.text.startsWith(`${label}: `)) {
+                        out.push(broke(t, `it does not begin with ${label}`));
+                    }
+                }
+                for (const t of c.said.filter((x) => x.of === s.model.key && x.where === "row facts")) {
+                    if (!t.text.startsWith(`model ${label} · `)) {
+                        out.push(broke(t, `it does not begin with model ${label}`));
+                    }
+                }
+            }
+            if (c.spec.scene === "webgl") {
+                const inScene = c.said.filter((t) => t.where === "scene name").map((t) => t.text);
+                if (!sameSet(inScene, c.drawn.map((s) => s.label))) {
+                    out.push(`scene names: ${inScene.join(" | ")} (the models with blocks are ${c.drawn.map((s) => s.label).join(" | ")})`);
+                }
+            }
+            if (c.only) {
+                const naming = c.said.filter((t) => /filtered to /.test(t.text));
+                for (const t of naming) {
+                    if (!t.text.includes(`filtered to ${c.only.label}`)) {
+                        out.push(broke(t, `the filter is ${c.only.label}`));
+                    }
+                }
+            }
+            // A sentence that lists models by name lists them by these names.
+            for (const t of c.said) {
+                const who = /^Hard faults: not traced for (.+?)\. /.exec(t.text);
+                if (who) {
+                    const untraced = c.drawn.filter((s) => !faultsTraced(s.model)).map((s) => s.label);
+                    if (who[1] !== listed(untraced)) {
+                        out.push(broke(t, `the untraced models with blocks are ${listed(untraced)}`));
+                    }
+                }
+            }
+            const namesOf = (of: readonly ShownModel[]): string => listed(of.map((s) => s.label));
+            const tensors = c.drawn.filter(tensorsMode);
+            const cells = c.drawn.filter((s) => !tensorsMode(s));
+            const pinned = tensors.filter((s) => faultsTraced(s.model));
+            const byFaults = c.drawn.filter((s) => s.scale.by === "faults");
+            const cellLines = [...new Set(cells.map((s) => s.model.layerBucket))].map((b) => namesOf(cells.filter((s) => s.model.layerBucket === b)));
+            const NAMED: { said: RegExp; want: string[]; what: string }[] = [
+                { said: /^Left to right in (.+?): embeddings/, want: ["each model", namesOf(tensors)], what: "the models with a tensor list" },
+                { said: /^Rows of (.+?), back to front: /, want: ["each model", namesOf(tensors)], what: "the models with a tensor list" },
+                { said: /^Block length in (.+?), front to back: /, want: [namesOf(tensors)], what: "the models with a tensor list" },
+                { said: /^Left to right in (.+?): one slab per layer/, want: cellLines, what: "the models with layer cells of one size" },
+                { said: /^Pin above a block of (.+?): /, want: pinned.length < c.drawn.length ? [namesOf(pinned)] : [], what: "the traced models with a tensor list" },
+                { said: /^Colour of (.+?): hard faults/, want: byFaults.length === 1 || byFaults.length < c.drawn.length ? [namesOf(byFaults)] : [], what: "the models coloured by hard faults" },
+                { said: /hard faults against the maximum of (.+)$/, want: byFaults.length === 1 ? [namesOf(byFaults)] : [], what: "the one model coloured by hard faults" },
+                { said: /hard faults of (.+?), each against its own maximum$/, want: byFaults.length > 1 && byFaults.length < c.drawn.length ? [namesOf(byFaults)] : [], what: "the models coloured by hard faults" },
+                { said: /^Resident tones \((.+?)\): /, want: [c.drawn.filter((s) => s.reason !== null).map((s) => s.label).join("; ")], what: "the models in the Resident tones" },
+            ];
+            for (const t of c.said) {
+                for (const n of NAMED) {
+                    const who = n.said.exec(t.text);
+                    if (who && !n.want.includes(who[1]!)) {
+                        out.push(broke(t, `${n.what} are ${n.want.join(" | ") || "none"}`));
+                    }
+                }
+            }
+            // The plain forms, without names, only where they are true of every model with blocks.
+            for (const t of c.said) {
+                if (/^Block length, front to back: /.test(t.text) && cells.length > 0) {
+                    out.push(broke(t, `${namesOf(cells)} has layer cells, whose length is not a size`));
+                }
+                if (/^Pin above a block: /.test(t.text) && pinned.length !== c.drawn.length) {
+                    out.push(broke(t, `only the blocks of ${namesOf(pinned) || "no model"} can have a pin`));
+                }
+            }
+            for (const g of c.words.gpu) {
+                const who = /^(?:process|X-ray instance) of (.+?)(?: \(process id not in view\))?$/.exec(g.of);
+                if (!who || !c.shown.some((s) => who[1]!.includes(s.label))) {
+                    out.push(broke({ where: "gpu entry", text: g.of }, "it names no model shown"));
+                }
+            }
+            return out;
+        },
+    },
+    {
+        name: "no number and no 'none' for what a model does not report",
+        check(c) {
+            const out: string[] = [];
+            for (const s of c.shown) {
+                const own = [
+                    ...c.said.filter((t) => t.of === s.model.key),
+                    ...c.words.legend.filter((e) => e.what === "model" && e.text.startsWith(`${s.label}: `)).map((e) => ({ where: "legend model", text: e.text })),
+                    ...(c.segments.has(s.model.key) ? [{ where: "summary", text: c.segments.get(s.model.key)! }] : []),
+                ];
+                const totals = s.rows.some((r: MemoryRow) => r.faults !== null);
+                for (const t of own) {
+                    if (!totals && /hard-fault total \d|hard faults \d|\d+ tensors? faulted|Colour by hard faults \(max/.test(t.text)) {
+                        out.push(broke(t, "the model has no hard-fault totals"));
+                    }
+                    if (s.model.mode !== "tensors" && /no (?:residency )?change in view|\bago\b|Colour by last residency change/.test(t.text)) {
+                        out.push(broke(t, "the model reports no change times"));
+                    }
+                    if (s.rows.length === 0 && /\d+ (?:tensors?|layer cells?)\b|resident \d|\d+%/.test(t.text) && !/X-ray's last sample/.test(t.text)) {
+                        out.push(broke(t, "the model has no rows"));
+                    }
+                }
+            }
+            const byFaults = c.drawn.filter((s) => s.scale.by === "faults");
+            for (const t of c.said) {
+                if (/no hard faults recorded/i.test(t.text) && !(byFaults.length > 0 && byFaults.every((s) => s.scale.faultMax === 0))) {
+                    out.push(broke(t, "said of models that have totals above zero, or of none"));
+                }
+            }
+            return out;
+        },
+    },
+];

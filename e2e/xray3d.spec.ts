@@ -6,9 +6,9 @@ import { build } from "vite";
 import { xrayFixtureEvents } from "../scripts/xray-fixture-events.mjs";
 import type { ObservatoryEvent } from "../src/protocol/events";
 import { buildXray3dView } from "../src/xray3d/model";
-import { buildRows, changeText, chooseModel, colourScale, colourUnavailable, resolveColourBy, rowTone } from "../src/xray3d/readout";
+import { buildRows, changeText, chooseModel, colourScale, colourUnavailable, memoryNotices, resolveColourBy, rowTone } from "../src/xray3d/readout";
 import type { MemoryPalette } from "../src/xray3d/scene";
-import { modelShortLabels, modelsInView, shownModelLines, shownRowId, showModels } from "../src/xray3d/showAll";
+import { modelShortLabels, modelsInView, shownModelLines, shownRowId, shownSummary, showModels } from "../src/xray3d/showAll";
 import { inspectorEventId, openFixture, scrubTo, shot } from "./helpers";
 
 /**
@@ -2237,6 +2237,16 @@ function scrubValueAt(events: readonly ObservatoryEvent[], ns: number): number {
     return Math.round(((ns - first) / (last - first)) * 1000);
 }
 
+/**
+ * SYNTHETIC: two X-ray instances, the second cut off right after it reports its model file mapped: that model is in
+ * view with no tensor list and no residency sample yet, so it has nothing to show beside the first.
+ */
+const SECOND_NOT_SAMPLED: ObservatoryEvent[] = (() => {
+    const second = xrayFixtureEvents({ instanceId: "xr-0000000000b2", layers: 6, startMonoNs: EVENTS[0]!.mono_ns + 500_000 }) as ObservatoryEvent[];
+    const mapped = second.findIndex((e) => e.event_type === "xray.model.mapped");
+    return [...EVENTS, ...second.slice(0, mapped + 1)].sort((a, b) => a.mono_ns - b.mono_ns);
+})();
+
 const SECOND = 1_000_000_000;
 const SHOW_ALONE = "All models is not available at the replay cursor: only one model is in view. Showing One model until a second model returns.";
 const SHOW_TOO_MANY = "All models is not available at the replay cursor: more than four models in view. Showing One model until there are four or fewer.";
@@ -2549,11 +2559,19 @@ test.describe("3D Memory: Show", () => {
         await expect(colourRadio(page, "Hard faults")).toBeEnabled();
         await colourBy(page, "Hard faults");
         await expect(page.locator("#view-xray3d .x3d-colour-status")).toHaveText("");
-        const key = page.getByRole("group", { name: "Block colour: hard faults against each model's own maximum" });
+        // One model is coloured by its faults: the key and the legend name it, and neither says "each model".
+        const coloured = at.shown.find((s) => s.reason === null)!;
+        const unlit = at.shown.find((s) => s.reason !== null)!;
+        const key = page.getByRole("group", { name: `Block colour: hard faults against the maximum of ${coloured.label}` });
+        await expect(key.locator(".x3d-key-title")).toHaveText(`Hard faults (max ${coloured.scale.faultMax})`);
         await expect(key.locator(".x3d-key-note")).toHaveText("1 model in the Resident tones (see the legend)");
         const legend = page.getByRole("list", { name: "3D Memory legend" });
+        await expect(legend.locator('li[data-legend="colour"]')).toHaveText(`Colour of ${coloured.label}: hard faults against its busiest tensor (max ${coloured.scale.faultMax})`);
         await expect(legend.locator('li[data-legend="model"]')).toHaveText(shownModelLines("faults", at.shown));
-        await expect(legend).toContainText("drawn in the Resident tones (Hard faults: needs X-ray started with --hard-faults)");
+        await expect(legend).toContainText(`${unlit.label}: ${unlit.rows.length} tensors, in the Resident tones (Hard faults: needs X-ray started with --hard-faults)`);
+        await expect(legend.locator('li[data-legend="untraced"]')).toHaveText(`Hard faults: not traced for ${unlit.label}. Start its sonder-xray elevated with --hard-faults to mark faulting blocks.`);
+        await expect(legend.locator("li").filter({ hasText: "Pin above a block" })).toHaveText([`Pin above a block of ${coloured.label}: hard page faults since X-ray's latest sample at the cursor; the block also flashes`]);
+        await expect(legend).not.toContainText("each model's own");
         // Nothing is drawn from fault data the model does not have: its blocks keep their resident tones.
         expect(await drawnTones(page)).toEqual(at.shown.flatMap((s) => s.rows.map((r) => rowTone(r, s.scale))));
         const untraced = at.shown.find((s) => s.reason !== null)!;
@@ -2589,8 +2607,12 @@ test.describe("3D Memory: Show", () => {
         // The models shown, each with what differs; the rule of the colour; the five tones in words.
         await expect(legend.locator('li[data-legend="model"]')).toHaveText(shownModelLines("faults", at.shown));
         await expect(legend.locator('li[data-legend="colour"]')).toHaveText("Colour: hard faults against each model's own busiest tensor; the maximum of each model is listed with it below");
-        await expect(legend).toContainText("90% or more of the model's maximum");
-        await expect(legend).not.toContainText("Back to front");
+        await expect(legend).toContainText("90% or more of its model's maximum");
+        await expect(legend).not.toContainText("the model's maximum");
+        // There is no scene: nothing of one is in the legend.
+        for (const ofScene of ["Back to front", "back to front", "Left to right", "Block length", "Pin above", "Column beside", "Outline"]) {
+            await expect(legend).not.toContainText(ofScene);
+        }
         const target = at.shown[1]!.rows.find((r) => r.name === "blk.3.attn_q.weight")!;
         await page.locator(`[data-row-button="${target.id}"]`).click();
         await expect(page.locator(".x3d-selection")).toContainText(`Selected blk.3.attn_q.weight · model ${at.names[1]!} ·`);
@@ -2601,7 +2623,7 @@ test.describe("3D Memory: Show", () => {
         const notice = page.locator('#view-xray3d [data-notice="webgl"]');
         await expect(summary).toContainText("2 models at the replay cursor, listed together in the table. ");
         await expect.poll(lists).toBe(2);
-        await expect(notice).toHaveText("WebGL 2 is unavailable in this browser. The table below is the whole view: it lists every tensor with the numbers the 3D scene would show.");
+        await expect(notice).toHaveText("WebGL 2 is unavailable in this browser. The table below has the numbers the 3D scene would show.");
         await page.locator("#x3d-model").selectOption(at.keys[1]!);
         await expect(page.locator(".x3d-table tbody tr")).toHaveCount(at.shown[1]!.rows.length);
         await expect(summary).toContainText(`2 models at the replay cursor; the table is filtered to ${at.names[1]!}. `);
@@ -2612,7 +2634,77 @@ test.describe("3D Memory: Show", () => {
         );
         await page.locator("#x3d-model").selectOption("");
         await expect(summary).toContainText("2 models at the replay cursor, listed together in the table. ");
-        await expect(notice).toHaveText("WebGL 2 is unavailable in this browser. The table below is the whole view: it lists every tensor with the numbers the 3D scene would show.");
+        await expect(notice).toHaveText("WebGL 2 is unavailable in this browser. The table below has the numbers the 3D scene would show.");
+    });
+
+    test("without WebGL 2, a model that is mapped but not sampled yet: the summary counts what the table lists, and nothing speaks of drawing", async ({ page }) => {
+        await page.addInitScript(() => {
+            const original = HTMLCanvasElement.prototype.getContext;
+            HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, ...args: unknown[]) {
+                if (type === "webgl2" || type === "webgl") {
+                    return null;
+                }
+                return (original as (...a: unknown[]) => RenderingContext | null).call(this, type, ...args);
+            } as typeof HTMLCanvasElement.prototype.getContext;
+        });
+        const at = shownAtEnd(SECOND_NOT_SAMPLED);
+        const listed = at.shown.find((s) => s.rows.length > 0)!;
+        const waiting = at.shown.find((s) => s.rows.length === 0)!;
+        expect([at.shown.length, listed.rows.length > 0, memoryNotices(waiting.model, true).map((n) => n.id)]).toEqual([2, true, ["waiting"]]);
+        await openRecording(page, SECOND_NOT_SAMPLED, "", "xray-second-not-sampled.ndjson");
+        await showAllModels(page, 2);
+        expect(await hook(page, (h) => [h.webgl, h.rowCount()])).toEqual([false, listed.rows.length]);
+        // The whole description: one model is listed, the other has nothing to list, and each has the name the page gives it.
+        const summary = page.locator("#x3d-summary");
+        const said = shownSummary(at.shown, () => true, false);
+        expect(said.startsWith("2 models at the replay cursor, 1 listed in the table (1 has nothing to list). ")).toBe(true);
+        expect(said).toContain(`${waiting.label} on synthetic-host (synthetic data): nothing to show at the replay cursor. No residency sample at the replay cursor yet.`);
+        expect(said).toContain(`${listed.label} on synthetic-host (synthetic data): ${listed.rows.length} tensors in `);
+        await expect(summary).toHaveText(said);
+        // What it says is what the table lists.
+        await expect(page.locator(".x3d-table caption")).toHaveText(`Tensors of ${listed.label} at the replay cursor. Activate a row to open its evidence event in the Inspector; Up and Down move between rows.`);
+        await expect(page.locator(".x3d-table-count")).toContainText(`${listed.rows.length} tensors of 1 model · model and file order`);
+        await expect(page.locator(".x3d-table tbody tr")).toHaveCount(listed.rows.length);
+        await expect(page.locator("#view-xray3d .x3d-facts")).toHaveText("1 of 2 models shown, 1 with nothing to show");
+        await expect(page.locator("#view-xray3d .x3d-notice")).toHaveText([
+            "WebGL 2 is unavailable in this browser. The table below has the numbers the 3D scene would show.",
+            `${waiting.label}: No residency sample at the replay cursor yet. It has nothing to show until X-ray reports one.`,
+        ]);
+        const legend = page.getByRole("list", { name: "3D Memory legend" });
+        await expect(legend.locator('li[data-legend="model"]')).toHaveText(at.shown.map((s) => (s === waiting ? `${s.label}: nothing to show at the replay cursor` : `${s.label}: ${s.rows.length} tensors`)));
+        // There is no scene: no sentence of the view says anything is drawn.
+        for (const part of [summary, legend, page.locator("#view-xray3d .x3d-notices"), page.locator("#view-xray3d .x3d-facts")]) {
+            await expect(part).not.toContainText(/\bdraw/i);
+        }
+        // The table filtered to the model that has nothing to list: it says so in place of its rows.
+        await page.locator("#x3d-model").selectOption(waiting.model.key);
+        await expect(page.locator(".x3d-table tbody tr")).toHaveCount(0);
+        await expect(page.locator(".x3d-table-empty")).toBeVisible();
+        await expect(page.locator(".x3d-table-empty")).toHaveText(`No tensors or layers of ${waiting.label} to list at the replay cursor.`);
+        await expect(page.locator(".x3d-table-count")).toHaveText("");
+        const filtered = shownSummary(at.shown, () => true, false, waiting);
+        expect(filtered.startsWith(`2 models at the replay cursor; the table is filtered to ${waiting.label}. `)).toBe(true);
+        expect(filtered).not.toContain("The table below lists every");
+        await expect(summary).toHaveText(filtered);
+    });
+
+    test("a model that is mapped but not sampled yet, with a scene: one model is drawn, and the legend's axes are that model's", async ({ page }) => {
+        const at = shownAtEnd(SECOND_NOT_SAMPLED);
+        const listed = at.shown.find((s) => s.rows.length > 0)!;
+        const waiting = at.shown.find((s) => s.rows.length === 0)!;
+        await openRecording(page, SECOND_NOT_SAMPLED, "", "xray-second-not-sampled.ndjson");
+        await showAllModels(page, 2);
+        expect(await hook(page, (h) => [h.webgl, h.blockCount()])).toEqual([true, listed.rows.length]);
+        const said = shownSummary(at.shown, () => true);
+        expect(said.startsWith("2 models at the replay cursor, 1 drawn (1 has nothing to draw). ")).toBe(true);
+        await expect(page.locator("#x3d-summary")).toHaveText(said);
+        const legend = page.getByRole("list", { name: "3D Memory legend" });
+        // One model has blocks: nothing stands behind another, and no axis is "each model's".
+        await expect(legend).not.toContainText("one behind another");
+        await expect(legend).not.toContainText("each model");
+        await expect(legend.locator("li").filter({ hasText: "Left to right" })).toHaveText([`Left to right in ${listed.label}: embeddings, then the layers in order, then output`]);
+        await expect(legend.locator("li").filter({ hasText: "back to front" })).toHaveText([`Rows of ${listed.label}, back to front: attn, ffn, norm`]);
+        await expect(page.locator('#view-xray3d [data-notice="waiting"]')).toHaveText(`${waiting.label}: No residency sample at the replay cursor yet. It has nothing to show until X-ray reports one.`);
     });
 
     for (const theme of ["dark", "light"] as const) {
@@ -2748,8 +2840,29 @@ test.describe("3D Memory: Show", () => {
         await showAllModels(page, 2);
         await colourBy(page, "Last change");
         await expect(page.locator(".x3d-tensors h3")).toHaveText("Tensors and layers");
-        expect(await page.locator(".x3d-table thead th").allTextContents()).toEqual(["Model", "Tensor", "Last change", ...SEVEN_COLUMNS.slice(1)]);
+        // The name column is over tensors and layer cells, and says so.
+        expect(await page.locator(".x3d-table thead th").allTextContents()).toEqual(["Model", "Tensor or layer", "Last change", ...SEVEN_COLUMNS.slice(1)]);
         await expect(page.locator(".x3d-table tbody tr")).toHaveCount(at.blocks);
+        // The notice is about the older X-ray's model only: the other model's tensors are on screen beside it.
+        expect(cells.model.layerBucket).toBe(1);
+        await expect(page.locator("#view-xray3d .x3d-notice")).toHaveText([`${cells.label}: Per-tensor detail needs Sonder X-ray 0.2.0 or newer. Its X-ray reports per-layer residency only: one layer cell per layer.`]);
+        await expect(page.locator("#view-xray3d .x3d-notices")).not.toContainText("This session");
+        // The legend's axes name the model they are of: "each model" would be untrue of the one with layer cells.
+        const legend = page.getByRole("list", { name: "3D Memory legend" });
+        await expect(legend.locator("li").filter({ hasText: "Left to right" })).toHaveText([
+            `Left to right in ${tensors.label}: embeddings, then the layers in order, then output`,
+            `Left to right in ${cells.label}: one slab per layer, in order`,
+        ]);
+        await expect(legend.locator("li").filter({ hasText: "Rows" })).toHaveText([`Rows of ${tensors.label}, back to front: attn, ffn, norm`]);
+        await expect(legend.locator("li").filter({ hasText: "Block length" })).toHaveText([
+            `Block length in ${tensors.label}, front to back: tensor size (16× the bytes = 2× the length); 1 MiB or less is the shortest, 1 GiB or more the longest`,
+        ]);
+        await expect(legend.locator("li").filter({ hasText: "Back to front: the models" })).toHaveText([`Back to front: the models one behind another (${at.names.join("; ")})`]);
+        await expect(legend).not.toContainText("each model");
+        await expect(page.locator("#view-xray3d .x3d-lede")).toHaveText(
+            "One block per tensor, or per layer cell of a model file with per-layer residency only, coloured by the time since its resident share last changed by 5 points or more, at the replay cursor (Sonder X-ray). A model without that data is coloured by its resident share (see the legend).",
+        );
+        await expect(page.locator("#x3d-summary")).toContainText(`${cells.label} on synthetic-host (synthetic data): per-layer residency only, ${cells.rows.length} layer cells.`);
         await expect(page.locator(".x3d-table-count")).toContainText(`${tensors.rows.length} tensors and ${cells.rows.length} layer cells of 2 models`);
         // Per row: the text of its "Last change" cell, its tooltip, and whether the swatch stands in that cell.
         const read = await page.locator(".x3d-table tbody tr").evaluateAll((trs) =>
