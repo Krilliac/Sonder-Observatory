@@ -444,13 +444,19 @@ What else follows the view:
   is still arriving, so its per-tensor detail is not shown until ...". Which
   notice a model has is the one-model rule (`memoryNotices`); the words are
   `shownNoticeText` in `showAll.ts`.
-- **Every sentence of this view comes from one pure function**, `shownWords`
-  (`showWords.ts`): the sentence under the title, the reasons of "Colour
-  by", the line beside the picker, the notices, the canvas's name and note,
-  the key, the legend, the summary, the GPU list's title and owners, and the
-  table's title, caption, count line, empty text, name column and "File
-  order" title. The panel writes those and has no All-only wording of its
-  own. Its input is the state: the models shown with their rows and scales,
+- **The sentences that differ in this view come from one pure function**,
+  `shownWords` (`showWords.ts`): the sentence under the title, the reasons of
+  "Colour by", the line beside the picker, the notices, the canvas's name and
+  note, the key, the legend, the summary, the GPU list's title and owners, and
+  the table's title, caption, count line, empty text, name column and "File
+  order" title. The panel writes those. Text that is not from `shownWords`,
+  and where it is checked: the "Colour by" status line, a row's readout
+  facts, the faults tooltip, the change cell and the scene's model names are
+  in the grid; the selection sentences are in `selection.test.ts`; the "Show"
+  status line is in `show-all.test.ts`. Not in the grid or a test of their
+  own in this view: the picker's two fixed labels ("Table rows", "All"), the
+  change and resident tooltips of a table cell, and the GPU hover's owner
+  line. Its input is the state: the models shown with their rows and scales,
   the mode shown, the scene ("webgl", "none", "lost"), the table filter, the
   sort, the GPU owners and the layout. Six rules hold for all of that text
   together in every state (`tests/xray3d/words-grid.ts`):
@@ -465,6 +471,9 @@ What else follows the view:
   5. A model has one name everywhere (summary, filter phrase, legend,
      notices, the table's Model cell, the scene), no two models share one,
      and a sentence that lists models lists exactly the ones it is true of.
+     One exception, in the scene only: a label longer than 47 characters is
+     cut at its end, so two long names that differ only at the end read the
+     same there (see "Limits").
   6. No number, and no "none" or "no change", for what a model does not
      report.
 - **Scene labels** of several models also keep clear of the colour key
@@ -950,6 +959,35 @@ synthetic banner).
 - The screenshots of "All models" in `test-results/shots` were not judged
   again after the wording changes of 2026-12-04; no layout changed, and the
   1024x768 overlap assertions still pass.
+- A model's name in the scene is cut to 47 characters and "…". The part that
+  tells two mappings of one file apart (the mapping, the node) is at the end
+  of the name, so two such models whose file name is 47 characters or longer
+  carry the same label in the scene; the label has no tooltip. The legend,
+  the table, the summary and the hover label keep the full names. The grid
+  has no name that long.
+- With several X-ray instances, "measured from X-ray's latest sample" (the
+  "Last change" legend, the pin line, the change tooltip) means each model's
+  own latest sample. Tensors of two models that changed at the same moment
+  can therefore stand in different tones when the two were last sampled at
+  different times. The words do not say "its model's".
+- Inherited from the one-model view: a model with a residency sample that
+  carries no layers gets the notice "No residency sample at the replay cursor
+  yet" beside a summary that quotes that sample; and a model whose X-ray
+  reports fault tracing on, before any total is in view, reads "Hard faults:
+  not traced". Whether a conforming X-ray sends the first is not established;
+  the second lasts until the first table after `xray.fault_tracing`.
+- The grid does not vary: a listed unmapped model, reduced motion, a fault
+  tracing state other than on or absent, a coloured model whose largest
+  fault total is 0, partial fault layers, a complete table with no tensors,
+  and models with different row groups. The legend's "Rows, back to front"
+  line for models with different groups has no test; it was read correct in
+  review for three states.
+- Smaller: without WebGL, in a mode other than Resident with one model in the
+  Resident tones, the legend's second run of five swatches has no heading;
+  the summary can read "m.gguf · host-b on host-b" when the name already
+  carries the node; the canvas's name counts models that have nothing to
+  show; "Select a block in the scene or a row of the table" is also said
+  without WebGL (inherited).
 - A model's name in the scene is placed by the same width estimate as the
   other labels. A long name above a narrow model can cost that model's GPU
   column its label; the legend, the hover label and the GPU list still name
