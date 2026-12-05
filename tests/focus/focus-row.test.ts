@@ -164,6 +164,44 @@ describe("the fit of the row", () => {
         expect(fitRow(2, 0, nameless.apply, () => false)).toEqual({ chip: 1, keep: null });
     });
 
+    it("gives up no more than it has to: the state returned fits and the step before it does not, at every width", () => {
+        // A measured row in miniature: the chip forms and the line (name kept to `keep` characters) take room side by side.
+        const CHIPS = [30, 12];
+        const NAME = 33;
+        const FIXED = 20;
+        const size = (fit: RowFit): number => CHIPS[fit.chip]! + FIXED + (fit.keep === null ? NAME : fit.keep + 1);
+        let chipsTried = 0;
+        for (let room = 0; room <= 90; room++) {
+            let now: RowFit = { chip: 0, keep: null };
+            const fits = (at: RowFit): boolean => size(at) <= room;
+            const fit = fitRow(CHIPS.length, NAME, (f) => void (now = f), () => fits(now));
+            const canFit = fits({ chip: 1, keep: 0 });
+            if (!canFit) {
+                // Nothing fits: the most compact state, said as such.
+                expect(fit, `room ${room}`).toEqual({ chip: 1, keep: 0 });
+                continue;
+            }
+            expect(fits(fit), `room ${room}: the state returned fits`).toBe(true);
+            expect(now, `room ${room}: the row is left in it`).toEqual(fit);
+            if (fit.keep === null) {
+                // The chip's usual form is given up only where it did not fit with the whole line.
+                if (fit.chip > 0) {
+                    chipsTried++;
+                    expect(fits({ chip: fit.chip - 1, keep: null }), `room ${room}: the fuller chip does not fit`).toBe(false);
+                }
+            } else {
+                // Part of the name is given up only where the compact chip did not fit with the whole line,
+                // and one more character of the name would not fit.
+                expect(fits({ chip: 1, keep: null }), `room ${room}: the whole line with the compact chip does not fit`).toBe(false);
+                if (fit.keep < NAME - 1) {
+                    expect(fits({ chip: 1, keep: fit.keep + 1 }), `room ${room}: one more character does not fit`).toBe(false);
+                }
+            }
+        }
+        // The sweep reaches all three steps.
+        expect(chipsTried).toBeGreaterThan(0);
+    });
+
     it("lists the chip's forms fullest first, once each, and none for no chip", () => {
         expect(chipForms({ chip: "Focus: layer 40 (not in this model: it has 32 layers)", chipCompact: "Focus: layer 40" })).toEqual(["Focus: layer 40 (not in this model: it has 32 layers)", "Focus: layer 40"]);
         expect(chipForms({ chip: "Focus: layer 12", chipCompact: "Focus: layer 12" })).toEqual(["Focus: layer 12"]);

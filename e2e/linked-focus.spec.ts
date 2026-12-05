@@ -436,6 +436,25 @@ async function expectChip(tab: ReturnType<typeof memory>, full: string, forms: r
     await expect(chip(tab)).toHaveAttribute("title", drawn === full ? CHIP_TITLE : `${full}. ${CHIP_TITLE}.`);
 }
 
+/** The axe violations of the focus row of one tab (ids and targets), under the tags of the page's a11y spec. */
+async function axeViolations(page: Page, view: "#view-3d" | "#view-xray3d"): Promise<{ id: string; targets: string[] }[]> {
+    // The focus row of the view: the wide font makes other controls of the view fail `target-size`, which is not the row's.
+    const results = await new AxeBuilder({ page }).include(`${view} .focus-row`).withTags(TAGS).analyze();
+    return results.violations.map((v) => ({ id: v.id, targets: v.nodes.map((n) => n.target.join(" ")) }));
+}
+
+/**
+ * Where the full forms fit the row keeps them: `data-fit="full"`, the readout line drawn as the whole sentence (no
+ * shortened copy, no hidden one) and the chip drawn as `full`. A row that gave up more than it needed would still be
+ * whole, so the fit tests above cannot tell; this does.
+ */
+async function expectKeptFull(tab: ReturnType<typeof memory>, line: string, fullChip: string): Promise<void> {
+    await expect(tab.locator('[data-testid="focus-readout"]').locator("xpath=..")).toHaveAttribute("data-fit", "full");
+    expect(await readout(tab).evaluate((el) => ({ drawn: (el as HTMLElement).innerText, parts: el.childElementCount }))).toEqual({ drawn: line, parts: 0 });
+    await expect(tab.getByTestId("focus-readout-shown")).toHaveCount(0);
+    await expect(chip(tab)).toHaveText(fullChip);
+}
+
 /** The chip is whole: inside its row on every side, and none of its own text is cut. */
 function chipWhole(tab: ReturnType<typeof memory>): Promise<boolean> {
     return chip(tab).evaluate((el) => {
@@ -682,6 +701,8 @@ for (const font of ["system", "wide"] as const) {
         expect(await chipWhole(memory(page))).toBe(true);
         await expect.poll(() => readoutFit(memory(page))).toMatchObject(WHOLE);
         await expectShortName(memory(page), "Model link: by name, ", HUGE_NAME, " in 3D Inference.");
+        // The shortened state (a hidden whole sentence and a drawn short one) is accessible.
+        expect(await axeViolations(page, "#view-xray3d")).toEqual([]);
         const before = await canvasBox(memory(page));
 
         await toInference(page);
@@ -702,6 +723,103 @@ for (const font of ["system", "wide"] as const) {
         expect(await canvasBox(memory(page))).toEqual(before);
     });
 }
+
+for (const theme of ["dark", "light"] as const) {
+    test(`at 1440x900 in the system font the row keeps the whole readout line and the longest chip, in both tabs, ${theme} theme`, async ({ page }) => {
+        await page.setViewportSize({ width: 1440, height: 900 });
+        const memoryLine = `Model link: by name, ${LONG_NAME} in 3D Inference.`;
+        const inferenceLine = `Model link: by name, ${LONG_NAME} in 3D Memory.`;
+        // The load reports 16 layers and the model file has 12: layer 14 gives 3D Memory its longest chip.
+        await open(page, recording({ totalLayers: 16, name: LONG_NAME }), "xray3d", theme);
+        await toInference(page);
+        await layerButton(page, 14).evaluate((b: HTMLElement) => b.click());
+        await toMemory(page);
+        await page.evaluate(() => window.scrollTo(0, 0));
+        const memoryChip = "Focus: layer 14 (not in this model: it has 12 layers)";
+        await expectChip(memory(page), memoryChip, [memoryChip]);
+        await expectKeptFull(memory(page), memoryLine, memoryChip);
+        // The same focus in the other tab: its own longest-chip case is checked below; here the readout is the point.
+        await toInference(page);
+        await expectKeptFull(inference(page), inferenceLine, "Focus: layer 14");
+        await chip(inference(page)).click();
+        await expect(chip(inference(page))).toBeHidden();
+
+        // The longest chip of 3D Inference: the load reports 8 layers, and a tensor of layer 9 is picked.
+        const fewer = recording({ totalLayers: 8, name: LONG_NAME });
+        await loadRecording(page, fewer, "synthetic-linked-focus-8l.ndjson");
+        await toMemory(page);
+        await memory(page).locator(`[data-row-button="${tensorsOf(fewer, 9)[0]!}"]`).evaluate((b: HTMLElement) => b.click());
+        await toInference(page);
+        await page.evaluate(() => window.scrollTo(0, 0));
+        const inferenceChip = "Focus: layer 9 (not in this model: it has 8 layers)";
+        await expectChip(inference(page), inferenceChip, [inferenceChip]);
+        await expectKeptFull(inference(page), inferenceLine, inferenceChip);
+    });
+}
+
+test("the compact chip, with the readout line whole, passes axe and keeps the chip's full focus in its name", async ({ page }) => {
+    await wideFont(page);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await open(page, recording({ totalLayers: 16 }), "xray3d");
+    await toInference(page);
+    await layerButton(page, 14).evaluate((b: HTMLElement) => b.click());
+    await toMemory(page);
+    // Narrower until the row gives up the chip's usual form and nothing else: no width tuned to one machine's fonts.
+    const fit = (): Promise<string | undefined> => readout(memory(page)).evaluate((el) => el.parentElement!.dataset.fit);
+    let found: number | null = null;
+    for (let width = 1440; width >= 640 && found === null; width -= 40) {
+        await page.setViewportSize({ width, height: 900 });
+        await page.evaluate(() => window.scrollTo(0, 0));
+        // The row measures after layout: wait for it to settle on a fit.
+        await expect.poll(fit).toBeDefined();
+        if ((await fit()) === "compact-chip") {
+            found = width;
+        }
+    }
+    expect(found, "a width at which only the chip's form is given up").not.toBeNull();
+    await expectChip(memory(page), "Focus: layer 14 (not in this model: it has 12 layers)", ["Focus: layer 14"]);
+    expect(await readoutFit(memory(page))).toEqual({ ...WHOLE, text: MEMORY_LINE });
+    expect(await chipWhole(memory(page))).toBe(true);
+    expect(await axeViolations(page, "#view-xray3d")).toEqual([]);
+});
+
+test("a change of the model's name while a focus is set refits the row, and the line drawn follows the new name", async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 900 });
+    const other = "Mistral-Nemo-Instruct-2407-Q8_0-GGUF-x";
+    const tail = " in 3D Inference.";
+    // The second model file names a second Sonder Inference model, and that model has a load: both files are linked, by name.
+    const base = recording({ second: true, name: LONG_NAME });
+    const events: ObservatoryEvent[] = base.map((e) =>
+        e.attributes.model === "synthetic-xray-aux" && (e.event_type === "xray.model.mapped" || e.event_type === "xray.model.tensors") ? { ...e, attributes: { ...e.attributes, si_model: other } } : e,
+    );
+    events.unshift({ ...base[0]!, event_id: "tel-linked-other", sequence: 1, model_instance_id: "mdl-linked-other", attributes: { model: other, total_layers: LAYERS } });
+    await open(page, events, "xray3d");
+    await page.getByRole("radiogroup", { name: "Show" }).getByRole("radio", { name: "One model", exact: true }).check();
+    await expect.poll(() => memoryHook(page, (h) => h.showMode())).toBe("one");
+    const picker = page.locator("#x3d-model");
+    const { main, aux } = await pickerValues(page);
+    await picker.selectOption(main);
+    await page.evaluate(() => window.scrollTo(0, 0));
+    // Picking a linked model file sets the focus to that model as a whole.
+    await expect(chip(memory(page))).toBeVisible();
+    const first = await expectShortName(memory(page), "Model link: by name, ", LONG_NAME, tail);
+    expect(first.startsWith("Q")).toBe(true);
+
+    // The other model file: the focus and the name are the other model's. The row measures again and draws the new name.
+    await picker.selectOption(aux);
+    await expect(chip(memory(page))).toBeVisible();
+    await expect(readout(memory(page))).toHaveAttribute("title", `Model link: by name, ${other}${tail}`);
+    const second = await expectShortName(memory(page), "Model link: by name, ", other, tail);
+    expect(second.startsWith("M")).toBe(true);
+    await expect.poll(() => readoutFit(memory(page))).toMatchObject(WHOLE);
+    expect(await chipWhole(memory(page))).toBe(true);
+
+    // And back: the first name is drawn again.
+    await picker.selectOption(main);
+    await expect(readout(memory(page))).toHaveAttribute("title", `Model link: by name, ${LONG_NAME}${tail}`);
+    expect((await expectShortName(memory(page), "Model link: by name, ", LONG_NAME, tail)).startsWith("Q")).toBe(true);
+    await expect.poll(() => readoutFit(memory(page))).toMatchObject(WHOLE);
+});
 
 const OTHER_INSTANCE_NOTE = "Selected plane: instance #1, not the linked model.";
 const RUN_LEGEND_TEXT = "#1, #2 …: separate loaded instances of one model name, each with its own planes; only the linked instance's planes set a focus";
@@ -842,6 +960,7 @@ test("in a wide fallback font the readout line and the longest chips are whole a
     expect(await canvasBox(memory(page))).toEqual(memoryBefore);
     // The case is real: in this font the longest chip and the whole line do not fit side by side as written.
     expect(await readout(memory(page)).evaluate((el) => el.parentElement!.dataset.fit)).not.toBe("full");
+    expect(await axeViolations(page, "#view-xray3d")).toEqual([]);
     await chip(memory(page)).click();
     await expect(chip(memory(page))).toBeHidden();
     expect(await canvasBox(memory(page))).toEqual(memoryBefore);
