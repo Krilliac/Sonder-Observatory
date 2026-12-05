@@ -7,6 +7,7 @@
 import { fmtBytes, residencyTone, xrayMappingSuffix } from "../xray/model";
 import { slotLayers } from "./layout";
 import type { Xray3dModel } from "./model";
+import { placementAt, tensorPlacement, type PlacementAt, type XrayLayerExecution } from "./placement";
 import {
     FAULT_KEY,
     FAULT_KEY_UNKNOWN,
@@ -46,6 +47,7 @@ export interface MemoryRow {
     name: string;
     /** Layer number; -1 for a tensor outside the blocks. */
     layer: number;
+    /** Number or bucket range, including NextN membership when reported. */
     layerText: string;
     /** "" in layers mode. */
     group: string;
@@ -74,6 +76,9 @@ export interface MemoryRow {
     lastChangeNs: number | null;
     /** Event to open for this row; "" when there is none. */
     evidenceId: string;
+    /** Load-time placement and independently sampled execution of the layers represented by this row. */
+    placement?: PlacementAt;
+    load?: NonNullable<Xray3dModel["placement"]>;
     /**
      * Only in "Show: All models" (`showModels` in showAll.ts): the model the row belongs to, the name it is shown by
      * and its place among the models shown. The row's `id` then starts with the model's key, so it is unique among
@@ -96,28 +101,36 @@ export function buildRows(model: Xray3dModel | null): MemoryRow[] {
     if (!model || model.unmapped) {
         return [];
     }
+    const load = model.placement ?? undefined;
+    const hasEvidence = !!load || !!model.execution?.size;
     if (model.mode === "tensors") {
-        return model.tensors.map((t, index) => ({
-            index,
-            id: t.name,
-            name: t.name,
-            layer: t.layer >= 0 ? t.layer : -1,
-            layerText: t.layer >= 0 ? String(t.layer) : "—",
-            group: t.group,
-            type: t.type,
-            bytes: t.bytes,
-            ratio: t.ratio,
-            faults: t.faultsTotal,
-            faultBytes: t.faultBytesTotal,
-            faultedNow: t.faultedNow,
-            lastChangeNs: t.lastChangeNs,
-            evidenceId: t.evidenceId,
-        }));
+        return model.tensors.map((t, index) => {
+            const placement = hasEvidence ? tensorPlacement(model, t) : undefined;
+            return {
+                index,
+                id: t.name,
+                name: t.name,
+                layer: t.layer >= 0 ? t.layer : -1,
+                layerText: t.layer >= 0 ? String(t.layer) + nextnSuffix(placement) : "—",
+                group: t.group,
+                type: t.type,
+                bytes: t.bytes,
+                ratio: t.ratio,
+                faults: t.faultsTotal,
+                faultBytes: t.faultBytesTotal,
+                faultedNow: t.faultedNow,
+                lastChangeNs: t.lastChangeNs,
+                evidenceId: t.evidenceId,
+                placement,
+                load,
+            };
+        });
     }
     if (model.mode === "layers") {
         return model.layers.map((ratio, index) => {
             const { from, to } = slotLayers(model, index);
-            const range = to > from ? `${from}-${to}` : String(from);
+            const placement = hasEvidence ? placementAt(model, { from, to }) : undefined;
+            const range = (to > from ? `${from}-${to}` : String(from)) + nextnSuffix(placement);
             // A cell the per-layer report does not reach has no total: unknown, never a made-up 0.
             const faults = model.faultLayers ? (model.faultLayers[index] ?? null) : null;
             const row: MemoryRow = {
@@ -135,6 +148,8 @@ export function buildRows(model: Xray3dModel | null): MemoryRow[] {
                 faultedNow: false,
                 lastChangeNs: null,
                 evidenceId: model.latestEventId,
+                placement,
+                load,
             };
             if (faults === null && model.faultLayers) {
                 row.faultsUnreported = true;
@@ -145,7 +160,7 @@ export function buildRows(model: Xray3dModel | null): MemoryRow[] {
     return [];
 }
 
-export type SortKey = "file" | "name" | "layer" | "group" | "type" | "bytes" | "ratio" | "faults" | "change" | "model";
+export type SortKey = "file" | "name" | "layer" | "group" | "type" | "bytes" | "ratio" | "faults" | "change" | "model" | "placement";
 
 export interface SortState {
     key: SortKey;
@@ -166,6 +181,7 @@ const FIRST_DIR: Record<SortKey, SortState["dir"]> = {
     faults: "desc",
     change: "desc",
     model: "asc",
+    placement: "asc",
 };
 
 /** The sort after a click on a column header: its first direction, or the other one when it is already the sort key. */
@@ -235,6 +251,7 @@ export function sortRows(rows: readonly MemoryRow[], sort: SortState): MemoryRow
         ratio: (a, b) => sign * (a.ratio - b.ratio),
         faults: (a, b) => numeric(a.faults, b.faults),
         change: (a, b) => numeric(a.lastChangeNs, b.lastChangeNs),
+        placement: (a, b) => numeric(placementOrder(a), placementOrder(b)),
         // The models in the order they are shown; inside a model the file's order (the tie rule below).
         model: (a, b) => sign * ((a.model?.slot ?? 0) - (b.model?.slot ?? 0)),
     };
@@ -283,6 +300,168 @@ const SUMMARY_TONE: Record<(typeof TONES)[number], string> = {
 
 function plural(n: number, one: string, many: string): string {
     return `${n} ${n === 1 ? one : many}`;
+}
+
+const NO_PLACEMENT = "GPU placement not reported";
+
+function nextnSuffix(placement: MemoryRow["placement"]): string {
+    return placement?.nextn === "all" ? " NextN" : placement?.nextn === "some" ? " (some NextN)" : "";
+}
+
+/** Load facts apply to the matched SI model as a whole. A requested count alone never locates a layer. */
+export function placementSummary(load: Xray3dModel["placement"]): string {
+    if (!load) return NO_PLACEMENT;
+    const facts: string[] = [];
+    if (load.gpuLayers !== null && load.totalLayers !== null) {
+        const count = `${load.tensorOverrides ? "Up to " : ""}${load.gpuLayers} of ${plural(load.totalLayers, "layer", "layers")} on a GPU`;
+        facts.push(count);
+    } else {
+        facts.push(NO_PLACEMENT);
+    }
+    if (load.gpuLayersRequested !== null) {
+        // What the load asked for, beside what it got: "8 of 12 layers on a GPU, 9 requested".
+        const requested = load.gpuLayersRequested === -1 ? "all" : String(load.gpuLayersRequested);
+        facts[0] += load.gpuLayers !== null && load.totalLayers !== null ? `, ${requested} requested` : `, ${requested} requested on a GPU`;
+    }
+    if (load.numericIssues?.length) {
+        const issues = load.numericIssues.map((issue) => issue === "layer_range" ? "gpu_layers and first_gpu_layer disagree" : issue);
+        facts.push(`inconsistent load report (${issues.join(", ")})`);
+    }
+    if (load.tensorOverrides) facts.push("approximate layer split");
+    if (load.offloadSource === "requested") facts.push("from the load options");
+    if (load.earlierLoad) facts.push("last reported by an earlier load");
+    if (load.adapterId) facts.push(`adapter ${load.adapterId}`);
+    if (load.outputOnGpu !== null) facts.push(`output on ${load.outputOnGpu ? "GPU" : "CPU"}`);
+    if (load.nameOnly) facts.push("load matched by model name only");
+    return facts.join(", ");
+}
+
+function placementOrder(row: MemoryRow): number | null {
+    switch (row.placement?.kind) {
+        case "cpu": return 0;
+        case "mixed": return 1;
+        case "gpu": return 2;
+        default: return null;
+    }
+}
+
+export function hasPlacementColumn(rows: readonly MemoryRow[]): boolean {
+    return rows.some((r) => placementOrder(r) !== null || !!r.placement?.execution.length);
+}
+
+function runText(run: XrayLayerExecution, load: Xray3dModel["placement"]): string {
+    const nextn = load?.totalLayers != null && load.nextnLayers != null && run.layer >= load.totalLayers - load.nextnLayers && run.layer < load.totalLayers ? " NextN" : "";
+    const devices = run.devices.length > 1 ? ` (sampled devices: ${run.devices.join(", ")})` : "";
+    const several = run.severalProcesses ? " (newest of samples from several processes)" : "";
+    return `L${run.layer}${nextn} ran on ${run.device}${devices}${several}`;
+}
+
+function loadKindText(kind: PlacementAt["kind"] | undefined, load: Xray3dModel["placement"]): string {
+    if (!kind || kind === "unknown") return NOT_REPORTED;
+    let text = kind === "mixed" ? "CPU and GPU" : kind.toUpperCase();
+    if (load?.tensorOverrides) text += " (approximate)";
+    if (load?.offloadSource === "requested") text += " from the load options";
+    if (load?.earlierLoad) text += " (earlier load)";
+    return text;
+}
+
+/**
+ * Said once at the end of a cell, a selection line or a notice, whatever it lists: which of the load placement
+ * and the execution in it were attributed by model name only. "" when an identity backs both.
+ */
+function nameOnlyText(load: boolean, execution: boolean): string {
+    if (!load && !execution) return "";
+    return ` (${load && execution ? "load and execution" : load ? "load" : "execution"} matched by model name only)`;
+}
+
+/**
+ * The words of `placementCellText`. `loadSaid` is for the selection, whose line before this one
+ * (`placementSummary`) already says the load was matched by name: the cell then says it of the execution only,
+ * so the selection says each thing once.
+ */
+function placementWords(row: MemoryRow, loadSaid: boolean): string {
+    const at = row.placement;
+    let text = loadKindText(at?.kind, row.load);
+    if (at?.execution.length) text += ` · ${at.execution.map((run) => runText(run, row.load)).join("; ")}`;
+    if (at?.disagreement) text += " · differs from load placement";
+    const placed = !!at && at.kind !== "unknown";
+    return text + nameOnlyText(placed && !loadSaid && !!row.load?.nameOnly, !!at?.execution.some((run) => run.nameOnly));
+}
+
+/** A row's "GPU / CPU" cell. Timings describe execution, independently of placement at load. One parameter: it is passed to `map`. */
+export function placementCellText(row: MemoryRow): string {
+    return placementWords(row, false);
+}
+
+/** The words of the two marks in the key inside the canvas frame (`placementKey`): short, the legend has the sentences. */
+export const KEY_GPU_AT_LOAD = "GPU at load";
+export const KEY_RAN_ELSEWHERE = "ran elsewhere";
+
+/** Added to a model's name in the scene of several models when its load reported no placement while another's did. */
+export const LABEL_NO_PLACEMENT = "placement not reported";
+
+function striped(row: MemoryRow): boolean {
+    return row.placement?.kind === "gpu" || row.placement?.kind === "mixed";
+}
+
+/**
+ * The marks to explain in the key inside the canvas frame, beside the tones: the stripe, what a block without
+ * one is (on the CPU at load, or its placement is not reported: the scene draws the two alike) and the X, each
+ * only while the scene draws one. The swatch classes are the legend's.
+ */
+export function placementKey(rows: readonly MemoryRow[]): { what: string; text: string }[] {
+    const marks = [];
+    if (rows.some(striped)) {
+        marks.push({ what: "x3d-sw-placement", text: KEY_GPU_AT_LOAD });
+        // What a block without a stripe can be here; the legend names the models and says more.
+        const plain = rows.filter((r) => !striped(r));
+        const cpu = plain.some((r) => r.placement?.kind === "cpu");
+        const unknown = plain.some((r) => r.placement?.kind !== "cpu");
+        if (plain.length > 0) marks.push({ what: "x3d-sw-no-placement", text: `no stripe: ${[...(cpu ? ["CPU"] : []), ...(unknown ? ["not reported"] : [])].join(" or ")}` });
+    }
+    if (rows.some((r) => r.placement?.disagreement)) marks.push({ what: "x3d-sw-disagreement", text: KEY_RAN_ELSEWHERE });
+    return marks;
+}
+
+/**
+ * Text for marks that actually occur in the scene. RAM residency keeps its own colour scale.
+ * A stripe drawn from an earlier load's report says so, as the summary does: a newer load of that model
+ * reported no placement. Among several models (the rows carry their model) the ones it is true of are named,
+ * unless it is true of every model with a stripe.
+ * `perLayer`: the scene draws one mark per layer instead of one per block (several models, small blocks).
+ * Where a stripe is drawn, a line says what a block without one means: it is either on the CPU or not reported,
+ * and which of the two is in the model's own words (its line, its name in the scene, the table).
+ */
+export function placementLegend(rows: readonly MemoryRow[], perLayer = false): { what: string; text: string }[] {
+    const marks = [];
+    const withStripe = rows.filter(striped);
+    if (withStripe.length > 0) {
+        const mixed = withStripe.some((r) => r.placement?.kind === "mixed");
+        const earlier = withStripe.filter((r) => r.load?.earlierLoad);
+        const names = [...new Set(earlier.map((r) => r.model?.label ?? ""))].filter((label) => label !== "");
+        const source = earlier.length === 0 ? ""
+            : earlier.length === withStripe.length || names.length === 0 ? ", last reported by an earlier load"
+            : ` (${names.join("; ")}: last reported by an earlier load)`;
+        const where = perLayer ? "Raised stripe along the left of a layer" : "Raised stripe on the left";
+        marks.push({ what: "x3d-sw-placement", text: `${where}: GPU placement at load${source}` + (mixed ? ". A shorter stripe covers the GPU share of a layer cell" : "") });
+        // A block without a stripe is one of two things, and the scene draws them alike: say which can be the case here.
+        const plain = rows.filter((r) => !striped(r));
+        const unknown = plain.filter((r) => r.placement?.kind !== "cpu");
+        if (plain.length > 0) {
+            const whole = [...new Set(unknown.filter((r) => !r.load && r.model).map((r) => r.model!.label))];
+            // A model whose load reported nothing is named; a block a reported load says nothing of (the embeddings) is "that block".
+            const partly = unknown.some((r) => !!r.load || !r.model);
+            const why = unknown.length === 0 ? ""
+                : !partly ? `placement not reported for ${whole.join("; ")}`
+                : `placement not reported for that block${whole.length > 0 ? ` (none reported for ${whole.join("; ")})` : ""}`;
+            const cpu = unknown.length < plain.length ? "on the CPU at load" : "";
+            marks.push({ what: "x3d-sw-no-placement", text: `No stripe: ${[cpu, why].filter((part) => part !== "").join(", or ")}` });
+        }
+    }
+    if (rows.some((r) => r.placement?.disagreement)) {
+        marks.push({ what: "x3d-sw-disagreement", text: `${perLayer ? "Raised X over a layer" : "Raised X on the right"}: execution differs from load placement` });
+    }
+    return marks;
 }
 
 /** "resident 3.1 GiB of 3.3 GiB (94%)", or null before the first residency sample. */
@@ -342,20 +521,26 @@ export function summaryText(model: Xray3dModel, rows: readonly MemoryRow[], synt
     }
     const resident = residentText(model);
     const share = resident ? `X-ray's last sample: ${resident}.` : "No residency sample at the replay cursor yet.";
+    const runs = model.execution ? [...model.execution.values()] : [];
+    const nameOnly = runs.some((run) => run.nameOnly);
+    const several = runs.some((run) => run.severalProcesses);
+    const placement = placementSummary(model.placement) + (nameOnly ? ". Execution matched by model name only." : ".") +
+        (several ? " Execution samples came from several processes." : "") +
+        (model.executionLeftOut ? " Execution samples from another process were left out." : "");
     if (rows.length === 0) {
-        return `${who}: nothing to ${name === null ? "draw" : "show"} at the replay cursor. ${share}`;
+        return `${who}: nothing to ${name === null ? "draw" : "show"} at the replay cursor. ${share} ${placement}`;
     }
     const counts = toneCounts(rows);
     const spread = TONES.map((tone, i) => `${counts[i]!} ${SUMMARY_TONE[tone]}`).join(", ");
     // In Resident the sentence above is what the colours show; in another mode one more sentence says what they show.
     const colour = scale && scale.by !== "resident" ? `${colourSummary(rows, scale)} ` : "";
     if (model.mode === "layers") {
-        return `${who}: per-layer residency only, ${plural(rows.length, "layer cell", "layer cells")}. ${share} Resident share by cell: ${spread}. ${colour}${listed ? "The table below lists every cell." : ""}`.trimEnd();
+        return `${who}: per-layer residency only, ${plural(rows.length, "layer cell", "layer cells")}. ${share} Resident share by cell: ${spread}. ${placement} ${colour}${listed ? "The table below lists every cell." : ""}`.trimEnd();
     }
     const layers = model.layerCount > 0 ? ` in ${plural(model.layerCount, "layer", "layers")}` : "";
     const faulted = rows.filter((r) => r.faultedNow).length;
     const faults = faultsTraced(model) ? `${plural(faulted, "tensor", "tensors")} faulted since X-ray's latest sample.` : UNTRACED_SUMMARY;
-    return `${who}: ${plural(rows.length, "tensor", "tensors")}${layers}. ${share} Resident share by tensor: ${spread}. ${faults} ${colour}${listed ? "The table below lists every tensor." : ""}`.trimEnd();
+    return `${who}: ${plural(rows.length, "tensor", "tensors")}${layers}. ${share} Resident share by tensor: ${spread}. ${placement} ${faults} ${colour}${listed ? "The table below lists every tensor." : ""}`.trimEnd();
 }
 
 /**
@@ -376,16 +561,25 @@ export const UNTRACED_SUMMARY = `Hard faults are ${NOT_TRACED}.`;
 /** Appended to the table's count line while the tensor table is wider than its box: what is out of sight to the right. */
 export const TABLE_SCROLL_CUE = " · scroll sideways for layer, group and type";
 
+/** The same while the table has the "GPU / CPU" column, which is the last one and the first out of sight. */
+export const TABLE_SCROLL_CUE_PLACEMENT = " · scroll sideways for layer, group, type and GPU / CPU";
+
+/** The scroll cue of a table with these rows: it names the "GPU / CPU" column while the table has it. */
+export function tableScrollCue(placement: boolean): string {
+    return placement ? TABLE_SCROLL_CUE_PLACEMENT : TABLE_SCROLL_CUE;
+}
+
 /**
  * The line beside the table's title: how many rows, " · file order" while the table is in the file's order, and
- * the scroll cue while the tensor table overflows its box sideways (`overflows`). "" for no rows.
+ * the scroll cue while the tensor table overflows its box sideways (`overflows`; `placement`: it has the
+ * "GPU / CPU" column, which the cue then names). "" for no rows.
  */
-export function tableCountText(rows: number, mode: "tensors" | "layers", sorted: boolean, overflows: boolean): string {
+export function tableCountText(rows: number, mode: "tensors" | "layers", sorted: boolean, overflows: boolean, placement = false): string {
     if (rows === 0) {
         return "";
     }
     const count = mode === "layers" ? plural(rows, "layer cell", "layer cells") : plural(rows, "tensor", "tensors");
-    return `${count}${sorted ? "" : " · file order"}${overflows && mode === "tensors" ? TABLE_SCROLL_CUE : ""}`;
+    return `${count}${sorted ? "" : " · file order"}${overflows && mode === "tensors" ? tableScrollCue(placement) : ""}`;
 }
 
 /** The note in the middle of the canvas of an unmapped model with no block drawn. */
@@ -472,7 +666,7 @@ export function rowFacts(row: MemoryRow, scale?: ColourScale): string[] {
         what.push(fmtBytes(row.bytes));
     }
     if (row.group) {
-        what.push(row.layer >= 0 ? `layer ${row.layer}` : "outside the layers", `group ${row.group}`);
+        what.push(row.layer >= 0 ? `layer ${row.layer}${nextnSuffix(row.placement)}` : "outside the layers", `group ${row.group}`);
     }
     const lines: string[] = [];
     if (row.model) {
@@ -490,6 +684,8 @@ export function rowFacts(row: MemoryRow, scale?: ColourScale): string[] {
         const tone = recencyTone(row.lastChangeNs, scale.nowNs);
         lines.push(tone === 0 ? "no residency change in view" : `last residency change ${RECENCY_TEXT[tone]} ago`);
     }
+    lines.push(placementSummary(row.load));
+    if (row.load || row.placement?.execution.length) lines.push(`Load placement: ${placementWords(row, true)}`);
     return lines;
 }
 
@@ -767,13 +963,13 @@ function colourSummary(rows: readonly MemoryRow[], scale: ColourScale): string {
 
 /** A line above the scene: what is missing or different at the replay cursor. `strong` is the lead sentence. */
 export interface MemoryNotice {
-    id: "webgl" | "no-model" | "unmapped" | "table-reset" | "table-waiting" | "layers" | "waiting";
+    id: "webgl" | "no-model" | "unmapped" | "table-reset" | "table-waiting" | "layers" | "waiting" | "placement-disagreement";
     strong: string;
     text: string;
 }
 
 /**
- * The notices for the model shown (null: no model at the cursor). At most one is about the model:
+ * The notices for the model shown (null: no model at the cursor). At most one describes the X-ray table:
  * - unmapped;
  * - "table-reset": no complete tensor table is in view: it was reset, or it is partial or still arriving
  *   (`tableState` "interrupted");
@@ -781,7 +977,7 @@ export interface MemoryNotice {
  * - "table-waiting": the producer may send tables (0.2.0 or newer, or a version that does not read as one) and
  *   none is in view yet ("awaited"), layers are shown meanwhile;
  * - "layers": the producer's version reads as older than 0.2.0 ("unsupported"), layers are all it reports.
- * A model in "tensors" mode has none.
+ * A complete table needs no table notice. Execution disagreements are reported independently of table state.
  */
 export function memoryNotices(model: Xray3dModel | null, webgl: boolean): MemoryNotice[] {
     const items: MemoryNotice[] = [];
@@ -823,6 +1019,17 @@ export function memoryNotices(model: Xray3dModel | null, webgl: boolean): Memory
             text: `This session carries per-layer residency only: one slab per layer${model.layerBucket > 1 ? ` cell (${model.layerBucket} layers each)` : ""}.`,
         });
     }
+    if (model && !model.unmapped && model.execution) {
+        const conflicts = [...model.execution.values()].filter((run) => run.disagreement).sort((a, b) => a.layer - b.layer);
+        if (conflicts.length) {
+            const text = conflicts.map((run) => {
+                const at = placementAt(model, { from: run.layer, to: run.layer });
+                return `${runText(run, model.placement)}, load placement: ${loadKindText(at.kind, model.placement)}`;
+            }).join("; ");
+            const byName = nameOnlyText(!!model.placement?.nameOnly, conflicts.some((run) => run.nameOnly));
+            items.push({ id: "placement-disagreement", strong: "Execution differs from load placement. ", text: `${text}${byName}.` });
+        }
+    }
     return items;
 }
 
@@ -837,6 +1044,8 @@ export interface ProjectedLabel {
     visible: boolean;
     /** Other anchors the label may use, in order of preference, when it does not fit at `x`, `y` (`LabelAnchor.alt`). */
     alt?: { x: number; y: number; visible: boolean }[];
+    /** The text to show instead when `text` does not fit anywhere: a model's name without the note after it. */
+    short?: string;
 }
 
 /**
@@ -886,7 +1095,9 @@ export function labelBox(label: ProjectedLabel): { left: number; top: number; wi
  * label, and down when it would cross the top edge, so the model furthest
  * back keeps its name in a tight canvas. `avoid` are boxes over the canvas
  * that no label may touch (the colour key while several models are shown): a
- * label is kept clear of them as of a label placed before it.
+ * label is kept clear of them as of a label placed before it. A label with a
+ * `short` text that fits nowhere is tried again with that text, so a model
+ * keeps its name where the note after it has no room.
  */
 export function cullLabels(labels: readonly ProjectedLabel[], width: number, height: number, avoid: readonly ReturnType<typeof labelBox>[] = []): ProjectedLabel[] {
     const kept: ProjectedLabel[] = [];
@@ -920,14 +1131,14 @@ export function cullLabels(labels: readonly ProjectedLabel[], width: number, hei
         boxes.push(box);
         return true;
     };
+    const placeAnywhere = (source: ProjectedLabel): boolean =>
+        place(source) || (source.alt ?? []).some((at) => place({ ...source, x: at.x, y: at.y, visible: at.visible }));
     for (const source of labels) {
-        if (source.text === "" || place(source)) {
+        if (source.text === "" || placeAnywhere(source)) {
             continue;
         }
-        for (const at of source.alt ?? []) {
-            if (place({ ...source, x: at.x, y: at.y, visible: at.visible })) {
-                break;
-            }
+        if (source.short !== undefined && source.short !== "") {
+            placeAnywhere({ ...source, text: source.short });
         }
     }
     return kept;

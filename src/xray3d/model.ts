@@ -4,8 +4,8 @@
  * Builds on src/xray/model.ts (which derives models, processes, GPU, layer
  * history and per-layer faults) and adds the tensor layer from the
  * `xray.model.tensors` keyframes, `xray.tensors.changed` and
- * `xray.faults.tensors` events (Sonder-Xray, docs/EVENTS.md). It only reads
- * what those events carry; nothing is estimated. Pure: no DOM, no three.js.
+ * `xray.faults.tensors` events (Sonder-Xray, docs/EVENTS.md). Linked models
+ * also read Inference load placement and layer timing. Pure: no DOM, no three.js.
  *
  * Per-tensor ratios and fault totals come from X-ray's main stream only, in
  * main-stream order (docs/integration/xray3d.md, "Rebuilding per-tensor
@@ -16,6 +16,7 @@
 import type { ObservatoryEvent } from "../protocol/events";
 import { sequenceStreamKey } from "../query/identity";
 import { buildXrayView, isXrayEvent, xrayMapping, xrayModelKey, xraySameName, type XrayGpuAdapter, type XrayModel } from "../xray/model";
+import { createPlacementIndex, createPlacementStamp, type Xray3dPlacement, type XrayLayerExecution } from "./placement";
 
 export type Xray3dMode = "tensors" | "layers" | "none";
 
@@ -118,6 +119,12 @@ export interface Xray3dModel {
     /** X-ray's id of this mapping (`mapping`); null when the events carry none (X-ray 0.1.0, older recordings). */
     mapping: number | null;
     siModel: string | null;
+    /** Load-time placement of the linked Inference model, if reported in view. */
+    placement?: Xray3dPlacement | null;
+    /** Per-layer execution of the linked model from attributable timing events. */
+    execution?: ReadonlyMap<number, XrayLayerExecution>;
+    /** The link is by model name only and samples of the model from a process other than the latest load's were not attributed. */
+    executionLeftOut?: true;
     architecture: string | null;
     layerCount: number;
     layerBucket: number;
@@ -239,6 +246,9 @@ interface TableMeta {
  * `faults`, `pulses`, `meta`, `baseline` and `lastChange` are the per-tensor
  * state a reset clears.
  */
+/** How many changes of a mapping's model instance ID are remembered (`ModelState.siModelInstanceChanges`). */
+const LINK_CHANGES_KEPT = 32;
+
 interface ModelState {
     key: string;
     instance: string;
@@ -246,6 +256,15 @@ interface ModelState {
     model: string;
     modelFile: string;
     mapping: number | null;
+    siInstanceId: string | null;
+    siModelInstanceId: string | null;
+    /**
+     * Each change of the model instance ID X-ray reported for the mapping, in replay order, with the replay
+     * position of the event that first carried the new ID (repeats of an ID add nothing). The last entry is
+     * `siModelInstanceId`. Only the newest `LINK_CHANGES_KEPT` are kept; `siModelInstanceDropped` says older ones were.
+     */
+    siModelInstanceChanges: { pos: number; id: string }[];
+    siModelInstanceDropped: boolean;
     /** As `XrayModel.unmapped`, by the same events: an unmapped state leaves when the same name is mapped again. */
     unmapped: boolean;
     /** The table being assembled: the parts of the `table_seq` seen last. */
@@ -360,8 +379,8 @@ function parseRows(v: unknown): RawTensor[] {
  * list order (it keeps state): every xray.* event, and every other main-stream
  * event of a producer name that has already sent an xray.* event on its main
  * stream (such an event uses the same `sequence` counter, so its absence is a
- * gap). `buildXray3dView` and `xray3dStamp` both go through it, so the stamp
- * covers exactly what the view is built from.
+ * gap). `buildXray3dView` and `xray3dStamp` also read Inference loads and layer
+ * timings (placement.ts), which don't affect the X-ray sequence-gap logic.
  */
 function readFilter(): (e: ObservatoryEvent) => boolean {
     /** Producer names that sent an X-ray event on their main stream. */
@@ -376,8 +395,9 @@ function readFilter(): (e: ObservatoryEvent) => boolean {
 }
 
 /**
- * Builds the view from events in replay order. Only the events `readFilter`
- * passes are read; a session without any X-ray event gives `present: false`.
+ * Builds the view from events in replay order. `readFilter` identifies the X-ray
+ * inputs and `createPlacementIndex` the Inference inputs. A session without any
+ * X-ray event gives `present: false`.
  *
  * A model is one mapping: its key is the producer instance and the event's
  * `mapping`, or the instance and the model file for events without one
@@ -419,6 +439,7 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
     /** Last `sequence` seen per main sequence stream (`sequenceStreamKey`). */
     const lastMainSeq = new Map<string, number>();
     const reads = readFilter();
+    const placements = createPlacementIndex();
     // The key of the previous main-stream event, reused while the producer's name, node and instance are the same.
     let memo: { name: string; node: string; instance: string; key: string } | null = null;
     const mainKey = (e: ObservatoryEvent): string => {
@@ -431,6 +452,21 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
         // With an explicit instance the key depends on these three fields only; without one it can depend on the event id.
         memo = instance !== "" ? { name: p.name, node: p.node_id, instance, key } : null;
         return key;
+    };
+
+    /** Replay position of the event being read. */
+    let currentPos = 0;
+    const noteLink = (state: ModelState, event: ObservatoryEvent): void => {
+        state.siInstanceId = str(event.attributes.si_instance_id) || state.siInstanceId;
+        if (event.model_instance_id && event.model_instance_id !== state.siModelInstanceId) {
+            state.siModelInstanceChanges.push({ pos: currentPos, id: event.model_instance_id });
+            if (state.siModelInstanceChanges.length > LINK_CHANGES_KEPT) {
+                state.siModelInstanceChanges.shift();
+                state.siModelInstanceDropped = true;
+            }
+        }
+        state.siModelInstanceId = event.model_instance_id || state.siModelInstanceId;
+        state.latest = event;
     };
 
     const stateFor = (e: ObservatoryEvent, a: Record<string, unknown>): ModelState => {
@@ -446,6 +482,10 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
                 model: str(a.model) ?? file,
                 modelFile: file,
                 mapping: xrayMapping(a),
+                siInstanceId: null,
+                siModelInstanceId: null,
+                siModelInstanceChanges: [],
+                siModelInstanceDropped: false,
                 unmapped: false,
                 pending: null,
                 best: null,
@@ -466,12 +506,14 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
             if (list) list.push(s);
             else byInstance.set(instance, [s]);
         }
-        s.latest = e;
+        noteLink(s, e);
         return s;
     };
 
     for (let pos = 0; pos < events.length; pos += 1) {
         const e = events[pos]!;
+        currentPos = pos;
+        placements.add(e, pos);
         if (!reads(e)) continue;
         if (onMainStream(e)) {
             const key = mainKey(e);
@@ -515,7 +557,7 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
                           })
                         : [];
                 if (linked.length > 0) {
-                    for (const s of linked) s.latest = e;
+                    for (const s of linked) noteLink(s, e);
                 } else {
                     const s = stateFor(e, a);
                     // A mapping id is never reused: only its own xray.model.mapped makes a mapping live.
@@ -737,6 +779,14 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
         // A table part in view shows that the producer sends tables, whatever its version string says.
         const older = !s.partsSeen && xrayPredatesTables(s.latest.producer.version);
         const tableState: Xray3dTableState = table !== null ? "complete" : older ? "unsupported" : s.partsSeen || s.gapped ? "interrupted" : "awaited";
+        const siModel = b?.siModel ?? meta?.siModel ?? null;
+        const placement = placements.forModel({
+            siModel,
+            siInstanceId: s.siInstanceId,
+            modelInstanceId: s.siModelInstanceId ?? b?.modelInstanceId ?? null,
+            producer: s.latest.producer,
+            ...(s.siModelInstanceId !== null ? { idChanges: s.siModelInstanceChanges, idChangesDropped: s.siModelInstanceDropped } : {}),
+        });
         return {
             key: s.key,
             instance: s.instance,
@@ -744,7 +794,8 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
             model: s.model,
             modelFile: s.modelFile,
             mapping: s.mapping,
-            siModel: b?.siModel ?? meta?.siModel ?? null,
+            siModel,
+            ...placement,
             architecture: b?.architecture ?? meta?.architecture ?? null,
             layerCount: b && b.layerCount > 0 ? b.layerCount : (meta?.layerCount ?? 0),
             layerBucket: b?.layerBucket ?? 1,
@@ -813,21 +864,31 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
 }
 
 /**
- * Signature of the events `buildXray3dView` reads from `events` (the same
- * `readFilter`): the id of the last one and how many there are. For the
+ * Signature of the X-ray and Inference events `buildXray3dView` reads from
+ * `events`: the id of the last one and how many there are, for X-ray's events
+ * and for the Inference loads and layer timings of a model that some X-ray
+ * event links to (`createPlacementStamp`; the timings of a model that is not
+ * mapped never change the view, so they do not change the stamp). For the
  * prefixes of one event list (the replay cursor) and for a list that only
  * grows (live), two lists with the same stamp read the same events, so the
- * view is the same; an event that is not read never changes it. One pass, no
- * allocation besides the filter's set.
+ * view is the same; an event that is not read never changes it. One pass; it
+ * allocates the filter's set and one counter per model name and ID.
  */
 export function xray3dStamp(events: readonly ObservatoryEvent[]): string {
     const reads = readFilter();
+    const placements = createPlacementStamp();
     let count = 0;
     let lastId = "";
-    for (const e of events) {
-        if (!reads(e)) continue;
+    for (let pos = 0; pos < events.length; pos += 1) {
+        const e = events[pos]!;
+        if (!reads(e)) {
+            placements.note(e, pos);
+            continue;
+        }
+        placements.link(e);
         count += 1;
         lastId = e.event_id;
     }
-    return `${lastId}#${count}`;
+    const linked = placements.result();
+    return linked === "" ? `${lastId}#${count}` : `${lastId}#${count}|${linked}`;
 }

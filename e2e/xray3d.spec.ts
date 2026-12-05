@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page, type TestInfo } from "@playwright/test";
@@ -40,6 +40,7 @@ interface Hook {
     reducedMotion(): boolean;
     frameStats(): { calls: number; triangles: number; frames: number } | null;
     sceneStats(): { allocations: number; layouts: number; colorWrites: number } | null;
+    placementMarkCounts(): { gpu: number; disagreements: number } | null;
     palette(): MemoryPalette | null;
     colourBy(): "resident" | "faults" | "recency";
     blockTones(): number[];
@@ -154,6 +155,8 @@ const MAPPING_TITLE = "X-ray's number for this mapping; the process has mapped m
 
 /** The end of the table's count line while the tensor table is wider than its box (TABLE_SCROLL_CUE, src/xray3d/readout.ts). */
 const SCROLL_CUE = " · scroll sideways for layer, group and type";
+/** The same with the "GPU / CPU" column in the table (TABLE_SCROLL_CUE_PLACEMENT): the cue names it too. */
+const SCROLL_CUE_PLACEMENT = " · scroll sideways for layer, group, type and GPU / CPU";
 
 interface Rect {
     left: number;
@@ -2253,6 +2256,129 @@ const SHOW_TOO_MANY = "All models is not available at the replay cursor: more th
 const MODEL_COLUMNS = ["Model", ...SEVEN_COLUMNS];
 /** SYNTHETIC: one process with a main and a draft model (two files). */
 const MAIN_AND_DRAFT: ObservatoryEvent[] = xrayFixtureEvents({ models: 2 });
+
+/** Link two synthetic main models to distinct SI loads. The two drafts have no placement. */
+function placementRecording(): ObservatoryEvent[] {
+    const fixture = readFileSync(new URL("../fixtures/synthetic-session.ndjson", import.meta.url), "utf8");
+    const generated = fixture.trimEnd().split("\n").map((line) => JSON.parse(line) as ObservatoryEvent);
+    const load = generated.find((e) => e.event_type === "model.load.completed")!;
+    const start = MAIN_AND_DRAFT[0]!.mono_ns;
+    const main = MAIN_AND_DRAFT.map((e) => e.attributes.si_model ? { ...e, attributes: { ...e.attributes, si_model: load.attributes.model } } : e);
+    const layerModels = xrayFixtureEvents({ models: 2, layers: 6, instanceId: "xr-0000000000b2", startMonoNs: start + 500_000 });
+    const slabs = renumbered(layerModels.filter((e) => e.event_type !== "xray.model.tensors" && e.event_type !== "xray.faults.tensors").map((e) => ({
+        ...e,
+        producer: { ...e.producer, version: "0.1.0" },
+        attributes: e.attributes.si_model ? { ...e.attributes, si_model: "synthetic-cpu" } : e.attributes,
+    })));
+    const producer = { ...load.producer, node_id: main[0]!.producer.node_id, instance_id: "tel-fixture", role: "inference" };
+    const gpuLoad = { ...load, producer, event_id: "tel-fixture-0", sequence: 0, mono_ns: start };
+    const cpuLoad = {
+        ...gpuLoad, event_id: "tel-fixture-1", sequence: 1, mono_ns: start + 1, model_instance_id: "mdl-fixture-cpu",
+        attributes: {
+            model: "synthetic-cpu", total_layers: 6, first_gpu_layer: 6, gpu_layers: 0, output_on_gpu: false,
+            gpu_layers_requested: 0, tensor_overrides: false, offload_source: "observed",
+        },
+    };
+    const timing = {
+        ...gpuLoad, event_id: "tel-fixture-2", sequence: 2, mono_ns: start + 2, event_type: "backend.layer.timing",
+        sampling: { level: "deep" as const, sampled: true },
+        attributes: { layer_index: 11, backend_device: "CPU", devices: ["CPU"] },
+    };
+    return [...main, ...slabs, gpuLoad, cpuLoad, timing].sort((a, b) => a.mono_ns - b.mono_ns);
+}
+
+for (const theme of ["dark", "light"] as const) {
+    test(`GPU placement at 1024x768 in the ${theme} theme, four models with linked and unreported loads`, async ({ page }) => {
+        await page.setViewportSize({ width: 1024, height: 768 });
+        const events = placementRecording();
+        const at = shownAtEnd(events);
+        const gpu = at.shown.find((s) => s.model.siModel === "synthetic-7b")!;
+        const cpu = at.shown.find((s) => s.model.siModel === "synthetic-cpu")!;
+        await openRecording(page, events, `theme=${theme}`, "synthetic-placement.ndjson");
+        await showAllModels(page, 4);
+        const summary = page.locator("#x3d-summary");
+        for (const text of ["synthetic data", "8 of 12 layers on a GPU", "from the load options", "gpu:0", "0 of 6 layers on a GPU", "GPU placement not reported"]) {
+            await expect(summary).toContainText(text);
+        }
+        const notice = page.locator('[data-notice="placement-disagreement"]');
+        await expect(notice).toContainText(gpu.label);
+        await expect(notice).toContainText("11");
+        await expect(notice).toContainText("CPU");
+        // Eight layers' tensors and the two output tensors. The two drafts and the CPU-only model contribute no stripes.
+        const gpuTensors = TENSOR_NAMES.filter((name) => /^blk\.(?:[4-9]|10|11)\./.test(name) || /^output(?:_norm)?\.weight$/.test(name));
+        // Several models are drawn one stripe per row of a layer (the offloaded tensors of a group joined) and one X
+        // per layer: a mark on one block of four models' worth is a speck.
+        const gpuRows = gpu.rows.filter((row) => gpuTensors.includes(row.name));
+        expect(gpuRows.length).toBe(gpuTensors.length);
+        const stripes = new Set(gpuRows.map((row) => `${row.layer}:${row.group}`)).size;
+        expect(stripes).toBeGreaterThan(8);
+        expect(stripes).toBeLessThan(gpuTensors.length);
+        // The key inside the canvas frame explains both marks and a block without a stripe, beside the tones.
+        await expect(page.locator("#view-xray3d .x3d-key-marks li")).toHaveText(["GPU at load", "no stripe: CPU or not reported", "ran elsewhere"]);
+        await expect(page.locator("#view-xray3d .x3d-key-marks li .x3d-sw")).toHaveCount(3);
+        const unreported = at.shown.filter((s) => !s.model.placement).map((s) => s.label);
+        expect(unreported.length).toBe(2);
+        const legend = page.locator("#view-xray3d .x3d-legend");
+        await expect(legend).toContainText("Raised stripe along the left of a layer: GPU placement at load");
+        await expect(legend).toContainText(`No stripe: on the CPU at load, or placement not reported for that block (none reported for ${unreported.join("; ")})`);
+        await expect(legend).toContainText("Raised X over a layer: execution differs from load placement");
+        for (const by of ["Resident", "Hard faults", "Last change"] as const) {
+            await colourBy(page, by);
+            // At this width a name has no room for "placement not reported" after it: the name alone is kept.
+            await expectModelsApart(page, at.keys, at.names);
+            expect(await hook(page, (h) => h.placementMarkCounts())).toEqual({ gpu: stripes, disagreements: 1 });
+            const m = await showRects(page);
+            // The key wraps with the marks in it, and the scene is framed above it: no block of any model is under the key.
+            expect(m.key.left).toBeGreaterThanOrEqual(m.wrap.left);
+            expect(m.key.right).toBeLessThanOrEqual(m.wrap.right);
+            expect(m.key.bottom).toBeLessThanOrEqual(m.wrap.bottom);
+            const rects = await modelRects(page);
+            for (const key of at.keys) expect(rects[key]!.bottom, `${key} above the key`).toBeLessThanOrEqual(m.key.top + 0.5);
+            expect(m.page.scrollWidth).toBeLessThanOrEqual(m.page.innerWidth);
+            expect(intersects(m.show, m.colourBy)).toBe(false);
+            expect(m.controls.bottom).toBeLessThanOrEqual(m.wrap.top + 0.5);
+            for (const box of [m.picker, m.model, m.camera]) expect(intersects(m.controls, box)).toBe(false);
+        }
+        const table = page.locator(".x3d-table");
+        // The "GPU / CPU" column is the last one, out of sight in this width: the count line names it.
+        const tableBox = await page.locator("#view-xray3d .x3d-table-wrap").evaluate((el) => ({ scroll: el.scrollWidth, client: el.clientWidth }));
+        expect(tableBox.scroll, "the table is wider than its box").toBeGreaterThan(tableBox.client + 1);
+        await expect(page.locator("#view-xray3d .x3d-table-count")).toContainText(SCROLL_CUE_PLACEMENT);
+        const heading = table.getByRole("columnheader", { name: "GPU / CPU" });
+        await heading.getByRole("button").click();
+        await expect(heading).toHaveAttribute("aria-sort", "ascending");
+        const row = (key: string, id: string) => table.locator(`tr[data-row="${shownRowId(key, id)}"]`);
+        await expect(row(cpu.model.key, "layer-slot:0").locator("td").last()).toContainText("CPU");
+        await expect(row(gpu.model.key, "blk.0.attn_q.weight").locator("td").last()).toContainText("CPU");
+        const nextn = row(gpu.model.key, "blk.11.attn_q.weight");
+        await expect(nextn.locator("td").last()).toContainText("GPU");
+        await nextn.getByRole("button").click();
+        const selection = page.locator(".x3d-selection");
+        for (const text of [gpu.label, "NextN", "CPU", "8 of 12 layers on a GPU", "from the load options", "gpu:0"]) {
+            await expect(selection).toContainText(text);
+        }
+        // Measure the full selection and notice after they have wrapped at this viewport.
+        const sections = await page.locator("#view-xray3d .x3d-body > *:visible").evaluateAll((elements) => elements.map((el) => {
+            const box = el.getBoundingClientRect();
+            return { name: el.className, top: box.top, bottom: box.bottom, overflow: el.scrollWidth - el.clientWidth };
+        }));
+        for (const [index, section] of sections.entries()) {
+            expect(section.overflow, section.name).toBeLessThanOrEqual(1);
+            if (index > 0) expect(section.top, section.name).toBeGreaterThanOrEqual(sections[index - 1]!.bottom - 0.5);
+        }
+        // Matched by model name: said once in the selection for the load and once for the execution, and once in the notice.
+        const byName = (text: string): number => text.split("matched by model name only").length - 1;
+        expect(byName(await selection.innerText())).toBe(2);
+        await expect(selection).toContainText("load matched by model name only");
+        await expect(selection).toContainText("(execution matched by model name only)");
+        expect(byName(await notice.innerText())).toBe(1);
+        await expect(summary).toContainText("8 of 12 layers on a GPU, 9 requested");
+        // In a wider canvas the models whose load reported no placement say so after their name in the scene.
+        await page.setViewportSize({ width: 1440, height: 1000 });
+        const noted = at.shown.map((s) => (s.model.placement ? s.label : `${s.label} · placement not reported`));
+        await expectModelsApart(page, at.keys, noted);
+    });
+}
 /** SYNTHETIC: two X-ray instances connected at once, watching the same model file (12 and 6 layers). */
 const TWO_INSTANCES: ObservatoryEvent[] = [...EVENTS, ...(xrayFixtureEvents({ instanceId: "xr-0000000000b2", layers: 6, startMonoNs: EVENTS[0]!.mono_ns + 500_000 }) as ObservatoryEvent[])].sort(
     (a, b) => a.mono_ns - b.mono_ns,

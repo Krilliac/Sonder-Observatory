@@ -13,7 +13,8 @@
  * faults cell, or in the "Last change" column, which the tensor table has
  * only while that mode is shown (the rows are then built again). While
  * several models are shown ("Show: All models") the table has a "Model"
- * column, first; in the one-model view it has none.
+ * column, first; in the one-model view it has none. Reported load placement or execution adds the "GPU / CPU"
+ * column after the existing columns, including in a layers-only table.
  *
  * Keyboard, in Tab order: the scroll region itself (focusable so the arrow
  * keys scroll it, as the 3D Inference tab's table region is), each column
@@ -32,6 +33,8 @@ import {
     FAULTING_NOW,
     faultsText,
     faultsTitleText,
+    hasPlacementColumn,
+    placementCellText,
     rowTone,
     type ColourScale,
     type MemoryRow,
@@ -71,16 +74,18 @@ const CHANGE_COLUMN: Column = { key: "change", title: "Last change", numeric: tr
 
 /** Only while several models are shown ("Show: All models"): first, because the rows are grouped by it. */
 const MODEL_COLUMN: Column = { key: "model", title: "Model", numeric: false };
+const PLACEMENT_COLUMN: Column = { key: "placement", title: "GPU / CPU", numeric: false };
 
 /**
  * The columns of a table: the mode's, with "Last change" after the name in a tensor table coloured by it, and
  * "Model" before them all while several models are shown.
  */
-function columnsFor(mode: TableMode, withChange: boolean, withModel: boolean, nameHead: string | null): readonly Column[] {
+function columnsFor(mode: TableMode, withChange: boolean, withModel: boolean, nameHead: string | null, withPlacement: boolean): readonly Column[] {
     const named = COLUMNS[mode];
     const columns = nameHead === null ? named : [{ ...named[0]!, title: nameHead }, ...named.slice(1)];
     const own = withChange ? [columns[0]!, CHANGE_COLUMN, ...columns.slice(1)] : columns;
-    return withModel ? [MODEL_COLUMN, ...own] : own;
+    const columnsWithModel = withModel ? [MODEL_COLUMN, ...own] : own;
+    return withPlacement ? [...columnsWithModel, PLACEMENT_COLUMN] : columnsWithModel;
 }
 
 const PAGE_ROWS = 10;
@@ -97,6 +102,8 @@ interface RowEls {
     /** The "Last change" cell and its text; null when the table has no such column. */
     changeCell: HTMLElement | null;
     change: HTMLElement | null;
+    placement: HTMLElement | null;
+    layer: HTMLElement | null;
     /** What the patched cells show, to skip writes that would change nothing. */
     shown: { by: string; tone: string; resident: string; percent: string; faults: string; faultsTitle: string; change: string; changeTitle: string; now: boolean; selected: boolean };
 }
@@ -109,6 +116,7 @@ export interface TensorTableCallbacks {
 }
 
 export interface TensorTableInput {
+    placementText?: typeof placementCellText;
     /** Sample named in last-change tooltips while several models are shown. */
     changeSample?: string;
     /** Changes when the set of rows changes (not when their values do): the rows are rebuilt. */
@@ -154,6 +162,7 @@ export class TensorTable {
     private withChange = false;
     /** Whether the table has the "Model" column. */
     private withModel = false;
+    private withPlacement = false;
     /** The head of the first column of the mode where it is not the mode's own; null for the mode's own. */
     private nameHead: string | null = null;
     private order: string[] = [];
@@ -238,7 +247,7 @@ export class TensorTable {
 
     private buildHead(mode: TableMode, withChange: boolean, withModel: boolean, nameHead: string | null): void {
         this.head.replaceChildren(
-            ...columnsFor(mode, withChange, withModel, nameHead).map((c) =>
+            ...columnsFor(mode, withChange, withModel, nameHead, this.withPlacement).map((c) =>
                 h(
                     "th",
                     { scope: "col", class: c.numeric ? "x3d-num" : "", "data-column": c.key },
@@ -261,6 +270,8 @@ export class TensorTable {
         const name = h("th", { scope: "row", class: "x3d-name" }, button);
         // The model's short name, as the scene's gap label and the legend have it.
         const model = withModel ? h("td", { class: "x3d-model-cell", text: row.model?.label ?? "" }) : null;
+        const placement = this.withPlacement ? h("td", { class: "x3d-placement" }) : null;
+        const layer = mode === "tensors" ? h("td", { class: "x3d-num", text: row.layerText }) : null;
         const tr =
             mode === "tensors"
                 ? h(
@@ -273,12 +284,13 @@ export class TensorTable {
                       faultsCell,
                       // A layer cell among tensors (several models shown): X-ray's layer samples carry no size.
                       h("td", { class: "x3d-num", text: row.bytes === null ? "not reported" : fmtBytes(row.bytes) }),
-                      h("td", { class: "x3d-num", text: row.layerText }),
+                      layer,
                       // Nor a group or a type: said in the same words, not left blank.
                       h("td", { text: row.bytes === null ? "not reported" : row.group }),
                       h("td", { text: row.bytes === null ? "not reported" : row.type }),
+                      placement,
                   )
-                : h("tr", { "data-row": row.id }, model, name, residentCell, faultsCell);
+                : h("tr", { "data-row": row.id }, model, name, residentCell, faultsCell, placement);
         return {
             tr,
             button,
@@ -290,13 +302,22 @@ export class TensorTable {
             now,
             changeCell,
             change,
+            placement,
+            layer,
             // The swatch starts in the Resident cell.
             shown: { by: "resident", tone: "", resident: "", percent: "", faults: "", faultsTitle: "", change: "", changeTitle: "", now: false, selected: false },
         };
     }
 
-    private patchRow(els: RowEls, row: MemoryRow, selected: boolean, colour: ColourScale, changeSample?: string): void {
+    private patchRow(els: RowEls, row: MemoryRow, selected: boolean, colour: ColourScale, changeSample?: string, placementText = placementCellText): void {
         const shown = els.shown;
+        // A load/reload can change NextN labels independently of the X-ray table's identity.
+        if (els.button.textContent !== row.name) els.button.textContent = row.name;
+        if (els.layer && els.layer.textContent !== row.layerText) els.layer.textContent = row.layerText;
+        if (els.placement) {
+            const value = placementText(row);
+            if (els.placement.textContent !== value) els.placement.textContent = value;
+        }
         // The swatch stands first in the cell of the measure the blocks are coloured by (a row has the "Last change"
         // cell whenever the blocks are coloured by it: `render` builds the rows again for that mode).
         const by = colour.by;
@@ -371,12 +392,15 @@ export class TensorTable {
         // Layer cells have no change times, so only the tensor table gets the column.
         const withChange = mode === "tensors" && input.colour.by === "recency";
         const withModel = input.modelColumn === true;
+        const withPlacement = hasPlacementColumn(rows);
         const nameHead = input.nameHead ?? null;
-        if (mode !== this.mode || withChange !== this.withChange || withModel !== this.withModel || nameHead !== this.nameHead) {
+        if (mode !== this.mode || withChange !== this.withChange || withModel !== this.withModel || nameHead !== this.nameHead || withPlacement !== this.withPlacement) {
             this.mode = mode;
             this.nameHead = nameHead;
             this.withChange = withChange;
             this.withModel = withModel;
+            this.withPlacement = withPlacement;
+            this.table.toggleAttribute("data-placement", withPlacement);
             this.structure = "";
             // The tensor table has a minimum width (xray3d.css), a larger one with its eighth column; the three-column one fits any box.
             this.table.dataset.mode = mode;
@@ -442,7 +466,7 @@ export class TensorTable {
         for (const row of rows) {
             const els = this.els.get(row.id);
             if (els) {
-                this.patchRow(els, row, row.id === input.selectedId, input.colourOf?.(row) ?? input.colour, input.changeSample);
+                this.patchRow(els, row, row.id === input.selectedId, input.colourOf?.(row) ?? input.colour, input.changeSample, input.placementText);
             }
         }
 

@@ -557,6 +557,24 @@ describe("layoutModel: GPU columns", () => {
 });
 
 describe("layoutModel: scene labels", () => {
+    it("names the reported NextN tail on tensor layers and on wholly or partly covered layer buckets", () => {
+        const placement = {
+            totalLayers: 6, nextnLayers: 3, gpuLayers: 4, firstGpuLayer: 2, outputOnGpu: false,
+            gpuLayersRequested: 4, tensorOverrides: false, offloadSource: "observed" as const, splitMode: null, adapterId: null,
+        };
+        const tensors = tensorModel(transformer(6, 1), { placement });
+        const buckets = layersModel([1, 1, 1], { layerCount: 6, layerBucket: 2, placement });
+        const labels = (model: typeof tensors): string[] => layoutModel(model, []).labels.filter((l) => l.kind === "layer").map((l) => l.text);
+        expect(labels(tensors)).toEqual(["L0", "L5 NextN", "L1", "L2", "L3 NextN", "L4 NextN"]);
+        expect(labels(buckets)).toEqual(["L0", "L4–5 NextN", "L2–3 (some NextN)"]);
+        for (const model of [tensors, buckets]) {
+            const key = layoutKey(model, []);
+            expect(layoutKey({ ...model, placement: { ...placement, gpuLayers: 2, firstGpuLayer: 4 } }, [])).toBe(key);
+            expect(layoutKey({ ...model, placement: { ...placement, nextnLayers: 2 } }, [])).not.toBe(key);
+            expect(layoutKey({ ...model, placement: null }, [])).not.toBe(key);
+        }
+    });
+
     it("the fixture: both caps, the group rows, the GPU, then the layers (the first and the last before the rest), most important first", () => {
         const { layout } = fixture();
         // The caps come before the rows: where the two would touch, the cap keeps its label.

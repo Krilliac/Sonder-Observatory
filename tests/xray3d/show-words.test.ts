@@ -7,7 +7,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { changeTitleText, faultsTitleText, rowFacts, rowTone, type MemoryRow } from "../../src/xray3d/readout";
-import { buildCase, buildGrid, RULES, type Case, type Said, type Spec } from "./words-grid";
+import { buildCase, buildGrid, PLACEMENTS, RULES, type Case, type Said, type Spec } from "./words-grid";
 
 const grid = buildGrid();
 
@@ -57,6 +57,7 @@ describe("the words of All models: the state grid", () => {
         expect(seen((c) => c.spec.faults)).toEqual(["all", "first", "none"]);
         expect(seen((c) => c.spec.names)).toEqual(["files", "instances", "mappings", "nodes"]);
         expect(seen((c) => c.spec.procs)).toEqual(["each", "mixed", "nogpu", "nopid", "one"]);
+        expect(new Set(grid.flatMap((c) => c.spec.placements ?? []))).toEqual(new Set(PLACEMENTS));
         // Every list of two and of three model states: tensors, layers, mapped without rows.
         expect(seen((c) => c.spec.modes.join("")).filter((m) => m.length < 4).length).toBe(9 + 27);
         // States the review found untrue sentences in are among them: a model without rows with and without a scene,
@@ -84,6 +85,100 @@ describe("the rules see a sentence that breaks them", () => {
     const noScene = state({ modes: ["T", "N"], scene: "none" });
     const first = mixed.shown[0]!;
     const refused = (start: string, c: Case): string[] => rule(start).check(c);
+
+    it("a requested upper bound belongs to its own model in a filtered table", () => {
+        const c = state({ modes: ["T", "L"], placements: ["approximate", "requested"], filter: "last" });
+        expect(refused("placement words", c)).toEqual([]);
+        const wrong = saying(c, { where: "row facts", of: c.shown[0]!.model.key, text: "1 of 2 layers on a GPU" });
+        expect(refused("placement words", wrong)).toHaveLength(1);
+    });
+
+    it("the key, the legend and the scroll cue: a mark left unexplained, a wrong reason for no stripe, a cue without the column", () => {
+        const c = state({ modes: ["T", "T"], placements: ["partial", "none"] });
+        const start = "the key and the legend explain";
+        expect(refused(start, c)).toEqual([]);
+        // The state itself: both marks in the key, the model without a reported placement named, the column in the cue.
+        expect(c.words.keyMarks).toEqual([
+            { what: "x3d-sw-placement", text: "GPU at load" }, { what: "x3d-sw-no-placement", text: "no stripe: CPU or not reported" }, { what: "x3d-sw-disagreement", text: "ran elsewhere" },
+        ]);
+        const second = c.shown[1]!;
+        expect(c.words.legend.filter((e) => e.what === "x3d-sw-no-placement").map((e) => e.text)).toEqual([`No stripe: on the CPU at load, or placement not reported for that block (none reported for ${second.label})`]);
+        expect(c.words.legend.find((e) => e.what === "x3d-sw-placement")?.text).toBe("Raised stripe along the left of a layer: GPU placement at load");
+        expect(c.words.legend.find((e) => e.what === "x3d-sw-disagreement")?.text).toBe("Raised X over a layer: execution differs from load placement");
+        expect(c.words.table.scrollCue).toBe(" · scroll sideways for layer, group, type and GPU / CPU");
+        expect(c.layout.labels.filter((l) => l.kind === "model").map((l) => l.text)).toEqual([c.shown[0]!.label, `${second.label} · placement not reported`]);
+        const withWords = (words: Partial<Case["words"]>): Case => ({ ...c, words: { ...c.words, ...words } });
+        expect(refused(start, withWords({ keyMarks: c.words.keyMarks.slice(0, 2) }))).toEqual([expect.stringContaining("X: key"), expect.stringContaining("key marks:")]);
+        expect(refused(start, withWords({ keyMarks: c.words.keyMarks.filter((mark) => mark.what !== "x3d-sw-no-placement") }))).toEqual([expect.stringContaining("no stripe in the key"), expect.stringContaining("key marks:")]);
+        expect(refused(start, withWords({ keyMarks: [] }))).toHaveLength(4);
+        expect(refused(start, withWords({ legend: c.words.legend.filter((e) => e.what !== "x3d-sw-no-placement") }))).toHaveLength(1);
+        const wrongReason = c.words.legend.map((e) => (e.what === "x3d-sw-no-placement" ? { ...e, text: "No stripe: on the CPU at load" } : e));
+        expect(refused(start, withWords({ legend: wrongReason }))).toEqual([expect.stringContaining("no stripe:")]);
+        expect(refused(start, withWords({ table: { ...c.words.table, scrollCue: " · scroll sideways for layer, group and type" } }))).toEqual([expect.stringContaining("scroll cue:")]);
+        // A scene name that drops the note, or gives it to the model whose load reported its placement.
+        const names = (texts: string[]): Case => {
+            let i = 0;
+            return { ...c, said: c.said.map((t) => (t.where === "scene name" ? { ...t, text: texts[i++]! } : t)) };
+        };
+        expect(refused("a model has one name everywhere", c)).toEqual([]);
+        expect(refused("a model has one name everywhere", names([c.shown[0]!.label, second.label]))).toHaveLength(1);
+        expect(refused("a model has one name everywhere", names([`${c.shown[0]!.label} · placement not reported`, `${second.label} · placement not reported`]))).toHaveLength(1);
+        // Without a scene there are no marks to explain; a table without the placement column has the short cue.
+        const noMarks = state({ modes: ["T", "T"], placements: ["partial", "none"], scene: "none" });
+        expect(noMarks.words.keyMarks).toEqual([]);
+        expect(noMarks.words.legend.filter((e) => /^x3d-sw-(no-)?(placement|disagreement)/.test(e.what))).toEqual([]);
+        expect(state({ modes: ["T", "T"], placements: ["none", "none"] }).words.table.scrollCue).toBe(" · scroll sideways for layer, group and type");
+        // Every model reports its placement: nobody gains the note, and "not reported" names no model.
+        const both = state({ modes: ["T", "T"], placements: ["partial", "cpu"] });
+        expect(both.layout.labels.filter((l) => l.kind === "model").map((l) => l.text)).toEqual(both.shown.map((s) => s.label));
+    });
+
+    it("rejects incorrect cells on either side of the interior CPU/GPU boundary and a missing disagreement", () => {
+        const c = state({ modes: ["T", "T"], placements: ["partial", "none"] });
+        const table = c.words.table;
+        const s = c.shown[0]!;
+        const cpu = s.rows.find((r) => r.name === "blk.0.attn_q.weight")!;
+        const gpu = s.rows.find((r) => r.name === "blk.1.attn_q.weight")!;
+        expect(s.rows.slice(1, -1)).toContain(cpu);
+        expect(s.rows.slice(1, -1)).toContain(gpu);
+        expect(refused("every row reports", c)).toEqual([]);
+        const wrong: [MemoryRow, string][] = [
+            [cpu, "GPU"],
+            [gpu, "CPU · L1 NextN ran on CPU · differs from load placement"],
+            [gpu, "GPU · L1 NextN ran on Vulkan0 · differs from load placement"],
+            [gpu, "GPU · L1 NextN ran on CPU"],
+        ];
+        for (const [target, value] of wrong) {
+            const placementText = (row: MemoryRow): string => row === target ? value : table.placementText(row);
+            const words = { ...c.words, table: { ...table, placementText } };
+            expect(refused("every row reports", { ...c, words })).toEqual([expect.stringContaining(`${s.label} / ${target.name} cell:`)]);
+        }
+    });
+
+    it("rejects a missing disagreement in an interior selection while another model supplies the table rows", () => {
+        const c = state({ modes: ["T", "L"], placements: ["partial", "approximate"], filter: "last" });
+        const s = c.shown[0]!;
+        const target = s.rows.find((row) => row.name === "blk.1.ffn_up.weight")!;
+        expect(c.words.table.rows).not.toContain(target);
+        // This fixture's last bucket contains L4 on CPU and L5 on GPU.
+        const mixed = c.words.table.rows.at(-1)!;
+        expect(c.words.table.placementText(mixed)).toBe("CPU and GPU (approximate)");
+        expect(refused("every row reports", c)).toEqual([]);
+        const rowFacts = (row: MemoryRow): string[] => c.words.rowFacts(row).map((fact) =>
+            row === target ? fact.replace(" · differs from load placement", "") : fact);
+        expect(refused("every row reports", { ...c, words: { ...c.words, rowFacts } })).toEqual([expect.stringContaining(`${s.label} / ${target.name} facts:`)]);
+    });
+
+    it.each(["webgl", "none", "lost"] as const)("the %s view names the unfiltered model whose layer ran elsewhere", (scene) => {
+        const c = state({ modes: ["T", "T"], placements: ["partial", "cpu"], filter: "last", scene });
+        const [first, second] = c.shown;
+        expect(c.only).toBe(second);
+        expect(c.words.notices.filter((n) => n.id === "placement-disagreement")).toEqual([{
+            id: "placement-disagreement", model: first!.model.key, strong: `${first!.label}: Execution differs from load placement. `, text: "L1 NextN ran on CPU, load placement: GPU.",
+        }]);
+        expect(c.words.legend.some((item) => item.what === "x3d-sw-disagreement")).toBe(scene === "webgl");
+        expect(c.words.legend.some((item) => item.what === "x3d-sw-placement")).toBe(scene === "webgl");
+    });
 
     it("each model, of what one of them does not have", () => {
         expect(refused("what is said of each", mixed)).toEqual([]);
@@ -175,8 +270,8 @@ describe("the sentences the review found untrue, whole", () => {
         expect(c.shown.map((s) => s.label)).toEqual([A, B]);
         expect(c.words.summary).toBe(
             `2 models at the replay cursor, 1 listed in the table (1 has nothing to list). ${A} on host (synthetic data): 21 tensors in 2 layers. X-ray's last sample: resident 268.8 MiB of 408.0 MiB (66%). ` +
-                `Resident share by tensor: 0 cold, 0 under 25%, 5 at 25% to under 50%, 0 at 50% to under 90%, 16 at 90% or more. 0 tensors faulted since X-ray's latest sample. The table below lists every tensor. ` +
-                `${B} on host (synthetic data): nothing to show at the replay cursor. No residency sample at the replay cursor yet.`,
+                `Resident share by tensor: 0 cold, 0 under 25%, 5 at 25% to under 50%, 0 at 50% to under 90%, 16 at 90% or more. GPU placement not reported. 0 tensors faulted since X-ray's latest sample. The table below lists every tensor. ` +
+                `${B} on host (synthetic data): nothing to show at the replay cursor. No residency sample at the replay cursor yet. GPU placement not reported.`,
         );
         expect(c.words.facts).toBe("1 of 2 models shown, 1 with nothing to show");
         expect(c.words.table.caption).toBe(`Tensors of ${A} at the replay cursor. Activate a row to open its evidence event in the Inspector; Up and Down move between rows.`);
