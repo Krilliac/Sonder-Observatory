@@ -59,22 +59,32 @@ interface RecordingOptions {
     totalLayers?: number | null;
     /** A second model file that names no Sonder Inference model. */
     second?: boolean;
+    /** The model's name, in the load and in the model file's `si_model`. */
+    name?: string;
+    /** The load comes part way into the session, so that the replay cursor can be before it. */
+    late?: boolean;
 }
+
+/** A model name of 33 characters, the length of a real one ("Qwen2.5-Coder-32B-Instruct-Q4_K_M"). */
+const LONG_NAME = "Qwen2.5-Coder-32B-Instruct-Q4_K_M";
 
 /** The X-ray session and one load of the model it names by Sonder Inference on the same node. SYNTHETIC. */
 function recording(options: RecordingOptions = {}): ObservatoryEvent[] {
-    const { linked = true, totalLayers = LAYERS, second = false } = options;
+    const { linked = true, totalLayers = LAYERS, second = false, name = SI_MODEL, late = false } = options;
     const xray: ObservatoryEvent[] = xrayFixtureEvents(second ? { models: 2 } : {});
-    const events = linked
-        ? xray
-        : xray.map((e) => {
-              if (e.attributes.si_model === undefined) {
-                  return e;
-              }
-              const attributes = { ...e.attributes };
-              delete attributes.si_model;
-              return { ...e, attributes };
-          });
+    const events =
+        linked && name === SI_MODEL
+            ? xray
+            : xray.map((e) => {
+                  if (e.attributes.si_model === undefined) {
+                      return e;
+                  }
+                  const attributes: Record<string, unknown> = { ...e.attributes, si_model: name };
+                  if (!linked) {
+                      delete attributes.si_model;
+                  }
+                  return { ...e, attributes };
+              });
     const first = events[0]!;
     const load: ObservatoryEvent = {
         ...first,
@@ -83,8 +93,13 @@ function recording(options: RecordingOptions = {}): ObservatoryEvent[] {
         event_type: "model.load.completed",
         model_instance_id: "mdl-linked-0",
         producer: { name: "sonder-inference", version: "0.3.0", node_id: first.producer.node_id, instance_id: "tel-linked", role: "inference", synthetic: true },
-        attributes: { model: SI_MODEL, ...(totalLayers === null ? {} : { total_layers: totalLayers }) },
+        attributes: { model: name, ...(totalLayers === null ? {} : { total_layers: totalLayers }) },
     };
+    if (late) {
+        const at = Math.floor(events.length * 0.6);
+        const then = events[at]!;
+        return [...events.slice(0, at), { ...load, mono_ns: then.mono_ns, wall_time: then.wall_time, sequence: 9999 }, ...events.slice(at)];
+    }
     return [load, ...events];
 }
 
@@ -200,7 +215,9 @@ for (const theme of ["dark", "light"] as const) {
         expect(await inspectorEventId(page).textContent()).toBe(inspected);
         await expect.poll(() => blockPoints(page)).toEqual(camera);
 
-        const results = await new AxeBuilder({ page }).withTags(TAGS).analyze();
+        // Axe on this tab only: a scan of the whole page was most of this test's time (the shell has its own
+        // spec, e2e/a11y.spec.ts). 3D Inference with a chip and a framed plane is scanned by the size tests below.
+        const results = await new AxeBuilder({ page }).include("#view-xray3d").withTags(TAGS).analyze();
         expect(results.violations.map((v) => ({ id: v.id, targets: v.nodes.map((n) => n.target.join(" ")) }))).toEqual([]);
         await memory(page).locator("canvas").first().scrollIntoViewIfNeeded();
         await shot(page, testInfo, `linked-focus-memory-${theme}`);
@@ -209,8 +226,6 @@ for (const theme of ["dark", "light"] as const) {
         await toInference(page);
         expect(await inferenceHook(page, (h) => h.selected())).toBe(selected);
         await expect.poll(() => linkedPlane(page)).toBe(selected);
-        const there = await new AxeBuilder({ page }).withTags(TAGS).analyze();
-        expect(there.violations.map((v) => ({ id: v.id, targets: v.nodes.map((n) => n.target.join(" ")) }))).toEqual([]);
         await shot(page, testInfo, `linked-focus-inference-${theme}`);
         expect(errors, "uncaught page errors").toEqual([]);
     });
@@ -283,12 +298,12 @@ test("Escape in 3D Memory clears its selection and keeps the link; the chip ther
 test("without si_model nothing is linked: both tabs say so, no chip appears and 3D Inference draws no layers", async ({ page }) => {
     const events = recording({ linked: false });
     await open(page, events, "xray3d");
-    await expect(readout(memory(page))).toHaveText("Model link: none. X-ray names no Sonder Inference model for this model file.");
+    await expect(readout(memory(page))).toHaveText("Model link: none. X-ray names no model for this model file.");
     await memory(page).locator(`[data-row-button="${tensorsOf(events, 3)[0]!}"]`).click();
     await expect(chip(memory(page))).toBeHidden();
     expect(await linkedRows(page)).toEqual([]);
     await toInference(page);
-    await expect(readout(inference(page))).toHaveText("Model link: none. No model file in 3D Memory names a model loaded here.");
+    await expect(readout(inference(page))).toHaveText("Model link: none. 3D Memory names no model loaded here.");
     await expect(chip(inference(page))).toBeHidden();
     // The load reports 12 layers, and no model file names the model: the view is what it was before the link.
     await expect(inference(page).locator(".i3d-layers")).toHaveCount(0);
@@ -451,7 +466,7 @@ for (const size of [{ width: 1440, height: 1000 }, { width: 1024, height: 768 }]
             }));
             expect(labels.length).toBeGreaterThan(3);
             expect(labels.filter((l) => overlaps(chipBox, l))).toEqual([]);
-            const results = await new AxeBuilder({ page }).withTags(TAGS).analyze();
+            const results = await new AxeBuilder({ page }).include("#view-xray3d").withTags(TAGS).analyze();
             expect(results.violations.map((v) => ({ id: v.id, targets: v.nodes.map((n) => n.target.join(" ")) }))).toEqual([]);
             await viewportShot(page, testInfo, `linked-focus-chip-memory-${size.width}x${size.height}-${theme}`);
 
@@ -476,7 +491,7 @@ for (const size of [{ width: 1440, height: 1000 }, { width: 1024, height: 768 }]
             expect(await readoutFit(inference(page))).toEqual({ ...WHOLE, text: INFERENCE_LINE });
             expect(await canvasBox(inference(page))).toEqual(inferenceBefore);
             expect(overlaps(await chip(inference(page)).boundingBox(), await inference(page).locator(".i3d-camera").boundingBox())).toBe(false);
-            const there = await new AxeBuilder({ page }).withTags(TAGS).analyze();
+            const there = await new AxeBuilder({ page }).include("#view-3d").withTags(TAGS).analyze();
             expect(there.violations.map((v) => ({ id: v.id, targets: v.nodes.map((n) => n.target.join(" ")) }))).toEqual([]);
             await viewportShot(page, testInfo, `linked-focus-chip-inference-${size.width}x${size.height}-${theme}`);
             await chip(inference(page)).click();
@@ -486,18 +501,51 @@ for (const size of [{ width: 1440, height: 1000 }, { width: 1024, height: 768 }]
     }
 }
 
+for (const size of [{ width: 1440, height: 1000 }, { width: 1024, height: 768 }]) {
+    for (const name of [SI_MODEL, LONG_NAME]) {
+        test(`with the cursor before the model's load the readout line and the chip are whole in both tabs at ${size.width}x${size.height}, a name of ${name.length} characters`, async ({ page }) => {
+            await page.setViewportSize(size);
+            const events = recording({ name, late: true });
+            await open(page, events, "xray3d", "light");
+            await memory(page).locator(`[data-row-button="${tensorsOf(events, 3)[0]!}"]`).evaluate((b: HTMLElement) => b.click());
+            await expect(chip(memory(page))).toHaveText("Focus: layer 3");
+            const memoryBefore = await canvasBox(memory(page));
+            // The cursor goes to before the load: the model is not loaded there, and the focus stays.
+            await page.locator("#scrubber").fill("100");
+            const full = `Focus: layer 3 of ${name} (model not shown at the cursor)`;
+            for (const tab of ["memory", "inference"] as const) {
+                const view = tab === "memory" ? memory(page) : inference(page);
+                if (tab === "inference") {
+                    await toInference(page);
+                }
+                await expect(readout(view)).toHaveText(tab === "memory" ? `Model link: none. No load of ${name} on this node.` : "Model link: none. 3D Memory names no model loaded here.");
+                // The chip is short and names no model; its accessible name and its title say it in full.
+                await expect(chip(view)).toHaveText("Focus: layer 3 · not at cursor");
+                await expect(chip(view)).toHaveAccessibleName(`${full}. Clear the focus in both tabs.`);
+                await expect(chip(view)).toHaveAttribute("title", `${full}. Clear the focus in 3D Inference and 3D Memory.`);
+                expect(await readoutFit(view), `${tab}: the readout line is not cut`).toMatchObject(WHOLE);
+                expect(await chip(view).evaluate((el) => el.scrollHeight <= el.clientHeight && el.scrollWidth <= el.clientWidth), `${tab}: the chip's text is not cut`).toBe(true);
+                expect(await chipWhole(view), `${tab}: the chip is inside its row`).toBe(true);
+            }
+            await toMemory(page);
+            expect(await canvasBox(memory(page))).toEqual(memoryBefore);
+        });
+    }
+}
+
 test("in a narrow view the readout line is clamped to two lines and still starts with the kind of link", async ({ page }) => {
-    await page.setViewportSize({ width: 560, height: 900 });
-    const events = recording({ totalLayers: 16 });
+    // A width and a name at which the line needs more than its two lines: the clamp is what is under test.
+    await page.setViewportSize({ width: 320, height: 900 });
+    const events = recording({ name: LONG_NAME });
     await open(page, events, "3d");
     const before = await canvasBox(inference(page));
-    await layerButton(page, 14).evaluate((b: HTMLElement) => b.click());
-    await expect(chip(inference(page))).toHaveText("Focus: layer 14");
+    await layerButton(page, 7).evaluate((b: HTMLElement) => b.click());
+    await expect(chip(inference(page))).toHaveText("Focus: layer 7");
     for (const tab of ["inference", "memory"] as const) {
         const view = tab === "inference" ? inference(page) : memory(page);
         if (tab === "memory") {
             await toMemory(page);
-            await expect(chip(view)).toHaveText("Focus: layer 14 (not in this model: it has 12 layers)");
+            await expect(chip(view)).toHaveText("Focus: layer 7");
         }
         // The first words are drawn inside the line's own box, on its first two lines: an ellipsis can only take the end.
         const seen = await readout(view).evaluate((el) => {
@@ -513,13 +561,18 @@ test("in a narrow view the readout line is clamped to two lines and still starts
                 rects: rects.map((r) => [r.left, r.top, r.right, r.bottom]),
                 box: [box.left, box.top, box.right, box.bottom],
                 lines: Math.round(box.height / parseFloat(getComputedStyle(el).lineHeight)),
+                needs: Math.round(el.scrollHeight / parseFloat(getComputedStyle(el).lineHeight)),
+                clamp: getComputedStyle(el).getPropertyValue("-webkit-line-clamp"),
                 title: el.getAttribute("title"),
             };
         });
         expect(seen.words).toBe("Model link: by name");
         expect(seen.inside, `${tab}: the kind of link is in sight ${JSON.stringify([seen.rects, seen.box])}`).toBe(true);
-        expect(seen.lines).toBeLessThanOrEqual(2);
-        expect(seen.title).toBe(tab === "inference" ? INFERENCE_LINE : MEMORY_LINE);
+        // The line needs more than two lines here and shows two: the clamp cuts it, and its end is what goes.
+        expect(seen.needs, `${tab}: the text needs more than two lines`).toBeGreaterThan(2);
+        expect(seen.lines).toBe(2);
+        expect(seen.clamp).toBe("2");
+        expect(seen.title).toBe(`Model link: by name, ${LONG_NAME} in ${tab === "inference" ? "3D Memory" : "3D Inference"}.`);
         expect(await chipWhole(view), `${tab}: the chip is whole`).toBe(true);
     }
     await toInference(page);
@@ -581,6 +634,10 @@ test("Enter on the chip clears the link and leaves the keyboard on the readout l
     await expect(chip(inference(page))).toBeHidden();
     await expect(inference(page).getByTestId("focus-status")).toHaveText("Focus cleared");
     await expect(inference(page).getByTestId("focus-status")).toHaveAttribute("aria-live", "polite");
+    await expect(inference(page).getByTestId("focus-status")).toHaveAttribute("role", "status");
+    // Out of sight in this tab too: for a screen reader only.
+    await expect(inference(page).getByTestId("focus-status")).toHaveClass(/(^|\s)sr-only(\s|$)/);
+    expect(await inference(page).getByTestId("focus-status").evaluate((el) => [getComputedStyle(el).position, el.getBoundingClientRect().width <= 1])).toEqual(["absolute", true]);
     expect(await page.evaluate(() => [document.activeElement?.tagName, document.activeElement?.getAttribute("data-testid"), document.activeElement?.closest("#view-3d") !== null])).toEqual(["P", "focus-readout", true]);
     // Tab goes on from there, inside the page.
     await page.keyboard.press("Tab");
@@ -630,7 +687,7 @@ test("One model: the user's own choice of a model replaces or clears the link", 
     await expect(chip(memory(page))).toHaveText("Focus: layer 3");
     // A model file no Sonder Inference model is linked to: the link is cleared.
     await picker.selectOption(aux);
-    await expect(readout(memory(page))).toHaveText("Model link: none. X-ray names no Sonder Inference model for this model file.");
+    await expect(readout(memory(page))).toHaveText("Model link: none. X-ray names no model for this model file.");
     await expect(chip(memory(page))).toBeHidden();
     // The linked model file: the link is that model as a whole.
     await picker.selectOption(main);

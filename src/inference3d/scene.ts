@@ -101,15 +101,18 @@ export function layoutScene(model: PipelineCore): SceneLayout {
             let runs = 0;
             for (const stream of streams) {
                 const ofStream = model.layers.filter((l) => l.stream === stream);
-                const names = [...new Set(ofStream.map((l) => l.model ?? ""))].sort();
-                for (const name of names) {
+                const names = new Set(ofStream.map((l) => l.model ?? ""));
+                // One run per model: by its name and, where two instances of a name have planes, its instance.
+                const runOf = (l: LayerEntity): string => (l.model === null ? "" : `${l.model}\u0000${l.modelInstanceId ?? ""}`);
+                for (const run of [...new Set(ofStream.map(runOf))].sort()) {
                     if (runs > 0) {
                         slot += 1;
                     }
                     runs += 1;
-                    const own = ofStream.filter((l) => (l.model ?? "") === name).sort((a, b) => a.layer - b.layer);
+                    const own = ofStream.filter((l) => runOf(l) === run).sort((a, b) => a.layer - b.layer);
+                    const name = own[0]!.model ?? "";
                     for (const l of own) {
-                        const ofModel = names.length > 1 && name !== "" ? ` · ${name}` : "";
+                        const ofModel = names.size > 1 && name !== "" ? ` · ${name}` : "";
                         const label = streams.length > 1 ? `L${l.layer}${ofModel} · ${streamLabel(stream)}` : `L${l.layer}${ofModel}`;
                         planes.push({ id: l.id, stage: "layers", x: x + slot * LAYER_GAP, label, layer: l.layer, stream });
                         slot += 1;

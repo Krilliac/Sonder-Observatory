@@ -367,8 +367,11 @@ shown request has a single row or the scene cannot draw.
   selection stays.
 - **When nothing can be framed** the chip says why. "not in this model: it has 28 layers" only for a layer at
   or beyond the `total_layers` the load reports, never from the number of planes drawn; "this model has no
-  plane for it here" when timing covers other layers, names no model, or the load reports no count; or the
-  model is not shown at the cursor.
+  plane for it here" when timing covers other layers, names no model, or the load reports no count. When the
+  model is not loaded at the cursor the chip is the short "Focus: layer 3 · not at cursor", without the
+  model's name; its accessible name and its title say it in full ("Focus: layer 3 of synthetic-llama (model
+  not shown at the cursor)"). The readout line then reads "Model link: none. 3D Memory names no model loaded
+  here.".
 - **The row above the scene.** The readout line of the model link ("Model link: by name, synthetic-llama in
   3D Memory.", the kind of link first) and, at its right, the chip of the focus ("Focus: layer 12"). Always
   two text lines high, so the canvas does not move when the chip comes, goes or changes; in sight without
@@ -378,9 +381,16 @@ shown request has a single row or the scene cannot draw.
   ("Focus cleared" is announced, and the keyboard goes to the readout line); so does another recording, and
   the "One model" picker of 3D Memory. Escape clears this tab's selection only.
 - **Timing of one model.** Events that name the model land on one plane per layer in either order, with or
-  without the model instance ID, also when the load carries no ID or is not in view. Timing that names the
-  model under another model instance ID than the loaded one's is of an earlier load and draws nothing.
-  `model.unload` is read by the model's name, else by its model instance ID.
+  without the model instance ID, also when the load carries no ID or is not in view.
+- **Timing of an unloaded instance.** Timing draws nothing only when its model instance ID is known to be
+  unloaded: a `model.unload` was seen that carries the ID, or that names a model which has it (timing without
+  an ID: when it names a model that was unloaded and not loaded again). The unload takes that instance's
+  planes with it. A newer load of the same name is no such proof (Sonder Inference can hold two instances
+  under one name, and a load event may not be in view), so timing under another model instance ID than the
+  listed model's is drawn as a run of planes of its own, which belongs to no listed model and sets no focus.
+  The list has one model per name, the one loaded last. `model.unload` is read by the model's name, else by
+  its model instance ID; one that carries the ID of another instance than the listed one unloads that
+  instance alone.
 
 Tests: `tests/inference3d/structure-planes.test.ts` (with the model of commit 868b60a as a baseline for
 recordings without `total_layers`), `tests/inference3d/linked-plane.test.ts`, `e2e/linked-focus.spec.ts`.

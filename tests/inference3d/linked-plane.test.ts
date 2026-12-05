@@ -154,9 +154,101 @@ describe("derivePipeline: one plane per layer of a model, and no model after its
         expect(focusPlace(model, focusOn(model, 3)).target).toEqual({ kind: "layer", from: 3, to: 3 });
     });
 
-    it("timing of an earlier load of the name (another model instance ID) draws nothing", () => {
-        const model = derivePipeline([load("m"), mapped("m"), timing(3, "m"), named(3, "mdl-earlier")]);
-        expect(model.layers.map((l) => [l.layer, l.events, l.modelInstanceId])).toEqual([[3, 1, "mdl-m"]]);
+    // Timing is dropped only for a model instance ID that a model.unload was seen for. O1 to O7 are the cases of
+    // review round 3; T is two layers of timing that names "m" under the given ID.
+    const T = (id: string): ObservatoryEvent[] => [named(0, id), named(1, id)];
+    const runs = (model: PipelineModel): unknown[] => model.layers.map((l) => [l.layer, l.structure, l.modelInstanceId, l.events]);
+    const unloadOf = (id: string): ObservatoryEvent => ev("model.unload", SI, { model: "m" }, { model_instance_id: id });
+
+    it("O1: a reload with its unload: late timing of the unloaded instance draws nothing", () => {
+        const model = derivePipeline([load("m", { total_layers: 2 }, "A"), mapped("m"), ...T("A"), unloadOf("A"), load("m", { total_layers: 2 }, "B"), ...T("B"), named(0, "A")]);
+        expect(model.models.map((m) => m.modelInstanceId)).toEqual(["B"]);
+        expect(runs(model)).toEqual([
+            [0, false, "B", 1],
+            [1, false, "B", 1],
+        ]);
+    });
+
+    it("O2: a second load of the name with no unload unloads nothing: the first instance keeps its planes and its timing", () => {
+        const model = derivePipeline([load("m", { total_layers: 2 }, "A"), mapped("m"), ...T("A"), load("m", { total_layers: 2 }, "B"), named(0, "A"), ...T("B")]);
+        expect(model.models.map((m) => m.modelInstanceId)).toEqual(["B"]);
+        expect(runs(model)).toEqual([
+            [0, false, "A", 2],
+            [1, false, "A", 1],
+            [0, false, "B", 1],
+            [1, false, "B", 1],
+        ]);
+    });
+
+    it("O3: a reload whose load carries no ID does not take the unloaded instance's ID from its late timing", () => {
+        const model = derivePipeline([load("m", { total_layers: 2 }, "A"), mapped("m"), ...T("A"), unloadOf("A"), ev("model.load.completed", SI, { model: "m", total_layers: 2 }), named(0, "A"), ...T("B")]);
+        expect(model.models.map((m) => m.modelInstanceId)).toEqual(["B"]);
+        expect(runs(model)).toEqual([
+            [0, false, "B", 1],
+            [1, false, "B", 1],
+        ]);
+    });
+
+    it("O5: no load in view and timing under two IDs: both are drawn, each as its own run", () => {
+        const events = [mapped("m"), ...T("A"), ...T("B"), ...T("B")];
+        const model = derivePipeline(events);
+        expect(model.models.map((m) => [m.name, m.modelInstanceId])).toEqual([["m", "A"]]);
+        expect(runs(model)).toEqual([
+            [0, false, "A", 1],
+            [1, false, "A", 1],
+            [0, false, "B", 2],
+            [1, false, "B", 2],
+        ]);
+        // The focus of the listed model is on its own plane, and a plane of the other instance sets no focus.
+        const [ownPlane, , otherPlane] = model.layers;
+        expect(focusPlace(model, focusOn(model, 0)).plane).toBe(ownPlane!.id);
+        expect(layerOfModel(otherPlane!, model.models[0]!)).toBe(false);
+        expect(focusOfEntity(model, otherPlane!.id, null)).toBeUndefined();
+    });
+
+    it("O6: two loaded instances of one name: timing of both is drawn, interleaved or not", () => {
+        const model = derivePipeline([load("m", { total_layers: 2 }, "A"), load("m", { total_layers: 2 }, "B"), mapped("m"), ...T("A"), ...T("B"), ...T("A")]);
+        expect(model.models.map((m) => [m.name, m.modelInstanceId])).toEqual([["m", "B"]]);
+        expect(runs(model)).toEqual([
+            [0, false, "A", 2],
+            [1, false, "A", 2],
+            [0, false, "B", 1],
+            [1, false, "B", 1],
+        ]);
+        expect(focusPlace(model, focusOn(model, 1)).plane).toBe(model.layers[3]!.id);
+    });
+
+    it("O6: timing of the other instance alone leaves the listed model its structure planes", () => {
+        const model = derivePipeline([load("m", { total_layers: 2 }, "A"), load("m", { total_layers: 2 }, "B"), mapped("m"), ...T("A")]);
+        expect(runs(model)).toEqual([
+            [0, false, "A", 1],
+            [1, false, "A", 1],
+            [0, true, "B", 0],
+            [1, true, "B", 0],
+        ]);
+    });
+
+    it("O6: an unload of one of two instances of a name takes that instance's planes and leaves the other's", () => {
+        const events = [load("m", { total_layers: 2 }, "A"), load("m", { total_layers: 2 }, "B"), mapped("m"), ...T("A"), ...T("B"), unloadOf("A"), named(0, "A"), named(0, "B")];
+        const model = derivePipeline(events);
+        expect(model.models.map((m) => m.modelInstanceId)).toEqual(["B"]);
+        expect(loadedModels(events).map((m) => m.modelInstanceId)).toEqual(["B"]);
+        expect(runs(model)).toEqual([
+            [0, false, "B", 2],
+            [1, false, "B", 1],
+        ]);
+    });
+
+    it("timing of an instance whose load comes after it is that model's once it is loaded", () => {
+        const model = derivePipeline([mapped("m"), ...T("A"), ...T("B"), load("m", { total_layers: 2 }, "B")]);
+        expect(model.models.map((m) => m.modelInstanceId)).toEqual(["B"]);
+        expect(runs(model)).toEqual([
+            [0, false, "A", 1],
+            [1, false, "A", 1],
+            [0, false, "B", 1],
+            [1, false, "B", 1],
+        ]);
+        expect(focusPlace(model, focusOn(model, 0)).plane).toBe(model.layers[2]!.id);
     });
 
     // One plane per layer whichever comes first, and whatever the load says of the model instance ID.
@@ -211,9 +303,9 @@ describe("derivePipeline: one plane per layer of a model, and no model after its
         expect(gone.models).toEqual([]);
         expect(gone.modelLinks).toEqual([]);
         expect(loadedModels(events)).toEqual([]);
-        // The timing is still drawn, as a plane of no known model.
-        expect(gone.layers.map((l) => [l.layer, l.structure])).toEqual([[0, false]]);
-        expect(focusOfEntity(gone, gone.layers[0]!.id, null)).toBeUndefined();
+        // Timing of the unloaded instance draws nothing, with its ID or by the unloaded name alone.
+        expect(gone.layers).toEqual([]);
+        expect(derivePipeline([...events, named(0)]).layers).toEqual([]);
         const again = derivePipeline([...events, load("m", { total_layers: 4 }), timing(1, "m")]);
         expect(again.models.map((m) => [m.name, m.totalLayers])).toEqual([["m", 4]]);
         expect(again.modelLinks).toEqual(["identity"]);

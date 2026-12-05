@@ -1052,13 +1052,18 @@ events at the replay cursor, so the link works when the other tab has not been o
 - **When nothing can be framed** the chip stays and says why. "not in this model: it has 12 layers" only for a
   layer at or beyond the layer count X-ray reports for the file (`layer_count`); "no blocks for it in view"
   when the file may have the layer and nothing is drawn for it (its tensor list has not arrived); unmapped at
-  the cursor; not shown. Two model files shown that link to the one model: the first is framed and the chip
-  says so.
+  the cursor. Two model files shown that link to the one model: the first is framed and the chip says so.
+  When the model is not loaded at the cursor (the cursor is before its load) the chip is the short "Focus:
+  layer 3 · not at cursor", without the model's name; its accessible name and its title say it in full
+  ("Focus: layer 3 of synthetic-llama (model not shown at the cursor)"), and the readout line reads "Model
+  link: none. No load of synthetic-llama on this node.". A model file for which X-ray names no model reads
+  "Model link: none. X-ray names no model for this model file.".
 - **The chip** ("Focus: layer 12") is at the right of the readout line, in a row directly above the scene
   that is always two text lines high: it is in sight without scrolling and the scene does not move when it
   comes, goes or changes. The readout line wraps onto the second line and a long chip wraps too; at
-  1024x768 and 1440x1000 neither is cut, also with the longest chip. In a view under about 640 px, or with a
-  very long model name, the line ends in an ellipsis after two lines: the kind of link is its first words and
+  1024x768 and 1440x1000 neither is cut, also with the longest chip, and with the cursor before the load of
+  a model with a name of 33 characters. In a very narrow view (320 px with a name of 33 characters), or
+  with a longer name, the line ends in an ellipsis after two lines: the kind of link is its first words and
   stays, and its tooltip has all of it.
 - **Clearing.** One rule in both tabs: a pick sets a focus when it can and never clears one. Three things
   clear the focus: the chip (in both tabs), choosing a model file that is not linked in the picker of "One

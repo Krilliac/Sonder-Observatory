@@ -73,8 +73,15 @@ describe("the chip of the linked focus", () => {
     });
 
     it("says why nothing is outlined when the model is not shown or is unmapped", () => {
-        expect(words("inference", focus(12, "memory"), { kind: "away" }).chip).toBe("Focus: layer 12 of qwen2.5:7b (model not shown at the cursor)");
-        expect(words("memory", focus(null), { kind: "away" }).chip).toBe("Focus: model qwen2.5:7b (model not shown at the cursor)");
+        // The chip is the short form, without the model's name; its accessible name and title say it in full.
+        const layer = words("inference", focus(12, "memory"), { kind: "away" });
+        expect(layer.chip).toBe("Focus: layer 12 · not at cursor");
+        expect(layer.chipLabel).toBe("Focus: layer 12 of qwen2.5:7b (model not shown at the cursor). Clear the focus in both tabs.");
+        expect(layer.chipTitle).toBe(`Focus: layer 12 of qwen2.5:7b (model not shown at the cursor). ${CHIP_TITLE}.`);
+        const whole = words("memory", focus(null), { kind: "away" });
+        expect(whole.chip).toBe("Focus: model · not at cursor");
+        expect(whole.chipLabel).toBe("Focus: model qwen2.5:7b (model not shown at the cursor). Clear the focus in both tabs.");
+        expect(whole.chipTitle).toBe(`Focus: model qwen2.5:7b (model not shown at the cursor). ${CHIP_TITLE}.`);
         expect(words("memory", focus(12), { kind: "unmapped" }).chip).toBe("Focus: layer 12 (model file unmapped at the cursor)");
     });
 
@@ -103,10 +110,10 @@ describe("the readout line of the linked focus", () => {
     });
 
     it("says there is no linked model, and why", () => {
-        expect(words("memory", null, null, { kind: "none", siModel: null }).readout).toBe("Model link: none. X-ray names no Sonder Inference model for this model file.");
-        expect(words("memory", null, null, { kind: "none", siModel: null }, false, true).readout).toBe("Model link: none. X-ray names no Sonder Inference model for the model files shown.");
-        expect(words("memory", null, null, { kind: "none", siModel: "qwen2.5:7b" }).readout).toBe("Model link: none. No load of qwen2.5:7b by Sonder Inference is in view on this node.");
-        expect(words("inference", null, null, { kind: "none", siModel: null }).readout).toBe("Model link: none. No model file in 3D Memory names a model loaded here.");
+        expect(words("memory", null, null, { kind: "none", siModel: null }).readout).toBe("Model link: none. X-ray names no model for this model file.");
+        expect(words("memory", null, null, { kind: "none", siModel: null }, false, true).readout).toBe("Model link: none. X-ray names no model for these model files.");
+        expect(words("memory", null, null, { kind: "none", siModel: "qwen2.5:7b" }).readout).toBe("Model link: none. No load of qwen2.5:7b on this node.");
+        expect(words("inference", null, null, { kind: "none", siModel: null }).readout).toBe("Model link: none. 3D Memory names no model loaded here.");
     });
 
     it("says that a name two models carry links nothing", () => {

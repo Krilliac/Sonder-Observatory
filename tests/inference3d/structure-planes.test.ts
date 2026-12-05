@@ -203,10 +203,11 @@ describe("derivePipeline: loaded models and structure planes", () => {
         expect(layerOfModel(model.layers[0]!, model.models[0]!)).toBe(true);
     });
 
-    it("a reload under another model instance ID replaces the model and the planes its timing named", () => {
+    it("a reload (unload, then a load under another model instance ID) replaces the model and the planes its timing named", () => {
         const first = [load("m", { total_layers: 4 }, "mdl-1"), mapped("m"), timing(0, { model: "m" }, "mdl-1")];
         expect(derivePipeline(first).layers.map((l) => l.structure)).toEqual([false]);
-        const reloaded = derivePipeline([...first, load("m", { total_layers: 5 }, "mdl-2")]);
+        const unload = ev("model.unload", SI, { model: "m" }, { model_instance_id: "mdl-1" });
+        const reloaded = derivePipeline([...first, unload, load("m", { total_layers: 5 }, "mdl-2")]);
         expect(reloaded.models.map((m) => [m.name, m.modelInstanceId, m.totalLayers])).toEqual([["m", "mdl-2", 5]]);
         expect(reloaded.layers.map((l) => [l.layer, l.structure, l.modelInstanceId])).toEqual([0, 1, 2, 3, 4].map((i) => [i, true, "mdl-2"]));
         // A repeated report of the same load changes nothing.

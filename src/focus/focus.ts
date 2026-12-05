@@ -211,16 +211,24 @@ function text(v: unknown): string | null {
 /** What `LoadedModels.load` and `unload` report: the model the event is about now, and the one that left with it. */
 export interface LoadedChange {
     model: LoadedModel | null;
-    /** A model that is no longer loaded: unloaded, or replaced by a load of its name with another model instance ID. */
+    /**
+     * A model that left the list: unloaded, or replaced in it by a load of its name with another model instance
+     * ID. A load does not unload the instance it replaces here (Sonder Inference can hold two under one name).
+     */
     dropped: LoadedModel | null;
+    /** `unload` only: the model instance ID that is unloaded from now on. Null when the unload tells none. */
+    goneId: string | null;
 }
 
 /**
  * Reads the models Sonder Inference has loaded from the events in replay order. One model per producer stream
- * and name: a load of the same name with another `model_instance_id` is a reload and replaces it, a repeated
- * load report updates it, `model.unload` removes it. A layer timing that names a model no load in view names
- * (the load rotated out of the producer's ring) makes a model without a layer count; a timing that names a model
+ * and name: a load of the same name with another `model_instance_id` replaces it in the list, a repeated load
+ * report updates it, `model.unload` removes it. A layer timing that names a model no load in view names (the
+ * load rotated out of the producer's ring) makes a model without a layer count; a timing that names a model
  * after its `model.unload` does not bring it back (only a new load does).
+ *
+ * A model instance ID is known to be unloaded only from a `model.unload`: one that carries it, or one that names
+ * a model which has it. A newer load of the name does not say so: both instances can be loaded at once.
  *
  * Allocates one small object per model; nothing per event.
  */
@@ -228,6 +236,16 @@ export function createLoadedModels() {
     const byStream = new Map<string, Map<string, LoadedModel>>();
     /** Per stream, the names unloaded and not loaded again: a late timing of such a model makes no model. */
     const unloaded = new Map<string, Set<string>>();
+    /** Per stream, the model instance IDs a `model.unload` was seen for and no load since. */
+    const unloadedIds = new Map<string, Set<string>>();
+    const mark = (into: Map<string, Set<string>>, stream: string, value: string): void => {
+        let set = into.get(stream);
+        if (!set) {
+            set = new Set();
+            into.set(stream, set);
+        }
+        set.add(value);
+    };
     const namesOf = (stream: string): Map<string, LoadedModel> => {
         let names = byStream.get(stream);
         if (!names) {
@@ -251,11 +269,14 @@ export function createLoadedModels() {
         load(e: ObservatoryEvent, stream: string): LoadedChange {
             const name = text(e.attributes.model);
             if (name === null || e.attributes.resident === false) {
-                return { model: null, dropped: null };
+                return { model: null, dropped: null, goneId: null };
             }
             const names = namesOf(stream);
             unloaded.get(stream)?.delete(name);
             const id = text(e.model_instance_id);
+            if (id !== null) {
+                unloadedIds.get(stream)?.delete(id);
+            }
             let model = names.get(name);
             let dropped: LoadedModel | null = null;
             if (model && model.modelInstanceId !== null && id !== null && model.modelInstanceId !== id) {
@@ -276,44 +297,61 @@ export function createLoadedModels() {
             if (typeof total === "number" && Number.isInteger(total) && total > 0) {
                 model.totalLayers = total;
             }
-            return { model, dropped };
+            return { model, dropped, goneId: null };
         },
-        /** A `model.unload` event: the model by its name, else by its model instance ID. */
+        /**
+         * A `model.unload` event: the model by its name, else by its model instance ID. An unload that carries
+         * the ID of another instance than the one listed under the name unloads that instance alone.
+         */
         unload(e: ObservatoryEvent, stream: string): LoadedChange {
             const names = byStream.get(stream);
+            const id = text(e.model_instance_id);
             let name = text(e.attributes.model);
             if (name === null) {
                 // The protocol gives the name; an unload that carries the model instance ID alone is still read.
-                const id = text(e.model_instance_id);
                 for (const model of names?.values() ?? []) {
                     if (id !== null && model.modelInstanceId === id) {
                         name = model.name;
                     }
                 }
             }
-            const dropped = name !== null ? (names?.get(name) ?? null) : null;
+            const listed = name !== null ? (names?.get(name) ?? null) : null;
+            const other = listed !== null && id !== null && listed.modelInstanceId !== null && listed.modelInstanceId !== id;
+            const dropped = other ? null : listed;
             if (dropped && name !== null) {
                 names!.delete(name);
             }
-            if (name !== null) {
-                let gone = unloaded.get(stream);
-                if (!gone) {
-                    gone = new Set();
-                    unloaded.set(stream, gone);
-                }
-                gone.add(name);
+            if (name !== null && !other) {
+                mark(unloaded, stream, name);
             }
-            return { model: null, dropped };
+            const goneId = id ?? dropped?.modelInstanceId ?? null;
+            if (goneId !== null) {
+                mark(unloadedIds, stream, goneId);
+            }
+            return { model: null, dropped, goneId };
+        },
+        /**
+         * True when the layer or operator event is of a model that is known to be unloaded: its model instance
+         * ID was unloaded, or it carries no ID and names a model that was unloaded and not loaded again.
+         */
+        gone(e: ObservatoryEvent, stream: string): boolean {
+            const id = text(e.model_instance_id);
+            if (id !== null) {
+                return unloadedIds.get(stream)?.has(id) === true;
+            }
+            const name = text(e.attributes.model);
+            return name !== null && unloaded.get(stream)?.has(name) === true && byStream.get(stream)?.has(name) !== true;
         },
         /**
          * The model a layer or operator event is about: by `attributes.model`, else by its `model_instance_id`
-         * among the stream's models. Null when the event names no model, one by an ID no model here has, or one
-         * that was unloaded and not loaded again.
+         * among the stream's models. Null when the event names no model, one by an ID no model here has, one
+         * that was unloaded and not loaded again, or another instance of the name than the one listed (its
+         * model instance ID differs): that instance is not known to be unloaded, and is not the listed model.
          */
         of(e: ObservatoryEvent, stream: string): LoadedModel | null {
             const name = text(e.attributes.model);
             const id = text(e.model_instance_id);
-            if (name === null && id === null) {
+            if ((name === null && id === null) || (id !== null && unloadedIds.get(stream)?.has(id) === true)) {
                 return null;
             }
             if (name !== null) {
@@ -327,7 +365,10 @@ export function createLoadedModels() {
                     names.set(name, model);
                 } else if (model.modelInstanceId === null && id !== null) {
                     // The load gave no model instance ID (or is not in view): the model's own events tell it.
+                    // Never the ID of an unloaded instance: such an event is read as of no model, above.
                     model.modelInstanceId = id;
+                } else if (id !== null && model.modelInstanceId !== id) {
+                    return null;
                 }
                 return model;
             }

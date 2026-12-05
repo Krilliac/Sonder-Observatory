@@ -59,11 +59,11 @@ export interface FocusWordsInput {
 }
 
 export interface FocusWords {
-    /** The chip's text; "" for no chip. */
+    /** The chip's text, kept short (it shares two lines with the readout); "" for no chip. */
     chip: string;
-    /** The chip's accessible name: its text and what activating it does. */
+    /** The chip's accessible name: the focus in full (the model's name included) and what activating it does. */
     chipLabel: string;
-    /** The chip's `title`. */
+    /** The chip's `title`: what activating it does, after the focus in full where the chip's text is the short form. */
     chipTitle: string;
     /**
      * The readout line above the scene: the standing link between the models ("Model link: by name, ..."), with
@@ -114,7 +114,8 @@ export function modelRowLink(match: "identity" | "name" | null): string {
     return match === "identity" ? "linked to 3D Memory" : match === "name" ? "linked to 3D Memory by model name only" : "no linked model file in 3D Memory";
 }
 
-function chipText(input: FocusWordsInput): string {
+/** The focus in full, or (`short`) as the chip shows it: without the model's name where the model is not shown. */
+function chipText(input: FocusWordsInput, short: boolean): string {
     const { focus, target } = input;
     if (focus === null || target === null) {
         return "";
@@ -131,6 +132,9 @@ function chipText(input: FocusWordsInput): string {
             // True whatever else is drawn: planes that name no model, or blocks of other layers, are not this layer's.
             return input.tab === "inference" ? `Focus: ${what} (this model has no plane for it here)` : `Focus: ${what} (no blocks for it in view)`;
         case "away":
+            if (short) {
+                return `Focus: ${focus.layer === null ? "model" : what} · not at cursor`;
+            }
             return `Focus: ${focus.layer === null ? what : `${what} of ${focus.model.name}`} (model not shown at the cursor)`;
         case "unmapped":
             return `Focus: ${what} (model file unmapped at the cursor)`;
@@ -150,18 +154,19 @@ function readoutText(input: FocusWordsInput): string {
             return `Model link: ${link.byName ? "by name" : "by instance"}, ${link.names.join("; ")} in ${other}.`;
         case "none":
             if (input.tab === "inference") {
-                return `Model link: none. No model file in ${other} names a model loaded here.`;
+                return `Model link: none. ${other} names no model loaded here.`;
             }
             if (link.siModel !== null) {
-                return `Model link: none. No load of ${link.siModel} by Sonder Inference is in view on this node.`;
+                return `Model link: none. No load of ${link.siModel} on this node.`;
             }
-            return `Model link: none. X-ray names no Sonder Inference model for ${input.several ? "the model files shown" : "this model file"}.`;
+            return `Model link: none. X-ray names no model for ${input.several ? "these model files" : "this model file"}.`;
     }
 }
 
 /** Every word of the linked focus in the state `input`. */
 export function focusWords(input: FocusWordsInput): FocusWords {
-    const chip = chipText(input);
+    const chip = chipText(input, true);
+    const full = chipText(input, false);
     const other = input.tab === "memory" ? "3D Inference" : "3D Memory";
     const cell = input.target?.kind === "layer" && input.target.to > input.target.from;
     const legend = !input.outlined || input.target?.kind !== "layer"
@@ -171,8 +176,8 @@ export function focusWords(input: FocusWordsInput): FocusWords {
           : `Double frame around a plane: the layer in focus, shared with ${other}`;
     return {
         chip,
-        chipLabel: chip === "" ? "" : `${chip}. Clear the focus in both tabs.`,
-        chipTitle: CHIP_TITLE,
+        chipLabel: chip === "" ? "" : `${full}. Clear the focus in both tabs.`,
+        chipTitle: full === chip ? CHIP_TITLE : `${full}. ${CHIP_TITLE}.`,
         readout: readoutText(input),
         legend,
     };

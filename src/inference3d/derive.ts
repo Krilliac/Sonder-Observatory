@@ -62,14 +62,24 @@ const MAX_STAGE_TRANSITIONS = 64;
 export const MAX_STRUCTURE_LAYERS = 512;
 
 /**
- * True when a layer plane belongs to a loaded model: on its stream and of its name, or, for a layer whose events
- * name no model, of its model instance ID.
+ * True when a layer plane belongs to a loaded model: on its stream, of its name and not of another model instance
+ * ID, or, for a layer whose events name no model, of its model instance ID.
  */
 export function layerOfModel(layer: Pick<LayerEntity, "stream" | "model" | "modelInstanceId">, model: Pick<ModelEntity, "stream" | "name" | "modelInstanceId">): boolean {
     if (layer.stream !== model.stream) {
         return false;
     }
-    return layer.model !== null ? layer.model === model.name : layer.modelInstanceId !== null && layer.modelInstanceId === model.modelInstanceId;
+    if (layer.model !== null) {
+        // Another instance of the name (two can be loaded at once) has planes of its own, which are not this model's.
+        const other = layer.modelInstanceId !== null && model.modelInstanceId !== null && layer.modelInstanceId !== model.modelInstanceId;
+        return layer.model === model.name && !other;
+    }
+    return layer.modelInstanceId !== null && layer.modelInstanceId === model.modelInstanceId;
+}
+
+/** Two instances of one model name are two runs of planes: the named planes of one, then those of the other. */
+function instanceOrder(a: LayerEntity, b: LayerEntity): number {
+    return a.model === null || b.model === null ? 0 : (a.modelInstanceId ?? "").localeCompare(b.modelInstanceId ?? "");
 }
 
 export interface DeriveOptions {
@@ -369,18 +379,24 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     /** Models whose planes are keyed by the name, no model instance ID being known yet. */
     const nameKeyed = new Set<LoadedModel>();
     /**
-     * A model that was unloaded, or replaced by a reload, takes the planes of the layer events that name it with
-     * it. Planes of events that name no model stay, as they always did, and belong to no model from then on.
+     * A model that was unloaded takes the planes of the layer events that name it with it: the planes it owns,
+     * and those of its model instance ID. Planes of events that name no model stay, as they always did, and
+     * belong to no model from then on.
      */
-    const dropLayers = (gone: LoadedModel | null): void => {
-        if (gone === null) {
-            return;
-        }
+    const dropLayers = (stream: string, gone: LoadedModel | null, goneId: string | null): void => {
         for (const [id, owner] of layerOwner) {
             if (owner === gone) {
                 layerOwner.delete(id);
                 if (layers.get(id)?.model != null) {
                     layers.delete(id);
+                }
+            }
+        }
+        if (goneId !== null) {
+            for (const [id, l] of layers) {
+                if (l.stream === stream && l.model !== null && l.modelInstanceId === goneId) {
+                    layers.delete(id);
+                    layerOwner.delete(id);
                 }
             }
         }
@@ -437,9 +453,29 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 instanceModel.set(tupleKey("model-instance", stream, e.model_instance_id), m);
             }
             if (t === "model.load.completed") {
-                dropLayers(loaded.load(e, stream).dropped);
+                // A load of a name under another model instance ID replaces the model in the list and unloads
+                // nothing: the planes of the instance before it stay, as a run of their own that no model owns.
+                const change = loaded.load(e, stream);
+                if (change.dropped !== null) {
+                    nameKeyed.delete(change.dropped);
+                    for (const [id, owner] of layerOwner) {
+                        if (owner === change.dropped) {
+                            layerOwner.delete(id);
+                        }
+                    }
+                }
+                // Timing of this instance that came before its load (the model was known under another ID).
+                const now = change.model;
+                if (now !== null && now.modelInstanceId !== null) {
+                    for (const l of layers.values()) {
+                        if (l.stream === stream && l.model === now.name && l.modelInstanceId === now.modelInstanceId) {
+                            layerOwner.set(l.id, now);
+                        }
+                    }
+                }
             } else if (t === "model.unload") {
-                dropLayers(loaded.unload(e, stream).dropped);
+                const change = loaded.unload(e, stream);
+                dropLayers(stream, change.dropped, change.goneId);
             }
             const b = str(e.attributes.backend);
             if (b) {
@@ -535,11 +571,12 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             // An event that names its model keeps that model's planes apart from another model's on the stream.
             const named = str(e.attributes.model);
             const eventInstanceId = str(e.model_instance_id);
+            // Timing of a model instance that is known to be unloaded (a `model.unload` was seen for it) is late:
+            // it draws nothing. A newer load of the name is no such proof, and neither is another model instance
+            // ID than the listed model's: that timing is drawn, as a run of planes of its own.
+            const stale = loaded.gone(e, stream);
             // The loaded model the event is about. A model known without a model instance ID takes the event's.
-            const owner = loaded.of(e, stream);
-            // Timing that names a loaded model under another model instance ID is of an earlier load of the name,
-            // which is no longer loaded: it draws nothing, and takes nothing from the model loaded now.
-            const stale = named !== null && owner !== null && eventInstanceId !== null && owner.modelInstanceId !== null && eventInstanceId !== owner.modelInstanceId;
+            const owner = stale ? null : loaded.of(e, stream);
             if (index !== null && index >= 0 && !stale) {
                 // Timing that names a loaded model is that model's whether or not the event also carries the model
                 // instance ID: both kinds land on one plane per layer, under the id a structure plane has.
@@ -980,7 +1017,9 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     const owners = new Set(layerOwner.values());
     const unowned = new Set<string>();
     for (const l of layers.values()) {
-        if (!layerOwner.has(l.id)) {
+        // A plane that names its model and carries a model instance ID is known to be of that instance, not of
+        // a listed model: only a plane that cannot be told apart keeps the stream as it is.
+        if (!layerOwner.has(l.id) && (l.model === null || l.modelInstanceId === null)) {
             unowned.add(l.stream);
         }
     }
@@ -1129,7 +1168,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         omittedFinished: allRequests.length - requestList.length,
         chunks: chunks.slice(-MAX_CHUNKS),
         kvPools: [...kv.values()].sort((a, b) => a.nodeId.localeCompare(b.nodeId) || a.stream.localeCompare(b.stream)),
-        layers: [...layers.values()].sort((a, b) => a.stream.localeCompare(b.stream) || (a.model ?? "").localeCompare(b.model ?? "") || a.layer - b.layer),
+        layers: [...layers.values()].sort((a, b) => a.stream.localeCompare(b.stream) || (a.model ?? "").localeCompare(b.model ?? "") || instanceOrder(a, b) || a.layer - b.layer),
         operators: [...operators.values()].sort(
             (a, b) => a.stream.localeCompare(b.stream) || (a.layer ?? -1) - (b.layer ?? -1) || a.operator.localeCompare(b.operator),
         ),
