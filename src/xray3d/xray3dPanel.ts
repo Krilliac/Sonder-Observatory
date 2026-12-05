@@ -328,6 +328,8 @@ export class Xray3dPanel {
     private inView: Xray3dModel[] = [];
     /** "All models": the models shown together, with their rows and scales. Empty in "One model". */
     private shown: ShownModel[] = [];
+    /** Names of all listed models, including unmapped ones named only in the legend. */
+    private listedLabels = new Map<string, string>();
     /** "All models": per GPU column of the layout, its adapter and whose it is. */
     private gpuShown: ShownGpu[] = [];
     /** "All models": whose GPU memory the columns and the list show, one entry per process of the models shown. */
@@ -691,7 +693,8 @@ export class Xray3dPanel {
         let fallback: string;
         if (all) {
             // Every model in view, one behind another: each with its own rows and its own scale.
-            const together = showModels(this.inView, modelShortLabels(view.models), this.colourChosen);
+            this.listedLabels = modelShortLabels(view.models);
+            const together = showModels(this.inView, this.listedLabels, this.colourChosen);
             this.shown = together.shown;
             this.model = null;
             this.rows = together.shown.flatMap((s) => s.rows);
@@ -1058,7 +1061,7 @@ export class Xray3dPanel {
                 shown: this.shown,
                 by: this.scale.by,
                 listed: this.view.models,
-                labels: modelShortLabels(this.view.models),
+                labels: this.listedLabels,
                 synthetic: (m) => isSynthetic(this.view, m),
                 scene: !this.webgl ? "none" : this.contextLost ? "lost" : "webgl",
                 only: this.activeFilter(),
@@ -1269,6 +1272,7 @@ export class Xray3dPanel {
             selectedId: this.outcome.kind === "row" ? this.outcome.rowId : null,
             colour: this.scale,
             colourOf: (row) => this.scaleOf(row),
+            changeSample: words.changeSample,
             modelColumn: true,
             ...(words.nameHead === null ? {} : { nameHead: words.nameHead }),
             caption: words.caption,

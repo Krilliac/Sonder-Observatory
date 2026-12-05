@@ -7,7 +7,7 @@
  * SYNTHETIC: the models are written out here; no recording is read.
  */
 import type { XrayGpuAdapter } from "../../src/xray/model";
-import { layoutModels, type MemoryLayout } from "../../src/xray3d/layout";
+import { layoutModels, MODEL_LABEL_MAX, type MemoryLayout } from "../../src/xray3d/layout";
 import { instanceProcessKey, type Xray3dModel, type Xray3dProcess } from "../../src/xray3d/model";
 import { changeReported, changeText, faultsTitleText, faultsTraced, rowFacts, type MemoryRow } from "../../src/xray3d/readout";
 import { gpuOwners, modelParts, modelShortLabels, modelsInView, showModels, shownGpu, type ShownModel } from "../../src/xray3d/showAll";
@@ -61,7 +61,7 @@ export interface Case {
 
 const SECOND = 1_000_000_000;
 
-function buildModel(mode: Mode, i: number, names: Names, traced: boolean): Xray3dModel {
+function buildModel(mode: Mode, i: number, names: Names, traced: boolean, twinFile: string): Xray3dModel {
     const twin = i < 2 && names !== "files";
     const instance = i === 1 && (names === "instances" || names === "nodes") ? "xr-b" : "xr-a";
     const mapping = names === "instances" || names === "nodes" ? (i < 2 ? 1 : i + 1) : i + 1;
@@ -70,7 +70,7 @@ function buildModel(mode: Mode, i: number, names: Names, traced: boolean): Xray3
         instance,
         mapping,
         node: i === 1 && names === "nodes" ? "host-2" : "host",
-        modelFile: twin ? "m.gguf" : `m${i}.gguf`,
+        modelFile: twin ? twinFile : `m${i}.gguf`,
         model: `model-${i}`,
         hardFaultTracing: traced ? "on" : null,
         lastSampleNs: 100 * SECOND,
@@ -115,7 +115,8 @@ function nameOf(spec: Spec): string {
 }
 
 export function buildCase(spec: Spec): Case | null {
-    const models = spec.modes.map((mode, i) => buildModel(mode, i, spec.names, spec.faults === "all" || (spec.faults === "first" && i === 0)));
+    const twinFile = spec.names === "mappings" && spec.modes.length === 4 ? "synthetic-model-with-a-file-name-long-enough-to-shorten-in-the-scene.gguf" : "m.gguf";
+    const models = spec.modes.map((mode, i) => buildModel(mode, i, spec.names, spec.faults === "all" || (spec.faults === "first" && i === 0), twinFile));
     const inView = modelsInView(models);
     const labels = modelShortLabels(models);
     const together = showModels(inView, labels, spec.chosen);
@@ -186,7 +187,7 @@ export function buildCase(spec: Spec): Case | null {
     }
     // The summary after its first sentence, cut where each model's own part begins.
     const segments = new Map<string, string>();
-    const starts = shown.map((s) => words.summary.indexOf(`${s.label} on ${s.model.node}`));
+    const starts = shown.map((s) => words.summary.indexOf(`${s.label}${s.nodeQualified ? "" : ` on ${s.model.node}`} (synthetic data):`));
     if (starts.every((at, i) => at >= 0 && (i === 0 || at > starts[i - 1]!))) {
         shown.forEach((s, i) => segments.set(s.model.key, words.summary.slice(starts[i]!, starts[i + 1] ?? words.summary.length)));
     }
@@ -243,7 +244,6 @@ export interface Rule {
 const broke = (t: Said, why: string): string => `${t.where}: "${t.text.length > 160 ? `${t.text.slice(0, 160)}...` : t.text}" (${why})`;
 const tensorsMode = (s: ShownModel): boolean => s.model.mode === "tensors";
 const count = (text: string, part: string): number => text.split(part).length - 1;
-const sameSet = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && [...a].sort().join("\u0001") === [...b].sort().join("\u0001");
 /** "A", "A and B", "A, B and C": the names a sentence gives. */
 const listed = (names: readonly string[]): string => (names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]!}`);
 
@@ -403,8 +403,10 @@ export const RULES: Rule[] = [
             if (scene && drawn > 1 && !c.words.legend.some((e) => e.text.startsWith("Back to front: the models one behind another"))) {
                 out.push("legend: nothing says how the models stand");
             }
-            if (c.words.canvasLabel !== `3D memory map of ${n} models`) {
-                out.push(broke({ where: "canvas label", text: c.words.canvasLabel }, `${n} models are in view`));
+            const map = scene ? `3D memory map of ${drawn} ${drawn === 1 ? "model" : "models"}` : "3D memory map";
+            const nothing = scene && n > drawn ? `. ${n - drawn} ${n - drawn === 1 ? "model has" : "models have"} nothing to draw.` : "";
+            if (c.words.canvasLabel !== map + nothing) {
+                out.push(broke({ where: "canvas label", text: c.words.canvasLabel }, `${drawn} of ${n} models have blocks, scene ${c.spec.scene}`));
             }
             return out;
         },
@@ -441,7 +443,14 @@ export const RULES: Rule[] = [
             }
             if (c.spec.scene === "webgl") {
                 const inScene = c.said.filter((t) => t.where === "scene name").map((t) => t.text);
-                if (!sameSet(inScene, c.drawn.map((s) => s.label))) {
+                const named = c.drawn.every(({ label, model }, i) => {
+                    const name = inScene[i] ?? "";
+                    if (label.length <= MODEL_LABEL_MAX) return name === label;
+                    // The grid's long twins share a file and differ by mapping. Check their visible ends independently of the layout cut.
+                    const [start, end] = name.split("…");
+                    return name.length <= MODEL_LABEL_MAX && !!start && !!end && label.startsWith(start) && label.endsWith(end) && end.endsWith(` · mapping ${model.mapping}`);
+                });
+                if (!named || new Set(inScene).size !== inScene.length || inScene.length !== c.drawn.length) {
                     out.push(`scene names: ${inScene.join(" | ")} (the models with blocks are ${c.drawn.map((s) => s.label).join(" | ")})`);
                 }
             }

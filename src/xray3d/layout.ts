@@ -674,8 +674,37 @@ export const MODEL_LABEL_GAP = 0.5;
 export function modelGap(drawn: number): number {
     return MODEL_GAP + MODEL_GAP_STEP * Math.max(0, drawn - 2);
 }
-/** A model's name in the scene is cut to this many characters. */
+/** A model's name in the scene is cut to this many UTF-16 code units. */
 export const MODEL_LABEL_MAX = 48;
+
+/**
+ * Scene names, shortened in the middle so mapping and node suffixes survive. Short names stay unchanged;
+ * collisions after shortening get a number in the omitted middle, assigned in full-name order.
+ * Both cut boundaries keep surrogate pairs intact. At most four names are used by a scene.
+ */
+export function sceneModelLabels(names: readonly string[]): string[] {
+    const labels = new Map(names.filter((name) => name.length <= MODEL_LABEL_MAX).map((name) => [name, name]));
+    const used = new Set(labels.values());
+    const cut = (name: string, middle: string): string => {
+        const keep = MODEL_LABEL_MAX - middle.length;
+        const start = name.slice(0, Math.ceil(keep / 2)).replace(/[\uD800-\uDBFF]$/, "");
+        const end = name.slice(-Math.floor(keep / 2)).replace(/^[\uDC00-\uDFFF]/, "");
+        return `${start}${middle}${end}`;
+    };
+    for (const name of [...new Set(names)].sort()) {
+        if (labels.has(name)) {
+            continue;
+        }
+        let label = cut(name, "…");
+        let number = 1;
+        while (used.has(label)) {
+            label = cut(name, `…${number++}…`);
+        }
+        used.add(label);
+        labels.set(name, label);
+    }
+    return names.map((name) => labels.get(name)!);
+}
 
 /** One model of a layout of several: the model, the name its gap label carries and whose GPU columns it shares. */
 export interface ModelPart {
@@ -730,6 +759,9 @@ const KIND_ORDER: readonly LabelAnchor["kind"][] = ["model", "cap", "row", "gpu"
  */
 export function layoutModels(parts: readonly ModelPart[], gpuByProcess: ReadonlyMap<string, readonly XrayGpuAdapter[]>): MemoryLayout {
     const subs = parts.map((p) => layoutModel(p.model, []));
+    const drawnNames = parts.filter((_, i) => subs[i]!.blockBounds !== null).map((p) => p.label);
+    const shortNames = sceneModelLabels(drawnNames);
+    const names = new Map(drawnNames.map((name, i) => [name, shortNames[i]!]));
     const depthOf = (b: Bounds): number => b.max[2] - b.min[2];
     const drawn = subs.filter((s) => s.blockBounds !== null);
     const gap = modelGap(drawn.length);
@@ -767,10 +799,9 @@ export function layoutModels(parts: readonly ModelPart[], gpuByProcess: Readonly
         const bounds: Bounds = { min: [bb.min[0], bb.min[1], bb.min[2] + dz], max: [bb.max[0], bb.max[1], bb.max[2] + dz] };
         models.push({ key: part.model.key, first, count: sub.blocks.length, mode: sub.mode, rows: sub.rows.map((r) => r.group), bounds });
         plates.push(bounds);
-        const name = part.label.length > MODEL_LABEL_MAX ? `${part.label.slice(0, MODEL_LABEL_MAX - 1)}…` : part.label;
         // At the back right corner, where the text ends. From the default view (a little from the left) the back edge
         // of a model rises towards the right on screen, so a name that ends at its highest point is clear of all of it.
-        labels.push({ id: `model:${i}`, text: name, kind: "model", x: bounds.max[0], y: bounds.max[1], z: bounds.min[2] - MODEL_LABEL_GAP });
+        labels.push({ id: `model:${i}`, text: names.get(part.label)!, kind: "model", x: bounds.max[0], y: bounds.max[1], z: bounds.min[2] - MODEL_LABEL_GAP });
         for (const l of sub.labels) {
             const moved: LabelAnchor = { ...l, id: `m${i}:${l.id}`, z: l.z + dz };
             delete moved.alt;
