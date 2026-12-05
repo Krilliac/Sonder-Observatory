@@ -91,8 +91,10 @@ The pipeline view (the default) is the view it was before the token
 alternatives ridge, and it reads nothing of the ridge. Everything the ridge
 adds is in the "Token alternatives" section below the scene, behind the
 "Token alternatives" button of the camera row, or in the view that button
-opens. The section and the button exist only when there are candidates
-events at the cursor.
+opens. The section and the button are always in the document. Both are
+hidden while there are no candidates events at the cursor, and the button is
+also hidden while the shown request has a single row or the scene cannot
+draw.
 
 - Pipeline view (the default, and after "Reset view"): beside Output, the
   bars of the newest token that has a candidates event among the last 40
@@ -116,7 +118,16 @@ events at the cursor.
   legend entry for the bars reads "top alternatives of the newest token that
   has a candidates event"; it read "of the latest token", which was not what
   was drawn. And the selection readout of a token that is a row of the shown
-  ridge also names its candidates and the rank of the sampled token.
+  ridge also names its candidates and the rank of the sampled token. That
+  readout lasts as long as the token is one of the shown rows (up to 32),
+  which is longer than the token is one of the pipeline's token entities.
+  Select the bars beside Output and let the next token with a candidates
+  event arrive: the readout still describes the selected token, where it
+  read "The selected entity does not exist at the replay cursor." before. It
+  reads that again once the token is no longer a shown row. "Scene entities"
+  and the mark in the scene keep the pipeline's rule in the pipeline view,
+  so the token is not listed or marked there. `pipeline-parity.test.ts` pins
+  the readout at the end of each recording and across such a cursor advance.
 - Token alternatives view: the "Token alternatives" button in the camera row
   cuts to a close framing of the block (no camera animation) and draws every
   row of one request, up to 32. Candidates run across a row, most probable
@@ -136,9 +147,10 @@ events at the cursor.
   change (`ridgeFor`) and the legend, the note, the button and the scene
   follow the answer. The scene decides no view: it draws the rows it is
   handed, or the pipeline's bars when it is handed none.
-- The button is there only when the shown ridge has more than one row and
-  the canvas is live. It is a toggle (`aria-pressed`), reachable by
-  keyboard, and "Reset view" also leaves the view. The wish is kept while
+- The button is shown only when the shown ridge has more than one row and
+  the canvas is live, and is hidden otherwise. It is a toggle
+  (`aria-pressed`), reachable by keyboard: pressing it again leaves the
+  view, and so does "Reset view". The wish is kept while
   scrubbing: when the ridge at the cursor has one row or none the pipeline
   view is drawn, and the Token alternatives view returns with the rows. When
   the button hides while it has the keyboard focus, the focus moves to
@@ -250,7 +262,24 @@ events at the cursor.
   panel's input carries no recording identity, so a reset needs a session
   key from the integrator. Two producer streams that use the same request
   id read the same in the labels. A producer that sends more than 16
-  candidates has its ranks counted over the 16 kept.
+  candidates has its ranks counted over the 16 kept. A stream that sends no
+  request id and sends a token's candidates event before its token event
+  gets a row made from the candidates event alone: the row shows what that
+  event carried, so the probability and the text of the sampled token from
+  the later token event are missing, and the row's event is the candidates
+  event. Sonder Inference sends the token event first and a request id, so
+  it is not affected; `token-ridge.test.ts` pins the behaviour. In a live
+  stream, when the shown request ends and the next request has a single
+  candidates event, the Token alternatives view returns to the pipeline
+  view until that request's second row arrives. The button is hidden for
+  that time, and the focus moves to "Reset view" if the button had it.
+  Whether to hold the previous request's rows until then is a UX decision.
+  Two costs are not measured: `derivePipeline` resolves the request key of
+  a candidates event twice, and the panel scans the visible events
+  backwards for the request labels whenever the shown rows change. And
+  "Reset view" frames the pipeline at once while the ridge rows leave with
+  the scene's next update, which can be up to 100 ms later
+  (`SCENE_UPDATE_INTERVAL_MS`).
 
 ## Evidence
 

@@ -1168,8 +1168,10 @@ export class InferenceScene {
                 });
             }
             // One label names the block: a caption on the floor in front of the newest row. Its text arrives finished.
+            // The id carries the text: the label layer places the labels again only when an id, a rounded place, a
+            // visibility or the selection changes (`placeProjectedLabels`), so every label's id has to fix its text.
             this.labels.push({
-                id: "ridge",
+                id: `ridge:${ridge.label}`,
                 text: ridge.label,
                 kind: "ridge",
                 at: new Vector3(block.x0 + block.width / 2, block.base - 0.2, block.zFront + RIDGE_LABEL_GAP),

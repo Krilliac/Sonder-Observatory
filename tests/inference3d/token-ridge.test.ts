@@ -586,6 +586,48 @@ describe("token ridge: which request is shown", () => {
         expect(wordsOf(derivePipeline(rec.events)).note).toContain("1 output event of this stream and session arrived after its newest candidates event.");
     });
 
+    it("a requestless row is what its candidates event carried: a token event that arrives after it does not fill the row in (a known limit)", () => {
+        // Off-protocol for Sonder Inference, which sends the token event first and a request id. Documented in
+        // docs/integration/inference3d.md ("Open points"); this pins it so that a change is a deliberate one.
+        const candidatesFirst = (request: string | null) => {
+            const rec = new Recording().start();
+            if (request !== null) {
+                rec.request(request);
+            }
+            const candidates = rec.push(
+                "inference.sampling.candidates",
+                { index: 0, sampled_token_id: 1001, candidates: [{ token_id: 1000, probability: 0.7 }, { token_id: 1001, probability: 0.2 }] },
+                { request },
+            );
+            const before = derivePipeline(rec.events).tokenRidge;
+            const token = rec.push("inference.token.generated", { index: 0, unit: "token", count: 1, probability: 0.2, token_id: 1001, text: "late" }, { request });
+            return { candidates, token, before, after: derivePipeline(rec.events).tokenRidge };
+        };
+        const requestless = candidatesFirst(null);
+        expect(requestless.after).toHaveLength(1);
+        // The row after the token event is the row before it.
+        expect(requestless.after).toEqual(requestless.before);
+        expect(requestless.after[0]!).toMatchObject({
+            requestId: "",
+            eventId: requestless.candidates.event_id,
+            candidatesEventId: requestless.candidates.event_id,
+            probability: null,
+            // From the candidates event's own `sampled_token_id`; the token event's text is not used.
+            sampledRank: 1,
+            sampledLabel: "token 1001",
+        });
+        // With a request id the same two events make a row that has the token event's probability and text.
+        const withRequest = candidatesFirst("r1");
+        expect(withRequest.after[0]!).toMatchObject({
+            requestId: "r1",
+            eventId: withRequest.token.event_id,
+            candidatesEventId: withRequest.candidates.event_id,
+            probability: 0.2,
+            sampledRank: 1,
+            sampledLabel: '"late"',
+        });
+    });
+
     it("keeps the requestless candidates of two producer streams apart although they share a session id", () => {
         const rec = new Recording().start();
         rec.push("inference.sampling.candidates", { index: 0, candidates: [{ probability: 0.7 }] }, { session: "shared" });

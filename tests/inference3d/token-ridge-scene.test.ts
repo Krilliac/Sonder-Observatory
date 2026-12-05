@@ -14,6 +14,7 @@ import { Vector2, Vector3, type LineSegments, type Mesh, type MeshStandardMateri
 import { derivePipeline } from "../../src/inference3d/derive";
 import { deepSyntheticFixture, ollamaPoolFixture, tokenRidgeFixture } from "../../src/inference3d/fixtures";
 import { TOKEN_RIDGE_ROWS, type PipelineModel, type TokenCandidates, type TokenRidgeRow } from "../../src/inference3d/model";
+import { placeProjectedLabels } from "../../src/inference3d/panelViews";
 import {
     InferenceScene,
     layoutScene,
@@ -51,7 +52,8 @@ function fakeRenderer(canvas: FakeCanvas) {
         setPixelRatio: vi.fn(),
         setSize: vi.fn((w: number, h: number) => size.set(w, h)),
         getSize: (v: Vector2) => v.copy(size),
-        render: vi.fn(),
+        // Like the real renderer, a render brings the camera's world matrix up to date; the labels are projected with it.
+        render: vi.fn((_scene: Object3D, camera: PerspectiveCamera) => camera.updateMatrixWorld()),
         dispose: vi.fn(),
         forceContextLoss: vi.fn(),
     };
@@ -70,6 +72,35 @@ const PALETTE: ScenePalette = {
     error: "#EF4444",
     selected: "#FFFFFF",
 };
+
+/** Stand-in for the label layer and its spans: only what `placeProjectedLabels` and `h` use. */
+class FakeLabel {
+    className = "";
+    textContent = "";
+    children: FakeLabel[] = [];
+    private parent: FakeLabel | null = null;
+    setAttribute(): void {}
+    append(...items: FakeLabel[]): void {
+        for (const item of items) {
+            item.parent = this;
+            this.children.push(item);
+        }
+    }
+    replaceChildren(...items: FakeLabel[]): void {
+        this.children = [];
+        this.append(...items);
+    }
+    remove(): void {
+        if (this.parent) {
+            this.parent.children = this.parent.children.filter((c) => c !== this);
+            this.parent = null;
+        }
+    }
+    /** A probe of a layer label: any size that is not zero counts as measured. */
+    getBoundingClientRect() {
+        return { width: 12, height: 15 };
+    }
+}
 
 interface Harness {
     scene: InferenceScene;
@@ -362,12 +393,39 @@ describe("token alternatives: ridge view", () => {
         const h = makeScene();
         showRidge(h, model);
         const label = h.frames.at(-1)!.find((l) => l.kind === "ridge");
-        expect(label).toMatchObject({ id: "ridge", text: "Token alternatives · request req-ridge-ids" });
+        // The id carries the text, so the label layer never keeps a text under an id that now means another one.
+        expect(label).toMatchObject({ id: "ridge:Token alternatives · request req-ridge-ids", text: "Token alternatives · request req-ridge-ids" });
         // The label is the text the scene was given, whatever it is.
         show(h, model, null, { rows: model.tokenRidge, label: "a label made elsewhere" });
-        expect(h.frames.at(-1)!.find((l) => l.kind === "ridge")!.text).toBe("a label made elsewhere");
+        expect(h.frames.at(-1)!.find((l) => l.kind === "ridge")).toMatchObject({ id: "ridge:a label made elsewhere", text: "a label made elsewhere" });
         show(h, model);
         expect(h.frames.at(-1)!.some((l) => l.kind === "ridge")).toBe(false);
+    });
+
+    it("the label layer shows the label of the rows shown now, also when nothing else about the labels changed", () => {
+        // The labels are placed by `placeProjectedLabels`, which does nothing while its stamp (the selection, and each
+        // label's id, rounded place and visibility) is unchanged. So this runs the scene's labels through it twice.
+        vi.stubGlobal("document", { createElement: () => new FakeLabel() });
+        const model = derivePipeline(tokenRidgeFixture());
+        const h = makeScene();
+        const layer = new FakeLabel();
+        const place = (labels: ProjectedLabel[], stamp: string) => placeProjectedLabels(layer as unknown as HTMLElement, labels, stamp, null);
+        const shown = () => layer.children.filter((c) => c.className.split(" ").includes("i3d-label-ridge")).map((c) => c.textContent);
+        const placeOf = (labels: ProjectedLabel[]) => labels.filter((l) => l.kind === "ridge").map((l) => [Math.round(l.x), Math.round(l.y), l.visible]);
+
+        showRidge(h, model);
+        const first = h.frames.at(-1)!;
+        const stamp = place(first, "");
+        expect(stamp, "the labels were measured, so the stamp is kept").not.toBe("");
+        expect(shown()).toEqual(["Token alternatives · request req-ridge-ids"]);
+
+        // The same rows under another label: the label stays where it was, and nothing else moves.
+        show(h, model, null, { rows: model.tokenRidge, label: "Token alternatives · request another" });
+        const second = h.frames.at(-1)!;
+        expect(placeOf(second)).toEqual(placeOf(first));
+        expect(placeOf(second)).toEqual([[expect.any(Number), expect.any(Number), true]]);
+        place(second, stamp);
+        expect(shown()).toEqual(["Token alternatives · request another"]);
     });
 
     it("marks a selected row with a frame around that row only and a block at each end, apart from the sampled marks", () => {

@@ -742,10 +742,15 @@ test.describe("3D Inference: token alternatives", () => {
         await scrubTo(page, 300);
         await expect.poll(() => ridge(page)).toEqual({ rows: 6, newestIndex: 5, requestId: "req-ridge-noids" });
         await expect.poll(async () => (await drawn(page))?.rows).toBe(6);
+        await expect(page.locator(".i3d-labels .i3d-label-ridge")).toHaveText("Token alternatives · request req-ridge-noids");
         // At 80% the request in flight has 18 tokens with candidates; the selected token is not among them yet.
         await scrubTo(page, 800);
         await expect.poll(() => ridge(page)).toEqual({ rows: 18, newestIndex: 17, requestId: "req-ridge-ids" });
         await expect.poll(async () => (await drawn(page))?.rows).toBe(18);
+        // The label on the canvas names the request that the note and the legend name at this cursor.
+        await expect(ridgeSection(page).getByTestId("ridge-note")).toContainText("Request req-ridge-ids: 18 candidates events at the cursor");
+        await expect(legend(page)).toContainText("candidates event of request req-ridge-ids");
+        await expect(page.locator(".i3d-labels .i3d-label-ridge")).toHaveText("Token alternatives · request req-ridge-ids");
         expect((await drawn(page))!.view, "the chosen view returns with the ridge").toBe("ridge");
         await scrubTo(page, 1000);
         await expect.poll(() => ridge(page)).toEqual(ALL);

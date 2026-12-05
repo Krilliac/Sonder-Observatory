@@ -66,7 +66,7 @@ export function createCameraControls(onAction: (action: CameraAction) => void): 
             class: "small i3d-ridge-btn",
             "data-camera": "ridge",
             "aria-pressed": "false",
-            title: "Show the token alternatives rows close up (Reset view returns to the pipeline)",
+            title: "Token alternatives close up (press again or Reset view for the pipeline)",
             hidden: true,
             text: "Token alternatives",
         }),

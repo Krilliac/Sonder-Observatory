@@ -282,7 +282,11 @@ selected token, so none of them needs colour. "Reset view" returns to the
 pipeline. The legend names what the current view draws, and the "Token
 alternatives" table gives the rows of that view as text, also without WebGL.
 The switch is a cut: the camera does not travel and the rows appear in
-place. The pipeline view itself is unchanged by all of this.
+place. The pipeline view itself is as it was, with two declared exceptions.
+The legend entry for the bars beside Output says "newest token that has a
+candidates event" where it said "latest token". And the readout of a selected
+token that is one of the shown rows also names its candidates and the rank of
+the sampled token, for as long as it is one of those rows.
 
 ## Visual system
 

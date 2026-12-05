@@ -394,7 +394,7 @@ export interface PipelineModel {
     tokenRidgeKey: string | null;
     /**
      * Every kept ridge source by its key: the request entity id, or a stream-and-session key for requestless
-     * events (the MAX_RIDGE_REQUESTS of ./derive with the most recent candidates events).
+     * events (the MAX_RIDGE_REQUESTS sources with the most recent candidates events).
      */
     tokenRidgeSources: ReadonlyMap<string, TokenRidgeSource>;
     /** Counts per ridge group, by the same keys. Never trimmed: a group dropped from `tokenRidgeSources` keeps its counts. */

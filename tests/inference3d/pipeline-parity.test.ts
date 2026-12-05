@@ -31,7 +31,7 @@ import { Vector2, type Mesh, type MeshStandardMaterial, type Object3D, type Pers
 import { derivePipeline, MAX_TOKENS } from "../../src/inference3d/derive";
 import { deepSyntheticFixture, ollamaPoolFixture, tokenRidgeFixture } from "../../src/inference3d/fixtures";
 import type { PipelineModel, TokenCandidates } from "../../src/inference3d/model";
-import { buildEntityRows, buildRidgeEntityRows, ridgeReadoutRow } from "../../src/inference3d/panelEntities";
+import { buildEntityRows, buildRidgeEntityRows, renderFallbackTable, renderSelectionPanel, ridgeReadoutRow } from "../../src/inference3d/panelEntities";
 import { renderLegend, renderPipelineSummary } from "../../src/inference3d/panelViews";
 import { InferenceScene, layoutScene, PLANE_DEPTH, type RidgeViewInput, type ScenePalette } from "../../src/inference3d/scene";
 import { chooseTokenRidge, ridgeCandidatesText, ridgeWords, ridgeWordsInput, sampledRankText, tokenRidgeRowId } from "../../src/inference3d/tokenRidge";
@@ -179,6 +179,9 @@ class FakeElement extends FakeNode {
         this.attrs.set(name, String(value));
     }
 
+    /** The evidence buttons of the selection readout take a listener; nothing here clicks them. */
+    addEventListener(): void {}
+
     append(...items: (FakeNode | string)[]): void {
         for (const item of items) {
             this.childNodes.push(typeof item === "string" ? new FakeText(item) : item);
@@ -189,6 +192,14 @@ class FakeElement extends FakeNode {
         this.childNodes.length = 0;
         this.append(...items);
     }
+}
+
+/** A rendered tree as nested [tag, class, text or children]: enough to tell two renders apart. */
+function outline(node: FakeNode): unknown {
+    if (!(node instanceof FakeElement)) {
+        return node.textContent;
+    }
+    return [node.tagName, node.className, node.childNodes.length === 0 ? node.textContent : node.childNodes.map(outline)];
 }
 
 function legendItems(model: PipelineModel): string[] {
@@ -659,5 +670,74 @@ describe("pipeline view parity with the view before the ridge", () => {
             }
         }
         expect(checked).toBeGreaterThan(3);
+    });
+
+    it("D1 as the cursor advances: a selected token keeps its readout while it is a row of the shown ridge, after the pipeline's rows stopped listing it", () => {
+        const rec = new Recording().start().request("r1");
+        for (let i = 0; i < 40; i += 1) {
+            rec.token("r1", i);
+        }
+        const MISSING = "The selected entity does not exist at the replay cursor.";
+        /** The cursor just after the candidates event of token `tokens - 1`, with `selected` selected. */
+        const at = (tokens: number, selected: string | null) => {
+            const visible = rec.events.slice(0, 3 + tokens * 2);
+            const model = derivePipeline(visible, { nowNs: visible.at(-1)!.mono_ns });
+            const pipeline = buildEntityRows(guarded(model), visible, (ns) => `${ns}`);
+            const choice = chooseTokenRidge(model, selected);
+            const entities = buildRidgeEntityRows(choice.rows, new Map(model.requests.map((r) => [r.id, r.requestId])));
+            const row = choice.rows.find((r) => tokenRidgeRowId(r) === selected);
+            const readout = selected === null ? undefined : ridgeReadoutRow(selected, pipeline, choice.rows, entities);
+            // What the view before the ridge showed for this selection: the readout looked up in the pipeline's rows alone.
+            const panel = new FakeElement("div");
+            renderSelectionPanel(panel as unknown as HTMLElement, selected, pipeline, new Map(), () => undefined);
+            return { model, pipeline, choice, entities, row, readout, before: panel.textContent };
+        };
+
+        // Token 2 is the newest token with a candidates event: its bars stand beside Output. Select it there.
+        const selected = oracleLatest(at(3, null).model)!.id;
+        const first = at(3, selected);
+        expect(first.pipeline.has(selected)).toBe(true);
+        expect(first.before).not.toContain(MISSING);
+        expect(first.readout!.measures).toBe(`${first.pipeline.get(selected)!.measures}: ${ridgeCandidatesText(first.row!)} · ${sampledRankText(first.row!)}`);
+
+        // The next token with a candidates event arrives. The pipeline's rows no longer list token 2, and the view
+        // before the ridge said so. Here the readout stays: token 2 is still a row of the shown ridge.
+        const next = at(4, selected);
+        expect(oracleLatest(next.model)!.id).not.toBe(selected);
+        expect(next.pipeline.has(selected)).toBe(false);
+        expect(next.before).toBe(MISSING);
+        expect(next.row).toBeDefined();
+        expect(next.readout).toBe(next.entities.get(selected));
+        expect(next.readout).toMatchObject({
+            id: selected,
+            kind: "token",
+            measures: `${next.row!.probabilities.length} alternatives: ${ridgeCandidatesText(next.row!)} · ${sampledRankText(next.row!)}`,
+        });
+
+        // 32 newer rows later token 2 is not a shown row, and the readout is the pipeline's again: nothing.
+        const late = at(40, selected);
+        expect(late.choice.rows).toHaveLength(32);
+        expect(late.row).toBeUndefined();
+        expect(late.readout).toBeUndefined();
+        expect(late.pipeline.has(selected)).toBe(false);
+        expect(late.before).toBe(MISSING);
+    });
+
+    it("the 2D fallback table is the pipeline's alone: it renders the same on a model whose ridge fields throw", () => {
+        let lanes = 0;
+        for (const fixture of all) {
+            const model = derivePipeline(fixture.events);
+            const blind = guarded(model);
+            // The guard is live: a read of a ridge field would have thrown.
+            expect(() => blind.tokenRidge, fixture.name).toThrow("the pipeline view read tokenRidge");
+            const plain = new FakeElement("div");
+            const guardedOut = new FakeElement("div");
+            renderFallbackTable(plain as unknown as HTMLElement, model);
+            expect(() => renderFallbackTable(guardedOut as unknown as HTMLElement, blind), fixture.name).not.toThrow();
+            expect(outline(guardedOut), fixture.name).toEqual(outline(plain));
+            expect(guardedOut.textContent, fixture.name).toContain("Requests per lane and stage at the cursor");
+            lanes += model.lanes.length;
+        }
+        expect(lanes).toBeGreaterThan(all.length - 2);
     });
 });
