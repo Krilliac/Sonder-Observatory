@@ -310,7 +310,8 @@ export interface TokenRidgeSource {
     /**
      * In arrival order; at most 2 x TOKEN_RIDGE_ROWS. Keyed by generated-token index within a request (else the
      * candidates event id), so a repeated candidates event replaces its row in place. A requestless group is
-     * keyed by the candidates event id only, and each entry holds its own copy of the token as it was then.
+     * keyed by the event its token entity is named after (the token's `eventId` when the candidates event
+     * arrived), and each entry holds its own copy of the token as it was then.
      */
     entries: ReadonlyMap<string, TokenRidgeEntry>;
 }

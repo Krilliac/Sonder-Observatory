@@ -92,9 +92,9 @@ alternatives ridge, and it reads nothing of the ridge. Everything the ridge
 adds is in the "Token alternatives" section below the scene, behind the
 "Token alternatives" button of the camera row, or in the view that button
 opens. The section and the button are always in the document. Both are
-hidden while there are no candidates events at the cursor, and the button is
-also hidden while the shown request has a single row or the scene cannot
-draw.
+hidden while there is no row to show at the cursor: no candidates events,
+or none with a readable candidate. The button is also hidden while the
+shown request has a single row or the scene cannot draw.
 
 - Pipeline view (the default, and after "Reset view"): beside Output, the
   bars of the newest token that has a candidates event among the last 40
@@ -255,8 +255,9 @@ draw.
   which may be another request's token. Its heading, note and scrolling
   region are created once; an update replaces the table body, the caption,
   the first column's head and the note text, so the scroll position is
-  kept. It is hidden when there
-  are no candidates events at the cursor. The reason is then in the "Top
+  kept. It is hidden when there is no row to show at the cursor (no
+  candidates events, or none with a readable candidate). The reason is then
+  in the "Top
   alternatives" part of the token panel and in "Capabilities", as before.
 - Picking: every row drawn in the Token alternatives view is a token entity
   (`tok:<event_id>`). Clicking its bars or its button in "Token
@@ -281,21 +282,45 @@ draw.
   the Token alternatives view outlives a recording, like the selection: the
   panel's input carries no recording identity, so a reset needs a session
   key from the integrator. Two producer streams that use the same request
-  id read the same in the labels. A producer that sends more than 16
-  candidates has its ranks counted over the 16 kept. A stream that sends no
-  request id and sends a token's candidates event before its token event
-  gets a row made from the candidates event alone: the row shows what that
-  event carried, so the probability and the text of the sampled token from
-  the later token event are missing, and the row's event is the candidates
-  event. Sonder Inference sends the token event first and a request id, so
-  it is not affected; `token-ridge.test.ts` pins the behaviour. If such a
-  stream then sends that token's candidates again, the token event in
-  between makes it a new token and there are two rows, each with its own
-  id. The same happens when enough newer token entities separate the two
-  candidates events for the token panel to have dropped the token (it keeps
-  the last 40 to 80, `MAX_TOKENS`). `token-ridge.test.ts` pins both. The
-  legend entry of
-  the Token alternatives view does not mention candidates events without a
+  id read the same in the labels. So do two uses of one request id on one
+  stream: both are named by that id in every sentence, which can read "The
+  selected request r1 has no candidates events at the cursor; the rows are
+  those of request r1." That needs a producer that breaks the protocol's
+  rule that every Inference request has its own unique `request_id`. A
+  producer that sends more than 16 candidates has its ranks counted over
+  the 16 kept. The next three limits need a stream that breaks two protocol
+  rules: the envelope of a candidates event carries a `request_id`, and for
+  one token the `inference.token.generated` event is sent first and its
+  `inference.sampling.candidates` event after it. Sonder Inference keeps
+  both, so it is not affected; `token-ridge.test.ts` pins each of the
+  three. First, on a stream that sends no request id and a token's
+  candidates event before its token event, a row is made from what the
+  token entity of that session and index held when the candidates event
+  arrived. For the first such event that is the candidates event alone:
+  the probability and the text of the sampled token from the later token
+  event are missing, and the row's event is the candidates event. Second,
+  a later candidates event for that session and index, after the token
+  event, makes a second row with its own id, because the token event in
+  between made it a new token. That row carries the earlier token event's
+  probability, text and token id, and its rank is matched from that id,
+  beside the later event's candidates. When the indexes started again in
+  between (a second generation in the session), those are the first
+  generation's, and the second generation's own token event does not
+  correct the row. Third, a second row also appears when enough newer token
+  entities separate two candidates events of one token for the token panel
+  to have dropped the token (it keeps the last 40 to 80, `MAX_TOKENS`). Two
+  producer streams that share a session id and send no request id have
+  their candidates grouped apart, but the token panel's requestless token
+  is keyed by session and index without the stream, as it was before the
+  ridge. The two streams then write into one token entity, so the two
+  ridges can each hold a row with the same entity id, and a row of one
+  stream can carry the other stream's token event. That needs the same two
+  protocol rules broken. Selecting a request that has a single row while
+  the Token alternatives view is shown returns to the pipeline view and
+  hides the button, because the view needs more than one row. The wish is
+  kept, so the view returns as soon as the shown ridge has more than one
+  row again. The legend entry of the Token alternatives view does not
+  mention candidates events without a
   readable candidate; the note does. "Newest" means last arrived
   everywhere, so a producer that sends candidates out of token order gets
   its rows, and its front row, in arrival order. A selected request that
@@ -453,8 +478,10 @@ tokens that have ids and text).
 `reducedMotion()`, `entities()`, `screenPoint(id)`, `selected()`,
 `frameStats()`. `palette()` returns a copy of the theme colours the scene
 holds (null without WebGL). `entities()` lists the rows of "Scene entities":
-the pipeline's entities, and in the "Token alternatives" view also the ridge's
-rows. `tokenRidge()` returns the ridge the "Token alternatives" section
+the pipeline's entities; in the "Token alternatives" view, what that view
+draws, which is the pipeline's entities without the tokens that are not rows
+of the shown ridge, and the ridge's rows. `tokenRidge()` returns the ridge
+the "Token alternatives" section
 shows: `rows`, `newestIndex` (the newest row's token index) and `requestId`
 (both null when there is no ridge). `ridgeScene()` returns what the scene
 drew of the token alternatives at its last update: `view` (`pipeline` or

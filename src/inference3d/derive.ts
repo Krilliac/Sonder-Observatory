@@ -163,8 +163,10 @@ interface RidgeGroup {
     requestId: string;
     /**
      * By generated-token index within a request (else the candidates event id), so a repeated candidates event
-     * replaces its row in place. A requestless group is keyed by the candidates event id only: an index is an
-     * identity only within a request, and a second generation in the same session starts again at 0.
+     * replaces its row in place. A requestless group is keyed by the event its token entity is named after
+     * (`token.eventId`: the token event, or the first candidates event while no token event has given a
+     * probability), not by the index: an index is an identity only within a request, and a second generation in
+     * the same session starts again at 0. See `ridgeAdd`.
      */
     entries: Map<string, TokenRidgeEntry>;
 }
@@ -280,7 +282,12 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     const ridgeGroups = new Map<string, RidgeGroup>();
     /** Key of the group that got the newest candidates event. (Cast: it is assigned in `ridgeAdd`, which flow analysis does not see.) */
     let newestRidgeKey = null as string | null;
-    /** Ridge group of an event: its request, else its stream and session (requestless events of two streams never mix). */
+    /**
+     * Ridge group of an event: its request, else its stream and session, so the requestless candidates of two
+     * streams are grouped apart. That does not keep their token data apart: the requestless token of `tokenFor`
+     * is keyed by session and index without the stream, so two streams that share a session id and send no
+     * request id write into one token object, and their two groups can then hold an entry for the same entity.
+     */
     const ridgeKeyOf = (e: ObservatoryEvent, stream: string, reqKey: string | null): string =>
         reqKey ?? tupleKey("token-ridge-requestless", stream, e.session_id);
     /**

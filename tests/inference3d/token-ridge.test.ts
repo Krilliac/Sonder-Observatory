@@ -594,7 +594,7 @@ describe("token ridge: which request is shown", () => {
         expect(wordsOf(derivePipeline(rec.events)).note).toContain("1 output event of this stream and session arrived after its newest candidates event.");
     });
 
-    it("a requestless row is what its candidates event carried: a token event that arrives after it does not fill the row in (a known limit)", () => {
+    it("no request id, candidates before the token event: the row is made from what the token held then, so the first one is the candidates event alone and the later token event does not fill it in (a known limit)", () => {
         // Off-protocol for Sonder Inference, which sends the token event first and a request id. Documented in
         // docs/integration/inference3d.md ("Open points"); this pins it so that a change is a deliberate one.
         const candidatesFirst = (request: string | null) => {
@@ -1363,6 +1363,37 @@ describe("token ridge: table, entity rows and legend (text equivalents)", () => 
             [0.7, 0.2],
             [0.6, 0.3],
         ]);
+    });
+
+    it("no request id, candidates first, then a second generation at the same index: its row carries the first generation's token event (a known limit)", () => {
+        // Events C0, T0, C'0, T'0. Off-protocol twice: no request id, and the candidates event before its token
+        // event. The token entity of the session and index still holds T0 when C'0 arrives, so the row made for
+        // C'0 is named after T0 and has T0's probability, text and token id beside C'0's candidates.
+        const rec = new Recording().start();
+        rec.push("inference.sampling.candidates", { index: 0, sampled_token_id: 1000, candidates: [{ token_id: 1000, probability: 0.7 }, { token_id: 1001, probability: 0.2 }] });
+        const firstToken = rec.push("inference.token.generated", { index: 0, unit: "token", count: 1, probability: 0.7, token_id: 1000, text: "first" });
+        const second = rec.push("inference.sampling.candidates", {
+            index: 0,
+            sampled_token_id: 2000,
+            candidates: [{ token_id: 2000, probability: 0.6 }, { token_id: 1000, probability: 0.3 }],
+        });
+        const rows = derivePipeline(rec.events).tokenRidge;
+        expect(rows).toHaveLength(2);
+        expect(rows[1]!).toMatchObject({
+            index: 0,
+            // Named after the first generation's token event, with the second generation's candidates.
+            eventId: firstToken.event_id,
+            candidatesEventId: second.event_id,
+            probabilities: [0.6, 0.3],
+            // The first generation's probability and text.
+            probability: 0.7,
+            sampledLabel: '"first"',
+            // The rank is matched from the first generation's token id (1000), not from C'0's `sampled_token_id` (2000).
+            sampledRank: 1,
+        });
+        // The second generation's own token event does not correct the row.
+        rec.push("inference.token.generated", { index: 0, unit: "token", count: 1, probability: 0.6, token_id: 2000, text: "second" });
+        expect(derivePipeline(rec.events).tokenRidge).toEqual(rows);
     });
 
     it("no request id: candidates sent again after the token panel dropped the token make a second row with its own id (a known limit)", () => {
