@@ -7,12 +7,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BufferGeometry, Material, Vector2, type Mesh, type Object3D, type PerspectiveCamera, type WebGLRenderer } from "three";
 import { loadedModels, type Focus, type FocusModel } from "../../src/focus/focus";
 import { focusWords, LINKED_MARK, MODEL_KIND, STRUCTURE_MEASURES, STRUCTURE_STATE } from "../../src/focus/words";
-import { derivePipeline, layerOfModel } from "../../src/inference3d/derive";
+import { derivePipeline, layerOfModel, layerRunNumbers } from "../../src/inference3d/derive";
 import { deepSyntheticFixture } from "../../src/inference3d/fixtures";
 import { UpdateMemo, type Inference3DInput } from "../../src/inference3d/inference3dPanel";
 import type { PipelineModel } from "../../src/inference3d/model";
-import { buildEntityRows, focusOfEntity, focusPlace, inferenceLinkState, modelFocus } from "../../src/inference3d/panelEntities";
-import { InferenceScene, type ScenePalette } from "../../src/inference3d/scene";
+import { buildEntityRows, focusOfEntity, focusPlace, inferenceLinkState, modelFocus, otherInstanceOf } from "../../src/inference3d/panelEntities";
+import { InferenceScene, layoutScene, type ScenePalette } from "../../src/inference3d/scene";
 import type { ObservatoryEvent } from "../../src/protocol/events";
 import { makeEvent } from "../helpers";
 
@@ -237,6 +237,55 @@ describe("derivePipeline: one plane per layer of a model, and no model after its
             [0, false, "B", 2],
             [1, false, "B", 1],
         ]);
+    });
+
+    it("O6: the two runs of one name read differently in the scene and in the table, and a pick in the other run is said to set no focus", () => {
+        const model = derivePipeline([load("m", { total_layers: 2 }, "A"), load("m", { total_layers: 2 }, "B"), mapped("m"), ...T("A"), ...T("B")]);
+        expect([...layerRunNumbers(model.layers).values()]).toEqual([1, 1, 2, 2]);
+        const labels = layoutScene(model).planes.filter((p) => p.stage === "layers").map((p) => p.label);
+        expect(labels).toEqual(["L0 · #1", "L1 · #1", "L0 · #2", "L1 · #2"]);
+        const rows = buildEntityRows(model, [], (ns) => `${ns} ns`);
+        const where = model.layers.map((l) => rows.get(l.id)!.where);
+        expect(where.map((w) => w.split(" · ")[0])).toEqual(["m #1", "m #1", "m #2", "m #2"]);
+        expect(JSON.stringify([labels, where])).not.toMatch(/"A"|"B"|mdl-/);
+        // Instance A is not the listed model: its plane sets no focus, and the readout line says which run it is of.
+        const [other, , own] = model.layers;
+        expect(focusOfEntity(model, other!.id, null)).toBeUndefined();
+        expect(otherInstanceOf(model, other!.id)).toEqual({ number: 1 });
+        expect(otherInstanceOf(model, own!.id)).toBeNull();
+        expect(otherInstanceOf(model, model.models[0]!.id)).toBeNull();
+        expect(otherInstanceOf(model, null)).toBeNull();
+        const words = (id: string) => focusWords({ tab: "inference", focus: null, target: null, link: inferenceLinkState(model), outlined: false, otherInstance: otherInstanceOf(model, id) });
+        expect(words(other!.id).readout).toBe("Model link: by instance, m in 3D Memory. Selected plane: instance #1, not the linked model.");
+        expect(words(own!.id).readout).toBe("Model link: by instance, m in 3D Memory.");
+    });
+
+    it("one run of a name carries no run number, and neither do planes that name no model", () => {
+        const one = derivePipeline([load("m", { total_layers: 2 }, "A"), mapped("m"), ...T("A"), idTiming(5, "A")]);
+        expect(layerRunNumbers(one.layers).size).toBe(0);
+        expect(layoutScene(one).planes.filter((p) => p.stage === "layers").map((p) => p.label)).toEqual(["L5", "L0 · m", "L1 · m"]);
+    });
+
+    it("the runs stand in one order in the list (the stage rail) and in the scene: IDs mdl-a and mdl-B", () => {
+        const model = derivePipeline([load("m", {}, "mdl-a"), load("m", {}, "mdl-B"), mapped("m"), ...T("mdl-B"), ...T("mdl-a")]);
+        const inList = model.layers.map((l) => l.id);
+        const inScene = layoutScene(model)
+            .planes.filter((p) => p.stage === "layers")
+            .sort((a, b) => a.x - b.x)
+            .map((p) => p.id);
+        expect(inScene).toEqual(inList);
+        expect(model.layers.map((l) => [l.modelInstanceId, layerRunNumbers(model.layers).get(l.id)])).toEqual([
+            ["mdl-a", 1],
+            ["mdl-a", 1],
+            ["mdl-B", 2],
+            ["mdl-B", 2],
+        ]);
+    });
+
+    it("an unload takes the unloaded instance's planes that carry the ID alone too, and its later timing draws nothing", () => {
+        const events = [load("m", { total_layers: 2 }, "A"), mapped("m"), idTiming(0, "A"), idTiming(1, "A"), idTiming(4), unloadOf("A"), idTiming(0, "A")];
+        // The plane of timing that tells no model at all stays.
+        expect(derivePipeline(events).layers.map((l) => [l.layer, l.modelInstanceId, l.events])).toEqual([[4, null, 1]]);
     });
 
     it("timing of an instance whose load comes after it is that model's once it is loaded", () => {

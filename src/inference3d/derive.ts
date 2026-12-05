@@ -82,6 +82,39 @@ function instanceOrder(a: LayerEntity, b: LayerEntity): number {
     return a.model === null || b.model === null ? 0 : (a.modelInstanceId ?? "").localeCompare(b.modelInstanceId ?? "");
 }
 
+/**
+ * The one order of layer planes, for the model's list, the stage rail and the scene: by stream, then the model
+ * the events name, then (two instances of a name) the model instance, then the layer.
+ */
+export function layerOrder(a: LayerEntity, b: LayerEntity): number {
+    return a.stream.localeCompare(b.stream) || (a.model ?? "").localeCompare(b.model ?? "") || instanceOrder(a, b) || a.layer - b.layer;
+}
+
+/**
+ * Where two runs of planes on a stream carry one model name (two instances of it), the number of each plane's
+ * run, from 1 in `layerOrder`: what tells the runs apart in words. A plane of a name with one run is not in it.
+ */
+export function layerRunNumbers(layers: readonly LayerEntity[]): Map<string, number> {
+    const runs = new Map<string, string[]>();
+    const named = layers.filter((l) => l.model !== null).sort(layerOrder);
+    for (const l of named) {
+        const key = tupleKey(l.stream, l.model!);
+        const ids = runs.get(key) ?? [];
+        if (!ids.includes(l.modelInstanceId ?? "")) {
+            ids.push(l.modelInstanceId ?? "");
+        }
+        runs.set(key, ids);
+    }
+    const out = new Map<string, number>();
+    for (const l of named) {
+        const ids = runs.get(tupleKey(l.stream, l.model!))!;
+        if (ids.length > 1) {
+            out.set(l.id, ids.indexOf(l.modelInstanceId ?? "") + 1);
+        }
+    }
+    return out;
+}
+
 export interface DeriveOptions {
     /** Replay cursor (mono_ns). Defaults to the last event. */
     nowNs?: number | null;
@@ -379,22 +412,20 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     /** Models whose planes are keyed by the name, no model instance ID being known yet. */
     const nameKeyed = new Set<LoadedModel>();
     /**
-     * A model that was unloaded takes the planes of the layer events that name it with it: the planes it owns,
-     * and those of its model instance ID. Planes of events that name no model stay, as they always did, and
-     * belong to no model from then on.
+     * A model that was unloaded takes its planes with it: the planes it owns and those of its model instance
+     * ID, whether their events name the model or carry the ID alone. Timing of an unloaded instance draws
+     * nothing, before or after the unload. Planes of events that tell no model at all stay.
      */
     const dropLayers = (stream: string, gone: LoadedModel | null, goneId: string | null): void => {
         for (const [id, owner] of layerOwner) {
             if (owner === gone) {
                 layerOwner.delete(id);
-                if (layers.get(id)?.model != null) {
-                    layers.delete(id);
-                }
+                layers.delete(id);
             }
         }
         if (goneId !== null) {
             for (const [id, l] of layers) {
-                if (l.stream === stream && l.model !== null && l.modelInstanceId === goneId) {
+                if (l.stream === stream && l.modelInstanceId === goneId) {
                     layers.delete(id);
                     layerOwner.delete(id);
                 }
@@ -1168,7 +1199,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         omittedFinished: allRequests.length - requestList.length,
         chunks: chunks.slice(-MAX_CHUNKS),
         kvPools: [...kv.values()].sort((a, b) => a.nodeId.localeCompare(b.nodeId) || a.stream.localeCompare(b.stream)),
-        layers: [...layers.values()].sort((a, b) => a.stream.localeCompare(b.stream) || (a.model ?? "").localeCompare(b.model ?? "") || instanceOrder(a, b) || a.layer - b.layer),
+        layers: [...layers.values()].sort(layerOrder),
         operators: [...operators.values()].sort(
             (a, b) => a.stream.localeCompare(b.stream) || (a.layer ?? -1) - (b.layer ?? -1) || a.operator.localeCompare(b.operator),
         ),

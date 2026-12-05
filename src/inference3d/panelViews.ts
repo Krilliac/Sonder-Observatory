@@ -2,7 +2,8 @@
  * HUD, side-rail, capabilities, notices, legend, camera-control, and projected
  * label DOM renderers for the 3D Inference tab.
  */
-import { LINKED_MARK, STRUCTURE_LEGEND, STRUCTURE_SHORT, structureClause } from "../focus/words";
+import { instanceMark, LINKED_MARK, STRUCTURE_LEGEND, STRUCTURE_SHORT, structureClause } from "../focus/words";
+import { layerRunNumbers } from "./derive";
 import { h } from "../renderer/dom";
 import type { PanelAvailability, PipelineModel, ProbabilityBasis, ProducerCapabilities } from "./model";
 import type { PipelineCore } from "./model";
@@ -180,6 +181,8 @@ export function renderStageRail(
     }
     // The planes of several named models stand in one list: each then says whose it is.
     const severalModels = new Set(model.layers.map((l) => l.model ?? "")).size > 1;
+    // Two instances of one name have a run of planes each: each plane then says which run it is of.
+    const runNumbers = layerRunNumbers(model.layers);
     const items: HTMLElement[] = [];
     for (const s of model.stages) {
         const def = STAGES.find((d) => d.id === s.id)!;
@@ -200,7 +203,9 @@ export function renderStageRail(
         if (s.id === "layers") {
             const layers = h("ol", { class: "i3d-layers", "aria-label": "Layers" });
             for (const l of model.layers) {
-                const of = severalModels && l.model !== null ? ` · ${l.model}` : "";
+                const number = runNumbers.get(l.id);
+                const ofName = severalModels && l.model !== null ? ` · ${l.model}` : "";
+                const of = number === undefined ? ofName : `${ofName === "" ? " ·" : ofName} ${instanceMark(number)}`;
                 const b = h("button", {
                     type: "button",
                     class: "i3d-layer-btn",

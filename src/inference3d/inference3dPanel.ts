@@ -21,6 +21,7 @@ import {
     focusOfEntity,
     focusPlace,
     inferenceLinkState,
+    otherInstanceOf,
     renderEntityTable,
     renderFallbackTable,
     renderSelectionPanel,
@@ -564,6 +565,7 @@ export class Inference3DPanel {
             target: place.target,
             link: model ? inferenceLinkState(model) : { kind: "hidden" },
             outlined: place.plane !== null && this.scene !== null && !this.contextLost,
+            otherInstance: model ? otherInstanceOf(model, this.selected) : null,
         });
     }
 
@@ -717,6 +719,8 @@ export class Inference3DPanel {
         renderEntityTable(this.table, this.listedRows(), this.selected, onSelect, this.focusEntity);
         renderSelectionPanel(this.selection, this.selected, this.readoutRows(), this.byId, this.cb.onInspect);
         renderStageRail(this.rail, this.model, this.selected, onSelect, this.focusPlane);
+        // The readout line says so when the pick is a plane of an instance that is not the linked model.
+        this.showFocus(false);
         // The user's own pick of a model or a layer sets the shared focus; clearing the selection (Escape) does not touch it.
         const focus = id !== null && this.model ? focusOfEntity(this.model, id, this.focus) : undefined;
         if (focus !== undefined) {

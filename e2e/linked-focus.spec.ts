@@ -216,7 +216,8 @@ for (const theme of ["dark", "light"] as const) {
         await expect.poll(() => blockPoints(page)).toEqual(camera);
 
         // Axe on this tab only: a scan of the whole page was most of this test's time (the shell has its own
-        // spec, e2e/a11y.spec.ts). 3D Inference with a chip and a framed plane is scanned by the size tests below.
+        // spec, e2e/a11y.spec.ts). Scanned here: 3D Memory with the chip, the rows "in focus" and the frame's
+        // legend line; below, 3D Inference in the same focus.
         const results = await new AxeBuilder({ page }).include("#view-xray3d").withTags(TAGS).analyze();
         expect(results.violations.map((v) => ({ id: v.id, targets: v.nodes.map((n) => n.target.join(" ")) }))).toEqual([]);
         await memory(page).locator("canvas").first().scrollIntoViewIfNeeded();
@@ -226,6 +227,18 @@ for (const theme of ["dark", "light"] as const) {
         await toInference(page);
         expect(await inferenceHook(page, (h) => h.selected())).toBe(selected);
         await expect.poll(() => linkedPlane(page)).toBe(selected);
+        // Axe on 3D Inference in the state the focus gives it: the chip, a framed plane, the words "in focus"
+        // beside the pressed layer button, and the frame's legend line. Each is checked to be there first.
+        await expect(chip(inference(page))).toHaveText("Focus: layer 7");
+        await expect(layerButton(page, 7)).toHaveAttribute("aria-pressed", "true");
+        const tag = inference(page).locator('.i3d-layers li[data-linked="true"] .i3d-linked');
+        await expect(tag).toHaveText("in focus");
+        await expect(inference(page).locator(".i3d-legend")).toContainText("Double frame around a plane");
+        // In sight: axe does not judge the contrast of text that is scrolled out of its list.
+        await tag.scrollIntoViewIfNeeded();
+        await expect(tag).toBeInViewport({ ratio: 1 });
+        const there = await new AxeBuilder({ page }).include("#view-3d").withTags(TAGS).analyze();
+        expect(there.violations.map((v) => ({ id: v.id, targets: v.nodes.map((n) => n.target.join(" ")) }))).toEqual([]);
         await shot(page, testInfo, `linked-focus-inference-${theme}`);
         expect(errors, "uncaught page errors").toEqual([]);
     });
@@ -577,6 +590,45 @@ test("in a narrow view the readout line is clamped to two lines and still starts
     }
     await toInference(page);
     expect(await canvasBox(inference(page))).toEqual(before);
+});
+
+test("3D Inference: two loaded instances of one model name are two runs that read differently, and a pick in the other one says it sets no focus", async ({ page }) => {
+    const base = recording({ totalLayers: null });
+    const first = base[0]!;
+    // A second load of the name under another model instance ID, with no unload: both are loaded (O6).
+    const second: ObservatoryEvent = { ...first, event_id: "tel-linked-1", sequence: 1, model_instance_id: "mdl-linked-1" };
+    const timing = (n: number, layer: number, id: string): ObservatoryEvent => ({
+        ...first,
+        event_id: `tel-timing-${n}`,
+        sequence: 10 + n,
+        event_type: "backend.layer.timing",
+        model_instance_id: id,
+        attributes: { model: SI_MODEL, layer_index: layer, duration_ms: 1.5 },
+    });
+    const timings = [timing(0, 0, "mdl-linked-0"), timing(1, 1, "mdl-linked-0"), timing(2, 0, "mdl-linked-1"), timing(3, 1, "mdl-linked-1")];
+    await open(page, [first, second, ...timings, ...base.slice(1)], "3d");
+    // The rail: four planes, two of each layer, each with the number of its run.
+    const buttons = inference(page).locator(".i3d-layers .i3d-layer-btn");
+    await expect(buttons).toHaveCount(4);
+    const rail = (await buttons.allTextContents()).map((t) => t.split(" · ").slice(0, 2).join(" · "));
+    expect(rail).toEqual(["L0 · #1", "L1 · #1", "L0 · #2", "L1 · #2"]);
+    // The scene's labels and the rows of "Scene entities" tell the runs apart the same way; no ID is shown.
+    await expect.poll(() => inference(page).locator(".i3d-label-layer").count()).toBeGreaterThan(0);
+    const labels = await inference(page).locator(".i3d-label-layer").allTextContents();
+    expect(labels.filter((text) => !/^L[01] · #[12]$/.test(text)), `the layer labels drawn: ${labels.join(", ")}`).toEqual([]);
+    const table = inference(page).getByRole("region", { name: "Scene entities (text alternative)" });
+    await expect(table.locator("tr", { hasText: `${SI_MODEL} #1` })).toHaveCount(2);
+    await expect(table.locator("tr", { hasText: `${SI_MODEL} #2` })).toHaveCount(2);
+    await expect(inference(page).locator(".i3d-stage")).not.toContainText("mdl-linked");
+    // The listed model is the one loaded last (#2). A plane of the other instance sets no focus, and the readout says so.
+    await buttons.nth(0).click();
+    await expect(buttons.nth(0)).toHaveAttribute("aria-pressed", "true");
+    await expect(chip(inference(page))).toBeHidden();
+    await expect(readout(inference(page))).toHaveText(`Model link: by name, ${SI_MODEL} in 3D Memory. Selected plane: instance #1, not the linked model.`);
+    // A plane of the listed model sets the focus, and the sentence goes.
+    await buttons.nth(2).click();
+    await expect(chip(inference(page))).toHaveText("Focus: layer 0");
+    await expect(readout(inference(page))).toHaveText(INFERENCE_LINE);
 });
 
 test("3D Inference: a pick in a model that is not linked leaves the focus as it is", async ({ page }) => {

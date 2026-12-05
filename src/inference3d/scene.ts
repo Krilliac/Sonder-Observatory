@@ -33,7 +33,8 @@ import {
     type Object3D,
 } from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import { streamLabel } from "./derive";
+import { instanceMark } from "../focus/words";
+import { layerOrder, layerRunNumbers, streamLabel } from "./derive";
 import { tupleKey } from "../query/identity";
 import { TOKEN_RIDGE_ROWS, type LayerEntity, type PipelineCore, type RequestEntity, type StageId, type TokenRidgeRow } from "./model";
 import { ridgeRowTone, TOKEN_RIDGE_COLUMNS, tokenRidgeRowId } from "./tokenRidge";
@@ -99,20 +100,25 @@ export function layoutScene(model: PipelineCore): SceneLayout {
             stageX.layers = x;
             let slot = 0;
             let runs = 0;
+            const runNumbers = layerRunNumbers(model.layers);
             for (const stream of streams) {
-                const ofStream = model.layers.filter((l) => l.stream === stream);
+                // In the order of the stage rail (`layerOrder`), so that the runs stand the same way in both.
+                const ofStream = model.layers.filter((l) => l.stream === stream).sort(layerOrder);
                 const names = new Set(ofStream.map((l) => l.model ?? ""));
                 // One run per model: by its name and, where two instances of a name have planes, its instance.
                 const runOf = (l: LayerEntity): string => (l.model === null ? "" : `${l.model}\u0000${l.modelInstanceId ?? ""}`);
-                for (const run of [...new Set(ofStream.map(runOf))].sort()) {
+                for (const run of new Set(ofStream.map(runOf))) {
                     if (runs > 0) {
                         slot += 1;
                     }
                     runs += 1;
-                    const own = ofStream.filter((l) => runOf(l) === run).sort((a, b) => a.layer - b.layer);
+                    const own = ofStream.filter((l) => runOf(l) === run);
                     const name = own[0]!.model ?? "";
                     for (const l of own) {
-                        const ofModel = names.size > 1 && name !== "" ? ` · ${name}` : "";
+                        const number = runNumbers.get(l.id);
+                        const ofName = names.size > 1 && name !== "" ? ` · ${name}` : "";
+                        // Two instances of one name: each run says which it is.
+                        const ofModel = number === undefined ? ofName : `${ofName === "" ? " ·" : ofName} ${instanceMark(number)}`;
                         const label = streams.length > 1 ? `L${l.layer}${ofModel} · ${streamLabel(stream)}` : `L${l.layer}${ofModel}`;
                         planes.push({ id: l.id, stage: "layers", x: x + slot * LAYER_GAP, label, layer: l.layer, stream });
                         slot += 1;

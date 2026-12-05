@@ -3,10 +3,10 @@
  * fallback table for the 3D Inference tab.
  */
 import { matchFocus, type Focus, type FocusModel } from "../focus/focus";
-import { LINKED_MARK, MODEL_KIND, modelRowLink, modelRowState, STRUCTURE_MEASURES, STRUCTURE_STATE, type FocusLinkState, type FocusTarget } from "../focus/words";
+import { instanceMark, LINKED_MARK, MODEL_KIND, modelRowLink, modelRowState, STRUCTURE_MEASURES, STRUCTURE_STATE, type FocusLinkState, type FocusTarget } from "../focus/words";
 import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
-import { layerOfModel, MAX_CHUNKS, streamLabel } from "./derive";
+import { layerOfModel, layerRunNumbers, MAX_CHUNKS, streamLabel } from "./derive";
 import { requestLabel, requestLabelsAt } from "./labels";
 import type { KvPhysical, KvPool, ModelEntity, PipelineModel } from "./model";
 import { STAGES } from "./model";
@@ -62,13 +62,16 @@ export function buildEntityRows(
             });
         });
     }
+    // Two instances of one name have a run of planes each: the rows of both then name the model and the run.
+    const runNumbers = layerRunNumbers(model.layers);
     for (const l of model.layers) {
+        const number = runNumbers.get(l.id);
         if (l.structure) {
             add({
                 id: l.id,
                 kind: "layer",
                 label: `L${l.layer}${l.layerCount !== null ? ` of ${l.layerCount}` : ""}`,
-                where: l.model !== null ? `${l.model} · ${streamLabel(l.stream)}` : streamLabel(l.stream),
+                where: l.model !== null ? `${l.model}${number === undefined ? "" : ` ${instanceMark(number)}`} · ${streamLabel(l.stream)}` : streamLabel(l.stream),
                 state: STRUCTURE_STATE,
                 measures: STRUCTURE_MEASURES,
                 evidence: l.evidence,
@@ -79,7 +82,7 @@ export function buildEntityRows(
             id: l.id,
             kind: "layer",
             label: `L${l.layer}${l.layerCount !== null ? ` of ${l.layerCount}` : ""}`,
-            where: streamLabel(l.stream),
+            where: number === undefined ? streamLabel(l.stream) : `${l.model} ${instanceMark(number)} · ${streamLabel(l.stream)}`,
             state: fmtRate(l.ratePerSec),
             measures: [
                 `${l.events} events`,
@@ -238,6 +241,23 @@ export function focusOfEntity(model: PipelineModel, id: string, current: Focus |
 }
 
 /** How the models 3D Inference shows stand to the model files of 3D Memory: the readout line's state. */
+/**
+ * The plane `id` when it is of another instance of a linked model's name than the listed one: such a pick sets
+ * no focus, and the readout line says so. `number`: its run among the name's runs, null when it is the only run
+ * with planes. Null for any other entity.
+ */
+export function otherInstanceOf(model: PipelineModel, id: string | null): { number: number | null } | null {
+    const layer = id === null ? undefined : model.layers.find((l) => l.id === id);
+    if (!layer || layer.model === null || model.models.some((m) => layerOfModel(layer, m))) {
+        return null;
+    }
+    const listed = model.models.findIndex((m) => m.stream === layer.stream && m.name === layer.model);
+    if (listed < 0 || model.modelLinks[listed] == null) {
+        return null;
+    }
+    return { number: layerRunNumbers(model.layers).get(layer.id) ?? null };
+}
+
 export function inferenceLinkState(model: PipelineModel): FocusLinkState {
     if (!model.memoryPresent) {
         return { kind: "hidden" };

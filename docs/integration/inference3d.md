@@ -388,7 +388,13 @@ shown request has a single row or the scene cannot draw.
   planes with it. A newer load of the same name is no such proof (Sonder Inference can hold two instances
   under one name, and a load event may not be in view), so timing under another model instance ID than the
   listed model's is drawn as a run of planes of its own, which belongs to no listed model and sets no focus.
-  The list has one model per name, the one loaded last. `model.unload` is read by the model's name, else by
+  Where two runs on a stream carry one name, each plane says which run it is of in the scene label, the
+  stage rail and "Scene entities" ("L0 · #2", "synthetic-llama #2"), by a number and never by the ID; the
+  runs stand in one order everywhere (`layerOrder`). Selecting a plane of the run that is not the listed
+  model adds to the readout line "Selected plane: instance #1, not the linked model.". This is not what
+  origin/main draws for such recordings: there, timing under two IDs merges into one run of planes; here
+  it is one run per instance, and no timing is dropped. An unload also takes the instance's planes whose
+  events carry the ID without the name. The list has one model per name, the one loaded last. `model.unload` is read by the model's name, else by
   its model instance ID; one that carries the ID of another instance than the listed one unloads that
   instance alone.
 
