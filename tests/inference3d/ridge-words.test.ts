@@ -150,12 +150,12 @@ describe("ridgeWords: invariants over the state grid", () => {
     });
 
     it("I3: no output uses the withdrawn wordings or speaks about the bars beside Output", () => {
+        // Plain string checks, one assertion per case: an `expect` per text and wording over the whole grid took
+        // more than the 5 s test limit on the CI runners.
+        const BANNED = ["paler", "latest token", "beside Output", "newest token is", "have no candidates event"];
         everyCase(({ all }) => {
-            for (const text of all) {
-                for (const banned of ["paler", "latest token", "beside Output", "newest token is", "have no candidates event"]) {
-                    expect(text).not.toContain(banned);
-                }
-            }
+            const found = all.flatMap((text) => BANNED.filter((banned) => text.includes(banned)).map((banned) => `"${banned}" in: ${text}`));
+            expect(found).toEqual([]);
         });
     });
 
