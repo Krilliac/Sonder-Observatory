@@ -410,11 +410,30 @@ async function loadRecording(page: Page, events: readonly ObservatoryEvent[], na
 }
 
 /**
- * Whether the readout line shows all of its text: nothing is cut to the side (`scrollWidth`) or below
- * (`scrollHeight`, which is what a clamped line overflows). Reading the DOM text cannot see a cut.
+ * Whether the readout line shows all of what it draws: nothing is cut to the side (`scrollWidth`) or below
+ * (`scrollHeight`, which is what a clamped line overflows). Reading the DOM text cannot see a cut. `text`: the
+ * sentence as a screen reader gets it, the whole one also where the row draws its model name shortened.
  */
 function readoutFit(tab: ReturnType<typeof memory>): Promise<{ wide: boolean; tall: boolean; text: string }> {
-    return readout(tab).evaluate((el) => ({ wide: el.scrollWidth <= el.clientWidth, tall: el.scrollHeight <= el.clientHeight, text: el.textContent ?? "" }));
+    return readout(tab).evaluate((el) => ({
+        wide: el.scrollWidth <= el.clientWidth,
+        tall: el.scrollHeight <= el.clientHeight,
+        text: (el.querySelector(".sr-only") ?? el).textContent ?? "",
+    }));
+}
+
+/** The chip's title (src/focus/words.ts `CHIP_TITLE`), after the focus in full where the chip draws less of it. */
+const CHIP_TITLE = "Clear the focus in 3D Inference and 3D Memory";
+
+/**
+ * The chip says the focus `full` in its accessible name and title, and draws one of `forms`: which one is the row's
+ * measure on this machine's fonts (src/focus/focusRow.ts), so a fit test does not depend on it.
+ */
+async function expectChip(tab: ReturnType<typeof memory>, full: string, forms: readonly string[]): Promise<void> {
+    await expect(chip(tab)).toHaveAccessibleName(`${full}. Clear the focus in both tabs.`);
+    const drawn = (await chip(tab).textContent()) ?? "";
+    expect(forms, "the chip draws one of its forms").toContain(drawn);
+    await expect(chip(tab)).toHaveAttribute("title", drawn === full ? CHIP_TITLE : `${full}. ${CHIP_TITLE}.`);
 }
 
 /** The chip is whole: inside its row on every side, and none of its own text is cut. */
@@ -466,7 +485,7 @@ for (const size of [{ width: 1440, height: 1000 }, { width: 1024, height: 768 }]
             await layerButton(page, 14).evaluate((b: HTMLElement) => b.click());
             await toMemory(page);
             await page.evaluate(() => window.scrollTo(0, 0));
-            await expect(chip(memory(page))).toHaveText("Focus: layer 14 (not in this model: it has 12 layers)");
+            await expectChip(memory(page), "Focus: layer 14 (not in this model: it has 12 layers)", ["Focus: layer 14 (not in this model: it has 12 layers)", "Focus: layer 14"]);
             await expect(chip(memory(page))).toBeInViewport({ ratio: 1 });
             expect(await chipWhole(memory(page))).toBe(true);
             expect(await readoutFit(memory(page))).toEqual({ ...WHOLE, text: MEMORY_LINE });
@@ -500,7 +519,7 @@ for (const size of [{ width: 1440, height: 1000 }, { width: 1024, height: 768 }]
             await expect(chip(memory(page))).toHaveText("Focus: layer 9");
             await toInference(page);
             await page.evaluate(() => window.scrollTo(0, 0));
-            await expect(chip(inference(page))).toHaveText("Focus: layer 9 (not in this model: it has 8 layers)");
+            await expectChip(inference(page), "Focus: layer 9 (not in this model: it has 8 layers)", ["Focus: layer 9 (not in this model: it has 8 layers)", "Focus: layer 9"]);
             await expect(chip(inference(page))).toBeInViewport({ ratio: 1 });
             expect(await chipWhole(inference(page))).toBe(true);
             expect(await readoutFit(inference(page))).toEqual({ ...WHOLE, text: INFERENCE_LINE });
@@ -530,12 +549,12 @@ for (const theme of ["dark", "light"] as const) {
         await layerButton(page, 14).evaluate((b: HTMLElement) => b.click());
         await toMemory(page);
         await page.evaluate(() => window.scrollTo(0, 0));
-        await expect(chip(memory(page))).toHaveText("Focus: layer 14 (not in this model: it has 12 layers)");
+        await expectChip(memory(page), "Focus: layer 14 (not in this model: it has 12 layers)", ["Focus: layer 14 (not in this model: it has 12 layers)", "Focus: layer 14"]);
         expect(await readoutFit(memory(page))).toEqual({ ...WHOLE, text: line });
         expect(await chipWhole(memory(page))).toBe(true);
         expect(await canvasBox(memory(page))).toEqual(before);
         // The whole model with its model file unmapped at the cursor: one real xray.model.unmapped event at the end of
-        // the recording. The chip says "model" and not the 33-character name; the name is in its accessible name.
+        // the recording. The chip says "model" and not the 33-character name; the name is in its accessible name and title.
         const last = events[events.length - 1]!;
         const mapped = events.filter((e) => e.event_type === "xray.model.mapped").pop()!;
         const unmapped: ObservatoryEvent = { ...mapped, event_id: "unmap-at-end", sequence: (last.sequence ?? 0) + 1, mono_ns: last.mono_ns + 1, wall_time: last.wall_time, event_type: "xray.model.unmapped" };
@@ -552,8 +571,7 @@ for (const theme of ["dark", "light"] as const) {
         await row.first().getByRole("button").first().evaluate((b: HTMLElement) => b.click());
         await showMemory();
         await page.evaluate(() => window.scrollTo(0, 0));
-        await expect(chip(memory(page))).toHaveText("Focus: model (model file unmapped at the cursor)");
-        await expect(chip(memory(page))).toHaveAttribute("aria-label", new RegExp(LONG_NAME.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+        await expectChip(memory(page), `Focus: model ${LONG_NAME} (model file unmapped at the cursor)`, ["Focus: model (model file unmapped at the cursor)", "Focus: model"]);
         expect(await readoutFit(memory(page))).toEqual({ ...WHOLE, text: line });
         expect(await chipWhole(memory(page))).toBe(true);
         expect(await canvasBox(memory(page))).toEqual(beforeUnmapped);
@@ -577,11 +595,10 @@ for (const size of [{ width: 1440, height: 1000 }, { width: 1024, height: 768 }]
                 if (tab === "inference") {
                     await toInference(page);
                 }
-                await expect(readout(view)).toHaveText(tab === "memory" ? `Model link: none. No load of ${name} on this node.` : "Model link: none. 3D Memory names no model loaded here.");
+                const sentence = tab === "memory" ? `Model link: none. No load of ${name} on this node.` : "Model link: none. 3D Memory names no model loaded here.";
+                await expect.poll(async () => (await readoutFit(view)).text).toBe(sentence);
                 // The chip is short and names no model; its accessible name and its title say it in full.
-                await expect(chip(view)).toHaveText("Focus: layer 3 · not at cursor");
-                await expect(chip(view)).toHaveAccessibleName(`${full}. Clear the focus in both tabs.`);
-                await expect(chip(view)).toHaveAttribute("title", `${full}. Clear the focus in 3D Inference and 3D Memory.`);
+                await expectChip(view, full, ["Focus: layer 3 · not at cursor", "Focus: layer 3"]);
                 expect(await readoutFit(view), `${tab}: the readout line is not cut`).toMatchObject(WHOLE);
                 expect(await chip(view).evaluate((el) => el.scrollHeight <= el.clientHeight && el.scrollWidth <= el.clientWidth), `${tab}: the chip's text is not cut`).toBe(true);
                 expect(await chipWhole(view), `${tab}: the chip is inside its row`).toBe(true);
@@ -592,8 +609,34 @@ for (const size of [{ width: 1440, height: 1000 }, { width: 1024, height: 768 }]
     }
 }
 
-test("in a narrow view the readout line is clamped to two lines and still starts with the kind of link", async ({ page }) => {
-    // A width and a name at which the line needs more than its two lines: the clamp is what is under test.
+/**
+ * The readout line with its model name shortened: the whole sentence is the line's title and its text for screen
+ * readers, the shortened one is what is drawn, and the name keeps both its ends around one ellipsis. Checks it is so
+ * and returns what is drawn of the name.
+ */
+async function expectShortName(tab: ReturnType<typeof memory>, head: string, name: string, tail: string): Promise<string> {
+    const sentence = `${head}${name}${tail}`;
+    await expect(tab.locator('[data-testid="focus-readout"]').locator("xpath=..")).toHaveAttribute("data-fit", "short-name");
+    await expect(readout(tab)).toHaveAttribute("title", sentence);
+    await expect(readout(tab).locator(".sr-only")).toHaveText(sentence);
+    const shown = tab.getByTestId("focus-readout-shown");
+    await expect(shown).toHaveAttribute("aria-hidden", "true");
+    const drawn = (await shown.textContent()) ?? "";
+    // The fixed words of the line are drawn whole, at its start and at its end.
+    expect(drawn.startsWith(head), drawn).toBe(true);
+    expect(drawn.endsWith(tail), drawn).toBe(true);
+    const part = drawn.slice(head.length, drawn.length - tail.length);
+    const [front = "", back = "", ...more] = part.split("…");
+    expect(more, `one ellipsis in "${part}"`).toEqual([]);
+    expect(part).toContain("…");
+    expect(name.startsWith(front) && name.endsWith(back), `"${part}" is the start and the end of the name`).toBe(true);
+    expect(front.length - back.length, "the middle of the name goes").toBeGreaterThanOrEqual(0);
+    expect(front.length - back.length).toBeLessThanOrEqual(1);
+    return part;
+}
+
+test("in a narrow view the model name is shortened in the middle and the rest of the readout line is whole", async ({ page }) => {
+    // A width and a name at which the line beside the chip needs more than its two lines: the name is what gives.
     await page.setViewportSize({ width: 320, height: 900 });
     const events = recording({ name: LONG_NAME });
     await open(page, events, "3d");
@@ -606,37 +649,59 @@ test("in a narrow view the readout line is clamped to two lines and still starts
             await toMemory(page);
             await expect(chip(view)).toHaveText("Focus: layer 7");
         }
-        // The first words are drawn inside the line's own box, on its first two lines: an ellipsis can only take the end.
-        const seen = await readout(view).evaluate((el) => {
-            const text = el.firstChild as Text;
-            const range = document.createRange();
-            range.setStart(text, 0);
-            range.setEnd(text, "Model link: by name".length);
-            const box = el.getBoundingClientRect();
-            const rects = [...range.getClientRects()];
-            return {
-                words: range.toString(),
-                inside: rects.length > 0 && rects.every((r) => (r.top + r.bottom) / 2 > box.top && (r.top + r.bottom) / 2 < box.bottom && r.left >= box.left - 1 && r.right <= box.right + 1),
-                rects: rects.map((r) => [r.left, r.top, r.right, r.bottom]),
-                box: [box.left, box.top, box.right, box.bottom],
-                lines: Math.round(box.height / parseFloat(getComputedStyle(el).lineHeight)),
-                needs: Math.round(el.scrollHeight / parseFloat(getComputedStyle(el).lineHeight)),
-                clamp: getComputedStyle(el).getPropertyValue("-webkit-line-clamp"),
-                title: el.getAttribute("title"),
-            };
-        });
-        expect(seen.words).toBe("Model link: by name");
-        expect(seen.inside, `${tab}: the kind of link is in sight ${JSON.stringify([seen.rects, seen.box])}`).toBe(true);
-        // The line needs more than two lines here and shows two: the clamp cuts it, and its end is what goes.
-        expect(seen.needs, `${tab}: the text needs more than two lines`).toBeGreaterThan(2);
-        expect(seen.lines).toBe(2);
-        expect(seen.clamp).toBe("2");
-        expect(seen.title).toBe(`Model link: by name, ${LONG_NAME} in ${tab === "inference" ? "3D Memory" : "3D Inference"}.`);
+        const tail = ` in ${tab === "inference" ? "3D Memory" : "3D Inference"}.`;
+        await expect.poll(() => readoutFit(view), `${tab}: nothing of the line is cut`).toMatchObject(WHOLE);
+        await expectShortName(view, "Model link: by name, ", LONG_NAME, tail);
         expect(await chipWhole(view), `${tab}: the chip is whole`).toBe(true);
     }
     await toInference(page);
     expect(await canvasBox(inference(page))).toEqual(before);
 });
+
+/** A model name of 136 characters: no width of the row has room for it beside a chip. */
+const HUGE_NAME = `${"Very-Long-Synthetic-Model-Name-".repeat(4)}Q4_K_M.gguf`;
+
+for (const font of ["system", "wide"] as const) {
+    test(`with a model name of ${HUGE_NAME.length} characters the readout line keeps its fixed words and the chip its focus, in the ${font} font`, async ({ page }) => {
+        if (font === "wide") {
+            await wideFont(page);
+        }
+        await page.setViewportSize({ width: 1024, height: 768 });
+        const events = recording({ second: true, name: HUGE_NAME });
+        await open(page, events, "xray3d");
+        // The linked model file, picked by the user: the focus is that model as a whole, and its chip names it.
+        await page.getByRole("radiogroup", { name: "Show" }).getByRole("radio", { name: "One model", exact: true }).check();
+        await expect.poll(() => memoryHook(page, (h) => h.showMode())).toBe("one");
+        const { main, aux } = await pickerValues(page);
+        await page.locator("#x3d-model").selectOption(aux);
+        await page.locator("#x3d-model").selectOption(main);
+        await page.evaluate(() => window.scrollTo(0, 0));
+        // The chip names the model in full in its accessible name and title, and draws what fits: "model" alone.
+        const full = `Focus: model ${HUGE_NAME}`;
+        await expectChip(memory(page), full, ["Focus: model"]);
+        expect(await chipWhole(memory(page))).toBe(true);
+        await expect.poll(() => readoutFit(memory(page))).toMatchObject(WHOLE);
+        await expectShortName(memory(page), "Model link: by name, ", HUGE_NAME, " in 3D Inference.");
+        const before = await canvasBox(memory(page));
+
+        await toInference(page);
+        await page.evaluate(() => window.scrollTo(0, 0));
+        await expectChip(inference(page), full, ["Focus: model"]);
+        expect(await chipWhole(inference(page))).toBe(true);
+        await expect.poll(() => readoutFit(inference(page))).toMatchObject(WHOLE);
+        await expectShortName(inference(page), "Model link: by name, ", HUGE_NAME, " in 3D Memory.");
+
+        // Cleared: the chip goes, the line has the whole row and is fitted again, and the scene stays where it was.
+        await chip(inference(page)).click();
+        await expect(chip(inference(page))).toBeHidden();
+        await expect.poll(() => readoutFit(inference(page))).toMatchObject(WHOLE);
+        await expectShortName(inference(page), "Model link: by name, ", HUGE_NAME, " in 3D Memory.");
+        await toMemory(page);
+        await expect(chip(memory(page))).toBeHidden();
+        await expect.poll(() => readoutFit(memory(page))).toMatchObject(WHOLE);
+        expect(await canvasBox(memory(page))).toEqual(before);
+    });
+}
 
 const OTHER_INSTANCE_NOTE = "Selected plane: instance #1, not the linked model.";
 const RUN_LEGEND_TEXT = "#1, #2 …: separate loaded instances of one model name, each with its own planes; only the linked instance's planes set a focus";
@@ -706,7 +771,7 @@ for (const theme of ["dark", "light"] as const) {
         await toInference(page);
         await page.evaluate(() => window.scrollTo(0, 0));
         const line = `Model link: by name, ${LONG_NAME} in 3D Memory.`;
-        await expect(chip(inference(page))).toHaveText("Focus: layer 3 (this model has no plane for it here)");
+        await expectChip(inference(page), "Focus: layer 3 (this model has no plane for it here)", ["Focus: layer 3 (this model has no plane for it here)", "Focus: layer 3"]);
         const before = await canvasBox(inference(page));
         expect(await readoutFit(inference(page))).toEqual({ ...WHOLE, text: line });
         expect(await chipWhole(inference(page))).toBe(true);
@@ -717,12 +782,86 @@ for (const theme of ["dark", "light"] as const) {
         await expect(buttons.nth(0)).toHaveAttribute("aria-pressed", "true");
         await expect(inference(page).locator(".i3d-selection")).toContainText(OTHER_INSTANCE_NOTE);
         await page.evaluate(() => window.scrollTo(0, 0));
-        await expect(chip(inference(page))).toHaveText("Focus: layer 3 (this model has no plane for it here)");
+        await expectChip(inference(page), "Focus: layer 3 (this model has no plane for it here)", ["Focus: layer 3 (this model has no plane for it here)", "Focus: layer 3"]);
         expect(await readoutFit(inference(page))).toEqual({ ...WHOLE, text: line });
         expect(await chipWhole(inference(page))).toBe(true);
         expect(await canvasBox(inference(page))).toEqual(before);
     });
 }
+
+/**
+ * A font far wider than the system UI fonts of Windows and macOS, on every text of the page from before the first
+ * layout: a monospace face (Consolas on Windows, DejaVu Sans Mono on Linux) is as wide as DejaVu Sans, the face a
+ * Linux machine without Inter or Segoe UI falls back to, or wider. With it every OS lays the row out as such a
+ * Linux machine does, and the fit tests check the rule and not the fonts of the machine they run on.
+ */
+async function wideFont(page: Page): Promise<void> {
+    await page.addInitScript(() => {
+        const style = document.createElement("style");
+        style.textContent = `*, *::before, *::after { font-family: "DejaVu Sans Mono", monospace !important; }`;
+        // An init script runs before the document has its <html>: the style goes in as soon as it does.
+        const add = (): void => void document.documentElement.append(style);
+        if (document.documentElement) {
+            add();
+        } else {
+            new MutationObserver((_, observer) => {
+                if (document.documentElement) {
+                    observer.disconnect();
+                    add();
+                }
+            }).observe(document, { childList: true });
+        }
+    });
+}
+
+test("in a wide fallback font the readout line and the longest chips are whole and the canvas stays, in both tabs at 1024x768", async ({ page }) => {
+    await wideFont(page);
+    await page.setViewportSize({ width: 1024, height: 768 });
+    // The load reports 16 layers and the model file has 12: layer 14 gives 3D Memory its longest chip.
+    const events = recording({ totalLayers: 16, name: LONG_NAME });
+    await open(page, events, "xray3d");
+    // The font is in use: the check below is of the wide font, not of the system's.
+    expect(await readout(memory(page)).evaluate((el) => getComputedStyle(el).fontFamily)).toMatch(/monospace/);
+    await expect.poll(() => memoryHook(page, (h) => h.frameStats()?.frames ?? 0)).toBeGreaterThan(0);
+    const memoryBefore = await canvasBox(memory(page));
+    const memoryLine = `Model link: by name, ${LONG_NAME} in 3D Inference.`;
+    const inferenceLine = `Model link: by name, ${LONG_NAME} in 3D Memory.`;
+    expect(await readoutFit(memory(page))).toEqual({ ...WHOLE, text: memoryLine });
+
+    await toInference(page);
+    const inferenceBefore = await canvasBox(inference(page));
+    expect(await readoutFit(inference(page))).toEqual({ ...WHOLE, text: inferenceLine });
+    await layerButton(page, 14).evaluate((b: HTMLElement) => b.click());
+    await toMemory(page);
+    await page.evaluate(() => window.scrollTo(0, 0));
+    const memoryChip = "Focus: layer 14 (not in this model: it has 12 layers)";
+    await expectChip(memory(page), memoryChip, [memoryChip, "Focus: layer 14"]);
+    await expect(chip(memory(page))).toBeInViewport({ ratio: 1 });
+    expect(await readoutFit(memory(page))).toEqual({ ...WHOLE, text: memoryLine });
+    expect(await chipWhole(memory(page))).toBe(true);
+    expect(await canvasBox(memory(page))).toEqual(memoryBefore);
+    // The case is real: in this font the longest chip and the whole line do not fit side by side as written.
+    expect(await readout(memory(page)).evaluate((el) => el.parentElement!.dataset.fit)).not.toBe("full");
+    await chip(memory(page)).click();
+    await expect(chip(memory(page))).toBeHidden();
+    expect(await canvasBox(memory(page))).toEqual(memoryBefore);
+
+    // The longest chip of 3D Inference: the load reports 8 layers, and a tensor of layer 9 is picked.
+    const fewer = recording({ totalLayers: 8, name: LONG_NAME });
+    await loadRecording(page, fewer, "synthetic-linked-focus-8l.ndjson");
+    await memoryShown(page);
+    await memory(page).locator(`[data-row-button="${tensorsOf(fewer, 9)[0]!}"]`).evaluate((b: HTMLElement) => b.click());
+    await toInference(page);
+    await page.evaluate(() => window.scrollTo(0, 0));
+    const inferenceChip = "Focus: layer 9 (not in this model: it has 8 layers)";
+    await expectChip(inference(page), inferenceChip, [inferenceChip, "Focus: layer 9"]);
+    expect(await readoutFit(inference(page))).toEqual({ ...WHOLE, text: inferenceLine });
+    expect(await chipWhole(inference(page))).toBe(true);
+    expect(await canvasBox(inference(page))).toEqual(inferenceBefore);
+    await chip(inference(page)).click();
+    await expect(chip(inference(page))).toBeHidden();
+    expect(await canvasBox(inference(page))).toEqual(inferenceBefore);
+});
 
 test("3D Inference: a pick in a model that is not linked leaves the focus as it is", async ({ page }) => {
     const base = recording();

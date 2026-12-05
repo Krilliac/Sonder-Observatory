@@ -8,6 +8,7 @@
  * table) and opens its newest evidence event in the Inspector.
  */
 import { sameFocus, type Focus } from "../focus/focus";
+import { FocusRow } from "../focus/focusRow";
 import { FOCUS_CLEARED, focusWords, otherInstanceNote, type FocusWords } from "../focus/words";
 import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
@@ -185,6 +186,7 @@ export class Inference3DPanel {
      * The shared focus and the model link, in one row above the scene (`linkRow`): the readout line of the model
      * link, the chip that shows the focus and clears it, and a live region that says when it was cleared.
      */
+    private readonly focusRow: FocusRow;
     private readonly focusChip: HTMLButtonElement;
     private readonly linkLine: HTMLElement;
     private readonly linkRow: HTMLElement;
@@ -252,14 +254,16 @@ export class Inference3DPanel {
         this.probabilities = h("div", { class: "i3d-probs" });
         this.legend = h("ul", { class: "legend i3d-legend", "aria-label": "3D scene legend" });
         this.selection = h("div", { class: "i3d-selection", "aria-live": "polite" });
+        // The row and its fit are shared with 3D Memory (src/focus/focusRow.ts).
+        this.focusRow = new FocusRow("i3d");
         // The one control that clears the shared focus (Escape clears this tab's own selection only).
-        this.focusChip = h("button", { type: "button", class: "small i3d-focus-chip", "data-testid": "focus-chip", hidden: true });
+        this.focusChip = this.focusRow.chip;
         this.focusChip.addEventListener("click", () => this.clearFocus());
         // Focusable from script only: the keyboard lands here when the chip it was on goes away.
-        this.linkLine = h("p", { class: "muted small i3d-link", "data-testid": "focus-readout", tabindex: -1, hidden: true });
+        this.linkLine = this.focusRow.readout;
         // Visually hidden and out of the flow: it moves nothing, and is read out when the chip clears the focus.
-        this.focusStatus = h("p", { class: "sr-only", role: "status", "aria-live": "polite", "data-testid": "focus-status" });
-        this.linkRow = h("div", { class: "i3d-link-row" }, this.linkLine, this.focusChip, this.focusStatus);
+        this.focusStatus = this.focusRow.status;
+        this.linkRow = this.focusRow.element;
         this.table = h("div", { class: "i3d-table-wrap", tabindex: 0, role: "region", "aria-label": "Scene entities (text alternative)" });
         this.ridge = createTokenRidgeSection();
         this.summary = h("p", { id: "i3d-summary", class: "muted small i3d-summary" });
@@ -594,22 +598,12 @@ export class Inference3DPanel {
     private showFocus(lists: boolean): void {
         this.placeFocus();
         const words = this.focusText;
-        this.focusChip.hidden = words.chip === "";
         if (words.chip !== "" && this.focusStatus.textContent !== "") {
             // A focus again: the next clear is announced anew.
             this.focusStatus.textContent = "";
         }
-        if (this.focusChip.textContent !== words.chip) {
-            this.focusChip.textContent = words.chip;
-            this.focusChip.setAttribute("aria-label", words.chipLabel);
-            this.focusChip.title = words.chipTitle;
-        }
-        this.linkLine.hidden = words.readout === "";
-        if (this.linkLine.textContent !== words.readout) {
-            this.linkLine.textContent = words.readout;
-            // The line is one row high and cut where it has no room; the whole sentence is its tooltip.
-            this.linkLine.title = words.readout;
-        }
+        // The chip and the readout line, fitted to the row by measure: neither is cut, the row keeps its height.
+        this.focusRow.show(words);
         this.scene?.setLinked(this.focusPlane);
         const model = this.model;
         if (lists && model) {
@@ -751,6 +745,7 @@ export class Inference3DPanel {
         this.motion?.removeEventListener?.("change", this.onMotionChange);
         document.removeEventListener("visibilitychange", this.onVisibilityChange);
         window.removeEventListener("resize", this.onWindowResize);
+        this.focusRow.dispose();
         this.active = false;
         this.scene?.dispose();
         this.scene = null;

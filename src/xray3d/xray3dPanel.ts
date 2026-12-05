@@ -16,6 +16,7 @@
  * It reads the visible X-ray events and the linked Inference load and timing events.
  */
 import { loadedModels, sameFocus, type Focus, type LoadedModel } from "../focus/focus";
+import { FocusRow } from "../focus/focusRow";
 import { FOCUS_CLEARED, focusWords, LINKED_MARK, type FocusWords } from "../focus/words";
 import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
@@ -297,6 +298,7 @@ export class Xray3dPanel {
      * The shared focus and the model link, in one row above the scene (`linkRow`): the readout line of the model
      * link, the chip that shows the focus and clears it, and a live region that says when it was cleared.
      */
+    private readonly focusRow: FocusRow;
     private readonly focusChip: HTMLButtonElement;
     private readonly linkLine: HTMLElement;
     private readonly linkRow: HTMLElement;
@@ -519,14 +521,16 @@ export class Xray3dPanel {
         this.legend = h("ul", { class: "legend x3d-legend", "aria-label": "3D Memory legend" });
         this.summary = h("p", { id: "x3d-summary", class: "muted small x3d-summary" });
         this.selection = h("div", { class: "x3d-selection", "aria-live": "polite" });
+        // The row and its fit are shared with 3D Inference (src/focus/focusRow.ts).
+        this.focusRow = new FocusRow("x3d");
         // The one control that clears the shared focus (Escape clears this tab's own selection only).
-        this.focusChip = h("button", { type: "button", class: "small x3d-focus-chip", "data-testid": "focus-chip", hidden: true });
+        this.focusChip = this.focusRow.chip;
         this.focusChip.addEventListener("click", () => this.clearFocus());
         // Focusable from script only: the keyboard lands here when the chip it was on goes away.
-        this.linkLine = h("p", { class: "muted small x3d-link", "data-testid": "focus-readout", tabindex: -1, hidden: true });
+        this.linkLine = this.focusRow.readout;
         // Visually hidden and out of the flow: it moves nothing, and is read out when the chip clears the focus.
-        this.focusStatus = h("p", { class: "sr-only", role: "status", "aria-live": "polite", "data-testid": "focus-status" });
-        this.linkRow = h("div", { class: "x3d-link-row" }, this.linkLine, this.focusChip, this.focusStatus);
+        this.focusStatus = this.focusRow.status;
+        this.linkRow = this.focusRow.element;
         this.gpuList = h("ul", { class: "x3d-gpu-list" });
         this.gpuTitle = h("h3", { id: "x3d-gpu-title", text: "GPU memory of the process" });
         this.gpuSection = h("section", { class: "x3d-gpu", "aria-labelledby": "x3d-gpu-title", hidden: true }, this.gpuTitle, this.gpuList);
@@ -832,22 +836,12 @@ export class Xray3dPanel {
             several: all,
         });
         const words = this.focusText;
-        this.focusChip.hidden = words.chip === "";
         if (words.chip !== "" && this.focusStatus.textContent !== "") {
             // A focus again: the next clear is announced anew.
             this.focusStatus.textContent = "";
         }
-        if (this.focusChip.textContent !== words.chip) {
-            this.focusChip.textContent = words.chip;
-            this.focusChip.setAttribute("aria-label", words.chipLabel);
-            this.focusChip.title = words.chipTitle;
-        }
-        this.linkLine.hidden = words.readout === "";
-        if (this.linkLine.textContent !== words.readout) {
-            this.linkLine.textContent = words.readout;
-            // The line is one row high and cut where it has no room; the whole sentence is its tooltip.
-            this.linkLine.title = words.readout;
-        }
+        // The chip and the readout line, fitted to the row by measure: neither is cut, the row keeps its height.
+        this.focusRow.show(words);
     }
 
     /** The chip was activated: the focus is cleared in both tabs, and the keyboard stays in this tab. */
@@ -1758,6 +1752,7 @@ export class Xray3dPanel {
         document.removeEventListener("visibilitychange", this.onVisibilityChange);
         window.removeEventListener("resize", this.onWindowResize);
         this.tableObserver?.disconnect();
+        this.focusRow.dispose();
         this.active = false;
         this.scene?.dispose();
         this.scene = null;

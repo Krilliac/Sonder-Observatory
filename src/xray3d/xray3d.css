@@ -688,56 +688,7 @@
 
 /* ------------------------------------------------------------ linked focus */
 
-/*
- * The readout line of the model link and, at the right, the chip that shows the shared focus and clears it.
- * Directly above the scene and always two text lines high, whatever it holds: the line wraps onto the second
- * line and so does a long chip, and the scene does not move when the chip comes, goes or changes. A line that
- * needs more than two lines (a view under about 640 px, a very long model name) ends in an ellipsis; it starts
- * with the kind of link ("Model link: by name"), which therefore stays, and its `title` has all of it.
- */
-.x3d-link-row {
-    display: flex;
-    flex-wrap: nowrap;
-    align-items: center;
-    gap: var(--space-4);
-    height: 3rem;
-    min-width: 0;
-    overflow: hidden;
-}
-
-/* Without a line to show (a recording with no other side) it takes no room. */
-.x3d-link-row:not(:has(> .x3d-link:not([hidden]))) {
-    display: none;
-}
-
-.x3d-link {
-    flex: 1 1 0;
-    min-width: 0;
-    margin: 0;
-    line-height: 1.35;
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    overflow: hidden;
-    overflow-wrap: anywhere;
-}
-
-/* The chip keeps its words: it wraps onto a second line before the readout line gives up more than 56% of the row (a 33-character model name beside the longest chip needs that). The same value is in src/inference3d/inference3d.css (`.i3d-focus-chip`): the two must match. */
-.x3d-focus-chip {
-    flex: none;
-    max-width: 44%;
-    max-height: 100%;
-    white-space: normal;
-    text-align: left;
-    line-height: 1.2;
-}
-
-/* `button { display: inline-flex }` of the page would otherwise show a [hidden] chip. */
-.x3d-focus-chip[hidden],
-.x3d-link[hidden] {
-    display: none;
-}
+/* The row of the readout line and the chip above the scene: src/focus/focusRow.css, shared with 3D Inference. */
 
 /* Beside the name of a row of the linked layer. */
 .x3d-linked {

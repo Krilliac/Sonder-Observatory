@@ -89,6 +89,7 @@ describe("design tokens", () => {
             "../src/renderer/shell.css",
             "../src/renderer/timeDock.css",
             "../src/inference3d/inference3d.css",
+            "../src/focus/focusRow.css",
         ]) {
             const css = read(file).replace(/\/\*[\s\S]*?\*\//g, "");
             expect(css.match(/#[0-9a-f]{3,8}\b/gi) ?? [], file).toEqual([]);

@@ -77,9 +77,27 @@ export function otherInstanceNote(other: { number: number | null }): string {
  */
 export const RUN_LEGEND = "#1, #2 …: separate loaded instances of one model name, each with its own planes; only the linked instance's planes set a focus";
 
+/**
+ * The readout line in three parts, `head + name + tail`: `name` is the model name(s) the line carries (the one part
+ * that can be of any length), "" when it names none. Where the line has no room for all of it, only `name` is
+ * shortened (`shortenMiddle`), so the kind of link and the side it is in are never cut.
+ */
+export interface ReadoutParts {
+    head: string;
+    name: string;
+    tail: string;
+}
+
 export interface FocusWords {
     /** The chip's text, kept short (it shares two lines with the readout); "" for no chip. */
     chip: string;
+    /**
+     * The chip's compact form: the focus alone ("Focus: layer 14", "Focus: model"), without the reason or the model's
+     * name. Shown where the row measures no room for `chip` beside the readout line (src/focus/focusRow.ts).
+     */
+    chipCompact: string;
+    /** The focus in full: what the chip's accessible name and title say, whichever form the chip shows. */
+    chipFull: string;
     /** The chip's accessible name: the focus in full (the model's name included) and what activating it does. */
     chipLabel: string;
     /** The chip's `title`: what activating it does, after the focus in full where the chip's text is the short form. */
@@ -89,6 +107,8 @@ export interface FocusWords {
      * the kind of link first so that it is what stays when the line has little room. "" for none.
      */
     readout: string;
+    /** `readout` in its parts; `head + name + tail === readout`. */
+    readoutParts: ReadoutParts;
     /** The legend's entry for the outline; "" while none is drawn. */
     legend: string;
 }
@@ -163,25 +183,56 @@ function chipText(input: FocusWordsInput, short: boolean): string {
     }
 }
 
-function linkText(input: FocusWordsInput): string {
+/** The focus alone, for a chip with little room: the layer (or layer cell) or "model", and no reason. */
+function compactChipText(input: FocusWordsInput): string {
+    const { focus, target } = input;
+    if (focus === null || target === null) {
+        return "";
+    }
+    if (target.kind === "layer") {
+        return `Focus: ${layerRangeText(target.from, target.to)}`;
+    }
+    return `Focus: ${focus.layer === null ? "model" : `layer ${focus.layer}`}`;
+}
+
+/** The chip's `title` while it shows `shown`: what activating it does, after the focus in full where `shown` is less. */
+export function chipTitleFor(full: string, shown: string): string {
+    return full === shown ? CHIP_TITLE : `${full}. ${CHIP_TITLE}.`;
+}
+
+/**
+ * `text` with only `keep` of its characters (code points) shown: the first half and the last half around an
+ * ellipsis, so both ends of a model name stay ("Qwen2.5-Cod…Q4_K_M"). `text` itself where `keep` covers it.
+ */
+export function shortenMiddle(text: string, keep: number): string {
+    const chars = Array.from(text);
+    if (keep >= chars.length) {
+        return text;
+    }
+    const kept = Math.max(0, Math.floor(keep));
+    const front = Math.ceil(kept / 2);
+    return `${chars.slice(0, front).join("")}…${chars.slice(chars.length - (kept - front)).join("")}`;
+}
+
+function linkParts(input: FocusWordsInput): ReadoutParts {
     const link = input.link;
     const other = input.tab === "memory" ? "3D Inference" : "3D Memory";
     switch (link.kind) {
         case "hidden":
-            return "";
+            return { head: "", name: "", tail: "" };
         case "ambiguous":
-            return `Model link: none. ${link.count} models are named ${link.name}.`;
+            return { head: `Model link: none. ${link.count} models are named `, name: link.name, tail: "." };
         case "linked":
             // The kind of link first: by the model's name alone, or by a producer or model instance ID.
-            return `Model link: ${link.byName ? "by name" : "by instance"}, ${link.names.join("; ")} in ${other}.`;
+            return { head: `Model link: ${link.byName ? "by name" : "by instance"}, `, name: link.names.join("; "), tail: ` in ${other}.` };
         case "none":
             if (input.tab === "inference") {
-                return `Model link: none. ${other} names no model loaded here.`;
+                return { head: `Model link: none. ${other} names no model loaded here.`, name: "", tail: "" };
             }
             if (link.siModel !== null) {
-                return `Model link: none. No load of ${link.siModel} on this node.`;
+                return { head: "Model link: none. No load of ", name: link.siModel, tail: " on this node." };
             }
-            return `Model link: none. X-ray names no model for ${input.several ? "these model files" : "this model file"}.`;
+            return { head: `Model link: none. X-ray names no model for ${input.several ? "these model files" : "this model file"}.`, name: "", tail: "" };
     }
 }
 
@@ -196,11 +247,15 @@ export function focusWords(input: FocusWordsInput): FocusWords {
         : input.tab === "memory"
           ? `Double frame: the ${cell ? "layer cell" : "layer"} in focus, shared with ${other}`
           : `Double frame around a plane: the layer in focus, shared with ${other}`;
+    const readoutParts = linkParts(input);
     return {
         chip,
+        chipCompact: compactChipText(input),
+        chipFull: full,
         chipLabel: chip === "" ? "" : `${full}. Clear the focus in both tabs.`,
-        chipTitle: full === chip ? CHIP_TITLE : `${full}. ${CHIP_TITLE}.`,
-        readout: linkText(input),
+        chipTitle: chipTitleFor(full, chip),
+        readout: `${readoutParts.head}${readoutParts.name}${readoutParts.tail}`,
+        readoutParts,
         legend,
     };
 }
