@@ -204,8 +204,12 @@ export class TimeStripView {
                 if (!entry) {
                     return;
                 }
-                this.size = { width: entry.contentRect.width, height: entry.contentRect.height };
-                onResize?.();
+                const prev = this.size;
+                const next = { width: entry.contentRect.width, height: entry.contentRect.height };
+                this.size = next;
+                if (!prev || Math.floor(prev.width) !== Math.floor(next.width) || Math.floor(prev.height) !== Math.floor(next.height)) {
+                    onResize?.();
+                }
             }).observe(canvas);
             this.observing = true;
         }

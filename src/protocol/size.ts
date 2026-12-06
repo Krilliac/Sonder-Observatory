@@ -14,6 +14,35 @@ const CONTAINER_OVERHEAD_BYTES = 64;
 const STRING_HEADER_BYTES = 40;
 const MAX_ESTIMATE_DEPTH = 16;
 
+const KNOWN_PRODUCER_KEYS: ReadonlySet<string> = new Set([
+    "name",
+    "version",
+    "node_id",
+    "instance_id",
+    "role",
+    "synthetic",
+    "stream",
+]);
+
+const KNOWN_EVENT_KEYS: ReadonlySet<string> = new Set([
+    "schema",
+    "event_id",
+    "sequence",
+    "event_type",
+    "wall_time",
+    "mono_ns",
+    "session_id",
+    "run_id",
+    "request_id",
+    "agent_id",
+    "task_id",
+    "model_instance_id",
+    "device_id",
+    "producer",
+    "sampling",
+    "attributes",
+]);
+
 function estimateStringBytes(value: string): number {
     return STRING_HEADER_BYTES + value.length * 2;
 }
@@ -41,10 +70,9 @@ function estimateValueBytes(value: unknown, depth: number): number {
     }
     let total = CONTAINER_OVERHEAD_BYTES;
     const obj = value as Record<string, unknown>;
-    for (const key in obj) {
-        if (!Object.prototype.hasOwnProperty.call(obj, key)) {
-            continue;
-        }
+    const keys = Object.keys(obj);
+    for (let i = 0; i < keys.length; i += 1) {
+        const key = keys[i]!;
         total += STRING_HEADER_BYTES + key.length * 2 + estimateValueBytes(obj[key], depth + 1);
     }
     return total;
@@ -75,59 +103,31 @@ export function estimateEventBytes(event: ObservatoryEvent): number {
     if (typeof p.stream === "string") total += p.stream.length * 2;
     // The schema allows additional producer and sampling properties; they are
     // retained with the event, so they count toward the byte budget.
-    for (const key in p) {
-        if (!Object.prototype.hasOwnProperty.call(p, key)) {
-            continue;
+    const pKeys = Object.keys(p);
+    for (let i = 0; i < pKeys.length; i += 1) {
+        const key = pKeys[i]!;
+        if (!KNOWN_PRODUCER_KEYS.has(key)) {
+            total += STRING_HEADER_BYTES + key.length * 2 + estimateValueBytes(p[key], 0);
         }
-        if (
-            key === "name" ||
-            key === "version" ||
-            key === "node_id" ||
-            key === "instance_id" ||
-            key === "role" ||
-            key === "synthetic" ||
-            key === "stream"
-        ) {
-            continue;
-        }
-        total += STRING_HEADER_BYTES + key.length * 2 + estimateValueBytes(p[key], 0);
     }
     const sampling = event.sampling;
     if (typeof sampling === "object" && sampling !== null) {
-        for (const key in sampling) {
-            if (!Object.prototype.hasOwnProperty.call(sampling, key) || key === "level" || key === "sampled") {
-                continue;
+        const sKeys = Object.keys(sampling);
+        for (let i = 0; i < sKeys.length; i += 1) {
+            const key = sKeys[i]!;
+            if (key !== "level" && key !== "sampled") {
+                total += STRING_HEADER_BYTES + key.length * 2 + estimateValueBytes(sampling[key], 0);
             }
-            total += STRING_HEADER_BYTES + key.length * 2 + estimateValueBytes(sampling[key], 0);
         }
     }
     total += estimateValueBytes(event.attributes, 0);
     // Include unknown additive top-level fields if present.
-    for (const key in event) {
-        if (!Object.prototype.hasOwnProperty.call(event, key)) {
-            continue;
+    const eKeys = Object.keys(event);
+    for (let i = 0; i < eKeys.length; i += 1) {
+        const key = eKeys[i]!;
+        if (!KNOWN_EVENT_KEYS.has(key)) {
+            total += STRING_HEADER_BYTES + key.length * 2 + estimateValueBytes(event[key], 0);
         }
-        if (
-            key === "schema" ||
-            key === "event_id" ||
-            key === "sequence" ||
-            key === "event_type" ||
-            key === "wall_time" ||
-            key === "mono_ns" ||
-            key === "session_id" ||
-            key === "run_id" ||
-            key === "request_id" ||
-            key === "agent_id" ||
-            key === "task_id" ||
-            key === "model_instance_id" ||
-            key === "device_id" ||
-            key === "producer" ||
-            key === "sampling" ||
-            key === "attributes"
-        ) {
-            continue;
-        }
-        total += STRING_HEADER_BYTES + key.length * 2 + estimateValueBytes(event[key], 0);
     }
     return total;
 }

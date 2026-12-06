@@ -12,11 +12,10 @@
  * than producing a synthetic rate.
  */
 import type { ObservatoryEvent } from "../protocol/events";
-import { streamKey } from "../replay/order";
 import { backendEvalMs, backendTokenCount, outputTokenCount, promptCacheReport } from "./attributes";
-import { scopedRequestKey } from "./identity";
+import { createIdentityKeys } from "./identity";
 import { latencyStats, type LatencyStats } from "./latencyMetrics";
-import { sessionCreatedModel, sessionModelKey } from "./reuseMetrics";
+import { sessionCreatedModel } from "./reuseMetrics";
 
 /** Load duration (ms) at or above which a backend load event counts as a model reload rather than a warm ping. */
 export const MODEL_RELOAD_MIN_MS = 250;
@@ -396,24 +395,48 @@ function finalizeRequest(w: RequestWork, sessionModels: ReadonlyMap<string, stri
  * from events in replay order. Never invents rates when timing evidence is absent.
  */
 export function derivePrefillDecode(events: Iterable<ObservatoryEvent>): PrefillDecodeMetrics {
-    const spans = new Map<string, RequestWork>();
-    const openByStream = new Map<string, RequestWork[]>();
+    const idKeys = createIdentityKeys();
+    const spanList: RequestWork[] = [];
+    const spansByStream = new Map<string, Map<string, number>>();
+    const openByStream = new Map<string, Set<RequestWork>>();
     const recentLoadsByStream = new Map<string, PendingLoad>();
     const sessionModels = new Map<string, string>();
     let gaugePrefillRate: number | null = null;
     let gaugeDecodeRate: number | null = null;
+    let lastLookupStream = "";
+    let lastLookupMap: Map<string, number> | undefined;
+
+    const lookupSpanIdx = (stream: string, rid: string): number | undefined => {
+        if (stream !== lastLookupStream) {
+            lastLookupStream = stream;
+            lastLookupMap = spansByStream.get(stream);
+        }
+        return lastLookupMap?.get(rid);
+    };
+
+    const setSpanIdx = (stream: string, rid: string, idx: number): void => {
+        let byRid = spansByStream.get(stream);
+        if (!byRid) {
+            byRid = new Map();
+            spansByStream.set(stream, byRid);
+        }
+        byRid.set(rid, idx);
+        if (stream === lastLookupStream) {
+            lastLookupMap = byRid;
+        }
+    };
 
     const addOpen = (stream: string, w: RequestWork): void => {
-        const list = openByStream.get(stream) ?? [];
-        list.push(w);
-        openByStream.set(stream, list);
+        let set = openByStream.get(stream);
+        if (!set) {
+            set = new Set();
+            openByStream.set(stream, set);
+        }
+        set.add(w);
     };
 
     const removeOpen = (stream: string, w: RequestWork): void => {
-        const list = openByStream.get(stream);
-        if (!list) return;
-        const idx = list.indexOf(w);
-        if (idx >= 0) list.splice(idx, 1);
+        openByStream.get(stream)?.delete(w);
     };
 
     for (const e of events) {
@@ -425,7 +448,7 @@ export function derivePrefillDecode(events: Iterable<ObservatoryEvent>): Prefill
         if (t === "session.created") {
             const m = sessionCreatedModel(e);
             if (m !== null) {
-                const key = sessionModelKey(streamKey(e), e.session_id);
+                const key = idKeys.session(idKeys.stream(e), e.session_id);
                 if (!sessionModels.has(key)) {
                     sessionModels.set(key, m);
                 }
@@ -443,7 +466,7 @@ export function derivePrefillDecode(events: Iterable<ObservatoryEvent>): Prefill
             continue;
         }
 
-        const stream = streamKey(e);
+        const stream = idKeys.stream(e);
         const rid = e.request_id ?? null;
 
         if (t === "model.load.completed" || t === "backend.model.load.reported") {
@@ -455,7 +478,8 @@ export function derivePrefillDecode(events: Iterable<ObservatoryEvent>): Prefill
                 continue;
             }
             if (rid) {
-                const w = spans.get(scopedRequestKey(stream, rid));
+                const idx = lookupSpanIdx(stream, rid);
+                const w = idx !== undefined ? spanList[idx] : undefined;
                 if (w) {
                     w.loadMs = w.loadMs === null ? loadMs : Math.max(w.loadMs, loadMs);
                     continue;
@@ -464,7 +488,15 @@ export function derivePrefillDecode(events: Iterable<ObservatoryEvent>): Prefill
             // Attach un-scoped model.load.completed to an open request awaiting its first token on the same stream,
             // or remember it briefly for the next request.started on the same stream.
             const open = openByStream.get(stream);
-            const waiting = open?.find((w) => w.firstTokenNs === null && w.endNs === null);
+            let waiting: RequestWork | undefined;
+            if (open) {
+                for (const cand of open) {
+                    if (cand.firstTokenNs === null && cand.endNs === null) {
+                        waiting = cand;
+                        break;
+                    }
+                }
+            }
             if (waiting && loadMs >= MODEL_RELOAD_MIN_MS) {
                 waiting.loadMs = waiting.loadMs === null ? loadMs : Math.max(waiting.loadMs, loadMs);
             } else if (loadMs >= MODEL_RELOAD_MIN_MS) {
@@ -481,7 +513,6 @@ export function derivePrefillDecode(events: Iterable<ObservatoryEvent>): Prefill
         if (!rid) {
             continue;
         }
-        const key = scopedRequestKey(stream, rid);
 
         if (t === "request.started") {
             const w: RequestWork = {
@@ -489,7 +520,7 @@ export function derivePrefillDecode(events: Iterable<ObservatoryEvent>): Prefill
                 streamKey: stream,
                 producer: e.producer.name,
                 nodeId: e.producer.node_id,
-                sessionKey: sessionModelKey(stream, e.session_id),
+                sessionKey: idKeys.session(stream, e.session_id),
                 envModel: text(e.model_instance_id),
                 attrModel: text(a.model),
                 outcome: "open",
@@ -525,16 +556,20 @@ export function derivePrefillDecode(events: Iterable<ObservatoryEvent>): Prefill
                 w.loadMs = pendingLoad.durationMs;
                 pendingLoad.claimed = true;
             }
-            const previous = spans.get(key);
-            if (previous) {
-                removeOpen(stream, previous);
+            const existingIdx = lookupSpanIdx(stream, rid);
+            if (existingIdx !== undefined) {
+                removeOpen(stream, spanList[existingIdx]!);
+                spanList[existingIdx] = w;
+            } else {
+                setSpanIdx(stream, rid, spanList.length);
+                spanList.push(w);
             }
-            spans.set(key, w);
             addOpen(stream, w);
             continue;
         }
 
-        const w = spans.get(key);
+        const existingIdx = lookupSpanIdx(stream, rid);
+        const w = existingIdx !== undefined ? spanList[existingIdx] : undefined;
         if (!w) {
             continue;
         }
@@ -702,7 +737,8 @@ export function derivePrefillDecode(events: Iterable<ObservatoryEvent>): Prefill
     let latestTtftMs: number | null = null;
     let latestLoadMs: number | null = null;
 
-    for (const w of spans.values()) {
+    for (let i = 0; i < spanList.length; i += 1) {
+        const w = spanList[i]!;
         const req = finalizeRequest(w, sessionModels);
         requests.push(req);
 

@@ -14,6 +14,15 @@ describe("parseNdjson", () => {
         expect(r.rejected[1]!.reason).toMatch(/schema/);
     });
 
+    it("trims Unicode whitespace (NBSP, BOM, U+3000) at line edges exactly like String.prototype.trim", () => {
+        const good = JSON.stringify(makeEvent());
+        const pads = ["\u00a0", "\ufeff", "\u3000"];
+        const text = pads.flatMap((p) => [`${p}${good}`, `${good}${p}`, `${p}${good}${p}`]).join("\n") + "\n\u00a0\n";
+        const r = parseNdjson(text);
+        expect(r.rejected).toEqual([]);
+        expect(r.events).toHaveLength(9);
+    });
+
     it("round-trips through toNdjson", () => {
         const events = [makeEvent(), makeEvent()];
         expect(parseNdjson(toNdjson(events)).events).toEqual(events);

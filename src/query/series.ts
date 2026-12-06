@@ -6,7 +6,6 @@
  */
 import type { ObservatoryEvent } from "../protocol/events";
 import type { Metrics } from "./metrics";
-import { percentile } from "./metrics";
 
 export const SPARK_BUCKETS = 24;
 /** Finished requests per rolling latency percentile. */
@@ -83,13 +82,34 @@ export function stripSeries(events: readonly ObservatoryEvent[], metrics: Metric
     const tokensPerSec = anyDecode ? tokens.map((t) => t / (width / 1e9)) : [];
 
     // Rolling latency percentiles over finished requests, in end order.
-    const finished = metrics.requests.filter((r) => r.endNs !== null).sort((a, b) => a.endNs! - b.endNs!);
-    const latencyP50: number[] = [];
-    const latencyP95: number[] = [];
-    for (let i = 0; i < finished.length; i++) {
-        const window = finished.slice(Math.max(0, i + 1 - LATENCY_WINDOW), i + 1).map((r) => (r.endNs! - r.startNs) / 1e6);
-        latencyP50.push(percentile(window, 50)!);
-        latencyP95.push(percentile(window, 95)!);
+    const finished = metrics.requests.filter((r) => r.endNs !== null);
+    for (let i = 1; i < finished.length; i += 1) {
+        if (finished[i - 1]!.endNs! > finished[i]!.endNs!) {
+            finished.sort((a, b) => a.endNs! - b.endNs!);
+            break;
+        }
+    }
+    const nFinished = finished.length;
+    const latencyP50 = new Array<number>(nFinished);
+    const latencyP95 = new Array<number>(nFinished);
+    const ring = new Float64Array(LATENCY_WINDOW);
+    const scratch = new Float64Array(LATENCY_WINDOW);
+    for (let i = 0; i < nFinished; i += 1) {
+        const r = finished[i]!;
+        const dur = (r.endNs! - r.startNs) / 1e6;
+        ring[i % LATENCY_WINDOW] = dur;
+        const w = i + 1 < LATENCY_WINDOW ? i + 1 : LATENCY_WINDOW;
+        for (let k = 0; k < w; k += 1) {
+            const v = ring[k]!;
+            let j = k;
+            while (j > 0 && scratch[j - 1]! > v) {
+                scratch[j] = scratch[j - 1]!;
+                j -= 1;
+            }
+            scratch[j] = v;
+        }
+        latencyP50[i] = scratch[Math.ceil((50 / 100) * w) - 1]!;
+        latencyP95[i] = scratch[Math.ceil((95 / 100) * w) - 1]!;
     }
 
     // KV: logical blocks per producer stream (kv.allocated - kv.freed over scheduler totals), else kv.pressure occupancy.
@@ -103,21 +123,39 @@ export function stripSeries(events: readonly ObservatoryEvent[], metrics: Metric
     let activeModel: ActiveModel | null = null;
     const models = new Set<string>();
 
-    for (const e of events) {
+    for (let i = 0; i < events.length; i += 1) {
+        const e = events[i]!;
         const t = e.event_type;
-        const key = `${e.producer.name}\u0000${e.producer.node_id}\u0000${e.producer.instance_id ?? e.session_id}`;
+        const c0 = t.charCodeAt(0);
+        // Fast skip for high-volume events (request.*, inference.*, etc.) that never affect strip series.
+        if (c0 === 114 /* r */) {
+            if (!t.startsWith("route.")) {
+                continue;
+            }
+        } else if (
+            c0 !== 115 /* s */ &&
+            c0 !== 107 /* k */ &&
+            c0 !== 97 /* a */ &&
+            c0 !== 116 /* t */ &&
+            c0 !== 109 /* m */
+        ) {
+            continue;
+        }
         let kvChanged = false;
         if (t === "scheduler.configured") {
             const n = int(e.attributes.kv_num_blocks);
             if (n !== null && n > 0) {
+                const key = `${e.producer.name}\u0000${e.producer.node_id}\u0000${e.producer.instance_id ?? e.session_id}`;
                 total.set(key, n);
                 kvChanged = true;
             }
         } else if (t === "kv.allocated" || t === "kv.freed") {
+            const key = `${e.producer.name}\u0000${e.producer.node_id}\u0000${e.producer.instance_id ?? e.session_id}`;
             const blocks = int(e.attributes.blocks) ?? 0;
             used.set(key, Math.max(0, (used.get(key) ?? 0) + (t === "kv.allocated" ? blocks : -blocks)));
             kvChanged = true;
         } else if (t === "kv.pressure") {
+            const key = `${e.producer.name}\u0000${e.producer.node_id}\u0000${e.producer.instance_id ?? e.session_id}`;
             const o = num(e.attributes.occupancy) ?? num(e.attributes.utilization);
             const n = int(e.attributes.total_blocks);
             if (n !== null && n > 0) {

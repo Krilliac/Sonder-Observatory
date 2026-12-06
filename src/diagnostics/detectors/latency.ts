@@ -43,9 +43,22 @@ export const detectLatencyOutliers: Detector = (events, config) => {
     const baselineSize = Math.floor(cfg.baselineSize);
     const minBaseline = Math.ceil(cfg.minBaseline);
     const idKeys = createIdentityKeys();
-    const starts = new Map<string, ObservatoryEvent>();
+    const startsByStream = new Map<string, Map<string, ObservatoryEvent>>();
     // Kind reported by a queued event, used when the start event lacks one.
-    const queuedKinds = new Map<string, string>();
+    let queuedKindsByStream: Map<string, Map<string, string>> | null = null;
+    let lastGroupStream = "";
+    let lastGroupKind = "";
+    let lastGroupKey = "";
+    const groupKeyOf = (stream: string, kind: string): string => {
+        if (lastGroupKey !== "" && stream === lastGroupStream && kind === lastGroupKind) {
+            return lastGroupKey;
+        }
+        const gk = tupleKey("latency-group", stream, kind);
+        lastGroupStream = stream;
+        lastGroupKind = kind;
+        lastGroupKey = gk;
+        return gk;
+    };
     const spans: Span[] = [];
     for (const e of events) {
         const rid = e.request_id;
@@ -62,39 +75,59 @@ export const detectLatencyOutliers: Detector = (events, config) => {
         ) {
             continue;
         }
-        const key = idKeys.request(idKeys.stream(e), rid);
+        const stream = idKeys.stream(e);
         if (t === "request.queued") {
             const queuedKind = requestKindOf(e);
             if (queuedKind !== null) {
-                queuedKinds.set(key, queuedKind);
+                queuedKindsByStream ??= new Map();
+                let qByRid = queuedKindsByStream.get(stream);
+                if (!qByRid) {
+                    qByRid = new Map();
+                    queuedKindsByStream.set(stream, qByRid);
+                }
+                qByRid.set(rid, queuedKind);
             }
         }
         if (t === "request.started") {
-            starts.set(key, e);
+            let sByRid = startsByStream.get(stream);
+            if (!sByRid) {
+                sByRid = new Map();
+                startsByStream.set(stream, sByRid);
+            }
+            sByRid.set(rid, e);
         } else if (t === "request.queued") {
-            if (isEmbeddingRequestEvent(e) && !starts.has(key)) {
-                starts.set(key, e);
+            if (isEmbeddingRequestEvent(e)) {
+                let sByRid = startsByStream.get(stream);
+                if (!sByRid) {
+                    sByRid = new Map();
+                    startsByStream.set(stream, sByRid);
+                }
+                if (!sByRid.has(rid)) {
+                    sByRid.set(rid, e);
+                }
             }
         } else if (t === "request.completed" || t === "request.failed") {
-            const start = starts.get(key);
+            const sByRid = startsByStream.get(stream);
+            const start = sByRid?.get(rid);
+            const qByRid = queuedKindsByStream?.get(stream);
             // Start event first, then this completed/failed event, then a queued event.
-            const kind = requestKindOf(start ?? e) ?? (start ? requestKindOf(e) : null) ?? queuedKinds.get(key) ?? "";
-            queuedKinds.delete(key);
+            const kind = requestKindOf(start ?? e) ?? (start ? requestKindOf(e) : null) ?? qByRid?.get(rid) ?? "";
+            qByRid?.delete(rid);
             if (start) {
-                starts.delete(key);
+                sByRid!.delete(rid);
                 if (Number.isFinite(start.mono_ns) && Number.isFinite(e.mono_ns) && e.mono_ns >= start.mono_ns) {
                     spans.push({
                         requestId: rid,
                         start,
                         end: e,
                         durationMs: (e.mono_ns - start.mono_ns) / 1e6,
-                        group: tupleKey("latency-group", idKeys.stream(start), kind),
+                        group: groupKeyOf(idKeys.stream(start), kind),
                     });
                 }
             }
         } else if (t === "request.cancelled") {
-            starts.delete(key);
-            queuedKinds.delete(key);
+            startsByStream.get(stream)?.delete(rid);
+            queuedKindsByStream?.get(stream)?.delete(rid);
         }
     }
 
