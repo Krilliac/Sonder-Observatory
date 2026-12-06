@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ObservatoryEvent } from "../../src/protocol/events";
 import { analyzeSession } from "../../src/compare/summary";
 import { orderEvents } from "../../src/replay/order";
+import { tupleKey } from "../../src/query/identity";
 import { at } from "../helpers";
 
 describe("analyzeSession fused single-pass correctness", () => {
@@ -79,5 +80,17 @@ describe("analyzeSession fused single-pass correctness", () => {
         });
         expect(a.groups.request.units).toHaveLength(1);
         expect(a.groups.request.units[0]!.events).toBe(2);
+    });
+});
+
+describe("analyzeSession request unit keys", () => {
+    it("equals tupleKey('req', name, node, id) for plain ids and ids needing JSON escapes", () => {
+        const ids = ["plain-id", 'quo"te', "back\\slash", "uni\u00e9"];
+        const events = ids.flatMap((id, i) => [
+            at(10 + i * 10, "request.started", { run_id: "run", request_id: id }),
+            at(15 + i * 10, "request.completed", { run_id: "run", request_id: id }),
+        ]);
+        const units = analyzeSession(events).groups.request.units;
+        expect(units.map((u) => u.key).sort()).toEqual(ids.map((id) => tupleKey("req", "test-producer", "n1", id)).sort());
     });
 });

@@ -12,6 +12,11 @@ import {
     type RecordingTruncation,
 } from "./limits";
 
+/** True for printable ASCII (0x21-0x7E), which String.prototype.trim never strips; anything else takes the full trim. */
+function isPlainEdge(c: number): boolean {
+    return c > 32 && c < 127;
+}
+
 export interface RejectedLine {
     /** 1-based line number in the source text. */
     line: number;
@@ -150,7 +155,7 @@ export function parseNdjson(text: string, options: ParseOptions = {}): ParseResu
         }
         const rawSlice = text.slice(pos, end);
         const trimmed =
-            text.charCodeAt(pos) > 32 && text.charCodeAt(end - 1) > 32 ? rawSlice : rawSlice.trim();
+            isPlainEdge(text.charCodeAt(pos)) && isPlainEdge(text.charCodeAt(end - 1)) ? rawSlice : rawSlice.trim();
         pos = nextPos;
         if (trimmed === "") {
             continue;

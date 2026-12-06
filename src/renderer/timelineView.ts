@@ -42,22 +42,21 @@ interface CanvasStamp {
     cursorRel: number;
     requests: readonly RequestSpan[];
     selectedId: string | null;
-    highlightedKey: string;
+    /** Private snapshot of the highlighted ids at draw time (the caller may mutate or replace its set). */
+    highlighted: ReadonlySet<string>;
     palette: TimelinePalette;
 }
 
-function highlightedStampKey(highlighted: ReadonlySet<string>, cap = 2000): string {
-    if (highlighted.size === 0) {
-        return "";
+function sameMembers(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+    if (a.size !== b.size) {
+        return false;
     }
-    const parts: string[] = [String(highlighted.size)];
-    for (const id of highlighted) {
-        parts.push(id);
-        if (parts.length > cap) {
-            break;
+    for (const id of b) {
+        if (!a.has(id)) {
+            return false;
         }
     }
-    return parts.join("\u0000");
+    return true;
 }
 
 export class TimelineView {
@@ -116,7 +115,6 @@ export class TimelineView {
         const pxW = Math.round(geometry.width * dpr);
         const pxH = Math.round(geometry.height * dpr);
         const palette = this.readPalette();
-        const highlightedKey = highlightedStampKey(state.highlighted);
         const s = this.canvasStamp;
         if (
             s &&
@@ -129,7 +127,7 @@ export class TimelineView {
             s.cursorRel === state.cursorRel &&
             s.requests === state.requests &&
             s.selectedId === state.selectedId &&
-            s.highlightedKey === highlightedKey &&
+            sameMembers(s.highlighted, state.highlighted) &&
             s.palette === palette
         ) {
             return;
@@ -165,7 +163,7 @@ export class TimelineView {
             cursorRel: state.cursorRel,
             requests: state.requests,
             selectedId: state.selectedId,
-            highlightedKey,
+            highlighted: new Set(state.highlighted),
             palette,
         };
     }

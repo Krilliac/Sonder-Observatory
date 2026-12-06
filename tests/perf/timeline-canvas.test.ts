@@ -239,6 +239,13 @@ describe("TimelineView canvas caching", () => {
             view.invalidatePalette();
             view.render({ ...state, highlighted: new Set([events[2]!.event_id, events[9]!.event_id]) });
             expect(ctx.calls.clearRect).toBe(5);
+
+            // Large highlighted sets that differ only in their last member still redraw (no truncated stamp).
+            const big = Array.from({ length: 2_500 }, (_, i) => `ev_${i}`);
+            view.render({ ...state, highlighted: new Set(big) });
+            expect(ctx.calls.clearRect).toBe(6);
+            view.render({ ...state, highlighted: new Set([...big.slice(0, -1), "ev_other"]) });
+            expect(ctx.calls.clearRect).toBe(7);
         } finally {
             if (origDoc) Object.defineProperty(globalThis, "document", origDoc);
             else Reflect.deleteProperty(globalThis, "document");

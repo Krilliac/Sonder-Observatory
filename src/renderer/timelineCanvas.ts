@@ -139,68 +139,58 @@ export function drawTimeline(ctx: TimelineContext, input: DrawTimelineInput): Dr
         stats.spanRects += 1;
     };
     ctx.lineWidth = 0.5;
-    if (input.requests.length <= 1) {
-        for (const r of input.requests) {
-            const x1 = xOf(r.startNs - index.originNs);
-            const x2 = xOf((r.endNs ?? cursorAbs) - index.originNs);
-            if (x2 < g.labelW || x1 > g.labelW + g.plotW) {
-                continue;
-            }
-            drawSpan(x1, Math.max(x2 - x1, 1), r.outcome);
+    const spanCols = g.plotW + 1;
+    const slots = 4 * spanCols;
+    const minEnd = new Int32Array(slots);
+    minEnd.fill(-1);
+    const maxEnd = new Int32Array(slots);
+    const minX1 = new Float64Array(slots);
+    const minW = new Float64Array(slots);
+    const maxX1 = new Float64Array(slots);
+    const maxW = new Float64Array(slots);
+    const activeBuckets: number[] = [];
+    const outcomes: readonly RequestSpan["outcome"][] = ["completed", "open", "failed", "cancelled"];
+    for (const r of input.requests) {
+        const x1 = xOf(r.startNs - index.originNs);
+        const x2 = xOf((r.endNs ?? cursorAbs) - index.originNs);
+        if (x2 < g.labelW || x1 > g.labelW + g.plotW) {
+            continue;
         }
-    } else {
-        const cols = g.plotW + 1;
-        const slots = 4 * cols;
-        const minEnd = new Int32Array(slots);
-        minEnd.fill(-1);
-        const maxEnd = new Int32Array(slots);
-        const minX1 = new Float64Array(slots);
-        const minW = new Float64Array(slots);
-        const maxX1 = new Float64Array(slots);
-        const maxW = new Float64Array(slots);
-        const activeBuckets: number[] = [];
-        const outcomes: readonly RequestSpan["outcome"][] = ["completed", "open", "failed", "cancelled"];
-        for (const r of input.requests) {
-            const x1 = xOf(r.startNs - index.originNs);
-            const x2 = xOf((r.endNs ?? cursorAbs) - index.originNs);
-            if (x2 < g.labelW || x1 > g.labelW + g.plotW) {
-                continue;
-            }
-            const w = Math.max(x2 - x1, 1);
-            const col1 = Math.min(cols - 1, Math.max(0, Math.floor(x1 - g.labelW)));
-            const col2 = Math.min(cols, Math.max(col1 + 1, Math.ceil(x1 + w - g.labelW)));
-            const oIdx = r.outcome === "completed" ? 0 : r.outcome === "open" ? 1 : r.outcome === "failed" ? 2 : 3;
-            const bucket = oIdx * cols + col1;
-            const prevMin = minEnd[bucket]!;
-            if (prevMin < 0) {
-                activeBuckets.push(bucket);
+        const w = Math.max(x2 - x1, 1);
+        const col1 = Math.min(spanCols - 1, Math.max(0, Math.floor(x1 - g.labelW)));
+        const col2 = Math.min(spanCols, Math.max(col1 + 1, Math.ceil(x1 + w - g.labelW)));
+        const oIdx = r.outcome === "completed" ? 0 : r.outcome === "open" ? 1 : r.outcome === "failed" ? 2 : 3;
+        const bucket = oIdx * spanCols + col1;
+        const prevMin = minEnd[bucket]!;
+        if (prevMin < 0) {
+            activeBuckets.push(bucket);
+            minEnd[bucket] = col2;
+            minX1[bucket] = x1;
+            minW[bucket] = w;
+            maxEnd[bucket] = col2;
+            maxX1[bucket] = x1;
+            maxW[bucket] = w;
+        } else {
+            if (col2 < prevMin) {
                 minEnd[bucket] = col2;
                 minX1[bucket] = x1;
                 minW[bucket] = w;
+            }
+            if (col2 > maxEnd[bucket]!) {
                 maxEnd[bucket] = col2;
                 maxX1[bucket] = x1;
                 maxW[bucket] = w;
-            } else {
-                if (col2 < prevMin) {
-                    minEnd[bucket] = col2;
-                    minX1[bucket] = x1;
-                    minW[bucket] = w;
-                }
-                if (col2 > maxEnd[bucket]!) {
-                    maxEnd[bucket] = col2;
-                    maxX1[bucket] = x1;
-                    maxW[bucket] = w;
-                }
-            }
-        }
-        for (const bucket of activeBuckets) {
-            const outcome = outcomes[Math.floor(bucket / cols)]!;
-            drawSpan(minX1[bucket]!, minW[bucket]!, outcome);
-            if (maxEnd[bucket]! !== minEnd[bucket]!) {
-                drawSpan(maxX1[bucket]!, maxW[bucket]!, outcome);
             }
         }
     }
+    for (const bucket of activeBuckets) {
+        const outcome = outcomes[Math.floor(bucket / spanCols)]!;
+        drawSpan(minX1[bucket]!, minW[bucket]!, outcome);
+        if (maxEnd[bucket]! !== minEnd[bucket]!) {
+            drawSpan(maxX1[bucket]!, maxW[bucket]!, outcome);
+        }
+    }
+
     ctx.setLineDash([]);
 
     // Bucketed ticks: one rect per non-empty (track, column), shaded by density.

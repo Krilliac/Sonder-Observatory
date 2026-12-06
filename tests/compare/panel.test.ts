@@ -283,6 +283,42 @@ describe("ComparePanel file picker hardening", () => {
         expect(panel.controller.side("a").events).toBe(4);
     });
 
+    function collectMetricCells(nodes: readonly unknown[], metric: string, out: FakeElement[] = []): FakeElement[] {
+        for (const n of nodes) {
+            if (n instanceof FakeElement) {
+                if (n.attrs["data-metric"] === metric) {
+                    out.push(n);
+                }
+                collectMetricCells(n.children, metric, out);
+            }
+        }
+        return out;
+    }
+
+    function completed(i: number, extra: Record<string, unknown>) {
+        return at(i + 1, "request.completed", {
+            event_id: `cmp_col_${i}`,
+            sequence: i,
+            run_id: "r1",
+            request_id: `req_${i}`,
+            attributes: { kind: "embed", total_ms: 10, ttft_ms: 5, ...extra },
+        });
+    }
+
+    it("hides a ROW_METRICS column that is null in every row, and shows one populated only beyond MAX_ROWS", () => {
+        const count = MAX_ROWS + 5;
+        const none = Array.from({ length: count }, (_, i) => completed(i, {}));
+        const a0 = analyzeSession(none);
+        const noneDom = renderComparison(compareAnalyses(a0, analyzeSession(none), "request"));
+        expect(collectMetricCells(noneDom, "ttftMs").length).toBeGreaterThan(0);
+        expect(collectMetricCells(noneDom, "costUsd")).toEqual([]);
+
+        const tailOnly = Array.from({ length: count }, (_, i) => completed(i, i === count - 1 ? { cost_usd: 0.5 } : {}));
+        const t = analyzeSession(tailOnly);
+        const tailDom = renderComparison(compareAnalyses(t, analyzeSession(tailOnly), "request"));
+        expect(collectMetricCells(tailDom, "costUsd").length).toBeGreaterThan(0);
+    });
+
     it("does not materialize MetricDelta objects for aligned rows beyond MAX_ROWS during render, while keeping them accessible on demand", () => {
         const count = MAX_ROWS + 50;
         const events = Array.from({ length: count }, (_, i) =>

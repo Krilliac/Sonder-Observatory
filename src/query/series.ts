@@ -6,7 +6,6 @@
  */
 import type { ObservatoryEvent } from "../protocol/events";
 import type { Metrics } from "./metrics";
-import { percentile } from "./metrics";
 
 export const SPARK_BUCKETS = 24;
 /** Finished requests per rolling latency percentile. */
@@ -98,21 +97,10 @@ export function stripSeries(events: readonly ObservatoryEvent[], metrics: Metric
     for (let i = 0; i < nFinished; i += 1) {
         const r = finished[i]!;
         const dur = (r.endNs! - r.startNs) / 1e6;
-        if (!Number.isFinite(dur)) {
-            const window = finished.slice(Math.max(0, i + 1 - LATENCY_WINDOW), i + 1).map((x) => (x.endNs! - x.startNs) / 1e6);
-            latencyP50[i] = percentile(window, 50)!;
-            latencyP95[i] = percentile(window, 95)!;
-            continue;
-        }
         ring[i % LATENCY_WINDOW] = dur;
         const w = i + 1 < LATENCY_WINDOW ? i + 1 : LATENCY_WINDOW;
-        let hasNonFinite = false;
         for (let k = 0; k < w; k += 1) {
             const v = ring[k]!;
-            if (!Number.isFinite(v)) {
-                hasNonFinite = true;
-                break;
-            }
             let j = k;
             while (j > 0 && scratch[j - 1]! > v) {
                 scratch[j] = scratch[j - 1]!;
@@ -120,14 +108,8 @@ export function stripSeries(events: readonly ObservatoryEvent[], metrics: Metric
             }
             scratch[j] = v;
         }
-        if (hasNonFinite) {
-            const window = finished.slice(Math.max(0, i + 1 - LATENCY_WINDOW), i + 1).map((x) => (x.endNs! - x.startNs) / 1e6);
-            latencyP50[i] = percentile(window, 50)!;
-            latencyP95[i] = percentile(window, 95)!;
-        } else {
-            latencyP50[i] = scratch[Math.ceil((50 / 100) * w) - 1]!;
-            latencyP95[i] = scratch[Math.ceil((95 / 100) * w) - 1]!;
-        }
+        latencyP50[i] = scratch[Math.ceil((50 / 100) * w) - 1]!;
+        latencyP95[i] = scratch[Math.ceil((95 / 100) * w) - 1]!;
     }
 
     // KV: logical blocks per producer stream (kv.allocated - kv.freed over scheduler totals), else kv.pressure occupancy.
