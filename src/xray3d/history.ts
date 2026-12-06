@@ -120,28 +120,85 @@ export function historyBins(n: number, cap = HISTORY_ROWS): { from: number; to: 
     return [...mergedBins(count - 1, limit - 1), { from: count - 1, to: count - 1 }];
 }
 
-/** `count` samples merged oldest-first into at most `limit` aligned rows of power-of-two widths. */
-function mergedBins(count: number, limit: number): { from: number; to: number }[] {
-    let bins = Array.from({ length: count }, (_, i) => ({ from: i, to: i }));
-    let width = 1;
-    while (bins.length > limit && width < count) {
-        const merged: { from: number; to: number }[] = [];
-        let left = bins.length;
-        for (let i = 0; i < bins.length; i += 1) {
-            const a = bins[i]!;
-            const b = bins[i + 1];
-            if (left > limit && b !== undefined && a.to - a.from + 1 === width && b.to - b.from + 1 === width && a.from % (2 * width) === 0) {
-                merged.push({ from: a.from, to: b.to });
-                left -= 1;
-                i += 1;
-            } else {
-                merged.push(a);
-            }
+/** Number of 1-bits in a non-negative safe integer. */
+function bitCount(n: number): number {
+    let x = n;
+    let c = 0;
+    while (x > 0) {
+        if (x % 2 === 1) {
+            c += 1;
         }
-        bins = merged;
+        x = Math.floor(x / 2);
+    }
+    return c;
+}
+
+/** Appends dyadic binary-decomposition bins covering `[start, start + rem - 1]`, widest first. */
+function pushBinaryTail(out: { from: number; to: number }[], start: number, rem: number): void {
+    if (rem <= 0) {
+        return;
+    }
+    let bit = 1;
+    while (bit * 2 <= rem) {
+        bit *= 2;
+    }
+    let pos = start;
+    let left = rem;
+    while (left > 0) {
+        if (left >= bit) {
+            out.push({ from: pos, to: pos + bit - 1 });
+            pos += bit;
+            left -= bit;
+        }
+        bit /= 2;
+    }
+}
+
+/**
+ * `count` samples merged oldest-first into at most `limit` aligned rows of power-of-two widths.
+ * Closed-form O(limit): each pass `width = 2^k` starts with `floor(count / width)` aligned bins of `width` plus the
+ * binary-decomposition bins of `count % width`, and stops on the first pass where merging `need` aligned pairs brings
+ * the row count down to `limit`.
+ */
+function mergedBins(count: number, limit: number): { from: number; to: number }[] {
+    if (count <= 0) {
+        return [];
+    }
+    let width = 1;
+    while (width < count) {
+        const q = Math.floor(count / width);
+        const rem = count - q * width;
+        const total = q + bitCount(rem);
+        if (total <= limit) {
+            const out: { from: number; to: number }[] = [];
+            for (let i = 0; i < q; i += 1) {
+                const from = i * width;
+                out.push({ from, to: from + width - 1 });
+            }
+            pushBinaryTail(out, q * width, rem);
+            return out;
+        }
+        const avail = Math.floor(q / 2);
+        const need = total - limit;
+        if (need <= avail) {
+            const out: { from: number; to: number }[] = [];
+            const wide = width * 2;
+            for (let i = 0; i < need; i += 1) {
+                const from = i * wide;
+                out.push({ from, to: from + wide - 1 });
+            }
+            for (let i = need * 2; i < q; i += 1) {
+                const from = i * width;
+                out.push({ from, to: from + width - 1 });
+            }
+            pushBinaryTail(out, q * width, rem);
+            return out;
+        }
         width *= 2;
     }
-    return bins;
+    const out: { from: number; to: number }[] = [];
+    pushBinaryTail(out, 0, count);
+    return out;
 }
 
 /**
@@ -300,19 +357,10 @@ function tracingOff(value: string | null): boolean {
 }
 
 /**
- * The history of one model from the events at the replay cursor (`events` in replay order, a prefix of the session).
- * A sample belongs to the model when `xrayModelKey` of the event is the model's key, so an X-ray without `mapping`
- * (0.1.0) is told by file. A sample with no per-layer value, or with another slot count or layer bucket than the
- * newest sample's, is not a row (`skipped`).
- *
- * Hard faults: each faults sample pairs with the latest residency sample of its model that has no faults sample yet.
- * A slot's tick count is its total minus the same slot of the model's previous faults sample, and null (not known)
- * when there is no previous one (the oldest in view, or the ring rotated), when samples of its stream are missing
- * between the two (a step other than +1 in `sequence`), when it is negative (a re-map restarts the totals), when
- * either total is missing, or when the two samples have another layer bucket. A faults sample whose `hard_faults` is
- * 0 knows every slot's count: 0.
+ * Stateless reference builder for one model's history over `events`. Kept uncached so tests can verify incremental
+ * `buildHistory` matches a fresh build bit-for-bit.
  */
-export function buildHistory(events: readonly ObservatoryEvent[], model: Pick<Xray3dModel, "key" | "hardFaultTracing" | "layerCount">): ModelHistory {
+export function buildHistoryFresh(events: readonly ObservatoryEvent[], model: Pick<Xray3dModel, "key" | "hardFaultTracing" | "layerCount">): ModelHistory {
     const raws: Raw[] = [];
     const pairedEvents = new Map<string, ObservatoryEvent>();
     let pending: Raw | null = null;
@@ -433,5 +481,538 @@ export function buildHistory(events: readonly ObservatoryEvent[], model: Pick<Xr
         skipped: raws.length - kept.length,
         rows,
         events: byId,
+    };
+}
+
+// ------------------------------------------------------------------ incremental buildHistory cache
+
+/** One ingested residency sample of a model, with its pairing metadata kept independent of `traced` and cursor. */
+interface RawEntry {
+    eventIndex: number;
+    event: ObservatoryEvent;
+    shares: (number | null)[];
+    bucket: number;
+    layerCount: number;
+    paired: boolean;
+    faultsEventIndex: number;
+    faultsEvent: ObservatoryEvent | null;
+    deltas: (number | null)[] | null;
+    hasFaults: boolean;
+}
+
+interface IncrementalState {
+    /** Exact event references ingested so far (indices `0 .. ingested.length - 1`). */
+    ingested: ObservatoryEvent[];
+    streams: Map<string, { seq: number; gaps: number }>;
+    lastKey: string;
+    lastState: { seq: number; gaps: number } | undefined;
+    memo: { name: string; node: string; instance: string; stream: string; key: string } | null;
+    raws: RawEntry[];
+    numeric: RawEntry[];
+    pending: RawEntry | null;
+    prev: PrevFaults | null;
+    /** Event index of the first `xray.faults.sample` for this model, or Infinity if none yet. */
+    firstFaultEventIndex: number;
+
+    /** Last cursor length (`events.length`) for which the view fields below were materialized. */
+    viewEventCount: number;
+    viewNumericCount: number;
+    viewTraced: boolean;
+    viewSlots: number;
+    viewBucket: number;
+    kept: RawEntry[];
+    lastKeptPaired: boolean;
+    faultedSamples: number;
+    rows: HistoryRow[];
+    byId: Map<string, ObservatoryEvent>;
+    hasDuplicateId: boolean;
+}
+
+export interface HistoryWorkCounts {
+    /** Events scanned during incremental ingestion. */
+    eventsScanned: number;
+    /** `HistoryRow`s computed from samples (not reused from the previous step). */
+    rowsBuilt: number;
+}
+
+let workEventsScanned = 0;
+let workRowsBuilt = 0;
+
+/** Work done by incremental `buildHistory` so far (a test hook: forward steps scan only new events and rebuild only changed rows). */
+export function historyWorkCounts(): HistoryWorkCounts {
+    return { eventsScanned: workEventsScanned, rowsBuilt: workRowsBuilt };
+}
+
+/** Per-recording (keyed by `events[0]`) and per-model incremental history state. Automatically GC'd with the recording. */
+const historyCache = new WeakMap<ObservatoryEvent, Map<string, IncrementalState>>();
+
+function emptyState(): IncrementalState {
+    return {
+        ingested: [],
+        streams: new Map(),
+        lastKey: "",
+        lastState: undefined,
+        memo: null,
+        raws: [],
+        numeric: [],
+        pending: null,
+        prev: null,
+        firstFaultEventIndex: Infinity,
+        viewEventCount: 0,
+        viewNumericCount: 0,
+        viewTraced: false,
+        viewSlots: 0,
+        viewBucket: 1,
+        kept: [],
+        lastKeptPaired: false,
+        faultedSamples: 0,
+        rows: [],
+        byId: new Map(),
+        hasDuplicateId: false,
+    };
+}
+
+function streamOfState(state: IncrementalState, e: ObservatoryEvent): string {
+    const p = e.producer;
+    const instance = typeof p.instance_id === "string" ? p.instance_id : "";
+    const stream = typeof p.stream === "string" ? p.stream : "";
+    const memo = state.memo;
+    if (memo !== null && instance !== "" && memo.instance === instance && memo.name === p.name && memo.node === p.node_id && memo.stream === stream) {
+        return memo.key;
+    }
+    const key = sequenceStreamKey(e);
+    state.memo = instance !== "" ? { name: p.name, node: p.node_id, instance, stream, key } : null;
+    return key;
+}
+
+/** Ingests `events[start .. end - 1]` into `state` for `modelKey`. */
+function ingestRange(state: IncrementalState, events: readonly ObservatoryEvent[], modelKey: string, start: number, end: number): void {
+    for (let i = start; i < end; i += 1) {
+        const e = events[i]!;
+        state.ingested.push(e);
+        workEventsScanned += 1;
+        if (!isXrayEvent(e)) {
+            continue;
+        }
+        const stream = streamOfState(state, e);
+        let streamState = state.lastState !== undefined && state.lastKey === stream ? state.lastState : state.streams.get(stream);
+        if (streamState === undefined) {
+            streamState = { seq: e.sequence, gaps: 0 };
+            state.streams.set(stream, streamState);
+        } else if (e.sequence !== streamState.seq + 1) {
+            streamState.gaps += 1;
+        }
+        streamState.seq = e.sequence;
+        state.lastKey = stream;
+        state.lastState = streamState;
+        if (e.event_type !== "xray.residency.sample" && e.event_type !== "xray.faults.sample") {
+            continue;
+        }
+        const p = parse(e);
+        if (p.key !== modelKey) {
+            continue;
+        }
+        if (p.residency) {
+            const raw: RawEntry = {
+                eventIndex: i,
+                event: e,
+                shares: p.shares,
+                bucket: p.bucket,
+                layerCount: p.layerCount,
+                paired: false,
+                faultsEventIndex: -1,
+                faultsEvent: null,
+                deltas: null,
+                hasFaults: false,
+            };
+            state.raws.push(raw);
+            if (p.shares.some((s) => s !== null)) {
+                state.numeric.push(raw);
+            }
+            state.pending = raw;
+            continue;
+        }
+        if (state.firstFaultEventIndex === Infinity) {
+            state.firstFaultEventIndex = i;
+        }
+        const totals = p.totals;
+        const bucket = p.bucket;
+        const gapsHere = streamState.gaps;
+        const prev = state.prev;
+        const chained: PrevFaults | null = prev !== null && prev.stream === stream && prev.gaps === gapsHere && prev.bucket === bucket ? prev : null;
+        const target = state.pending !== null && !state.pending.paired ? state.pending : null;
+        if (target !== null) {
+            const tick = p.tick;
+            const slots = target.shares.length;
+            const deltas: (number | null)[] = new Array(slots);
+            let hasFaults = false;
+            for (let slot = 0; slot < slots; slot += 1) {
+                if (tick === 0) {
+                    deltas[slot] = 0;
+                    continue;
+                }
+                const now = bucket === target.bucket ? totals[slot] : null;
+                const was = chained?.totals[slot];
+                const delta = now !== null && now !== undefined && was !== null && was !== undefined ? now - was : null;
+                if (delta !== null && delta >= 0) {
+                    deltas[slot] = delta;
+                    if (delta > 0) {
+                        hasFaults = true;
+                    }
+                } else {
+                    deltas[slot] = null;
+                }
+            }
+            target.paired = true;
+            target.faultsEventIndex = i;
+            target.faultsEvent = e;
+            target.deltas = deltas;
+            target.hasFaults = hasFaults;
+        }
+        state.prev = { totals, bucket, stream, gaps: gapsHere };
+    }
+}
+
+/** Count of entries sorted ascending by `eventIndex` whose `eventIndex < limit`. */
+function countBefore(list: readonly RawEntry[], limit: number): number {
+    let lo = 0;
+    let hi = list.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (list[mid]!.eventIndex < limit) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+/** Builds one `HistoryRow` directly from `kept[start .. end - 1]` using the exact same left-to-right math as `mergeSamples`. */
+function mergeRawRange(kept: readonly RawEntry[], start: number, end: number, slots: number, traced: boolean, eventCount: number): HistoryRow {
+    workRowsBuilt += 1;
+    const shares: (number | null)[] = new Array(slots);
+    const faults: (number | null)[] = new Array(slots);
+    const unknownCounts: number[] = new Array(slots);
+    const marks: FaultMark[] = new Array(slots);
+    for (let slot = 0; slot < slots; slot += 1) {
+        let sum = 0;
+        let reported = 0;
+        let count = 0;
+        let known = 0;
+        let some = false;
+        let unknown = 0;
+        let rowTraced = false;
+        for (let i = start; i < end; i += 1) {
+            const r = kept[i]!;
+            const share = r.shares[slot];
+            if (share !== undefined && share !== null) {
+                sum += share;
+                reported += 1;
+            }
+            if (!traced) {
+                unknown += 1;
+                continue;
+            }
+            rowTraced = true;
+            const isPaired = r.paired && r.faultsEventIndex < eventCount;
+            const delta = isPaired && r.deltas !== null ? r.deltas[slot] : null;
+            if (delta === undefined || delta === null) {
+                unknown += 1;
+            } else {
+                count += delta;
+                known += 1;
+                some = some || delta > 0;
+            }
+        }
+        shares[slot] = reported > 0 ? sum / reported : null;
+        faults[slot] = known > 0 ? count : null;
+        unknownCounts[slot] = rowTraced ? unknown : 0;
+        marks[slot] = !rowTraced ? "untraced" : some ? "faults" : unknown > 0 ? "unknown" : "none";
+    }
+    let newestNs = -Infinity;
+    let oldestNs = Infinity;
+    const eventIds: string[] = [];
+    const faultEventIds: string[] = [];
+    for (let i = end - 1; i >= start; i -= 1) {
+        const r = kept[i]!;
+        const ns = r.event.mono_ns;
+        newestNs = Math.max(newestNs, ns);
+        oldestNs = Math.min(oldestNs, ns);
+        eventIds.push(r.event.event_id);
+        if (traced && r.paired && r.faultsEventIndex < eventCount && r.faultsEvent !== null) {
+            faultEventIds.push(r.faultsEvent.event_id);
+        }
+    }
+    return {
+        from: start,
+        to: end - 1,
+        width: end - start,
+        newestNs,
+        oldestNs,
+        eventIds,
+        faultEventIds,
+        shares,
+        faults,
+        unknown: unknownCounts,
+        marks,
+    };
+}
+
+function addId(state: IncrementalState, e: ObservatoryEvent): void {
+    if (state.byId.has(e.event_id)) {
+        state.hasDuplicateId = true;
+    }
+    state.byId.set(e.event_id, e);
+}
+
+/** Rebuilds `rows` for `state.kept`, reusing unchanged `HistoryRow`s from `prevRows` whose ordinals are strictly below `dirtyFrom`. */
+function updateRows(state: IncrementalState, prevRows: readonly HistoryRow[], dirtyFrom: number, slots: number, traced: boolean, eventCount: number): void {
+    const bins = historyBins(state.kept.length);
+    const nextRows: HistoryRow[] = new Array(bins.length);
+    let pi = 0;
+    for (let bi = 0; bi < bins.length; bi += 1) {
+        const bin = bins[bi]!;
+        while (pi < prevRows.length && prevRows[pi]!.from < bin.from) {
+            pi += 1;
+        }
+        const prevRow = prevRows[pi];
+        if (prevRow !== undefined && prevRow.from === bin.from && prevRow.to === bin.to && bin.to < dirtyFrom) {
+            nextRows[bi] = prevRow;
+            pi += 1;
+        } else {
+            nextRows[bi] = mergeRawRange(state.kept, bin.from, bin.to + 1, slots, traced, eventCount);
+        }
+    }
+    state.rows = nextRows;
+}
+
+function rebuildByIdAndFaulted(state: IncrementalState, traced: boolean, eventCount: number): void {
+    state.byId = new Map();
+    state.hasDuplicateId = false;
+    state.faultedSamples = 0;
+    for (let i = 0; i < state.kept.length; i += 1) {
+        const r = state.kept[i]!;
+        const isPaired = r.paired && r.faultsEventIndex < eventCount;
+        addId(state, r.event);
+        if (traced && isPaired) {
+            if (r.hasFaults) {
+                state.faultedSamples += 1;
+            }
+            if (r.faultsEvent !== null) {
+                addId(state, r.faultsEvent);
+            }
+        }
+    }
+}
+
+/** Materializes the full view (`kept`, `byId`, `faultedSamples`, `rows`) for `eventCount` when schema or `traced` changed. */
+function rebuildView(state: IncrementalState, numericCount: number, slots: number, bucket: number, traced: boolean, eventCount: number): void {
+    const kept: RawEntry[] = [];
+    if (numericCount > 0) {
+        for (let i = 0; i < numericCount; i += 1) {
+            const r = state.numeric[i]!;
+            if (r.shares.length === slots && r.bucket === bucket) {
+                kept.push(r);
+            }
+        }
+    }
+    state.kept = kept;
+    state.viewEventCount = eventCount;
+    state.viewNumericCount = numericCount;
+    state.viewTraced = traced;
+    state.viewSlots = slots;
+    state.viewBucket = bucket;
+    const last = kept[kept.length - 1];
+    state.lastKeptPaired = last !== undefined && last.paired && last.faultsEventIndex < eventCount;
+    rebuildByIdAndFaulted(state, traced, eventCount);
+    updateRows(state, [], 0, slots, traced, eventCount);
+}
+
+/**
+ * The history of one model from the events at the replay cursor (`events` in replay order, a prefix of the session).
+ * A sample belongs to the model when `xrayModelKey` of the event is the model's key, so an X-ray without `mapping`
+ * (0.1.0) is told by file. A sample with no per-layer value, or with another slot count or layer bucket than the
+ * newest sample's, is not a row (`skipped`).
+ *
+ * Hard faults: each faults sample pairs with the latest residency sample of its model that has no faults sample yet.
+ * A slot's tick count is its total minus the same slot of the model's previous faults sample, and null (not known)
+ * when there is no previous one (the oldest in view, or the ring rotated), when samples of its stream are missing
+ * between the two (a step other than +1 in `sequence`), when it is negative (a re-map restarts the totals), when
+ * either total is missing, or when the two samples have another layer bucket. A faults sample whose `hard_faults` is
+ * 0 knows every slot's count: 0.
+ *
+ * Incremental per (recording, model): extending the same prefix ingests only the new events and recomputes only the
+ * rows that changed, while remaining deep-equal to `buildHistoryFresh`.
+ */
+export function buildHistory(events: readonly ObservatoryEvent[], model: Pick<Xray3dModel, "key" | "hardFaultTracing" | "layerCount">): ModelHistory {
+    const eventCount = events.length;
+    if (eventCount === 0) {
+        return {
+            key: model.key,
+            slots: 0,
+            layerBucket: 1,
+            layerCount: model.layerCount,
+            traced: false,
+            samples: 0,
+            faultedSamples: 0,
+            skipped: 0,
+            rows: [],
+            events: new Map(),
+        };
+    }
+
+    const first = events[0]!;
+    let perRecording = historyCache.get(first);
+    if (perRecording === undefined) {
+        perRecording = new Map();
+        historyCache.set(first, perRecording);
+    }
+    let state = perRecording.get(model.key);
+    if (state !== undefined) {
+        const checkLen = Math.min(eventCount, state.ingested.length);
+        let matches = true;
+        for (let i = 0; i < checkLen; i += 1) {
+            if (events[i] !== state.ingested[i]) {
+                matches = false;
+                break;
+            }
+        }
+        if (!matches) {
+            state = undefined;
+        }
+    }
+    if (state === undefined) {
+        state = emptyState();
+        perRecording.set(model.key, state);
+    }
+
+    if (eventCount > state.ingested.length) {
+        ingestRange(state, events, model.key, state.ingested.length, eventCount);
+    }
+
+    const rawsCount = eventCount === state.ingested.length ? state.raws.length : countBefore(state.raws, eventCount);
+    const numericCount = eventCount === state.ingested.length ? state.numeric.length : countBefore(state.numeric, eventCount);
+    const newest = numericCount > 0 ? state.numeric[numericCount - 1] : undefined;
+    const slots = newest === undefined ? 0 : newest.shares.length;
+    const bucket = newest === undefined ? 1 : newest.bucket;
+    const traced = state.firstFaultEventIndex < eventCount && !tracingOff(model.hardFaultTracing);
+
+    if (state.viewEventCount === 0 || traced !== state.viewTraced || slots !== state.viewSlots || bucket !== state.viewBucket) {
+        rebuildView(state, numericCount, slots, bucket, traced, eventCount);
+    } else if (eventCount >= state.viewEventCount) {
+        const prevKeptLen = state.kept.length;
+        let dirtyFrom = prevKeptLen;
+        if (prevKeptLen > 0) {
+            const lastOld = state.kept[prevKeptLen - 1]!;
+            const nowPaired = lastOld.paired && lastOld.faultsEventIndex < eventCount;
+            if (!state.lastKeptPaired && nowPaired) {
+                dirtyFrom = prevKeptLen - 1;
+                if (traced) {
+                    if (lastOld.hasFaults) {
+                        state.faultedSamples += 1;
+                    }
+                    if (lastOld.faultsEvent !== null) {
+                        addId(state, lastOld.faultsEvent);
+                    }
+                }
+                state.lastKeptPaired = true;
+            }
+        }
+        for (let i = state.viewNumericCount; i < numericCount; i += 1) {
+            const r = state.numeric[i]!;
+            if (r.shares.length === slots && r.bucket === bucket) {
+                state.kept.push(r);
+                const isPaired = r.paired && r.faultsEventIndex < eventCount;
+                addId(state, r.event);
+                if (traced && isPaired) {
+                    if (r.hasFaults) {
+                        state.faultedSamples += 1;
+                    }
+                    if (r.faultsEvent !== null) {
+                        addId(state, r.faultsEvent);
+                    }
+                }
+                state.lastKeptPaired = isPaired;
+            }
+        }
+        state.viewEventCount = eventCount;
+        state.viewNumericCount = numericCount;
+        if (state.kept.length !== prevKeptLen || dirtyFrom < prevKeptLen) {
+            updateRows(state, state.rows, dirtyFrom, slots, traced, eventCount);
+        }
+    } else {
+        // Scrubbing backward within the same recording: truncate `kept` and reuse unchanged rows.
+        const prevViewEventCount = state.viewEventCount;
+        const oldKeptLen = state.kept.length;
+        const newKeptLen = countBefore(state.kept, eventCount);
+        let dirtyFrom = newKeptLen;
+        if (state.hasDuplicateId || oldKeptLen - newKeptLen > newKeptLen) {
+            state.kept.length = newKeptLen;
+            rebuildByIdAndFaulted(state, traced, eventCount);
+            if (newKeptLen > 0) {
+                const last = state.kept[newKeptLen - 1]!;
+                const wasPaired = last.paired && last.faultsEventIndex < prevViewEventCount;
+                const nowPaired = last.paired && last.faultsEventIndex < eventCount;
+                if (wasPaired && !nowPaired) {
+                    dirtyFrom = newKeptLen - 1;
+                }
+                state.lastKeptPaired = nowPaired;
+            } else {
+                state.lastKeptPaired = false;
+            }
+        } else {
+            for (let i = newKeptLen; i < oldKeptLen; i += 1) {
+                const r = state.kept[i]!;
+                state.byId.delete(r.event.event_id);
+                const wasPaired = r.paired && r.faultsEventIndex < prevViewEventCount;
+                if (traced && wasPaired) {
+                    if (r.hasFaults) {
+                        state.faultedSamples -= 1;
+                    }
+                    if (r.faultsEvent !== null) {
+                        state.byId.delete(r.faultsEvent.event_id);
+                    }
+                }
+            }
+            state.kept.length = newKeptLen;
+            if (newKeptLen > 0) {
+                const last = state.kept[newKeptLen - 1]!;
+                const wasPaired = last.paired && last.faultsEventIndex < prevViewEventCount;
+                const nowPaired = last.paired && last.faultsEventIndex < eventCount;
+                if (wasPaired && !nowPaired) {
+                    dirtyFrom = newKeptLen - 1;
+                    if (traced) {
+                        if (last.hasFaults) {
+                            state.faultedSamples -= 1;
+                        }
+                        if (last.faultsEvent !== null) {
+                            state.byId.delete(last.faultsEvent.event_id);
+                        }
+                    }
+                }
+                state.lastKeptPaired = nowPaired;
+            } else {
+                state.lastKeptPaired = false;
+            }
+        }
+        state.viewEventCount = eventCount;
+        state.viewNumericCount = numericCount;
+        if (newKeptLen !== oldKeptLen || dirtyFrom < newKeptLen) {
+            updateRows(state, state.rows, dirtyFrom, slots, traced, eventCount);
+        }
+    }
+
+    return {
+        key: model.key,
+        slots,
+        layerBucket: bucket,
+        layerCount: newest !== undefined && newest.layerCount > 0 ? newest.layerCount : model.layerCount,
+        traced,
+        samples: state.kept.length,
+        faultedSamples: state.faultedSamples,
+        skipped: rawsCount - state.kept.length,
+        rows: state.rows.slice(),
+        events: new Map(state.byId),
     };
 }
