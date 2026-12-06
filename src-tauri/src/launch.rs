@@ -31,6 +31,7 @@
 //! open and explain the problem.
 
 use serde::Serialize;
+use std::io::Read;
 use std::path::PathBuf;
 use tauri::Url;
 
@@ -78,7 +79,18 @@ pub struct LaunchArgs {
 /// Reads a token file: at most 4 KiB, UTF-8, trimmed. Errors never include
 /// the file contents.
 fn read_token_file(path: &str) -> Result<String, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read token file: {e}"))?;
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot read token file: {e}"))?;
+    read_token(file)
+}
+
+/// Reads at most one byte past the limit, so an endless source (`/dev/zero`,
+/// a huge file) cannot exhaust memory or stall startup before the check.
+fn read_token(reader: impl Read) -> Result<String, String> {
+    let mut bytes = Vec::with_capacity(MAX_CAPABILITY_BYTES + 1);
+    reader
+        .take(MAX_CAPABILITY_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read token file: {e}"))?;
     if bytes.len() > MAX_CAPABILITY_BYTES {
         return Err("token file is too large (max 4 KiB)".into());
     }
@@ -530,6 +542,37 @@ mod tests {
         let v = validate(&parse(["--connect", "http://127.0.0.1:1", "--token-file", &ok]));
         assert_eq!(v.connect_tokens, vec![Some("A-b_c.~!9".to_string())]);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// An endless token source (like `/dev/zero` or a huge file), capped so
+    /// an unbounded reader still terminates; counts what was consumed.
+    struct Endless {
+        consumed: usize,
+    }
+
+    impl Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min((1 << 20) - self.consumed);
+            buf[..n].fill(b'a');
+            self.consumed += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn token_read_is_bounded() {
+        let mut source = Endless { consumed: 0 };
+        let err = read_token(&mut source).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        assert!(source.consumed <= MAX_CAPABILITY_BYTES + 1, "read {} bytes", source.consumed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_file_from_endless_device_is_refused() {
+        let raw = parse(["--token-file", "/dev/zero"]);
+        assert_eq!(raw.capability, None);
+        assert!(raw.warnings.iter().any(|w| w.contains("too large")), "{:?}", raw.warnings);
     }
 
     #[test]
