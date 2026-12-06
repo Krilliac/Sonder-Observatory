@@ -55,7 +55,7 @@ Flags (after `--`, e.g. `npm run test:ecosystem -- --skip-build`):
 |---|---|
 | `--skip-build` | Reuse `$E2E_WORKDIR/inf/sonder-infer` (or `$E2E_INFERENCE_BIN`) and this repository's `dist/` from an earlier run. |
 | `--keep-running` | After the checks, leave Inference and the main Runtime running (the viewer and the extra Runtime are stopped) and skip the teardown gates. `stack.json` in the work dir records them. |
-| `--stop` | Stop a stack left by `--keep-running` (needs the same `E2E_WORKDIR`), then exit. |
+| `--stop` | Stop a stack left by `--keep-running` (needs the same `E2E_WORKDIR`), then exit. Each group is signalled only if its leader still has the start time (and, on Linux, boot id) recorded in `stack.json`; otherwise it is left running, a warning is printed and the exit code is 1. |
 | `--no-flutter` | Skip the Flutter step. |
 
 Manual negative control 1 against a kept stack (the spec must fail):
