@@ -5,13 +5,13 @@
 import { describe, expect, it } from "vitest";
 import type { ObservatoryEvent } from "../../src/protocol/events";
 import { deriveMetrics } from "../../src/query/metrics";
-import { MAX_OTHER_DEVICE_ROWS, resourceCardModel } from "../../src/renderer/resourceCard";
+import { MAX_OTHER_DEVICE_ROWS, modelDeviceKey, resourceCardModel } from "../../src/renderer/resourceCard";
 
 const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
 const WALL = "2026-12-06T08:00:00.000Z";
 
-function mem(seq: number, deviceId: string | null, attributes: Record<string, unknown>, monoNs = seq * 1_000_000): ObservatoryEvent {
+function mem(seq: number, deviceId: string | null, attributes: Record<string, unknown>, monoNs = seq * 1_000_000, nodeId = "main"): ObservatoryEvent {
     const e: ObservatoryEvent = {
         schema: "sonder.observatory.event/1",
         event_id: `ev-${seq}`,
@@ -20,7 +20,7 @@ function mem(seq: number, deviceId: string | null, attributes: Record<string, un
         wall_time: WALL,
         mono_ns: monoNs,
         session_id: "ses-resource-card",
-        producer: { name: "sonder-inference", version: "0.4.0", node_id: "main" },
+        producer: { name: "sonder-inference", version: "0.4.0", node_id: nodeId },
         attributes,
     };
     if (deviceId !== null) {
@@ -29,13 +29,17 @@ function mem(seq: number, deviceId: string | null, attributes: Record<string, un
     return e;
 }
 
-const discrete = (seq: number, usedBytes: number, monoNs?: number) =>
+const discrete = (seq: number, usedBytes: number, monoNs?: number, nodeId?: string) =>
     mem(
         seq,
         "gpu:0",
         { kind: "gpu", name: "NVIDIA GeForce RTX 5070 Ti", is_integrated_uma: false, used_bytes: usedBytes, total_bytes: 16 * GIB },
         monoNs,
+        nodeId,
     );
+/** Node1's own gpu:0: same device id as the main PC's card, on another node. */
+const node1Gpu = (seq: number, usedBytes: number, monoNs?: number) =>
+    mem(seq, "gpu:0", { kind: "gpu", name: "AMD Radeon RX 9060 XT", is_integrated_uma: false, used_bytes: usedBytes, total_bytes: 16 * GIB }, monoNs, "node1");
 const integrated = (seq: number, usedBytes: number, monoNs?: number) =>
     mem(seq, "gpu:1", { kind: "gpu", name: "AMD Radeon(TM) Graphics", is_integrated_uma: true, used_bytes: usedBytes, total_bytes: 16 * GIB }, monoNs);
 
@@ -54,6 +58,14 @@ describe("deriveMetrics resources.devices", () => {
         deriveMetrics(events);
         expect(first.resources.devices[0]!.latest.usedBytes).toBe(8 * GIB);
     });
+
+    it("keeps the same device id on two nodes as two devices", () => {
+        const m = deriveMetrics([discrete(1, 13 * GIB), node1Gpu(2, 2 * GIB), discrete(3, 12 * GIB)]);
+        expect(m.resources.devices.map((d) => [d.nodeId, d.deviceId, d.latest.usedBytes, d.samples])).toEqual([
+            ["main", "gpu:0", 12 * GIB, 2],
+            ["node1", "gpu:0", 2 * GIB, 1],
+        ]);
+    });
 });
 
 describe("resourceCardModel", () => {
@@ -67,7 +79,9 @@ describe("resourceCardModel", () => {
         expect(card.sub).toContain("gpu:0 NVIDIA GeForce RTX 5070 Ti");
         expect(card.sub).toContain("13.0 GiB / 16.0 GiB");
         expect(card.evidence).toBe("producer-reported · device.memory.sample gpu:0 · highest of 2 devices");
-        expect(card.otherRows).toEqual([{ deviceId: "gpu:1", label: "gpu:1 AMD Radeon(TM) Graphics", text: "5% · 768.0 MiB / 16.0 GiB" }]);
+        expect(card.otherRows).toEqual([
+            { nodeId: "main", deviceId: "gpu:1", label: "gpu:1 AMD Radeon(TM) Graphics", text: "5% · 768.0 MiB / 16.0 GiB" },
+        ]);
         expect(card.hiddenDevices).toBe(0);
     });
 
@@ -96,6 +110,38 @@ describe("resourceCardModel", () => {
         expect(resourceCardModel(deriveMetrics([discrete(1, 8 * GIB), integrated(2, 1 * GIB)]).resources).tone).toBe("");
     });
 
+    it("warns for a device at or above 90% that loses the headline to a tie on the printed percentage", () => {
+        // Both print 90%: gpu:0 is over the line without the model, gpu:2 is just under it and holds the model.
+        const total = 1000 * MIB;
+        const over = mem(1, "gpu:0", { kind: "gpu", is_integrated_uma: false, used_bytes: 904 * MIB, total_bytes: total });
+        const under = mem(2, "gpu:2", { kind: "gpu", is_integrated_uma: false, used_bytes: 898 * MIB, total_bytes: total });
+        const card = resourceCardModel(deriveMetrics([over, under]).resources, new Set([modelDeviceKey("main", "gpu:2")]));
+        expect(card.shownDeviceId).toBe("gpu:2");
+        expect(card.value).toBe("90% memory");
+        expect(card.otherRows.map((r) => r.text)).toEqual(["90% · 904.0 MiB / 1000.0 MiB"]);
+        expect(card.tone).toBe("tone-warning");
+    });
+
+    it("keeps two nodes that both report gpu:0 apart and names the node (main + Node1)", () => {
+        // Node1's idle gpu:0 reports last; the main PC's gpu:0 is the one under pressure.
+        const m = deriveMetrics([discrete(1, 13 * GIB, 5_000_000), node1Gpu(2, 2 * GIB, 5_000_000)]);
+        const card = resourceCardModel(m.resources);
+        expect(card.shownNodeId).toBe("main");
+        expect(card.shownDeviceId).toBe("gpu:0");
+        expect(card.value).toBe("81% memory");
+        expect(card.sub).toContain("gpu:0 NVIDIA GeForce RTX 5070 Ti on main · 13.0 GiB / 16.0 GiB · peak 81%");
+        expect(card.evidence).toBe("producer-reported · device.memory.sample gpu:0 on main · highest of 2 devices");
+        expect(card.otherRows).toEqual([
+            { nodeId: "node1", deviceId: "gpu:0", label: "gpu:0 AMD Radeon RX 9060 XT on node1", text: "13% · 2.0 GiB / 16.0 GiB" },
+        ]);
+    });
+
+    it("matches the model to its own node when two nodes share a device id", () => {
+        const m = deriveMetrics([discrete(1, 8 * GIB, 7_000_000), node1Gpu(2, 8 * GIB, 7_000_000)]);
+        expect(resourceCardModel(m.resources, new Set([modelDeviceKey("main", "gpu:0")])).shownNodeId).toBe("main");
+        expect(resourceCardModel(m.resources, new Set([modelDeviceKey("node1", "gpu:0")])).shownNodeId).toBe("node1");
+    });
+
     it("prefers a discrete GPU over an integrated one and host RAM when the shown percentages tie", () => {
         const half = 8 * GIB;
         const events = [
@@ -116,10 +162,10 @@ describe("resourceCardModel", () => {
             mem(2, "gpu:2", { kind: "gpu", name: "Second discrete", is_integrated_uma: false, used_bytes: usedBytes, total_bytes: 16 * GIB }, 7_000_000);
         const m = deriveMetrics([discrete(1, 8 * GIB, 7_000_000), second(8 * GIB)]);
         expect(resourceCardModel(m.resources).shownDeviceId).toBe("gpu:0");
-        expect(resourceCardModel(m.resources, new Set(["gpu:2"])).shownDeviceId).toBe("gpu:2");
+        expect(resourceCardModel(m.resources, new Set([modelDeviceKey("main", "gpu:2")])).shownDeviceId).toBe("gpu:2");
         // Holding the model never outranks a higher ratio.
         const loaded = deriveMetrics([discrete(1, 12 * GIB), second(8 * GIB)]);
-        expect(resourceCardModel(loaded.resources, new Set(["gpu:2"])).shownDeviceId).toBe("gpu:0");
+        expect(resourceCardModel(loaded.resources, new Set([modelDeviceKey("main", "gpu:2")])).shownDeviceId).toBe("gpu:0");
     });
 
     it("keeps the single-device card as it was, with no device list", () => {
@@ -144,6 +190,7 @@ describe("resourceCardModel", () => {
             sub: "pressure events 0",
             evidence: "unavailable · no device samples",
             tone: "",
+            shownNodeId: null,
             shownDeviceId: null,
             otherRows: [],
             hiddenDevices: 0,

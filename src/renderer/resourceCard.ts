@@ -14,8 +14,9 @@ export const MAX_OTHER_DEVICE_ROWS = 6;
 const WARNING_FRACTION = 0.9;
 
 export interface ResourceCardRow {
+    nodeId: string;
     deviceId: string | null;
-    /** Device id and name, e.g. `gpu:1 AMD Radeon(TM) Graphics`. */
+    /** Device id and name, e.g. `gpu:1 AMD Radeon(TM) Graphics`; ends with ` on <node>` when devices span nodes. */
     label: string;
     /** `5% · 768.0 MiB / 15.9 GiB`. */
     text: string;
@@ -25,8 +26,10 @@ export interface ResourceCardModel {
     value: string;
     sub: string;
     evidence: string;
-    /** `tone-warning` when the shown (highest-pressure) device is at or above 90%. */
+    /** `tone-warning` when any device is at or above 90% (by its exact ratio, shown as the headline or not). */
     tone: string;
+    /** node_id of the headline device; null when nothing was sampled. */
+    shownNodeId: string | null;
     /** device_id of the headline device; null when it has none or nothing was sampled. */
     shownDeviceId: string | null;
     /** The remaining devices, highest pressure first, at most MAX_OTHER_DEVICE_ROWS. */
@@ -43,12 +46,16 @@ function deviceClassRank(d: DeviceMemoryRecord): number {
     return d.isIntegratedUma === false || d.kind === "gpu" ? 0 : 2;
 }
 
-function deviceLabel(d: DeviceMemoryRecord): string {
+/** Key of one device on one node in the set passed to resourceCardModel (two nodes can both have a `gpu:0`). */
+export function modelDeviceKey(nodeId: string, deviceId: string): string {
+    return JSON.stringify([nodeId, deviceId]);
+}
+
+/** The node is named only when the sampled devices span more than one node. */
+function deviceLabel(d: DeviceMemoryRecord, nameNode: boolean): string {
     const parts = [d.deviceId, d.name].filter((p): p is string => p !== null);
-    if (parts.length > 0) {
-        return parts.join(" ");
-    }
-    return d.kind !== null ? `${d.kind} memory` : "unnamed device";
+    const label = parts.length > 0 ? parts.join(" ") : d.kind !== null ? `${d.kind} memory` : "unnamed device";
+    return nameNode ? `${label} on ${d.nodeId}` : label;
 }
 
 /**
@@ -58,8 +65,8 @@ function deviceLabel(d: DeviceMemoryRecord): string {
  * before integrated before host memory, then the exact ratio, the newer
  * sample, and finally the key (so the order never depends on arrival order).
  */
-export function rankDevicesByPressure(devices: readonly DeviceMemoryRecord[], modelDeviceIds?: ReadonlySet<string>): DeviceMemoryRecord[] {
-    const holdsModel = (d: DeviceMemoryRecord) => (d.deviceId !== null && modelDeviceIds?.has(d.deviceId) === true ? 0 : 1);
+export function rankDevicesByPressure(devices: readonly DeviceMemoryRecord[], modelDevices?: ReadonlySet<string>): DeviceMemoryRecord[] {
+    const holdsModel = (d: DeviceMemoryRecord) => (d.deviceId !== null && modelDevices?.has(modelDeviceKey(d.nodeId, d.deviceId)) === true ? 0 : 1);
     return [...devices].sort(
         (a, b) =>
             Math.round(b.latest.fraction * 100) - Math.round(a.latest.fraction * 100) ||
@@ -72,10 +79,10 @@ export function rankDevicesByPressure(devices: readonly DeviceMemoryRecord[], mo
 }
 
 /**
- * @param modelDeviceIds device ids that carry model weights; only breaks ties between equal percentages.
+ * @param modelDevices modelDeviceKey of each device that carries model weights; only breaks ties between equal percentages.
  */
-export function resourceCardModel(res: Metrics["resources"], modelDeviceIds?: ReadonlySet<string>): ResourceCardModel {
-    const ranked = rankDevicesByPressure(res.devices, modelDeviceIds);
+export function resourceCardModel(res: Metrics["resources"], modelDevices?: ReadonlySet<string>): ResourceCardModel {
+    const ranked = rankDevicesByPressure(res.devices, modelDevices);
     const shown = ranked[0];
     if (shown === undefined) {
         return {
@@ -83,6 +90,7 @@ export function resourceCardModel(res: Metrics["resources"], modelDeviceIds?: Re
             sub: `pressure events ${res.pressureEvents}`,
             evidence: "unavailable · no device samples",
             tone: "",
+            shownNodeId: null,
             shownDeviceId: null,
             otherRows: [],
             hiddenDevices: 0,
@@ -90,19 +98,27 @@ export function resourceCardModel(res: Metrics["resources"], modelDeviceIds?: Re
     }
     const usage = (d: DeviceMemoryRecord) => `${fmtBytes(d.latest.usedBytes)} / ${fmtBytes(d.latest.totalBytes)}`;
     const others = ranked.slice(1);
-    const evidence = ["producer-reported", `device.memory.sample${shown.deviceId !== null ? ` ${shown.deviceId}` : ""}`];
+    const nameNode = ranked.some((d) => d.nodeId !== shown.nodeId);
+    // The headline can lose a printed-percentage tie to a device just under the line, so the tone looks at every device.
+    const maxFraction = ranked.reduce((max, d) => Math.max(max, d.latest.fraction), 0);
+    const evidence = [
+        "producer-reported",
+        `device.memory.sample${shown.deviceId !== null ? ` ${shown.deviceId}` : ""}${nameNode ? ` on ${shown.nodeId}` : ""}`,
+    ];
     if (ranked.length > 1) {
         evidence.push(`highest of ${ranked.length} devices`);
     }
     return {
         value: `${fmtPct(shown.latest.fraction)} memory`,
-        sub: `${deviceLabel(shown)} · ${usage(shown)} · peak ${fmtPct(shown.peak.fraction)} · compute ${fmtPct(res.latestComputeUtilization)} · pressure events ${res.pressureEvents}`,
+        sub: `${deviceLabel(shown, nameNode)} · ${usage(shown)} · peak ${fmtPct(shown.peak.fraction)} · compute ${fmtPct(res.latestComputeUtilization)} · pressure events ${res.pressureEvents}`,
         evidence: evidence.join(" · "),
-        tone: shown.latest.fraction >= WARNING_FRACTION ? "tone-warning" : "",
+        tone: maxFraction >= WARNING_FRACTION ? "tone-warning" : "",
+        shownNodeId: shown.nodeId,
         shownDeviceId: shown.deviceId,
         otherRows: others.slice(0, MAX_OTHER_DEVICE_ROWS).map((d) => ({
+            nodeId: d.nodeId,
             deviceId: d.deviceId,
-            label: deviceLabel(d),
+            label: deviceLabel(d, nameNode),
             text: `${fmtPct(d.latest.fraction)} · ${usage(d)}`,
         })),
         hiddenDevices: Math.max(0, others.length - MAX_OTHER_DEVICE_ROWS),

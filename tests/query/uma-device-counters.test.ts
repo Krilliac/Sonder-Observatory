@@ -21,8 +21,8 @@ import {
     type SessionCounters,
 } from "../../src/query/sessionCounters";
 
-function deviceMemoryRecord(c: Pick<SessionCounters, "devices">, deviceId: string | null, kind: string | null) {
-    return c.devices.get(deviceMemoryKey(deviceId, kind)) ?? null;
+function deviceMemoryRecord(c: Pick<SessionCounters, "devices">, deviceId: string | null, kind: string | null, nodeId = "node1") {
+    return c.devices.get(deviceMemoryKey(nodeId, deviceId, kind)) ?? null;
 }
 
 const MIB = 1024 * 1024;
@@ -353,8 +353,23 @@ describe("sessionCounters — per-(device_id, kind) memory isolation", () => {
         expect(deviceMemoryRecord(c, "node1", "vram")?.latest.fraction).toBeCloseTo(0.75, 6);
 
         // Collision resistance of canonical keys.
-        expect(deviceMemoryKey("a/b", "c")).not.toBe(deviceMemoryKey("a", "b/c"));
-        expect(deviceMemoryKey(null, "gpu")).not.toBe(deviceMemoryKey("null", "gpu"));
+        expect(deviceMemoryKey("n", "a/b", "c")).not.toBe(deviceMemoryKey("n", "a", "b/c"));
+        expect(deviceMemoryKey("n", null, "gpu")).not.toBe(deviceMemoryKey("n", "null", "gpu"));
+        expect(deviceMemoryKey("n/a", "b", "gpu")).not.toBe(deviceMemoryKey("n", "a/b", "gpu"));
+    });
+
+    it("keeps the same (device_id, kind) on two nodes apart", () => {
+        const c = newCounters();
+        const onMain = memEvent(2, "gpu:0", { kind: "gpu", total_bytes: 16 * GIB, used_bytes: 4 * GIB });
+        onMain.producer = { ...onMain.producer, node_id: "main", instance_id: "inst-main" };
+        stepCounters(c, memEvent(1, "gpu:0", { kind: "gpu", total_bytes: 16 * GIB, used_bytes: 12 * GIB }));
+        stepCounters(c, onMain);
+
+        expect(c.devices.size).toBe(2);
+        expect(deviceMemoryRecord(c, "gpu:0", "gpu")?.latest.fraction).toBeCloseTo(0.75, 6);
+        expect(deviceMemoryRecord(c, "gpu:0", "gpu")?.nodeId).toBe("node1");
+        expect(deviceMemoryRecord(c, "gpu:0", "gpu", "main")?.latest.fraction).toBeCloseTo(0.25, 6);
+        expect(deviceMemoryRecord(c, "gpu:0", "gpu", "main")?.samples).toBe(1);
     });
 
     it("deep-clones device memory records in cloneCounters so replay checkpoints never alias", () => {

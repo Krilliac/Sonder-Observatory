@@ -2,8 +2,9 @@
  * Per-event session counters (agents, tools, device resources, pressure, and
  * producer-reported drops). Small enough to checkpoint in MetricsIndex.
  *
- * Tracks latest and peak memory per `(device_id, kind)` so host CPU RAM and
- * discrete/integrated-UMA GPU VRAM samples never overwrite each other, while
+ * Tracks latest and peak memory per `(node_id, device_id, kind)` so host CPU
+ * RAM and discrete/integrated-UMA GPU VRAM samples never overwrite each other,
+ * and neither do two nodes that both report a `gpu:0`, while
  * preserving the backward-compatible `latest`/`peak` fields read by legacy
  * metrics and digests.
  */
@@ -19,9 +20,11 @@ export interface ResourceSample {
     eventId: string;
 }
 
-/** Latest and peak memory observations isolated for one `(device_id, kind)` stream. */
+/** Latest and peak memory observations isolated for one `(node_id, device_id, kind)` stream. */
 export interface DeviceMemoryRecord {
     key: string;
+    /** `producer.node_id` of the node the device is on. */
+    nodeId: string;
     deviceId: string | null;
     kind: string | null;
     name: string | null;
@@ -47,7 +50,7 @@ export interface SessionCounters {
     toolsFailed: number;
     latest: ResourceSample | null;
     peak: ResourceSample | null;
-    /** Per-`(device_id, kind)` memory tracking so CPU RAM and discrete/UMA GPUs never clobber each other. */
+    /** Per-`(node_id, device_id, kind)` memory tracking so CPU RAM, discrete/UMA GPUs and same-named devices on other nodes never clobber each other. */
     devices: Map<string, DeviceMemoryRecord>;
     pressureEvents: number;
     latestCompute: number | null;
@@ -55,9 +58,13 @@ export interface SessionCounters {
     dropped: Map<string, number>;
 }
 
-/** Canonical collision-free key for one `(device_id, kind)` pair. */
-export function deviceMemoryKey(deviceId: string | null, kind: string | null): string {
-    return JSON.stringify([deviceId, kind]);
+/**
+ * Canonical collision-free key for one `(node_id, device_id, kind)` triple.
+ * Keyed by node, not producer instance, so a restarted producer continues the
+ * same device record instead of leaving a stale one behind.
+ */
+export function deviceMemoryKey(nodeId: string, deviceId: string | null, kind: string | null): string {
+    return JSON.stringify([nodeId, deviceId, kind]);
 }
 
 function nonEmptyString(value: unknown): string | null {
@@ -167,7 +174,8 @@ export function stepCounters(c: SessionCounters, e: ObservatoryEvent): void {
             if (!c.peak || sample.fraction > c.peak.fraction) {
                 c.peak = sample;
             }
-            const key = deviceMemoryKey(deviceId, kind);
+            const nodeId = e.producer.node_id;
+            const key = deviceMemoryKey(nodeId, deviceId, kind);
             const existing = c.devices.get(key);
             const name = nonEmptyString(e.attributes.name);
             const isUma = typeof e.attributes.is_integrated_uma === "boolean" ? e.attributes.is_integrated_uma : null;
@@ -186,6 +194,7 @@ export function stepCounters(c: SessionCounters, e: ObservatoryEvent): void {
             } else {
                 c.devices.set(key, {
                     key,
+                    nodeId,
                     deviceId,
                     kind,
                     name,

@@ -229,7 +229,7 @@ export interface Metrics {
     resources: {
         latest: ResourceSample | null;
         peak: ResourceSample | null;
-        /** Latest and peak memory per `(device_id, kind)` in first-seen order; a snapshot, never mutated later. */
+        /** Latest and peak memory per `(node_id, device_id, kind)` in first-seen order; a snapshot, never mutated later. */
         devices: DeviceMemoryRecord[];
         pressureEvents: number;
         latestComputeUtilization: number | null;
