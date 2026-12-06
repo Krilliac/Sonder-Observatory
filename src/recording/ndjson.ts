@@ -95,8 +95,8 @@ export function parseNdjson(text: string, options: ParseOptions = {}): ParseResu
     let addedBytes = 0;
 
     const recordRejection = (buildEntry: () => RejectedLine): boolean => {
-        if (loadedEvents >= maxEvents || totalRejected >= maxEvents) {
-            result.truncated = describeRecordingTruncation("event-limit", maxEvents, loadedEvents, loadedBytes);
+        if (totalRejected >= maxEvents) {
+            result.truncated = describeRecordingTruncation("event-limit", maxEvents, loadedEvents, loadedBytes, true);
             return false;
         }
         if (totalRejected < maxRejected) {
@@ -149,8 +149,8 @@ export function parseNdjson(text: string, options: ParseOptions = {}): ParseResu
         if (trimmed === "") {
             continue;
         }
-        if (loadedEvents >= maxEvents || totalRejected >= maxEvents) {
-            result.truncated = describeRecordingTruncation("event-limit", maxEvents, loadedEvents, loadedBytes);
+        if (totalRejected >= maxEvents) {
+            result.truncated = describeRecordingTruncation("event-limit", maxEvents, loadedEvents, loadedBytes, true);
             break;
         }
         if (
@@ -219,6 +219,10 @@ export function parseNdjson(text: string, options: ParseOptions = {}): ParseResu
                 break;
             }
             continue;
+        }
+        if (loadedEvents >= maxEvents) {
+            result.truncated = describeRecordingTruncation("event-limit", maxEvents, loadedEvents, loadedBytes);
+            break;
         }
         if (trackBytes) {
             const eventBytes = estimateEventBytes(validation.event);

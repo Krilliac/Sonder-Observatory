@@ -596,7 +596,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 phys.sequences = null;
             } else if (t === "kv.sequence.usage") {
                 // Sonder Inference: who holds each sequence. Physical, standard level; the newest snapshot per model_id.
-                const phys = physFor(pool, e);
+                const phys = physFor(physStateFor(physStates, stream), e);
                 phys.sequences = sequenceSnapshot(e, phys);
             } else if (t === "kv.usage") {
                 // Sonder Inference physical KV gauge (cells and bytes; occupancy 0..1).

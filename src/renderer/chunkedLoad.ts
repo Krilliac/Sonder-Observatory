@@ -177,12 +177,13 @@ class SliceParser {
         if (this.truncated !== null) {
             return;
         }
-        if (this.events.length >= this.maxEvents || this.totalRejected >= this.maxEvents) {
+        if (this.totalRejected >= this.maxEvents) {
             this.truncated = describeRecordingTruncation(
                 "event-limit",
                 this.maxEvents,
                 this.events.length,
                 this.estimatedBytes,
+                true,
             );
             return;
         }

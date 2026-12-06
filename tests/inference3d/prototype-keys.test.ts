@@ -68,7 +68,7 @@ describe("L06-3A & L06-3B: Object.prototype keys in capabilities, derive, and li
     });
 
     it.each(["constructor", "toString", "__proto__"])(
-        "treats unadvertised backend %s and level %s as unknown without throwing or reading prototype functions",
+        "treats unadvertised backend and level %s as unknown without throwing or reading prototype functions",
         (protoKey) => {
             expect(higherLevel(null, protoKey)).toBeNull();
             expect(effectiveLevel({ level: null, declaredLevel: protoKey })).toBeNull();

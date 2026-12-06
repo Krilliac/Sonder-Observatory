@@ -37,9 +37,12 @@ export function describeRecordingTruncation(
     limit: number,
     loadedEvents: number,
     estimatedBytes: number,
+    rejectedLines = false,
 ): RecordingTruncation {
     const message =
-        reason === "event-limit"
+        reason === "event-limit" && rejectedLines
+            ? `Partial recording loaded (${loadedEvents.toLocaleString("en-US")} events kept): stopped after ${limit.toLocaleString("en-US")} rejected lines (the recording limit) before exhausting memory.`
+            : reason === "event-limit"
             ? `Partial recording loaded (${loadedEvents.toLocaleString("en-US")} events kept): stopped at the ${limit.toLocaleString("en-US")}-event recording limit before exhausting memory.`
             : `Partial recording loaded (${loadedEvents.toLocaleString("en-US")} events, ~${formatByteBudget(estimatedBytes)} estimated): stopped at the ${formatByteBudget(limit)} recording memory budget before exhausting heap.`;
     return { reason, limit, loadedEvents, estimatedBytes, message };

@@ -246,9 +246,7 @@ class RequestLifecycleAccumulator {
 
         if (reading.terminal) {
             const prev = current.phase;
-            const status = Object.hasOwn(TERMINAL_STATUS, e.event_type)
-                ? TERMINAL_STATUS[e.event_type]!
-                : "failed";
+            const status = TERMINAL_STATUS[e.event_type]!;
             current.phase = reading.phase;
             current.status = status;
             current.cancelled = status === "cancelled";
@@ -291,7 +289,7 @@ class RequestLifecycleAccumulator {
         reading: PhaseReading,
     ): RequestLifecycle {
         const status: RequestLifecycleStatus =
-            reading.terminal && Object.hasOwn(TERMINAL_STATUS, e.event_type)
+            reading.terminal
                 ? TERMINAL_STATUS[e.event_type]!
                 : "active";
         const activePhase = isActivePhase(reading.phase) ? reading.phase : null;
