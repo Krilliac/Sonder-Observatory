@@ -781,7 +781,6 @@
     border-bottom: 1px solid var(--color-border);
     vertical-align: top;
     font-variant-numeric: tabular-nums;
-    overflow-wrap: anywhere;
 }
 
 .i3d-table tr.selected td,

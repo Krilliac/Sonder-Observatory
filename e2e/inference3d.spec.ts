@@ -305,6 +305,40 @@ test.describe("3D Inference", () => {
         });
     }
 
+    for (const width of [1024, 320]) {
+        test(`no word of 11 characters or fewer breaks inside the entities table at ${width} px in a wide font`, async ({ page }) => {
+            await wideFont(page);
+            await page.setViewportSize({ width, height: 768 });
+            await openRecording(page, "ollama-pool.ndjson", toNdjson(ollamaPoolFixture({ synthetic: true })));
+            await expect(page.getByRole("region", { name: "Scene entities (text alternative)" }).locator("tbody tr").first()).toBeVisible();
+            const result = await page.evaluate(() => {
+                const broken: string[] = [];
+                let words = 0;
+                for (const cell of document.querySelectorAll<HTMLElement>(".i3d-table td, .i3d-ridge-table td")) {
+                    const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+                    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                        for (const match of (node.textContent ?? "").matchAll(/\S+/g)) {
+                            if (match[0].length > 11) {
+                                continue;
+                            }
+                            words += 1;
+                            const range = document.createRange();
+                            range.setStart(node, match.index);
+                            range.setEnd(node, match.index + match[0].length);
+                            const lines = new Set([...range.getClientRects()].filter((r) => r.width > 0).map((r) => Math.round(r.top)));
+                            if (lines.size > 1) {
+                                broken.push(match[0]);
+                            }
+                        }
+                    }
+                }
+                return { broken, words };
+            });
+            expect(result.words).toBeGreaterThan(20);
+            expect(result.broken).toEqual([]);
+        });
+    }
+
     test("the scene follows the replay cursor", async ({ page }) => {
         await openRecording(page, "ollama-pool.ndjson", toNdjson(ollamaPoolFixture({ synthetic: true })));
         const output = page.locator('.i3d-stage-btn[data-entity="stage:output"]');
