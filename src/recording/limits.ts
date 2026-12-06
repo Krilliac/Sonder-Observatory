@@ -18,6 +18,9 @@ export const MAX_RECORDING_EVENTS = 500_000;
 /** Estimated JS heap budget (bytes) retained for a loaded recording. */
 export const MAX_RECORDING_HEAP_BYTES = 512 * 1024 * 1024;
 
+/** Most rejected-line diagnostic entries kept in memory; additional rejections are counted only. */
+export const MAX_REJECTED_KEPT = 1000;
+
 export type RecordingTruncationReason = "event-limit" | "heap-budget";
 
 export interface RecordingTruncation {
@@ -44,4 +47,20 @@ export function describeRecordingTruncation(
 
 export function recordingTooLarge(limit: number): Error {
     return new Error(`the recording is larger than the ${limit}-byte limit (${(limit / 1024 ** 3).toFixed(1)} GiB) this viewer opens`);
+}
+
+/** Formats the viewer warning for rejected lines, appending `(…; N more not shown)` when capped. */
+export function describeRejectedNotice(
+    rejected: readonly { line: number; reason: string }[],
+    rejectedCount: number,
+): string | null {
+    if (rejectedCount <= 0) {
+        return null;
+    }
+    const first = rejected[0];
+    const omitted = Math.max(0, rejectedCount - rejected.length);
+    const firstPart = first ? `first: line ${first.line}: ${first.reason}` : "";
+    const morePart = omitted > 0 ? `${firstPart ? "; " : ""}${omitted} more not shown` : "";
+    const detail = firstPart || morePart ? ` (${firstPart}${morePart})` : "";
+    return `${rejectedCount} line(s) rejected by the schema validator${detail}`;
 }

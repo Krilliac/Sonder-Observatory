@@ -173,9 +173,9 @@ export function renderWarningsRegion(input: WarningsInput, previousText: string)
     if (partial !== null) {
         items.push(partial);
     }
-    if (s.rejectedCount > 0) {
-        const first = s.rejected[0]!;
-        items.push(`${s.rejectedCount} line(s) rejected by the schema validator (first: line ${first.line}: ${first.reason})`);
+    const rejected = s.rejectedNotice;
+    if (rejected !== null) {
+        items.push(rejected);
     }
     if (s.gaps.length > 0) {
         const missing = s.gaps.reduce((n, g) => n + (g.to - g.from + 1), 0);

@@ -537,7 +537,7 @@ export class ObservatoryApp {
         this.store.reset(source, label, loaded.manifest, loaded.truncated ?? null);
         // One append = one ordering pass; SessionStore no longer spreads into push().
         this.store.append(loaded.events);
-        this.store.addRejected(loaded.rejected);
+        this.store.addRejected(loaded.rejected, loaded.rejectedTotal);
         this.rebuildCursor();
         this.cursor.seek(this.cursor.durationNs);
         this.selectedId = null;
