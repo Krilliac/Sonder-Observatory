@@ -113,6 +113,7 @@ describe("L06-2C: replace Math.max(...spread) with loops for large layer counts"
             latestEventId: "ev-last",
         };
         const view: XrayView = {
+            present: true,
             processes: [],
             models: [model],
             changes: [],
