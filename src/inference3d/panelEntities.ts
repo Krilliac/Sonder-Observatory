@@ -133,7 +133,7 @@ export function buildEntityRows(
     for (const k of model.kvPools) {
         const frac = k.totalBlocks ? ` of ${k.totalBlocks}` : "";
         const measuresWith = (full: boolean) =>
-            `${k.usedBlocks}${frac} blocks in use${k.occupancy !== null ? ` · occupancy ${(k.occupancy * 100).toFixed(0)}%` : ""} · ${k.reusedTokens} reused tokens${physicalReadout(k.physical, model.nowNs, full)}${k.logicalEvictions !== null ? ` · ${k.logicalEvictions} logical evictions` : ""}`;
+            `${k.usedBlocks}${frac} blocks in use${k.occupancy !== null ? ` · occupancy ${(k.occupancy * 100).toFixed(0)}%` : ""} · ${k.reusedTokens} reused tokens${physicalReadout(k.physical, model.nowNs, full, k.omittedPhysical)}${k.logicalEvictions !== null ? ` · ${k.logicalEvictions} logical evictions` : ""}`;
         const shortText = measuresWith(false);
         const fullText = measuresWith(true);
         add({
@@ -570,8 +570,10 @@ export function renderFallbackTable(container: HTMLElement, model: PipelineModel
     container.replaceChildren(table);
 }
 
-function physicalReadout(list: KvPool["physical"], nowNs: number | null, fullIds: boolean): string {
-    return list.map((p) => physicalOne(p, list.length > 1, nowNs, fullIds)).join("");
+function physicalReadout(list: KvPool["physical"], nowNs: number | null, fullIds: boolean, omitted = 0): string {
+    const shown = list.map((p) => physicalOne(p, list.length > 1 || omitted > 0, nowNs, fullIds)).join("");
+    const more = omitted > 0 ? ` · ${omitted} more physical model(s) not shown` : "";
+    return `${shown}${more}`;
 }
 
 function physicalOne(p: KvPhysical, label: boolean, nowNs: number | null, fullIds: boolean): string {

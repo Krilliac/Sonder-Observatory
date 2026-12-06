@@ -135,6 +135,8 @@ export interface KvPool {
     reusedTokens: number;
     /** Physical backend KV from kv.pool.configured / kv.usage (Sonder Inference), null until reported. */
     physical: KvPhysical[];
+    /** Physical model_id entries evicted past MAX_KV_PHYSICAL (present when > 0). */
+    omittedPhysical?: number;
     /** Logical kv.evicted total (total_evictions), null until reported. */
     logicalEvictions: number | null;
     evidence: string[];

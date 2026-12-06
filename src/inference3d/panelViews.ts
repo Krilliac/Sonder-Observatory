@@ -431,10 +431,12 @@ export function renderLegend(container: HTMLElement, model: PipelineCore, ridge:
 /** The canvas summary. `ridgeClause` is the finished clause of the "Token alternatives" view (`ridgeWords`), empty in any other view. */
 export function renderPipelineSummary(summaryEl: HTMLElement, canvasEl: HTMLCanvasElement, model: PipelineCore, ridgeClause = ""): void {
     const active = model.requests.filter((r) => r.state === "active").length;
+    const omittedPhysical = model.kvPools.reduce((sum, p) => sum + (p.omittedPhysical ?? 0), 0);
     const text =
         `${model.lanes.length} lane(s) on ${model.nodes.length} node(s); ${active} request(s) in flight, ` +
         model.stages.map((s) => `${s.label} ${s.requests}`).join(", ") +
         `; ${model.chunks.length} recent output event(s); ${model.kvPools.length} KV pool(s)` +
+        (omittedPhysical > 0 ? ` (${omittedPhysical} physical model(s) not shown)` : "") +
         (model.hasLayers ? `; ${model.layers.length} layer plane(s)${structureClause(model.layers.filter((l) => l.structure).length)}` : "; layer internals not reported") +
         ridgeClause +
         (model.omittedFinished > 0 ? `; ${model.omittedFinished} older finished request(s) not drawn` : "") +
