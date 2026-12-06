@@ -723,6 +723,7 @@
 
 .i3d-selection p {
     margin: 0 0 var(--space-2);
+    overflow-wrap: anywhere;
 }
 
 .i3d-evidence {

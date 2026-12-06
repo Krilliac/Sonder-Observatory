@@ -2,8 +2,9 @@
  * Live ingest against scripts/fake-live-producer.mjs on a loopback port:
  * every transport, reconnect + resume, ordering and drops under load.
  */
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import {
     startFakeLiveProducer,
@@ -48,6 +49,30 @@ async function waitFor(check: () => boolean, timeoutMs = 10_000, what = "conditi
             throw new Error(`timed out waiting for ${what}`);
         }
         await new Promise((r) => setTimeout(r, 5));
+    }
+}
+
+async function waitForWithFakeTimers(
+    client: LiveIngestClient,
+    check: () => boolean,
+    timeoutMs = 10_000,
+    what = "condition",
+    stepMs = 5,
+): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!check()) {
+        if (Date.now() > deadline) {
+            throw new Error(`timed out waiting for ${what}`);
+        }
+        const status = client.status;
+        // Do not advance fake timers during an in-flight connect handshake so slow OS I/O
+        // cannot prematurely trip the client's 30 s connect timeout watchdog.
+        const awaitingHandshake =
+            status.retryInMs === null && (status.state === "connecting" || status.state === "reconnecting");
+        if (!awaitingHandshake) {
+            await vi.advanceTimersByTimeAsync(stepMs);
+        }
+        await nextTurn();
     }
 }
 
@@ -116,16 +141,25 @@ describe("live ingest against the fake producer", () => {
     }, 20_000);
 
     it("falls back to event_id dedupe when the producer cannot resume", async () => {
-        const p = await producer({ pace: "timeline", speed: 40, batch: 64, resume: false });
-        const store = new SessionStore();
-        const client = live(store, { url: p.urls.websocket, flushIntervalMs: 5 });
-        await waitFor(() => client.status.received >= 50, 10_000, "first events");
-        p.dropConnections();
-        await waitFor(() => client.status.reconnects >= 1, 10_000, "reconnect");
-        await waitFor(() => store.events.length === p.events.length, 15_000, "full replay");
-        expect(p.stats.resumed).toEqual([]);
-        expect(store.duplicates).toBeGreaterThan(0);
-        expect(ids(store.events)).toEqual(sortedFixtureIds(p));
+        // Fake only setTimeout/clearTimeout so timeline pacing and flush/backoff timers
+        // do not wait on OS timer ticks while loopback WebSocket I/O stays real.
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        try {
+            const p = await producer({ pace: "timeline", speed: 40, batch: 64, resume: false });
+            const store = new SessionStore();
+            const client = live(store, { url: p.urls.websocket, flushIntervalMs: 5 });
+            await waitForWithFakeTimers(client, () => client.status.received >= 50, 10_000, "first events");
+            p.dropConnections();
+            await waitForWithFakeTimers(client, () => client.status.reconnects >= 1, 10_000, "reconnect");
+            await waitForWithFakeTimers(client, () => store.events.length === p.events.length, 15_000, "full replay");
+            expect(p.stats.resumed).toEqual([]);
+            expect(store.duplicates).toBeGreaterThan(0);
+            expect(ids(store.events)).toEqual(sortedFixtureIds(p));
+        } finally {
+            await Promise.all(clients.splice(0).map((c) => c.stop()));
+            await Promise.all(producers.splice(0).map((p) => p.close()));
+            vi.useRealTimers();
+        }
     }, 25_000);
 
     it("orders events delivered out of order", async () => {
