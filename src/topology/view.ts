@@ -37,6 +37,8 @@ export class TopologyPanel {
     private readonly side: HTMLElement;
     private readonly legend: HTMLElement;
     private readonly pages = { evidence: 0, diagnostics: 0 };
+    /** Whether listeners were last told that a selection is active at the cursor. */
+    private selectionNotified = false;
 
     constructor(cb: TopologyPanelCallbacks) {
         this.cb = cb;
@@ -95,6 +97,8 @@ export class TopologyPanel {
             this.pages.evidence = 0;
         }
         this.selection = selection;
+        // select() notifies below; keep render()'s cursor-driven notification from duplicating it.
+        this.selectionNotified = selection !== null && this.graph !== null && selectionValid(this.graph, selection);
         this.render();
         const evidence = selection && this.graph ? evidenceFor(this.graph, selection) : [];
         this.cb.onSelectionChange?.(selection, evidence);
@@ -109,6 +113,10 @@ export class TopologyPanel {
         this.graph = graph;
         // Preserve selection while its identity remains valid (UX.md replay).
         const activeSelection = selectionValid(graph, this.selection) ? this.selection : null;
+        const becameInactive = activeSelection === null && this.selectionNotified;
+        if (becameInactive) {
+            this.pages.evidence = 0;
+        }
         const scene = buildScene(graph, this.layout, { selection: activeSelection, atMonoNs: this.at });
         // Re-rendering replaces the SVG; remember which node/edge had keyboard focus so it keeps it.
         const focused = this.focusedItem();
@@ -118,6 +126,19 @@ export class TopologyPanel {
         }
         this.legend.replaceChildren(...scene.legend.map(legendItem));
         this.renderSide(graph, activeSelection);
+        this.notifySelectionVisibility(graph, activeSelection);
+    }
+
+    /**
+     * The stored selection stays put while the cursor scrubs past its lifetime, but listeners (timeline
+     * highlights) must follow whether it is visible. State is updated before the callback, which may re-render.
+     */
+    private notifySelectionVisibility(graph: TopologyGraph, active: TopologySelection | null): void {
+        if ((active !== null) === this.selectionNotified) {
+            return;
+        }
+        this.selectionNotified = active !== null;
+        this.cb.onSelectionChange?.(active, active ? evidenceFor(graph, active) : []);
     }
 
     private renderSide(graph: TopologyGraph, selection: TopologySelection | null): void {
