@@ -56,6 +56,10 @@ export function findingsSignature(findings: readonly Finding[]): string {
     return parts.join("\n");
 }
 
+function sameIds(a: readonly string[], b: readonly string[]): boolean {
+    return a.length === b.length && a.every((id, i) => id === b[i]);
+}
+
 export class FindingsController {
     private findings: Finding[] = [];
     private byId = new Map<string, Finding>();
@@ -78,6 +82,7 @@ export class FindingsController {
 
     setFindings(findings: readonly Finding[]): void {
         this.findings = [...findings];
+        const previous = this.selectedId ? this.byId.get(this.selectedId) : undefined;
         this.byId.clear();
         this.severityCounts = { info: 0, warning: 0, critical: 0 };
         for (const finding of this.findings) {
@@ -92,6 +97,11 @@ export class FindingsController {
         this.version += 1;
         if (this.selectedId && !this.byId.has(this.selectedId)) {
             this.clear();
+        }
+        const current = this.selectedId ? this.byId.get(this.selectedId) : undefined;
+        if (previous && current && !sameIds(previous.evidenceEventIds, current.evidenceEventIds)) {
+            // Evidence grew or changed under a persistent selection: refresh the highlight only.
+            this.host.highlightEvents(current.evidenceEventIds);
         }
         const list = this.filteredFindings();
         const selectedIndex = list.findIndex((finding) => finding.id === this.selectedId);
