@@ -162,11 +162,15 @@ function sparkline(points: readonly number[]): SVGElement | null {
     }
     const range = max - min || 1;
     const step = W / (points.length - 1);
-    const coords = points.map((p, i) => `${(i * step).toFixed(1)},${(H - 2 - ((p - min) / range) * (H - 4)).toFixed(1)}`);
+    const coords = new Array<string>(points.length);
+    for (let i = 0; i < points.length; i += 1) {
+        coords[i] = `${(i * step).toFixed(1)},${(H - 2 - ((points[i]! - min) / range) * (H - 4)).toFixed(1)}`;
+    }
+    const line = coords.join(" ");
     const el = svg("svg", { class: "spark", viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none", height: H, "aria-hidden": "true", focusable: "false" });
     el.append(
-        svg("polyline", { class: "spark-area", points: `0,${H} ${coords.join(" ")} ${W},${H}` }),
-        svg("polyline", { class: "spark-line", points: coords.join(" ") }),
+        svg("polyline", { class: "spark-area", points: `0,${H} ${line} ${W},${H}` }),
+        svg("polyline", { class: "spark-line", points: line }),
     );
     return el;
 }

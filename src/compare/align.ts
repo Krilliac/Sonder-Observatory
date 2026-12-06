@@ -36,29 +36,60 @@ function pairOf(a: UnitStats | null, b: UnitStats | null): AlignedPair {
 export function alignUnits(a: UnitGroup, b: UnitGroup): Alignment {
     const mode = a.mode;
     const inferred = a.keySource === "inferred" || b.keySource === "inferred";
-    const bKeys = new Map(b.units.map((u) => [u.key, u]));
-    const shared = a.units.some((u) => bKeys.has(u.key));
-    if (!inferred && shared) {
-        // Key -> first index in A (what findIndex would return), built once.
-        const aIndex = new Map<string, number>();
-        a.units.forEach((u, i) => {
-            if (!aIndex.has(u.key)) {
-                aIndex.set(u.key, i);
+    if (!inferred && a.units.length > 0 && b.units.length > 0) {
+        const bKeys = new Map<string, UnitStats>();
+        for (let i = 0; i < b.units.length; i += 1) {
+            const u = b.units[i]!;
+            bKeys.set(u.key, u);
+        }
+        let shared = false;
+        for (let i = 0; i < a.units.length; i += 1) {
+            if (bKeys.has(a.units[i]!.key)) {
+                shared = true;
+                break;
             }
-        });
-        const pairs: { order: number; pair: AlignedPair }[] = a.units.map((u, i) => ({ order: i, pair: pairOf(u, bKeys.get(u.key) ?? null) }));
-        // B-only units go right after the last A unit that precedes them in B's order.
-        let anchor = -1;
-        b.units.forEach((u, j) => {
-            const at = aIndex.get(u.key);
-            if (at !== undefined) {
-                anchor = at;
-            } else {
-                pairs.push({ order: anchor + 0.5 + j / (b.units.length + 1) / 2, pair: pairOf(null, u) });
+        }
+        if (shared) {
+            // Key -> first index in A (what findIndex would return), built once.
+            const aIndex = new Map<string, number>();
+            for (let i = 0; i < a.units.length; i += 1) {
+                const k = a.units[i]!.key;
+                if (!aIndex.has(k)) {
+                    aIndex.set(k, i);
+                }
             }
-        });
-        pairs.sort((x, y) => x.order - y.order);
-        return { mode, matchedBy: "id", pairs: pairs.map((p) => p.pair), inferred };
+            let hasBOnly = false;
+            for (let j = 0; j < b.units.length; j += 1) {
+                if (!aIndex.has(b.units[j]!.key)) {
+                    hasBOnly = true;
+                    break;
+                }
+            }
+            if (!hasBOnly) {
+                const direct = new Array<AlignedPair>(a.units.length);
+                for (let i = 0; i < a.units.length; i += 1) {
+                    const u = a.units[i]!;
+                    direct[i] = pairOf(u, bKeys.get(u.key) ?? null);
+                }
+                return { mode, matchedBy: "id", pairs: direct, inferred };
+            }
+            const pairs: { order: number; pair: AlignedPair }[] = a.units.map((u, i) => ({
+                order: i,
+                pair: pairOf(u, bKeys.get(u.key) ?? null),
+            }));
+            // B-only units go right after the last A unit that precedes them in B's order.
+            let anchor = -1;
+            b.units.forEach((u, j) => {
+                const at = aIndex.get(u.key);
+                if (at !== undefined) {
+                    anchor = at;
+                } else {
+                    pairs.push({ order: anchor + 0.5 + j / (b.units.length + 1) / 2, pair: pairOf(null, u) });
+                }
+            });
+            pairs.sort((x, y) => x.order - y.order);
+            return { mode, matchedBy: "id", pairs: pairs.map((p) => p.pair), inferred };
+        }
     }
     const n = Math.max(a.units.length, b.units.length);
     const pairs: AlignedPair[] = [];

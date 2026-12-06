@@ -34,6 +34,7 @@ import { createIdentityKeys } from "./identity";
 import {
     assembleMetrics,
     cloneCounters,
+    EMPTY_SPAN_WORK,
     isEmbeddingRequestEvent,
     isOrchestrationEvent,
     mergeRequestExecutionRoute,
@@ -169,12 +170,10 @@ interface SpanInstance {
     backendTokens: number | null;
     totalMs: number | null;
     ttftMs: number | null;
-    /** decode.completed reports with a backend eval time, in order. */
-    evalIdx: number[];
-    evalMs: number[];
-    evalNs: number[];
-    tokens: TokenList;
-    chunkIdx: number[];
+    /** decode.completed reports with a backend eval time, in order (lazy: null when none). */
+    evals: { idx: number[]; ms: number[]; ns: number[] } | null;
+    tokens: TokenList | null;
+    chunkIdx: number[] | null;
     /** First output event, token or chunk (-1: none). */
     firstOutIdx: number;
     firstOutNs: number;
@@ -185,16 +184,13 @@ interface SpanInstance {
     /** First event with a `model` attribute (-1: none) and that model. */
     attrModelIdx: number;
     attrModel: string | null;
-    /** Prompt-cache and speculation reports, in order. */
-    cacheIdx: number[];
-    cache: PromptCacheUse[];
-    specIdx: number[];
-    spec: SpeculationUse[];
+    /** Prompt-cache and speculation reports, in order (lazy: null when none). */
+    cache: { idx: number[]; items: PromptCacheUse[] } | null;
+    spec: { idx: number[]; items: SpeculationUse[] } | null;
     /** Initial execution route inherited when this instance opened (pre-start route or upgraded queued embed span). */
     initialRoute: RequestExecutionRoute | null;
-    /** Cumulative merged execution route reports arriving at or after startIdx. */
-    routeIdx: number[];
-    route: RequestExecutionRoute[];
+    /** Cumulative merged execution route reports arriving at or after startIdx (lazy: null when none). */
+    routes: { idx: number[]; items: RequestExecutionRoute[] } | null;
 }
 
 interface SpanKeyEntry {
@@ -456,11 +452,9 @@ export class MetricsIndex {
                     backendTokens: null,
                     totalMs: null,
                     ttftMs: null,
-                    evalIdx: [],
-                    evalMs: [],
-                    evalNs: [],
-                    tokens: new TokenList(),
-                    chunkIdx: [],
+                    evals: null,
+                    tokens: null,
+                    chunkIdx: null,
                     firstOutIdx: -1,
                     firstOutNs: 0,
                     sessionId: e.session_id,
@@ -468,20 +462,17 @@ export class MetricsIndex {
                     sessionKey: idKeys.session(stream, e.session_id),
                     attrModelIdx: -1,
                     attrModel: null,
-                    cacheIdx: [],
-                    cache: [],
-                    specIdx: [],
-                    spec: [],
+                    cache: null,
+                    spec: null,
                     initialRoute,
-                    routeIdx: [],
-                    route: [],
+                    routes: null,
                 };
                 current = this.pushInstance(stream, rid, entry, inst, i, undo);
             }
         } else if (t === "request.started" && rid) {
             const upgradedPrev = current !== undefined && current.startSource === "queued" && current.endIdx < 0 ? current : null;
             const prevRoute = upgradedPrev !== null
-                ? (upgradedPrev.route.at(-1) ?? upgradedPrev.initialRoute)
+                ? (upgradedPrev.routes?.items.at(-1) ?? upgradedPrev.initialRoute)
                 : !entry
                   ? this.takePreStartRoute(stream, rid, undo)
                   : null;
@@ -506,11 +497,9 @@ export class MetricsIndex {
                 backendTokens: null,
                 totalMs: null,
                 ttftMs: null,
-                evalIdx: [],
-                evalMs: [],
-                evalNs: [],
-                tokens: new TokenList(),
-                chunkIdx: [],
+                evals: null,
+                tokens: null,
+                chunkIdx: null,
                 firstOutIdx: -1,
                 firstOutNs: 0,
                 sessionId: e.session_id,
@@ -518,13 +507,10 @@ export class MetricsIndex {
                 sessionKey: idKeys.session(stream, e.session_id),
                 attrModelIdx: upgradedPrev !== null ? upgradedPrev.attrModelIdx : -1,
                 attrModel: upgradedPrev !== null ? upgradedPrev.attrModel : null,
-                cacheIdx: [],
-                cache: [],
-                specIdx: [],
-                spec: [],
+                cache: null,
+                spec: null,
                 initialRoute: prevRoute,
-                routeIdx: [],
-                route: [],
+                routes: null,
             };
             current = this.pushInstance(stream, rid, entry, inst, i, undo);
         } else if ((t === "request.completed" || t === "request.failed" || t === "request.cancelled") && rid) {
@@ -569,11 +555,9 @@ export class MetricsIndex {
                     backendTokens: backendTokenCount(e),
                     totalMs: numberAttr(e, "total_ms"),
                     ttftMs: numberAttr(e, "ttft_ms"),
-                    evalIdx: [],
-                    evalMs: [],
-                    evalNs: [],
-                    tokens: new TokenList(),
-                    chunkIdx: [],
+                    evals: null,
+                    tokens: null,
+                    chunkIdx: null,
                     firstOutIdx: -1,
                     firstOutNs: 0,
                     sessionId: e.session_id,
@@ -581,27 +565,24 @@ export class MetricsIndex {
                     sessionKey: idKeys.session(stream, e.session_id),
                     attrModelIdx: -1,
                     attrModel: null,
-                    cacheIdx: [],
-                    cache: [],
-                    specIdx: [],
-                    spec: [],
+                    cache: null,
+                    spec: null,
                     initialRoute,
-                    routeIdx: [],
-                    route: [],
+                    routes: null,
                 };
                 current = this.pushInstance(stream, rid, entry, inst, i, undo);
             }
         } else if (t === "inference.decode.completed" && rid) {
             const evalMs = backendEvalMs(e);
             if (current && evalMs !== null) {
-                const inst = current;
-                inst.evalIdx.push(i);
-                inst.evalMs.push(evalMs);
-                inst.evalNs.push(e.mono_ns);
+                const evals = (current.evals ??= { idx: [], ms: [], ns: [] });
+                evals.idx.push(i);
+                evals.ms.push(evalMs);
+                evals.ns.push(e.mono_ns);
                 undo?.push(() => {
-                    inst.evalIdx.pop();
-                    inst.evalMs.pop();
-                    inst.evalNs.pop();
+                    evals.idx.pop();
+                    evals.ms.pop();
+                    evals.ns.pop();
                 });
             }
         } else if (t === "inference.token.generated") {
@@ -615,15 +596,17 @@ export class MetricsIndex {
             if (current) {
                 const inst = current;
                 if (n === null) {
-                    inst.chunkIdx.push(i);
+                    const chunks = (inst.chunkIdx ??= []);
+                    chunks.push(i);
                     undo?.push(() => {
-                        inst.chunkIdx.pop();
+                        chunks.pop();
                     });
                 } else {
-                    const monotone = inst.tokens.monotone;
-                    inst.tokens.push(i, e.mono_ns, n);
+                    const tokens = (inst.tokens ??= new TokenList());
+                    const monotone = tokens.monotone;
+                    tokens.push(i, e.mono_ns, n);
                     undo?.push(() => {
-                        inst.tokens.pop(monotone);
+                        tokens.pop(monotone);
                     });
                 }
                 if (inst.firstOutIdx < 0) {
@@ -657,12 +640,13 @@ export class MetricsIndex {
                     const reqRoute = requestRouteFromRecord(parsedRoute);
                     if (current) {
                         const inst = current;
-                        const prev = inst.route.at(-1) ?? inst.initialRoute;
-                        inst.routeIdx.push(i);
-                        inst.route.push(mergeRequestExecutionRoute(prev, reqRoute));
+                        const routes = (inst.routes ??= { idx: [], items: [] });
+                        const prev = routes.items.at(-1) ?? inst.initialRoute;
+                        routes.idx.push(i);
+                        routes.items.push(mergeRequestExecutionRoute(prev, reqRoute));
                         undo?.push(() => {
-                            inst.routeIdx.pop();
-                            inst.route.pop();
+                            routes.idx.pop();
+                            routes.items.pop();
                         });
                     } else {
                         let byRid = this.preStartRoutes.get(stream);
@@ -708,19 +692,21 @@ export class MetricsIndex {
                     });
                 }
                 if (reports.cache) {
-                    inst.cacheIdx.push(i);
-                    inst.cache.push(reports.cache);
+                    const cache = (inst.cache ??= { idx: [], items: [] });
+                    cache.idx.push(i);
+                    cache.items.push(reports.cache);
                     undo?.push(() => {
-                        inst.cacheIdx.pop();
-                        inst.cache.pop();
+                        cache.idx.pop();
+                        cache.items.pop();
                     });
                 }
                 if (reports.spec) {
-                    inst.specIdx.push(i);
-                    inst.spec.push(reports.spec);
+                    const spec = (inst.spec ??= { idx: [], items: [] });
+                    spec.idx.push(i);
+                    spec.items.push(reports.spec);
                     undo?.push(() => {
-                        inst.specIdx.pop();
-                        inst.spec.pop();
+                        spec.idx.pop();
+                        spec.items.pop();
                     });
                 }
             }
@@ -799,11 +785,11 @@ export class MetricsIndex {
             }
             const inst = list[k]!;
             const ended = inst.endIdx >= 0 && inst.endIdx < c;
-            const nTok = countBelow(inst.tokens.idx, c);
-            const nEval = countBelow(inst.evalIdx, c);
-            const nCache = countBelow(inst.cacheIdx, c);
-            const nSpec = countBelow(inst.specIdx, c);
-            const nRoute = countBelow(inst.routeIdx, c);
+            const nTok = inst.tokens !== null ? countBelow(inst.tokens.idx, c) : 0;
+            const nEval = inst.evals !== null ? countBelow(inst.evals.idx, c) : 0;
+            const nCache = inst.cache !== null ? countBelow(inst.cache.idx, c) : 0;
+            const nSpec = inst.spec !== null ? countBelow(inst.spec.idx, c) : 0;
+            const nRoute = inst.routes !== null ? countBelow(inst.routes.idx, c) : 0;
             const sessionModel = this.sessionModels.get(inst.sessionKey);
             const span: RequestSpan = {
                 requestId: inst.requestId,
@@ -813,8 +799,8 @@ export class MetricsIndex {
                 endNs: ended ? inst.endNs : null,
                 outcome: ended ? inst.outcome : "open",
                 firstTokenNs: inst.firstOutIdx >= 0 && inst.firstOutIdx < c ? inst.firstOutNs : null,
-                tokens: nTok > 0 ? inst.tokens.cum[nTok - 1]! : 0,
-                chunks: countBelow(inst.chunkIdx, c),
+                tokens: nTok > 0 ? inst.tokens!.cum[nTok - 1]! : 0,
+                chunks: inst.chunkIdx !== null ? countBelow(inst.chunkIdx, c) : 0,
                 backendTokens: ended ? inst.backendTokens : null,
                 tokenCount: null,
                 decode: null,
@@ -823,20 +809,24 @@ export class MetricsIndex {
                     (inst.attrModelIdx >= 0 && inst.attrModelIdx < c ? inst.attrModel : null) ??
                     (sessionModel && sessionModel.idx < c ? sessionModel.model : null) ??
                     inst.envModel,
-                promptCache: nCache > 0 ? inst.cache[nCache - 1]! : null,
-                speculation: nSpec > 0 ? inst.spec[nSpec - 1]! : null,
+                promptCache: nCache > 0 ? inst.cache!.items[nCache - 1]! : null,
+                speculation: nSpec > 0 ? inst.spec!.items[nSpec - 1]! : null,
                 requestKind: inst.requestKind ?? (ended ? inst.endRequestKind : null),
                 startSource: inst.startSource,
-                executionRoute: nRoute > 0 ? inst.route[nRoute - 1]! : inst.initialRoute,
+                executionRoute: nRoute > 0 ? inst.routes!.items[nRoute - 1]! : inst.initialRoute,
             };
             requests.push(span);
-            work.set(span, {
-                tokens: inst.tokens.prefix(nTok),
-                evalMs: nEval > 0 ? inst.evalMs[nEval - 1]! : null,
-                evalEndNs: nEval > 0 ? inst.evalNs[nEval - 1]! : null,
-                totalMs: ended ? inst.totalMs : null,
-                ttftMs: ended ? inst.ttftMs : null,
-            });
+            const totalMs = ended ? inst.totalMs : null;
+            const ttftMs = ended ? inst.ttftMs : null;
+            if (nTok > 0 || nEval > 0 || totalMs !== null || ttftMs !== null) {
+                work.set(span, {
+                    tokens: nTok > 0 ? inst.tokens!.prefix(nTok) : EMPTY_SPAN_WORK.tokens,
+                    evalMs: nEval > 0 ? inst.evals!.ms[nEval - 1]! : null,
+                    evalEndNs: nEval > 0 ? inst.evals!.ns[nEval - 1]! : null,
+                    totalMs,
+                    ttftMs,
+                });
+            }
         }
 
         const nErr = countBelow(this.errorIdx, c);
@@ -852,7 +842,7 @@ export class MetricsIndex {
         return assembleMetrics({
             eventCount: c,
             requests,
-            workOf: (span) => work.get(span)!,
+            workOf: (span) => work.get(span) ?? EMPTY_SPAN_WORK,
             looseTokens: this.loose.prefix(countBelow(this.loose.idx, c)),
             chunkEvents: countBelow(this.chunkIdx, c),
             firstNs: c > 0 ? events[0]!.mono_ns : null,
@@ -890,4 +880,13 @@ export function getMetricsIndex(events: readonly ObservatoryEvent[]): MetricsInd
 /** Equal to deriveMetrics(events.slice(0, count)), incremental across calls on the same session. */
 export function metricsAt(events: readonly ObservatoryEvent[], count = events.length): Metrics {
     return getMetricsIndex(events).at(Math.min(count, events.length));
+}
+
+/** Returns full-session Metrics if an ordered MetricsIndex is already cached for `events`, else null. */
+export function cachedMetrics(events: readonly ObservatoryEvent[]): Metrics | null {
+    if (!isOrdered(events)) {
+        return null;
+    }
+    const index = indexes.get(events);
+    return index ? index.at(events.length) : null;
 }
