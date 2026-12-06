@@ -14,12 +14,14 @@
 import { parseNdjson, type RejectedLine } from "../recording/ndjson";
 import { loadRecording, RECORDING_FORMAT, type LoadedRecording, type RecordingManifest } from "../recording/sobs";
 import type { ObservatoryEvent } from "../protocol/events";
-import { boundRejectedLine } from "../protocol/size";
+import { estimateRejectedLineBytes } from "../protocol/size";
 import {
+    describeRecordingTruncation,
     MAX_RECORDING_BYTES,
     MAX_RECORDING_EVENTS,
     MAX_RECORDING_HEAP_BYTES,
     MAX_RECORDING_LINE_CHARS,
+    MAX_REJECTED_KEPT,
     recordingTooLarge,
     type RecordingTruncation,
 } from "../recording/limits";
@@ -52,6 +54,8 @@ export interface ChunkedLoadOptions {
     maxEvents?: number;
     /** Estimated JS heap byte ceiling before stopping cleanly with a partial result. Default MAX_RECORDING_HEAP_BYTES. */
     maxHeapBytes?: number;
+    /** Most rejected-line diagnostic entries kept in `rejected`. Default MAX_REJECTED_KEPT. */
+    maxRejected?: number;
 }
 
 export { MAX_RECORDING_BYTES, MAX_RECORDING_EVENTS, MAX_RECORDING_HEAP_BYTES, MAX_RECORDING_LINE_CHARS, type RecordingTruncation };
@@ -98,18 +102,28 @@ function abortError(): Error {
 class SliceParser {
     readonly events: ObservatoryEvent[] = [];
     private readonly rejected: RejectedLine[] = [];
-    private readonly records: { line: number; value: Record<string, unknown> }[] = [];
+    private manifest: RecordingManifest | null = null;
     private readonly maxEvents: number;
     private readonly maxHeapBytes: number;
     private readonly maxLineChars: number;
+    private readonly maxRejected: number;
+    private totalRejected = 0;
     private estimatedBytes = 0;
     private truncated: RecordingTruncation | null = null;
     private lineOffset = 0;
 
-    constructor(options: { maxEvents: number; maxHeapBytes: number; maxLineChars: number }) {
+    constructor(options: {
+        maxEvents: number;
+        maxHeapBytes: number;
+        maxLineChars: number;
+        maxRejected: number;
+    }) {
         this.maxEvents = options.maxEvents;
         this.maxHeapBytes = options.maxHeapBytes;
         this.maxLineChars = options.maxLineChars;
+        this.maxRejected = Number.isFinite(options.maxRejected)
+            ? Math.max(0, Math.floor(options.maxRejected))
+            : Number.POSITIVE_INFINITY;
     }
 
     get isTruncated(): boolean {
@@ -126,18 +140,23 @@ class SliceParser {
             maxLineChars: this.maxLineChars,
             maxEvents: this.maxEvents,
             maxHeapBytes: this.maxHeapBytes,
+            maxRejected: this.maxRejected,
             initialEvents: this.events.length,
             initialBytes: this.estimatedBytes,
+            initialRejected: this.totalRejected,
+            lineOffset: this.lineOffset,
+            hasRecord: this.manifest !== null,
         });
         for (const e of parsed.events) {
             this.events.push(e);
         }
         this.estimatedBytes += parsed.estimatedBytes ?? 0;
         for (const r of parsed.rejected) {
-            this.rejected.push(this.lineOffset === 0 ? r : { ...r, line: r.line + this.lineOffset });
+            this.rejected.push(r);
         }
-        for (const r of parsed.records) {
-            this.records.push({ line: r.line + this.lineOffset, value: r.value });
+        this.totalRejected += parsed.rejectedCount;
+        if (parsed.records.length > 0 && this.manifest === null) {
+            this.manifest = parsed.records[0]!.value as unknown as RecordingManifest;
         }
         if (parsed.truncated) {
             this.truncated = parsed.truncated;
@@ -150,36 +169,54 @@ class SliceParser {
     }
 
     get rejectedCount(): number {
-        return this.rejected.length;
+        return this.totalRejected;
     }
 
     /** Rejects the next line without parsing it (it was dropped unread). */
     rejectLine(reason: string): void {
-        this.lineOffset += 1;
-        this.rejected.push({ line: this.lineOffset, reason, raw: "" });
+        if (this.truncated !== null) {
+            return;
+        }
+        if (this.totalRejected >= this.maxEvents) {
+            this.truncated = describeRecordingTruncation(
+                "event-limit",
+                this.maxEvents,
+                this.events.length,
+                this.estimatedBytes,
+                true,
+            );
+            return;
+        }
+        const line = this.lineOffset + 1;
+        if (this.totalRejected < this.maxRejected) {
+            const entry: RejectedLine = { line, reason, raw: "" };
+            if (Number.isFinite(this.maxEvents) || Number.isFinite(this.maxHeapBytes)) {
+                const rejBytes = estimateRejectedLineBytes(entry);
+                if (this.estimatedBytes + rejBytes > this.maxHeapBytes) {
+                    this.truncated = describeRecordingTruncation(
+                        "heap-budget",
+                        this.maxHeapBytes,
+                        this.events.length,
+                        this.estimatedBytes,
+                    );
+                    return;
+                }
+                this.estimatedBytes += rejBytes;
+            }
+            this.rejected.push(entry);
+        }
+        this.lineOffset = line;
+        this.totalRejected += 1;
     }
 
     /** Same manifest rules as loadRecording: one manifest, only on line 1. */
     finish(): LoadedRecording {
-        let manifest: RecordingManifest | null = null;
-        const late: RejectedLine[] = [];
-        for (const record of this.records) {
-            if (record.line !== 1 || manifest !== null) {
-                late.push(
-                    boundRejectedLine({
-                        line: record.line,
-                        reason: "manifest record is only allowed on line 1",
-                        raw: JSON.stringify(record.value),
-                    }),
-                );
-                continue;
-            }
-            manifest = record.value as unknown as RecordingManifest;
-        }
         return {
-            manifest,
+            manifest: this.manifest,
             events: this.events,
-            rejected: [...this.rejected, ...late],
+            rejected: this.rejected,
+            rejectedTotal: this.totalRejected,
+            rejectedOmitted: Math.max(0, this.totalRejected - this.rejected.length),
             ...(this.truncated ? { truncated: this.truncated } : {}),
         };
     }
@@ -234,6 +271,7 @@ export async function loadRecordingChunked(text: string, options: ChunkedLoadOpt
         maxEvents: options.maxEvents ?? MAX_RECORDING_EVENTS,
         maxHeapBytes: options.maxHeapBytes ?? MAX_RECORDING_HEAP_BYTES,
         maxLineChars: options.maxLineChars ?? MAX_RECORDING_LINE_CHARS,
+        maxRejected: options.maxRejected ?? MAX_REJECTED_KEPT,
     });
     const state = { chunk: options.chunkChars ?? options.initialChunkChars ?? 256 * 1024 };
     await parseSlices(text, parser, options, state, (done) =>
@@ -261,6 +299,7 @@ export async function loadRecordingStream(
         maxEvents: options.maxEvents ?? MAX_RECORDING_EVENTS,
         maxHeapBytes: options.maxHeapBytes ?? MAX_RECORDING_HEAP_BYTES,
         maxLineChars: maxLine,
+        maxRejected: options.maxRejected ?? MAX_REJECTED_KEPT,
     });
     const state = { chunk: options.chunkChars ?? options.initialChunkChars ?? 256 * 1024 };
     const totalBytes = options.totalBytes ?? 0;
@@ -311,6 +350,10 @@ export async function loadRecordingStream(
                 if (nl >= 0) {
                     skipping = false;
                     parser.rejectLine(lineTooLong);
+                    if (parser.isTruncated) {
+                        await reader.cancel().catch(() => undefined);
+                        break;
+                    }
                     piece = piece.slice(nl + 1);
                 } else {
                     piece = "";
@@ -324,6 +367,10 @@ export async function loadRecordingStream(
                 if (carryChars + firstNl > maxLine) {
                     // The line that spans reads ends here, over the limit.
                     parser.rejectLine(lineTooLong);
+                    if (parser.isTruncated) {
+                        await reader.cancel().catch(() => undefined);
+                        break;
+                    }
                     text = piece.slice(firstNl + 1, cut + 1);
                 } else {
                     carry.push(piece.slice(0, cut + 1));

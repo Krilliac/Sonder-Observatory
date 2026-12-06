@@ -56,6 +56,8 @@ export const MAX_TOKENS = 40;
 export const MAX_ALTERNATIVES = 16;
 /** Finished requests kept in the scene; active ones are always kept. */
 export const MAX_FINISHED = 120;
+/** Most distinct physical KV model_id entries retained per producer stream; older entries are evicted and counted. */
+export const MAX_KV_PHYSICAL = 64;
 const MAX_PROBABILITY = 1 + 1e-6;
 const MAX_EVIDENCE = 60;
 const EVIDENCE_HEAD = 5;
@@ -190,11 +192,14 @@ function pushEvidence(list: string[], id: string): void {
     }
 }
 
-const TERMINAL: Record<string, RequestEntity["state"]> = {
-    "request.completed": "completed",
-    "request.failed": "failed",
-    "request.cancelled": "cancelled",
-};
+const TERMINAL: Record<string, RequestEntity["state"]> = Object.assign(
+    Object.create(null) as Record<string, RequestEntity["state"]>,
+    {
+        "request.completed": "completed",
+        "request.failed": "failed",
+        "request.cancelled": "cancelled",
+    },
+);
 
 /**
  * Stage an event belongs to, for request placement and stage activity.
@@ -203,7 +208,7 @@ const TERMINAL: Record<string, RequestEntity["state"]> = {
  */
 export function stageOfEvent(e: ObservatoryEvent, runtime: boolean): { stage: StageId; move: boolean } | null {
     const t = e.event_type;
-    if (t in TERMINAL) {
+    if (Object.hasOwn(TERMINAL, t)) {
         return { stage: "output", move: true };
     }
     if (runtime) {
@@ -314,6 +319,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     const streamPolicy = new Map<string, string>();
     const stageEvents = new Map<StageId, { count: number; recent: number; evidence: string[] }>();
     const kv = new Map<string, KvPool>();
+    const physStates = new Map<string, PhysicalPoolState>();
     const layers = new Map<string, LayerEntity>();
     const operators = new Map<string, OperatorEntity>();
     const chunks: ChunkEntity[] = [];
@@ -575,7 +581,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 pool.reusedTokens += int(e.attributes.tokens) ?? 0;
             } else if (t === "kv.pool.configured") {
                 // Sonder Inference physical KV: one event per context created (model load).
-                const phys = physFor(pool, e);
+                const phys = physFor(physStateFor(physStates, stream), e);
                 phys.nCtx = int(e.attributes.n_ctx) ?? phys.nCtx;
                 phys.typeK = str(e.attributes.type_k) ?? phys.typeK;
                 phys.typeV = str(e.attributes.type_v) ?? phys.typeV;
@@ -590,11 +596,11 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 phys.sequences = null;
             } else if (t === "kv.sequence.usage") {
                 // Sonder Inference: who holds each sequence. Physical, standard level; the newest snapshot per model_id.
-                const phys = physFor(pool, e);
+                const phys = physFor(physStateFor(physStates, stream), e);
                 phys.sequences = sequenceSnapshot(e, phys);
             } else if (t === "kv.usage") {
                 // Sonder Inference physical KV gauge (cells and bytes; occupancy 0..1).
-                const phys = physFor(pool, e);
+                const phys = physFor(physStateFor(physStates, stream), e);
                 phys.cellsUsed = int(e.attributes.cells_used) ?? phys.cellsUsed;
                 phys.cellsTotal = int(e.attributes.cells_total) ?? phys.cellsTotal;
                 phys.bytesUsed = int(e.attributes.bytes_used) ?? phys.bytesUsed;
@@ -603,7 +609,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             } else if (t === "kv.evicted") {
                 if (e.attributes.scope === "physical") {
                     // Physical: seq_id, tokens, bytes, reason (idle_lru, slot_reset, prefix_trim).
-                    const phys = physFor(pool, e);
+                    const phys = physFor(physStateFor(physStates, stream), e);
                     phys.evictions += 1;
                     phys.evictedTokens += int(e.attributes.tokens) ?? 0;
                     phys.evictedBytes += int(e.attributes.bytes) ?? 0;
@@ -614,7 +620,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 }
             } else if (t === "kv.shifted") {
                 // Physical context shift: seq_id, tokens_discarded, bytes_discarded.
-                const phys = physFor(pool, e);
+                const phys = physFor(physStateFor(physStates, stream), e);
                 phys.shifts += 1;
                 phys.shiftedTokens += int(e.attributes.tokens_discarded) ?? 0;
                 phys.shiftedBytes += int(e.attributes.bytes_discarded) ?? 0;
@@ -725,9 +731,13 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         // ----- physical KV of an unloaded model (model.unload carries `model`, not `model_id`)
         if (t === "model.unload") {
             const unloaded = str(e.attributes.model);
-            const pool = kv.get(stream);
-            if (pool && unloaded !== null) {
-                pool.physical = pool.physical.filter((p) => p.model !== unloaded);
+            const state = physStates.get(stream);
+            if (state && unloaded !== null) {
+                for (const [k, p] of state.byId) {
+                    if (p.model === unloaded) {
+                        state.byId.delete(k);
+                    }
+                }
             }
         }
 
@@ -765,7 +775,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             // A request is born by a stage-moving event; facts and KV events alone do not create one.
             if (!w && staged?.move) {
                 f.requests += 1;
-                const initialState = t in TERMINAL ? TERMINAL[t]! : "active";
+                const initialState = Object.hasOwn(TERMINAL, t) ? TERMINAL[t]! : "active";
                 const initialActiveStage = staged.stage === "output" ? null : staged.stage;
                 w = {
                     entity: {
@@ -856,7 +866,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             }
             // Terminal states are sticky: a straggler request.completed/failed after
             // request.cancelled never overwrites the cancelled state or endNs.
-            if (t in TERMINAL && r.state === "active") {
+            if (Object.hasOwn(TERMINAL, t) && r.state === "active") {
                 r.state = TERMINAL[t]!;
                 r.endNs = e.mono_ns;
                 w.outcomeModel = str(e.attributes.model) ?? w.outcomeModel;
@@ -1217,6 +1227,16 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             return producerCapabilities(f, f.instanceId ? options.health?.get(f.instanceId) : undefined);
         });
 
+    for (const [stream, state] of physStates) {
+        const pool = kv.get(stream);
+        if (pool) {
+            pool.physical = [...state.byId.values()].sort(physicalOrder);
+            if (state.omitted > 0) {
+                pool.omittedPhysical = state.omitted;
+            }
+        }
+    }
+
     return {
         nowNs,
         stages,
@@ -1262,16 +1282,30 @@ function physicalOrder(x: KvPhysical, y: KvPhysical): number {
     return a !== null ? -1 : b !== null ? 1 : x.modelId.localeCompare(y.modelId);
 }
 
+interface PhysicalPoolState {
+    byId: Map<string, KvPhysical>;
+    omitted: number;
+}
+
+function physStateFor(map: Map<string, PhysicalPoolState>, stream: string): PhysicalPoolState {
+    let state = map.get(stream);
+    if (!state) {
+        state = { byId: new Map(), omitted: 0 };
+        map.set(stream, state);
+    }
+    return state;
+}
+
 /**
- * Physical KV entry for the event's model_id. SI gives each load a new model_id, so per `model`
- * name only the highest numeric id is kept: a lower id arriving later is a stale straggler and
- * gets a detached entry that is not stored.
+ * Physical KV entry for the event's model_id, bounded at MAX_KV_PHYSICAL entries per stream.
+ * SI gives each load a new model_id, so per `model` name only the highest numeric id is kept:
+ * a lower id arriving later is a stale straggler and gets a detached entry that is not stored.
  */
-function physFor(pool: KvPool, e: ObservatoryEvent): KvPhysical {
+function physFor(state: PhysicalPoolState, e: ObservatoryEvent): KvPhysical {
     const raw = e.attributes.model_id;
     const modelId = typeof raw === "number" || typeof raw === "string" ? String(raw) : "-";
     const name = str(e.attributes.model);
-    let phys = pool.physical.find((p) => p.modelId === modelId);
+    let phys = state.byId.get(modelId);
     const created = !phys;
     if (!phys) {
         phys = {
@@ -1284,14 +1318,30 @@ function physFor(pool: KvPool, e: ObservatoryEvent): KvPhysical {
     phys.model = name ?? phys.model;
     const id = numericId(modelId);
     if (phys.model !== null && id !== null) {
-        if (pool.physical.some((p) => p !== phys && p.model === phys!.model && (numericId(p.modelId) ?? -Infinity) > id)) {
-            return created ? phys : (pool.physical.splice(pool.physical.indexOf(phys), 1), phys);
+        for (const p of state.byId.values()) {
+            if (p !== phys && p.model === phys.model && (numericId(p.modelId) ?? -Infinity) > id) {
+                if (!created) {
+                    state.byId.delete(modelId);
+                }
+                return phys;
+            }
         }
-        pool.physical = pool.physical.filter((p) => p === phys || p.model !== phys!.model || (numericId(p.modelId) ?? Infinity) >= id);
+        for (const [k, p] of state.byId) {
+            if (p !== phys && p.model === phys.model && (numericId(p.modelId) ?? Infinity) < id) {
+                state.byId.delete(k);
+            }
+        }
     }
     if (created) {
-        pool.physical.push(phys);
-        pool.physical.sort(physicalOrder);
+        state.byId.set(modelId, phys);
+        while (state.byId.size > MAX_KV_PHYSICAL) {
+            const oldest = state.byId.keys().next().value;
+            if (oldest === undefined) {
+                break;
+            }
+            state.byId.delete(oldest);
+            state.omitted += 1;
+        }
     }
     return phys;
 }

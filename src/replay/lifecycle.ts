@@ -76,11 +76,14 @@ const ACTIVE_PHASE_ORDER: Record<RequestActivePhase, number> = {
     decode: 2,
 };
 
-const TERMINAL_STATUS: Record<string, RequestLifecycleStatus> = {
-    "request.completed": "completed",
-    "request.cancelled": "cancelled",
-    "request.failed": "failed",
-};
+const TERMINAL_STATUS: Record<string, RequestLifecycleStatus> = Object.assign(
+    Object.create(null) as Record<string, RequestLifecycleStatus>,
+    {
+        "request.completed": "completed",
+        "request.cancelled": "cancelled",
+        "request.failed": "failed",
+    },
+);
 
 interface PhaseReading {
     phase: RequestLifecyclePhase;
@@ -96,7 +99,7 @@ interface PhaseReading {
 /** Maps one protocol event to its request lifecycle semantics, or null if unrelated. */
 export function phaseOfRequestEvent(e: ObservatoryEvent): PhaseReading | null {
     const t = e.event_type;
-    if (t in TERMINAL_STATUS) {
+    if (Object.hasOwn(TERMINAL_STATUS, t)) {
         return {
             phase: TERMINAL_STATUS[t] as RequestLifecyclePhase,
             terminal: true,
@@ -285,7 +288,10 @@ class RequestLifecycleAccumulator {
         e: ObservatoryEvent,
         reading: PhaseReading,
     ): RequestLifecycle {
-        const status: RequestLifecycleStatus = reading.terminal ? TERMINAL_STATUS[e.event_type]! : "active";
+        const status: RequestLifecycleStatus =
+            reading.terminal
+                ? TERMINAL_STATUS[e.event_type]!
+                : "active";
         const activePhase = isActivePhase(reading.phase) ? reading.phase : null;
         return {
             key,

@@ -83,11 +83,14 @@ export function emptyFacts(stream: string, producer: string, nodeId: string): St
     };
 }
 
-const LEVEL_RANK: Record<string, number> = { off: 0, metrics: 1, standard: 2, deep: 3 };
+const LEVEL_RANK: Record<string, number> = Object.assign(
+    Object.create(null) as Record<string, number>,
+    { off: 0, metrics: 1, standard: 2, deep: 3 },
+);
 
 /** Keeps the highest telemetry level seen. */
 export function higherLevel(current: string | null, next: unknown): string | null {
-    if (typeof next !== "string" || !(next in LEVEL_RANK)) {
+    if (typeof next !== "string" || !Object.hasOwn(LEVEL_RANK, next)) {
         return current;
     }
     return current === null || LEVEL_RANK[next]! > LEVEL_RANK[current]! ? next : current;
@@ -95,7 +98,7 @@ export function higherLevel(current: string | null, next: unknown): string | nul
 
 /** The producer's declared level when it is a known level, else the highest level seen on events. */
 export function effectiveLevel(f: Pick<StreamFacts, "level" | "declaredLevel">): string | null {
-    return f.declaredLevel !== null && f.declaredLevel in LEVEL_RANK ? f.declaredLevel : f.level;
+    return f.declaredLevel !== null && Object.hasOwn(LEVEL_RANK, f.declaredLevel) ? f.declaredLevel : f.level;
 }
 
 /** `text_capture` values that mean plaintext is recorded (protocol "full", Sonder-Inference "on"). */
@@ -120,12 +123,12 @@ interface Resolved {
 
 function resolveBackends(f: StreamFacts, health: readonly { name: string; capabilities: string[] }[] | undefined): Resolved {
     const used = [...f.usedBackends].sort();
-    const caps: Resolved["caps"] = {};
+    const caps = Object.create(null) as Resolved["caps"];
     for (const [name, list] of f.registered) {
         caps[name] = { capabilities: [...list].sort(), source: "backend.registered" };
     }
     for (const b of health ?? []) {
-        if (!caps[b.name]) {
+        if (!Object.hasOwn(caps, b.name)) {
             caps[b.name] = { capabilities: [...b.capabilities].sort(), source: "health" };
         }
     }
@@ -137,7 +140,7 @@ function resolveBackends(f: StreamFacts, health: readonly { name: string; capabi
 
 /** True / false when every backend in use advertises its capabilities; null when unknown. */
 function allHave(r: Resolved, capability: string): boolean | null {
-    if (r.backends.length === 0 || r.backends.some((b) => !r.caps[b])) {
+    if (r.backends.length === 0 || r.backends.some((b) => !Object.hasOwn(r.caps, b))) {
         return null;
     }
     return r.backends.every((b) => r.caps[b]!.capabilities.includes(capability));
@@ -150,7 +153,7 @@ function anyHave(r: Resolved, capabilities: readonly string[]): boolean | null {
     }
     let unknown = false;
     for (const b of r.backends) {
-        const info = r.caps[b];
+        const info = Object.hasOwn(r.caps, b) ? r.caps[b] : undefined;
         if (!info) {
             unknown = true;
             continue;
@@ -241,7 +244,7 @@ export function producerCapabilities(f: StreamFacts, health?: readonly { name: s
                 const logits = anyHave(r, ["token_logits"]);
                 const logprobs = anyHave(r, ["logprobs"]);
                 const probCap = anyHave(r, ["token_logits", "logprobs"]);
-                const declared = f.declaredLevel !== null && f.declaredLevel in LEVEL_RANK ? f.declaredLevel : null;
+                const declared = f.declaredLevel !== null && Object.hasOwn(LEVEL_RANK, f.declaredLevel) ? f.declaredLevel : null;
                 const seenBelowStandard = effLevel !== null && LEVEL_RANK[effLevel]! < LEVEL_RANK.standard!;
                 const noTokenEvents =
                     f.tokenUnitEvents === 0 && f.chunkEvents === 0 && f.probabilityEvents === 0 && f.alternativeEvents === 0;

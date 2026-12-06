@@ -109,11 +109,12 @@ export class CompareController {
 
     /** Applies the result of loadRecording / loadRecordingChunked / loadRecordingStream to a side. */
     applyLoadedRecording(side: SideId, loaded: LoadedRecording, label: string): LoadResult {
-        const rejected = loaded.rejected.length;
+        const rejected = loaded.rejectedTotal;
         const truncated = loaded.truncated ?? null;
         if (loaded.events.length === 0) {
             const reason = loaded.rejected[0]?.reason;
-            const error = `No events could be read from ${label}${reason ? `: ${reason}` : ""}.`;
+            const more = loaded.rejectedOmitted > 0 ? ` (${loaded.rejectedOmitted} more not shown)` : "";
+            const error = `No events could be read from ${label}${reason ? `: ${reason}` : ""}${more}.`;
             this.setError(side, error);
             return { ok: false, events: 0, rejected, truncated, error };
         }

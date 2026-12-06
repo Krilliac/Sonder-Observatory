@@ -134,7 +134,12 @@ function renderModel(m: XrayModel, mapping: string): HTMLElement {
         el.append(h("div", { class: "xray-row" }, h("span", { class: "xray-row-label", text: "now" }), strip));
     }
     if (m.faultLayers && m.faultLayers.some((n) => n > 0)) {
-        const max = Math.max(...m.faultLayers);
+        let max = 0;
+        for (const n of m.faultLayers) {
+            if (n > max) {
+                max = n;
+            }
+        }
         const strip = h("div", { class: "xray-strip", role: "img", "aria-label": "Hard faults per layer (cumulative)" });
         m.faultLayers.forEach((n, i) => {
             const cell = h("span", { class: "xray-cell xray-fault", title: `layer slot ${i}: ${n} hard faults` });
@@ -150,7 +155,12 @@ function renderModel(m: XrayModel, mapping: string): HTMLElement {
 /** Time (left to right, oldest first) by layer (top = layer 0) residency history. */
 function renderHistory(m: XrayModel): HTMLElement {
     const cols = m.history.length;
-    const rows = Math.max(...m.history.map((s) => s.layers.length));
+    let rows = 0;
+    for (const s of m.history) {
+        if (s.layers.length > rows) {
+            rows = s.layers.length;
+        }
+    }
     const canvas = h("canvas", {
         class: "xray-history",
         width: cols,

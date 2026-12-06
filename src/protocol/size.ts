@@ -145,6 +145,21 @@ export function boundRejectedLine(
     return { line: line.line, reason: line.reason, raw: preview };
 }
 
+/** Estimates retained JS heap bytes for one kept RejectedLine diagnostic entry. */
+export function estimateRejectedLineBytes(line: RejectedLine): number {
+    return (
+        CONTAINER_OVERHEAD_BYTES +
+        8 +
+        estimateStringBytes(line.reason) +
+        estimateStringBytes(line.raw)
+    );
+}
+
+/** Estimates retained JS heap bytes for an arbitrary decoded JSON record (e.g. manifest). */
+export function estimateObjectBytes(value: Record<string, unknown>): number {
+    return estimateValueBytes(value, 0);
+}
+
 /** Compact human-readable byte budget string (B, KiB, MiB, GiB). */
 export function formatByteBudget(bytes: number): string {
     if (bytes >= 1024 ** 3) {

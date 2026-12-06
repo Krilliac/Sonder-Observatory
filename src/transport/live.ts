@@ -148,8 +148,8 @@ export class LiveConnection {
             this.received += parsed.events.length;
             this.handlers.onEvents(parsed.events);
         }
-        if (parsed.rejected.length > 0) {
-            this.rejected += parsed.rejected.length;
+        if (parsed.rejectedCount > 0) {
+            this.rejected += parsed.rejectedCount;
             this.handlers.onRejected?.(parsed.rejected);
         }
     }

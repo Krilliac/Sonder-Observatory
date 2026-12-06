@@ -3,7 +3,9 @@ import { boundRejectedLine, estimateEventBytes, formatByteBudget } from "../prot
 import {
     MAX_RECORDING_EVENTS,
     MAX_RECORDING_HEAP_BYTES,
+    MAX_REJECTED_KEPT,
     describeRecordingTruncation,
+    describeRejectedNotice,
     type RecordingTruncation,
 } from "../recording/limits";
 import type { RejectedLine } from "../recording/ndjson";
@@ -27,7 +29,7 @@ export const DEFAULT_MAX_LIVE_EVENTS = 250_000;
 export const DEFAULT_MAX_LIVE_BYTES = 256 * 1024 * 1024;
 
 /** Most rejected lines a session keeps for display, whatever the source; rejections beyond it are only counted. */
-export const MAX_LIVE_REJECTED_KEPT = 1000;
+export const MAX_LIVE_REJECTED_KEPT = MAX_REJECTED_KEPT;
 
 /**
  * Producer streams whose retention watermark is remembered. Stream identities
@@ -452,7 +454,7 @@ export class SessionStore {
         notifyPrefixExtended(previous, next, { previousLength, dropped, stable: at - dropped });
     }
 
-    addRejected(lines: readonly RejectedLine[]): void {
+    addRejected(lines: readonly RejectedLine[], totalCount?: number): void {
         const live = this.source === "live";
         // Every source keeps the first N lines; rejectedCount still counts all of them.
         const cap = MAX_LIVE_REJECTED_KEPT;
@@ -462,6 +464,14 @@ export class SessionStore {
                 this.rejected.push(live ? boundRejectedLine(line) : line);
             }
         }
+        if (totalCount !== undefined && totalCount > lines.length) {
+            this.rejectedCount += totalCount - lines.length;
+        }
+    }
+
+    /** Viewer warning for schema-rejected lines (with `N more not shown` when capped), else null. */
+    get rejectedNotice(): string | null {
+        return describeRejectedNotice(this.rejected, this.rejectedCount);
     }
 
     /** Viewer warning while live retention has dropped events, else null. */

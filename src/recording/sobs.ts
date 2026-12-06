@@ -13,13 +13,13 @@
  * invented.
  */
 import type { ObservatoryEvent } from "../protocol/events";
-import { boundRejectedLine } from "../protocol/size";
 import { totalDroppedEvents } from "../query/attributes";
 import { tupleKey } from "../query/identity";
 import {
     MAX_RECORDING_EVENTS,
     MAX_RECORDING_HEAP_BYTES,
     MAX_RECORDING_LINE_CHARS,
+    MAX_REJECTED_KEPT,
     type RecordingTruncation,
 } from "./limits";
 import { parseNdjson, toNdjson, type RejectedLine } from "./ndjson";
@@ -56,6 +56,10 @@ export interface LoadedRecording {
     manifest: RecordingManifest | null;
     events: ObservatoryEvent[];
     rejected: RejectedLine[];
+    /** Total rejected lines encountered, including those omitted after `maxRejected`. */
+    rejectedTotal: number;
+    /** Number of rejected lines counted in `rejectedTotal` that were not kept in `rejected`. */
+    rejectedOmitted: number;
     /** Set when loading stopped early to stay within the recording event/heap budget. */
     truncated?: RecordingTruncation;
 }
@@ -67,6 +71,8 @@ export interface LoadRecordingOptions {
     maxHeapBytes?: number;
     /** Longest single line parsed (UTF-16 code units). Default MAX_RECORDING_LINE_CHARS. */
     maxLineChars?: number;
+    /** Most rejected-line diagnostic entries kept in `rejected`. Default MAX_REJECTED_KEPT. */
+    maxRejected?: number;
 }
 
 export function isSyntheticProducer(producer: ObservatoryEvent["producer"]): boolean {
@@ -180,6 +186,8 @@ export function loadRecording(text: string, options: LoadRecordingOptions = {}):
                     raw: "",
                 },
             ],
+            rejectedTotal: 1,
+            rejectedOmitted: 0,
         };
     }
     const parsed = parseNdjson(text, {
@@ -187,26 +195,17 @@ export function loadRecording(text: string, options: LoadRecordingOptions = {}):
         maxEvents: options.maxEvents ?? MAX_RECORDING_EVENTS,
         maxHeapBytes: options.maxHeapBytes ?? MAX_RECORDING_HEAP_BYTES,
         maxLineChars: options.maxLineChars ?? MAX_RECORDING_LINE_CHARS,
+        maxRejected: options.maxRejected ?? MAX_REJECTED_KEPT,
     });
-    const rejected = [...parsed.rejected];
-    let manifest: RecordingManifest | null = null;
-    for (const record of parsed.records) {
-        if (record.line !== 1 || manifest !== null) {
-            rejected.push(
-                boundRejectedLine({
-                    line: record.line,
-                    reason: "manifest record is only allowed on line 1",
-                    raw: JSON.stringify(record.value),
-                }),
-            );
-            continue;
-        }
-        manifest = record.value as unknown as RecordingManifest;
-    }
+    const manifest = parsed.records[0]
+        ? (parsed.records[0].value as unknown as RecordingManifest)
+        : null;
     return {
         manifest,
         events: parsed.events,
-        rejected,
+        rejected: parsed.rejected,
+        rejectedTotal: parsed.rejectedCount,
+        rejectedOmitted: parsed.rejectedOmitted,
         ...(parsed.truncated ? { truncated: parsed.truncated } : {}),
     };
 }
