@@ -107,7 +107,7 @@ export function renderCapabilities(container: HTMLElement, model: PipelineModel)
     const row = (c: ProducerCapabilities) => {
         const backend = c.backends.length > 0 ? c.backends.join(", ") : "backend not named";
         const caps = c.backends
-            .map((b) => c.backendCapabilities[b])
+            .map((b) => (Object.hasOwn(c.backendCapabilities, b) ? c.backendCapabilities[b] : undefined))
             .filter((x) => x !== undefined)
             .map((x) => `${x!.capabilities.join(", ") || "none"} (${x!.source})`)
             .join("; ");

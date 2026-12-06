@@ -192,11 +192,14 @@ function pushEvidence(list: string[], id: string): void {
     }
 }
 
-const TERMINAL: Record<string, RequestEntity["state"]> = {
-    "request.completed": "completed",
-    "request.failed": "failed",
-    "request.cancelled": "cancelled",
-};
+const TERMINAL: Record<string, RequestEntity["state"]> = Object.assign(
+    Object.create(null) as Record<string, RequestEntity["state"]>,
+    {
+        "request.completed": "completed",
+        "request.failed": "failed",
+        "request.cancelled": "cancelled",
+    },
+);
 
 /**
  * Stage an event belongs to, for request placement and stage activity.
@@ -205,7 +208,7 @@ const TERMINAL: Record<string, RequestEntity["state"]> = {
  */
 export function stageOfEvent(e: ObservatoryEvent, runtime: boolean): { stage: StageId; move: boolean } | null {
     const t = e.event_type;
-    if (t in TERMINAL) {
+    if (Object.hasOwn(TERMINAL, t)) {
         return { stage: "output", move: true };
     }
     if (runtime) {
@@ -772,7 +775,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             // A request is born by a stage-moving event; facts and KV events alone do not create one.
             if (!w && staged?.move) {
                 f.requests += 1;
-                const initialState = t in TERMINAL ? TERMINAL[t]! : "active";
+                const initialState = Object.hasOwn(TERMINAL, t) ? TERMINAL[t]! : "active";
                 const initialActiveStage = staged.stage === "output" ? null : staged.stage;
                 w = {
                     entity: {
@@ -863,7 +866,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             }
             // Terminal states are sticky: a straggler request.completed/failed after
             // request.cancelled never overwrites the cancelled state or endNs.
-            if (t in TERMINAL && r.state === "active") {
+            if (Object.hasOwn(TERMINAL, t) && r.state === "active") {
                 r.state = TERMINAL[t]!;
                 r.endNs = e.mono_ns;
                 w.outcomeModel = str(e.attributes.model) ?? w.outcomeModel;
