@@ -45,7 +45,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { groupAlive } from "./process-group.mjs";
+import { groupAlive, keptGroupCheck, processIdentity } from "./process-group.mjs";
 
 const OBS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const USAGE = `usage: node scripts/ecosystem-e2e.mjs [--skip-build] [--keep-running] [--no-flutter]
@@ -120,8 +120,7 @@ const WORKDIR = process.env.E2E_WORKDIR?.trim()
 const STACK_FILE = path.join(WORKDIR, "stack.json");
 
 if (opts.stop) {
-    await stopKeptStack();
-    process.exit(0);
+    process.exit(await stopKeptStack());
 }
 
 const INFERENCE_DIR = resolveRepo("SONDER_INFERENCE_DIR", ["sonder-inference", "Sonder-Inference", "Sonder-inference"], "CMakeLists.txt");
@@ -661,9 +660,22 @@ async function stopKeptStack() {
         process.exit(1);
     }
     const stack = JSON.parse(readFileSync(STACK_FILE, "utf8"));
+    let refused = 0;
     for (const p of stack.processes ?? []) {
-        if (!groupAlive(p.pgid)) {
+        const pgidValid = Number.isSafeInteger(p?.pgid) && p.pgid > 1;
+        if (pgidValid && !groupAlive(p.pgid)) {
             console.log(`${p.name} (pgid ${p.pgid}) is not running`);
+            continue;
+        }
+        // A recorded pgid can be reused by an unrelated group after the kept
+        // stack died (crash, reboot); signal only the leader this run started.
+        const check = keptGroupCheck(p);
+        if (!check.ok) {
+            refused += 1;
+            console.error(
+                `ecosystem-e2e: refusing to signal ${p?.name} (pgid ${JSON.stringify(p?.pgid)}): ${check.reason}; ` +
+                    "any process still in that group is left running",
+            );
             continue;
         }
         signalGroup(p.pgid, "SIGINT");
@@ -677,6 +689,7 @@ async function stopKeptStack() {
         console.log(`stopped ${p.name} (pgid ${p.pgid})`);
     }
     rmSync(STACK_FILE, { force: true });
+    return refused > 0 ? 1 : 0;
 }
 
 // ---------------------------------------------------------------- main
@@ -1105,7 +1118,7 @@ async function main() {
         const kept = ["inference", "runtime"].map((name) => procs.get(name)).filter((p) => p && !p.exit);
         writeFileSync(
             STACK_FILE,
-            JSON.stringify({ workdir: WORKDIR, processes: kept.map((p) => ({ name: p.name, pgid: p.pid, log: p.logFile })) }, null, 2),
+            JSON.stringify({ workdir: WORKDIR, processes: kept.map((p) => ({ name: p.name, pgid: p.pid, log: p.logFile, identity: processIdentity(p.pid) })) }, null, 2),
         );
         for (const p of kept) {
             p.child.unref();
