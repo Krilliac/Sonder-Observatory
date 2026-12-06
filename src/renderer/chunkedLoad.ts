@@ -254,8 +254,10 @@ async function parseSlices(
         }
         if (options.chunkChars === undefined) {
             const elapsed = Math.max(0.1, now() - started);
-            const factor = Math.min(2, Math.max(0.5, budget / elapsed));
-            state.chunk = Math.min(MAX_CHUNK, Math.max(MIN_CHUNK, Math.round(sliceLen * factor)));
+            if (!(end === total && sliceLen < state.chunk && elapsed <= budget)) {
+                const factor = Math.min(2, Math.max(0.5, budget / elapsed));
+                state.chunk = Math.min(MAX_CHUNK, Math.max(MIN_CHUNK, Math.round(sliceLen * factor)));
+            }
         }
         if (pos < total) {
             await pause();
@@ -290,7 +292,9 @@ export async function loadRecordingStream(
     stream: ReadableStream<Uint8Array>,
     options: ChunkedLoadOptions & { totalBytes?: number } = {},
 ): Promise<LoadedRecording> {
+    const now = options.now ?? (() => performance.now());
     const pause = options.yieldToEventLoop ?? yieldToEventLoop;
+    const budget = Math.max(1, options.sliceBudgetMs ?? 8);
     const reader = stream.getReader();
     const decoder = new TextDecoder("utf-8");
     const maxBytes = options.maxBytes ?? MAX_RECORDING_BYTES;
@@ -305,6 +309,39 @@ export async function loadRecordingStream(
     const totalBytes = options.totalBytes ?? 0;
     const lineTooLong = `line exceeds the ${maxLine}-character limit; not parsed`;
     let bytesRead = 0;
+    let sliceStarted = now();
+    let reportedProgress = false;
+    let lastReportedBytes = -1;
+    let lastReportedEvents = -1;
+    let lastReportedRejected = -1;
+    const reportProgress = (): void => {
+        if (
+            reportedProgress &&
+            lastReportedBytes === bytesRead &&
+            lastReportedEvents === parser.events.length &&
+            lastReportedRejected === parser.rejectedCount
+        ) {
+            return;
+        }
+        reportedProgress = true;
+        lastReportedBytes = bytesRead;
+        lastReportedEvents = parser.events.length;
+        lastReportedRejected = parser.rejectedCount;
+        options.onProgress?.({
+            bytesDone: bytesRead,
+            totalBytes,
+            events: parser.events.length,
+            rejected: parser.rejectedCount,
+        });
+    };
+    const streamSliceOptions: ChunkedLoadOptions = {
+        ...options,
+        yieldToEventLoop: async () => {
+            reportProgress();
+            await pause();
+            sliceStarted = now();
+        },
+    };
     /** Pieces of the unterminated last line (no newline in any of them). */
     let carry: string[] = [];
     let carryChars = 0;
@@ -398,19 +435,33 @@ export async function loadRecordingStream(
                 carryChars = 0;
             }
             if (text.length > 0) {
-                await parseSlices(text, parser, options, state, () =>
-                    options.onProgress?.({ bytesDone: bytesRead, totalBytes, events: parser.events.length, rejected: parser.rejectedCount }),
-                );
+                await parseSlices(text, parser, streamSliceOptions, state, () => {
+                    if (!reportedProgress) {
+                        reportProgress();
+                    }
+                });
                 if (parser.isTruncated) {
+                    if (bytesRead > 0) {
+                        reportProgress();
+                    }
                     await reader.cancel().catch(() => undefined);
                     break;
                 }
             }
             if (done) {
+                if (bytesRead > 0) {
+                    reportProgress();
+                }
                 break;
             }
-            // Stream reads can resolve as microtasks; give the UI a turn.
-            await pause();
+            // Stream reads can resolve as microtasks; yield once the slice budget is spent.
+            if (now() - sliceStarted >= budget) {
+                if (bytesRead > 0) {
+                    reportProgress();
+                }
+                await pause();
+                sliceStarted = now();
+            }
         }
     } finally {
         reader.releaseLock();

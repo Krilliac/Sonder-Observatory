@@ -458,8 +458,10 @@ function renderTotals(c: Comparison): HTMLElement[] {
 }
 
 function renderRows(c: Comparison): HTMLElement[] {
-    const defs = METRICS.filter((m) => ROW_METRICS.includes(m.key));
-    const shown = defs.filter((m) => c.rows.some((r) => r.deltas.find((d) => d.key === m.key)!.verdict !== "n/a"));
+    const defs = METRICS.map((m, index) => ({ m, index })).filter(({ m }) => ROW_METRICS.includes(m.key));
+    const shown = defs.filter(({ m }) =>
+        c.alignment.pairs.some((p) => (p.a !== null && p.a[m.key] !== null) || (p.b !== null && p.b[m.key] !== null)),
+    );
     const rows = c.rows.slice(0, MAX_ROWS);
     const statusText = { matched: "matched", "only-a": "only in A", "only-b": "only in B" } as const;
     const body = rows.map((r) =>
@@ -468,8 +470,8 @@ function renderRows(c: Comparison): HTMLElement[] {
             { "data-status": r.status },
             h("th", { scope: "row", class: "mono", text: r.label }),
             h("td", { class: `compare-status status-${r.status}`, text: statusText[r.status] }),
-            ...shown.map((m) => {
-                const d = r.deltas.find((x) => x.key === m.key)!;
+            ...shown.map(({ m, index }) => {
+                const d = r.deltas[index]!;
                 return h(
                     "td",
                     { class: "num", "data-metric": m.key, "data-verdict": d.verdict },
@@ -502,7 +504,7 @@ function renderRows(c: Comparison): HTMLElement[] {
                         {},
                         h("th", { scope: "col", text: MODE_LABEL[c.mode] }),
                         h("th", { scope: "col", text: "Status" }),
-                        ...shown.map((m) => h("th", { scope: "col", text: `${m.label} (A → B)` })),
+                        ...shown.map(({ m }) => h("th", { scope: "col", text: `${m.label} (A → B)` })),
                     ),
                 ),
                 h("tbody", {}, ...body),

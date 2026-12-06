@@ -270,7 +270,7 @@ export interface MetricsParts {
 }
 
 const EMPTY_TOKEN_SERIES: TokenSeries = new ListTokenSeries([]);
-const EMPTY_SPAN_WORK: SpanWork = Object.freeze({
+export const EMPTY_SPAN_WORK: SpanWork = Object.freeze({
     tokens: EMPTY_TOKEN_SERIES,
     evalMs: null,
     evalEndNs: null,
@@ -727,12 +727,17 @@ export function assembleMetrics(p: MetricsParts): Metrics {
         }
     }
     const requestLatencyByProducer = latencyByProducer(finished);
+    const producerKeys = Object.keys(requestLatencyByProducer);
+    const requestLatency =
+        producerKeys.length === 1
+            ? { ...requestLatencyByProducer[producerKeys[0]!]! }
+            : latencyStats(finishedDurations);
 
     const tokens = computeTokenMetrics(requests, p.workOf, p.looseTokens, p.chunkEvents, p.firstNs, p.lastNs);
     return {
         eventCount: p.eventCount,
         requests,
-        requestLatency: latencyStats(finishedDurations),
+        requestLatency,
         requestLatencyByProducer,
         timeToFirstToken: latencyStats(ttftDurations),
         tokens,

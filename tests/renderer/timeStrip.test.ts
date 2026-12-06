@@ -379,6 +379,11 @@ describe("TimeStripView", () => {
             view.render(state);
             expect(reads).toBe(afterFirst);
             expect(canvas.width).toBe(600);
+
+            // Repeating the already-observed integer dimensions does not schedule another app render.
+            resize(canvas, 600, 28);
+            resize(canvas, 600.4, 28.2);
+            expect(onResize).toHaveBeenCalledTimes(1);
         });
     });
 });

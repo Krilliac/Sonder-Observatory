@@ -33,6 +33,9 @@ export interface Comparison {
  * alignment whatever the view's mode, so the findings diff does not depend on it.
  */
 function requestSubjectMap(a: SessionAnalysis, b: SessionAnalysis, requestAlignment?: Alignment): SubjectMap {
+    if (b.findings.length === 0) {
+        return (id) => id;
+    }
     const alignment = requestAlignment ?? alignUnits(a.groups.request, b.groups.request);
     const map = new Map<string, string>();
     for (const p of alignment.pairs) {
@@ -57,7 +60,19 @@ export function compareAnalyses(a: SessionAnalysis, b: SessionAnalysis, mode: Al
         b,
         totals: deltas(a.totals, b.totals),
         alignment,
-        rows: alignment.pairs.map((p) => ({ label: p.label, status: p.status, deltas: deltas(p.a, p.b) })),
+        rows: alignment.pairs.map((p) => {
+            let cached: MetricDelta[] | null = null;
+            return {
+                label: p.label,
+                status: p.status,
+                get deltas(): MetricDelta[] {
+                    if (cached === null) {
+                        cached = deltas(p.a, p.b);
+                    }
+                    return cached;
+                },
+            };
+        }),
         findings: diffFindings(a.findings, b.findings, requestSubjectMap(a, b, mode === "request" ? alignment : undefined)),
         graph: diffGraphs(a.topology, b.topology),
     };

@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ComparePanel } from "../../src/compare/panel";
+import { compareAnalyses } from "../../src/compare/compare";
+import { ComparePanel, MAX_ROWS, renderComparison } from "../../src/compare/panel";
+import { analyzeSession } from "../../src/compare/summary";
 import { describeRecordingTruncation, MAX_RECORDING_BYTES } from "../../src/recording/limits";
 import { serializeRecording } from "../../src/recording/sobs";
 import type { PanelContext } from "../../src/renderer/panels";
@@ -279,5 +281,95 @@ describe("ComparePanel file picker hardening", () => {
         expect(openNative).toHaveBeenCalledTimes(1);
         expect(panel.controller.side("a").label).toBe("native.sobs");
         expect(panel.controller.side("a").events).toBe(4);
+    });
+
+    /** Metric cells inside aligned-row elements only (the totals table also carries data-metric cells). */
+    function collectMetricCells(nodes: readonly unknown[], metric: string, out: FakeElement[] = [], inRow = false): FakeElement[] {
+        for (const n of nodes) {
+            if (n instanceof FakeElement) {
+                const row = inRow || n.attrs["data-status"] !== undefined;
+                if (row && n.attrs["data-metric"] === metric) {
+                    out.push(n);
+                }
+                collectMetricCells(n.children, metric, out, row);
+            }
+        }
+        return out;
+    }
+
+    function completed(i: number, extra: Record<string, unknown>) {
+        return at(i + 1, "request.completed", {
+            event_id: `cmp_col_${i}`,
+            sequence: i,
+            run_id: "r1",
+            request_id: `req_${i}`,
+            attributes: { kind: "embed", total_ms: 10, ttft_ms: 5, ...extra },
+        });
+    }
+
+    it("hides a ROW_METRICS column that is null in every row, and shows one populated only beyond MAX_ROWS", () => {
+        const count = MAX_ROWS + 5;
+        const none = Array.from({ length: count }, (_, i) => completed(i, {}));
+        const a0 = analyzeSession(none);
+        const noneDom = renderComparison(compareAnalyses(a0, analyzeSession(none), "request"));
+        expect(collectMetricCells(noneDom, "ttftMs").length).toBeGreaterThan(0);
+        expect(collectMetricCells(noneDom, "costUsd")).toEqual([]);
+
+        const tailOnly = Array.from({ length: count }, (_, i) => completed(i, i === count - 1 ? { cost_usd: 0.5 } : {}));
+        const t = analyzeSession(tailOnly);
+        const tailDom = renderComparison(compareAnalyses(t, analyzeSession(tailOnly), "request"));
+        expect(collectMetricCells(tailDom, "costUsd").length).toBeGreaterThan(0);
+    });
+
+    it("does not materialize MetricDelta objects for aligned rows beyond MAX_ROWS during render, while keeping them accessible on demand", () => {
+        const count = MAX_ROWS + 50;
+        const events = Array.from({ length: count }, (_, i) =>
+            at(i + 1, "request.completed", {
+                event_id: `cmp_lazy_${i}`,
+                sequence: i,
+                run_id: "r1",
+                request_id: `req_${i}`,
+                attributes: {
+                    kind: "embed",
+                    total_ms: 10,
+                    ttft_ms: 5,
+                    decode_tokens_per_s: 20,
+                    prompt_tokens: 8,
+                    completion_tokens: 4,
+                    cost_usd: 0.01,
+                },
+            }),
+        );
+        // Seed one cache hit on req_0 so every ROW_METRICS column is non-null at index 0.
+        events.unshift(at(0, "kv.reused", { event_id: "cmp_lazy_hit", sequence: count, run_id: "r1", request_id: "req_0" }));
+        const a = analyzeSession(events);
+        const b = analyzeSession(events);
+        expect(a.groups.request.units).toHaveLength(count);
+
+        const tailUnit = a.groups.request.units[count - 1]!;
+        let tailReads = 0;
+        const origTtft = tailUnit.ttftMs;
+        Object.defineProperty(tailUnit, "ttftMs", {
+            configurable: true,
+            enumerable: true,
+            get() {
+                tailReads += 1;
+                return origTtft;
+            },
+        });
+
+        const comparison = compareAnalyses(a, b, "request");
+        const dom = renderComparison(comparison);
+        expect(dom.length).toBeGreaterThan(0);
+        expect(comparison.rows).toHaveLength(count);
+        // Unrendered tail rows (index >= MAX_ROWS) were not eagerly materialized into 13 MetricDelta objects each.
+        expect(tailReads).toBe(0);
+
+        // Accessing a tail row's deltas on demand still computes and memoizes its exact MetricDelta[].
+        const tailDeltas = comparison.rows[count - 1]!.deltas;
+        expect(tailReads).toBe(1);
+        expect(tailDeltas.find((d) => d.key === "ttftMs")?.verdict).toBe("same");
+        expect(comparison.rows[count - 1]!.deltas).toBe(tailDeltas);
+        expect(tailReads).toBe(1);
     });
 });

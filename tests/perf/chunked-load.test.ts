@@ -106,4 +106,36 @@ describe("loadRecordingChunked", () => {
         const zip = await loadRecordingStream(byteStream(new TextEncoder().encode("PK\u0003\u0004rest"), 3));
         expect(zip.rejected[0]!.reason).toMatch(/ZIP/);
     });
+
+    it("batches fast small stream reads within sliceBudgetMs instead of yielding on every read", async () => {
+        const bytes = new TextEncoder().encode(text);
+        let clockMs = 0;
+        let yields = 0;
+        const progressBytes: number[] = [];
+        const got = await loadRecordingStream(byteStream(bytes, 4_096), {
+            sliceBudgetMs: 8,
+            totalBytes: bytes.length,
+            now: () => {
+                clockMs += 0.25;
+                return clockMs;
+            },
+            yieldToEventLoop: async () => {
+                yields += 1;
+            },
+            onProgress: (p) => {
+                progressBytes.push(p.bytesDone);
+            },
+        });
+        expect(got.manifest).toEqual(expected.manifest);
+        expect(got.events).toEqual(expected.events);
+        expect(got.rejected).toEqual(expected.rejected);
+        expect(progressBytes[0]).toBeGreaterThan(0);
+        expect(progressBytes.at(-1)).toBe(bytes.length);
+        expect([...progressBytes].sort((a, b) => a - b)).toEqual(progressBytes);
+        const totalReads = Math.ceil(bytes.length / 4_096);
+        expect(totalReads).toBeGreaterThan(200);
+        expect(yields).toBeGreaterThan(0);
+        expect(yields).toBeLessThanOrEqual(Math.ceil(totalReads / 8));
+        expect(progressBytes.length).toBeLessThanOrEqual(yields + 2);
+    });
 });
