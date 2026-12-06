@@ -24,6 +24,8 @@ import {
     type HealthBackend,
     type HealthScheduler,
     type KvPhysical,
+    type KvSequence,
+    type KvSequenceSnapshot,
     type KvPool,
     type Lane,
     type LayerEntity,
@@ -557,7 +559,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         // ----- KV pool (logical blocks + physical backend KV)
         if (t.startsWith("kv.")) {
             f.kvEvents += 1;
-            const isPhysicalKv = t === "kv.pool.configured" || t === "kv.usage" || t === "kv.shifted" || e.attributes.scope === "physical";
+            const isPhysicalKv = t === "kv.pool.configured" || t === "kv.usage" || t === "kv.sequence.usage" || t === "kv.shifted" || e.attributes.scope === "physical";
             if (isPhysicalKv) {
                 f.kvPhysicalEvents += 1;
             } else if (!t.startsWith("kv.checkpoint.")) {
@@ -585,6 +587,11 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 phys.cellsTotal = null;
                 phys.bytesUsed = null;
                 phys.occupancy = null;
+                phys.sequences = null;
+            } else if (t === "kv.sequence.usage") {
+                // Sonder Inference: who holds each sequence. Physical, standard level; the newest snapshot per model_id.
+                const phys = physFor(pool, e);
+                phys.sequences = sequenceSnapshot(e, phys);
             } else if (t === "kv.usage") {
                 // Sonder Inference physical KV gauge (cells and bytes; occupancy 0..1).
                 const phys = physFor(pool, e);
@@ -1271,7 +1278,7 @@ function physFor(pool: KvPool, e: ObservatoryEvent): KvPhysical {
             modelId, model: null, nCtx: null, typeK: null, typeV: null, bytesPerToken: null, device: null,
             cellsUsed: null, cellsTotal: null, bytesUsed: null, bytesTotal: null, occupancy: null,
             evictions: 0, evictedTokens: 0, evictedBytes: 0, lastEvictReason: null,
-            shifts: 0, shiftedTokens: 0, shiftedBytes: 0,
+            shifts: 0, shiftedTokens: 0, shiftedBytes: 0, sequences: null,
         };
     }
     phys.model = name ?? phys.model;
@@ -1287,6 +1294,57 @@ function physFor(pool: KvPool, e: ObservatoryEvent): KvPhysical {
         pool.physical.sort(physicalOrder);
     }
     return phys;
+}
+
+const MAX_SEQUENCES = 64;
+
+function nonNegative(n: number | null): number | null {
+    return n !== null && n >= 0 ? n : null;
+}
+
+/** The snapshot an event gives, or the stored one when a batched event is older than a direct one already held. */
+function sequenceSnapshot(e: ObservatoryEvent, phys: KvPhysical): KvSequenceSnapshot | null {
+    const a = e.attributes;
+    const observedMs = num(a.observed_ms);
+    const delivery = a.delivery === "direct" || a.delivery === "batched" ? a.delivery : null;
+    const held = phys.sequences;
+    if (held && delivery === "batched" && held.delivery === "direct" && observedMs !== null && held.observedMs !== null && observedMs < held.observedMs) {
+        return held;
+    }
+    const raw = Array.isArray(a.sequences) ? (a.sequences as unknown[]) : [];
+    const sequences = new Map<number, KvSequence>();
+    let dropped = 0;
+    let past = false;
+    for (const item of raw) {
+        const o = item !== null && typeof item === "object" && !Array.isArray(item) ? (item as Record<string, unknown>) : null;
+        const seqId = o ? int(o.seq_id) : null;
+        const cells = o ? int(o.cells) : null;
+        const state = o?.state;
+        if (!o || seqId === null || seqId < 0 || cells === null || cells < 0 || (state !== "active" && state !== "idle" && state !== "empty")) {
+            dropped += 1;
+        } else if (!sequences.has(seqId) && sequences.size >= MAX_SEQUENCES) {
+            past = true;
+        } else {
+            // One entry per seq_id: a repeat replaces the earlier one.
+            sequences.set(seqId, {
+                seqId,
+                state,
+                cells,
+                requestId: state === "active" ? str(o.request_id) : null,
+                idleMs: state === "idle" ? nonNegative(int(o.idle_ms)) : null,
+            });
+        }
+    }
+    return {
+        observedMs,
+        atNs: e.mono_ns,
+        delivery,
+        nCtx: int(a.n_ctx),
+        sharedPossible: typeof a.shared_possible === "boolean" ? a.shared_possible : null,
+        sequences: [...sequences.values()].sort((x, y) => x.seqId - y.seqId),
+        dropped,
+        truncated: a.sequences_truncated === true || past,
+    };
 }
 
 function kvFor(kv: Map<string, KvPool>, stream: string, e: ObservatoryEvent): KvPool {
