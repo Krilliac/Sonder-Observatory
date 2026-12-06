@@ -21,6 +21,24 @@ describe("duplicate-worker detector", () => {
         expect(f[0]!.evidenceEventIds).toHaveLength(3);
     });
 
+    it("transitive overlap reports peak concurrency, not cluster size", () => {
+        const e = syntheticStream("dup_transitive");
+        const task = { task_id: "task_t" };
+        const events = [
+            e(0, "agent.spawned", {}, { agent_id: "a", ...task }),
+            e(1, "agent.spawned", {}, { agent_id: "b", ...task }),
+            e(2, "agent.completed", {}, { agent_id: "a", ...task }),
+            e(3, "agent.spawned", {}, { agent_id: "c", ...task }),
+            e(4, "agent.completed", {}, { agent_id: "b", ...task }),
+            e(5, "agent.completed", {}, { agent_id: "c", ...task }),
+        ];
+        const f = detect("duplicate-worker", events);
+        expect(f).toHaveLength(1);
+        expect(f[0]!.severity).toBe("warning");
+        expect(f[0]!.facts).toMatchObject({ agents: 3, maxConcurrent: 2 });
+        expect(f[0]!.summary).not.toContain("3 agents were active concurrently");
+    });
+
     it("task key attributes are configurable", () => {
         const e = syntheticStream("dup_cfg");
         const events = [e(0, "agent.spawned", { goal: "g" }, { agent_id: "a" }), e(1, "agent.spawned", { goal: "g" }, { agent_id: "b" })];

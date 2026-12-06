@@ -40,22 +40,29 @@ export const detectDuplicateWorkers: Detector = (events, config) => {
     const agentTask = new Map<string, string>(); // scopedAgent -> scopedTask
     const clusters = new Map<string, ObservatoryEvent[]>(); // scopedTask -> open cluster
 
+    const peak = new Map<string, number>(); // scopedTask -> max simultaneous running while the cluster is open
+
     const close = (scopedTask: string) => {
         const cluster = clusters.get(scopedTask);
         if (cluster && cluster.length > 1) {
             const task = taskLabel.get(scopedTask) ?? scopedTask;
             const agents = [...new Set(cluster.filter((c) => c.event_type === "agent.spawned").map((c) => c.agent_id))];
+            const maxConcurrent = Math.min(peak.get(scopedTask) ?? agents.length, agents.length);
+            const summary = maxConcurrent === agents.length
+                ? `${agents.length} agents were active concurrently for the same task "${task}": ${agents.join(", ")}.`
+                : `${agents.length} agents overlapped (peak ${maxConcurrent} concurrent) for the same task "${task}": ${agents.join(", ")}.`;
             findings.push(
                 makeFinding(
                     "duplicate-worker",
-                    agents.length >= 3 ? "critical" : "warning",
+                    maxConcurrent >= 3 ? "critical" : "warning",
                     cluster,
-                    `${agents.length} agents were active concurrently for the same task "${task}": ${agents.join(", ")}.`,
-                    { task, agents: agents.length },
+                    summary,
+                    { task, agents: agents.length, maxConcurrent },
                 ),
             );
         }
         clusters.delete(scopedTask);
+        peak.delete(scopedTask);
     };
 
     const detachAgentFromTask = (scopedTask: string, agent: string, terminalEvent?: ObservatoryEvent) => {
@@ -98,6 +105,9 @@ export const detectDuplicateWorkers: Detector = (events, config) => {
             }
             running.set(agent, e);
             active.set(scopedTask, running);
+            if (clusters.has(scopedTask)) {
+                peak.set(scopedTask, Math.max(peak.get(scopedTask) ?? 0, running.size));
+            }
         } else if (TERMINAL_AGENT_EVENTS.has(e.event_type)) {
             const scope = `${idKeys.stream(e)}\0${e.session_id}`;
             const scopedAgent = `${scope}\0${agent}`;
