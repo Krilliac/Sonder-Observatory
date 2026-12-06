@@ -467,7 +467,17 @@ function placeTensors(model: Xray3dModel): Placed {
     });
 
     // A cap cell deeper than the row allows continues in another cap column.
-    const wrapLimit = groups.map((_, row) => Math.max(CAP_WRAP_DEPTH, ...layerCells.map((cells) => cellDepth(cells[row]!))));
+    // Loops, not Math.max(...): spreading throws RangeError past ~125k layers.
+    const wrapLimit = groups.map((_, row) => {
+        let limit = CAP_WRAP_DEPTH;
+        for (const cells of layerCells) {
+            const d = cellDepth(cells[row]!);
+            if (d > limit) {
+                limit = d;
+            }
+        }
+        return limit;
+    });
     const wrapCap = (cap: number[][]): number[][][] => {
         const columns: number[][][] = [];
         cap.forEach((ids, row) => {
@@ -494,8 +504,13 @@ function placeTensors(model: Xray3dModel): Placed {
     // The depth each row has before the loose cap tensors are stacked into it.
     const natural = groups.map((_, row) => {
         let deepest = MIN_DEPTH;
-        for (const column of [...layerCells, ...frontColumns, ...backColumns]) {
-            deepest = Math.max(deepest, cellDepth(column[row]!));
+        for (const list of [layerCells, frontColumns, backColumns]) {
+            for (const column of list) {
+                const d = cellDepth(column[row]!);
+                if (d > deepest) {
+                    deepest = d;
+                }
+            }
         }
         return deepest;
     });
@@ -566,7 +581,16 @@ function placeTensors(model: Xray3dModel): Placed {
     }
 
     // Terrace: row r starts on z where row r-1 ends, one step lower.
-    const rowDepth = groups.map((_, row) => Math.max(MIN_DEPTH, ...cells.map((column) => cellDepth(column[row]!))));
+    const rowDepth = groups.map((_, row) => {
+        let deepest = MIN_DEPTH;
+        for (const column of cells) {
+            const d = cellDepth(column[row]!);
+            if (d > deepest) {
+                deepest = d;
+            }
+        }
+        return deepest;
+    });
     const total = rowDepth.reduce((s, d) => s + d, 0) + ROW_GAP * Math.max(0, rowCount - 1);
     const rowStart: number[] = [];
     let z = -total / 2;
@@ -844,9 +868,23 @@ export function layoutModels(parts: readonly ModelPart[], gpuByProcess: Readonly
     });
     for (const [process, list] of besideOf) {
         const adapters = gpuByProcess.get(process) ?? [];
+        let minX = Number.POSITIVE_INFINITY;
+        let minY = Number.POSITIVE_INFINITY;
+        let minZ = Number.POSITIVE_INFINITY;
+        let maxX = Number.NEGATIVE_INFINITY;
+        let maxY = Number.NEGATIVE_INFINITY;
+        let maxZ = Number.NEGATIVE_INFINITY;
+        for (const b of list) {
+            if (b.min[0] < minX) minX = b.min[0];
+            if (b.min[1] < minY) minY = b.min[1];
+            if (b.min[2] < minZ) minZ = b.min[2];
+            if (b.max[0] > maxX) maxX = b.max[0];
+            if (b.max[1] > maxY) maxY = b.max[1];
+            if (b.max[2] > maxZ) maxZ = b.max[2];
+        }
         const beside: Bounds = {
-            min: [Math.min(...list.map((b) => b.min[0])), Math.min(...list.map((b) => b.min[1])), Math.min(...list.map((b) => b.min[2]))],
-            max: [Math.max(...list.map((b) => b.max[0])), Math.max(...list.map((b) => b.max[1])), Math.max(...list.map((b) => b.max[2]))],
+            min: [minX, minY, minZ],
+            max: [maxX, maxY, maxZ],
         };
         const height = Math.max(GPU_MIN_HEIGHT, beside.max[1] - beside.min[1] + 1);
         adapters.forEach((g, k) => {
