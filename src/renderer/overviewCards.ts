@@ -9,15 +9,17 @@
 import type { HealthGpuDevice } from "../ingest/live/health";
 import type { ObservatoryEvent } from "../protocol/events";
 import { executionRouteAt } from "../query/executionRouteIndex";
+import type { MultiGpuMetrics } from "../query/gpuMemory";
 import { gpuMemoryAt, nodeGpuMemoryAt } from "../query/gpuMemoryIndex";
 import { percentile, type Metrics, type RequestStartSource } from "../query/metrics";
 import { prefillDecodeAt } from "../query/prefillDecodeIndex";
 import type { SessionStore } from "../replay/session";
 import { byId, h } from "./dom";
-import { fmtBytes, fmtMs, fmtPct } from "./format";
+import { fmtBytes, fmtMs } from "./format";
 import { renderGpuCards, renderNodeGpuCards } from "./gpuCards";
 import { liveNodesForStore, type LiveNodeSnapshot } from "./liveController";
 import { renderPrefillDecodeSplit, renderTtftBreakdown } from "./prefillDecodeCard";
+import { modelDeviceKey, resourceCardModel, type ResourceCardModel } from "./resourceCard";
 import { promptCacheCardModel, speculationCardModel, type ReuseCardModel } from "./reuseCards";
 import { renderRouteCards } from "./routeBadges";
 import { tokenCardModel } from "./tokenCard";
@@ -633,6 +635,34 @@ function renderReuseCard(model: ReuseCardModel | null): HTMLElement | null {
     );
 }
 
+/** Per-node keys of the GPUs that carry model weights at the cursor (breaks ties on the Resource pressure card). */
+function modelDevices(gpus: MultiGpuMetrics): Set<string> {
+    const keys = new Set<string>();
+    for (const node of gpus.nodes) {
+        for (const device of node.devices) {
+            if (device.carryingModelWeights) {
+                keys.add(modelDeviceKey(node.nodeId, device.deviceId));
+            }
+        }
+    }
+    return keys;
+}
+
+function renderResourceCard(model: ResourceCardModel): HTMLElement {
+    const others =
+        model.otherRows.length > 0
+            ? h(
+                  "ul",
+                  { class: "per-producer", "aria-label": "Memory on other devices", "data-testid": "resource-other-devices" },
+                  ...model.otherRows.map((row) =>
+                      h("li", { "data-node": row.nodeId, "data-device": row.deviceId ?? "" }, h("span", { class: "producer-cell", text: row.label }), ` ${row.text}`),
+                  ),
+                  model.hiddenDevices > 0 ? h("li", { text: `+${model.hiddenDevices} more` }) : null,
+              )
+            : null;
+    return card("Resource pressure", model.value, model.sub, model.evidence, model.tone, others);
+}
+
 export function renderOverviewCards(
     m: Metrics,
     events: readonly ObservatoryEvent[],
@@ -640,7 +670,6 @@ export function renderOverviewCards(
     store: Pick<SessionStore, "rejectedCount" | "droppedByRetention"> & { source?: SessionStore["source"] },
     liveNodes?: readonly LiveNodeSnapshot[],
 ): void {
-    const res = m.resources;
     const tokenCard = tokenCardModel(m);
     const derived = (n: number, what: string) => (n > 0 ? `derived · ${n} ${what}` : "unavailable · no events yet");
     const errorTypes = Object.entries(m.errors.byType)
@@ -715,15 +744,7 @@ export function renderOverviewCards(
             `spawned ${m.agents.spawned} · done ${m.agents.completed} · tools ${m.tools.called} called, ${m.tools.failed} failed, ${m.tools.active.length} running`,
             derived(m.agents.transitions, "agent/route transitions"),
         ),
-        card(
-            "Resource pressure",
-            res.latest ? `${fmtPct(res.latest.fraction)} memory` : "—",
-            res.latest
-                ? `${fmtBytes(res.latest.usedBytes)} / ${fmtBytes(res.latest.totalBytes)} · peak ${fmtPct(res.peak?.fraction ?? null)} · compute ${fmtPct(res.latestComputeUtilization)} · pressure events ${res.pressureEvents}`
-                : `pressure events ${res.pressureEvents}`,
-            res.latest ? `producer-reported · device.memory.sample ${res.latest.deviceId ?? ""}` : "unavailable · no device samples",
-            res.latest && res.latest.fraction >= 0.9 ? "tone-warning" : "",
-        ),
+        renderResourceCard(resourceCardModel(m.resources, modelDevices(nodeGpus))),
         card(
             "Telemetry",
             `${m.eventCount} events`,

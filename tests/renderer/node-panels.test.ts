@@ -853,4 +853,30 @@ describe("Wave 3 live /v1/sonder/node and Wave 2 metrics UI integration", () => 
         expect(rendered.textContent).not.toContain("Infinity");
         expect(rendered.textContent).not.toContain("NaN");
     });
+
+    it("shows the device under the most memory pressure on the Resource pressure card, not the last reporter", () => {
+        const gib = 1024 * 1024 * 1024;
+        const sample = (ms: number, deviceId: string, name: string, uma: boolean, usedBytes: number) =>
+            at(ms, "device.memory.sample", {
+                mono_ns: 5_000_000,
+                device_id: deviceId,
+                attributes: { kind: "gpu", name, is_integrated_uma: uma, used_bytes: usedBytes, total_bytes: 16 * gib },
+            });
+        // Both devices sample at the same time; the idle integrated GPU is the later event.
+        const events = [sample(1, "gpu:0", "RTX 5070 Ti", false, 13 * gib), sample(2, "gpu:1", "AMD Radeon(TM) Graphics", true, gib)];
+        const cardsHost = fakeDoc.createElement("div");
+        cardsHost.setAttribute("id", "cards");
+        renderOverviewCards(deriveMetrics(events), events, events.length, { rejectedCount: 0, droppedByRetention: 0, source: "file" }, []);
+
+        const resourceCard = cardsHost.children.find((el) => el.find((c) => c.tagName === "H3")?.textContent === "Resource pressure")!;
+        expect(resourceCard).toBeDefined();
+        expect(resourceCard.find((el) => el.className === "value")!.textContent).toBe("81% memory");
+        expect(resourceCard.find((el) => el.className === "sub")!.textContent).toContain("gpu:0 RTX 5070 Ti · 13.0 GiB / 16.0 GiB");
+        expect(resourceCard.find((el) => el.className === "evidence")!.textContent).toContain("device.memory.sample gpu:0");
+        const others = resourceCard.find((el) => el.getAttribute("data-testid") === "resource-other-devices")!;
+        expect(others.getAttribute("aria-label")).toBe("Memory on other devices");
+        expect(others.children).toHaveLength(1);
+        expect(others.children[0]!.getAttribute("data-device")).toBe("gpu:1");
+        expect(others.children[0]!.textContent).toBe("gpu:1 AMD Radeon(TM) Graphics 6% · 1.0 GiB / 16.0 GiB");
+    });
 });

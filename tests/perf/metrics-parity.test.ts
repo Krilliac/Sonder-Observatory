@@ -53,6 +53,8 @@ function preexisting(m: Metrics, events: readonly ObservatoryEvent[]): unknown {
     const omit = (o: object, keys: readonly string[]) => Object.fromEntries(Object.entries(o).filter(([k]) => !keys.includes(k)));
     return {
         ...omit(m, ["promptCache", "speculation", "executionRoutes", "orchestration"]),
+        // resources.devices is additive (the per-device records behind the Resource pressure card).
+        resources: omit(m.resources, ["devices"]),
         requests: m.requests.map((span) => {
             const source = starts.get(startKey(span.streamKey, span.requestId, span.startNs, span.sessionId));
             expect(source).toBeDefined();
