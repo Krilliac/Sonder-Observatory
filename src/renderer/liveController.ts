@@ -236,7 +236,10 @@ export class LiveController {
         if (connection) {
             this.closed.set(id, { ...connection, status: { ...connection.status, state: "closed", retryInMs: null } });
         }
-        await this.manager.remove(id);
+        const final = await this.manager.remove(id);
+        if (final) {
+            this.closed.set(id, { ...final, status: { ...final.status, state: "closed", retryInMs: null } });
+        }
         this.hooks.onRender();
     }
 
