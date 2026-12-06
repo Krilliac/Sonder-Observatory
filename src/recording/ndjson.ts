@@ -144,7 +144,13 @@ export function parseNdjson(text: string, options: ParseOptions = {}): ParseResu
             pos = nextPos;
             continue;
         }
-        const trimmed = text.slice(pos, end).trim();
+        if (rawLen === 0) {
+            pos = nextPos;
+            continue;
+        }
+        const rawSlice = text.slice(pos, end);
+        const trimmed =
+            text.charCodeAt(pos) > 32 && text.charCodeAt(end - 1) > 32 ? rawSlice : rawSlice.trim();
         pos = nextPos;
         if (trimmed === "") {
             continue;

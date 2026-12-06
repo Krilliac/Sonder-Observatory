@@ -34,6 +34,32 @@ export interface TimelineClick {
 
 export type TimelineMode = "svg" | "canvas";
 
+interface CanvasStamp {
+    index: EventIndex;
+    width: number;
+    height: number;
+    dpr: number;
+    cursorRel: number;
+    requests: readonly RequestSpan[];
+    selectedId: string | null;
+    highlightedKey: string;
+    palette: TimelinePalette;
+}
+
+function highlightedStampKey(highlighted: ReadonlySet<string>, cap = 2000): string {
+    if (highlighted.size === 0) {
+        return "";
+    }
+    const parts: string[] = [String(highlighted.size)];
+    for (const id of highlighted) {
+        parts.push(id);
+        if (parts.length > cap) {
+            break;
+        }
+    }
+    return parts.join("\u0000");
+}
+
 export class TimelineView {
     private readonly canvas: HTMLCanvasElement;
     private readonly lod = new TimelineLod();
@@ -41,6 +67,7 @@ export class TimelineView {
     private geometry: TimelineGeometry | null = null;
     private index: EventIndex | null = null;
     private mode: TimelineMode | null = null;
+    private canvasStamp: CanvasStamp | null = null;
 
     constructor(
         private readonly container: HTMLElement,
@@ -71,10 +98,12 @@ export class TimelineView {
         this.index = index;
         if (state.events.length <= SVG_MAX_EVENTS) {
             this.mode = "svg";
+            this.canvasStamp = null;
             this.renderSvg(state, geometry, index);
         } else {
             if (this.mode !== "canvas") {
                 this.container.replaceChildren(this.canvas);
+                this.canvasStamp = null;
             }
             this.mode = "canvas";
             this.renderCanvas(state, geometry, index);
@@ -86,6 +115,25 @@ export class TimelineView {
         const dpr = Math.max(1, Math.min(globalThis.devicePixelRatio || 1, 3));
         const pxW = Math.round(geometry.width * dpr);
         const pxH = Math.round(geometry.height * dpr);
+        const palette = this.readPalette();
+        const highlightedKey = highlightedStampKey(state.highlighted);
+        const s = this.canvasStamp;
+        if (
+            s &&
+            canvas.width === pxW &&
+            canvas.height === pxH &&
+            s.index === index &&
+            s.width === geometry.width &&
+            s.height === geometry.height &&
+            s.dpr === dpr &&
+            s.cursorRel === state.cursorRel &&
+            s.requests === state.requests &&
+            s.selectedId === state.selectedId &&
+            s.highlightedKey === highlightedKey &&
+            s.palette === palette
+        ) {
+            return;
+        }
         if (canvas.width !== pxW || canvas.height !== pxH) {
             canvas.width = pxW;
             canvas.height = pxH;
@@ -106,9 +154,20 @@ export class TimelineView {
             requests: state.requests,
             selectedId: state.selectedId,
             highlighted: state.highlighted,
-            palette: this.readPalette(),
+            palette,
         });
         canvas.dataset.ticks = String(stats.tickRects);
+        this.canvasStamp = {
+            index,
+            width: geometry.width,
+            height: geometry.height,
+            dpr,
+            cursorRel: state.cursorRel,
+            requests: state.requests,
+            selectedId: state.selectedId,
+            highlightedKey,
+            palette,
+        };
     }
 
     /** SVG path for small sessions (same markup and classes as before feat/perf). */
