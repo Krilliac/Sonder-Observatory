@@ -37,6 +37,7 @@ import {
     newCounters,
     numberAttr,
     stepCounters,
+    type DeviceMemoryRecord,
     type ResourceSample,
     type SessionCounters,
 } from "./sessionCounters";
@@ -228,6 +229,8 @@ export interface Metrics {
     resources: {
         latest: ResourceSample | null;
         peak: ResourceSample | null;
+        /** Latest and peak memory per `(device_id, kind)` in first-seen order; a snapshot, never mutated later. */
+        devices: DeviceMemoryRecord[];
         pressureEvents: number;
         latestComputeUtilization: number | null;
     };
@@ -753,6 +756,7 @@ export function assembleMetrics(p: MetricsParts): Metrics {
         resources: {
             latest: c.latest,
             peak: c.peak,
+            devices: Array.from(c.devices.values(), (rec) => ({ ...rec })),
             pressureEvents: c.pressureEvents,
             latestComputeUtilization: c.latestCompute,
         },
