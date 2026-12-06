@@ -283,13 +283,15 @@ describe("ComparePanel file picker hardening", () => {
         expect(panel.controller.side("a").events).toBe(4);
     });
 
-    function collectMetricCells(nodes: readonly unknown[], metric: string, out: FakeElement[] = []): FakeElement[] {
+    /** Metric cells inside aligned-row elements only (the totals table also carries data-metric cells). */
+    function collectMetricCells(nodes: readonly unknown[], metric: string, out: FakeElement[] = [], inRow = false): FakeElement[] {
         for (const n of nodes) {
             if (n instanceof FakeElement) {
-                if (n.attrs["data-metric"] === metric) {
+                const row = inRow || n.attrs["data-status"] !== undefined;
+                if (row && n.attrs["data-metric"] === metric) {
                     out.push(n);
                 }
-                collectMetricCells(n.children, metric, out);
+                collectMetricCells(n.children, metric, out, row);
             }
         }
         return out;
