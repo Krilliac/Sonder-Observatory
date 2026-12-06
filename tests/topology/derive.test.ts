@@ -238,6 +238,23 @@ describe("edge cases", () => {
         expect(node(g, "agent:child").status).toBe("pending");
     });
 
+    it("keeps a shared tool node and edge active until every in-flight call finishes", () => {
+        const call = (n: number, type: string, id: string) =>
+            at(n, type, { agent_id: "w", tool_call_id: id, attributes: { tool: "grep" } });
+        const base = [at(1, "agent.spawned", { agent_id: "w" }), call(2, "tool.called", "c1"), call(3, "tool.called", "c2")];
+        const one = deriveTopology([...base, call(4, "tool.completed", "c1")]);
+        expect(node(one, "tool:grep").status).toBe("active");
+        expect(edge(one, "tool_call:agent:w->tool:grep").status).toBe("active");
+        const dup = deriveTopology([...base, call(4, "tool.completed", "c1"), call(5, "tool.completed", "c1")]);
+        expect(node(dup, "tool:grep").status).toBe("active");
+        const both = deriveTopology([...base, call(4, "tool.completed", "c1"), call(5, "tool.completed", "c2")]);
+        expect(node(both, "tool:grep").status).toBe("completed");
+        expect(edge(both, "tool_call:agent:w->tool:grep").status).toBe("ok");
+        const failed = deriveTopology([...base, call(4, "tool.completed", "c1"), call(5, "tool.failed", "c2")]);
+        expect(node(failed, "tool:grep").status).toBe("failed");
+        expect(edge(failed, "tool_call:agent:w->tool:grep").failures).toBe(1);
+    });
+
     it("unknown guard types stay visible as generic guard diagnostics", () => {
         const g = deriveTopology([at(1, "guard.loop_detected", { agent_id: "a" })]);
         expect(node(g, "agent:a").diagnostics.map((d) => d.kind)).toEqual(["guard"]);
