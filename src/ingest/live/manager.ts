@@ -662,11 +662,14 @@ export class LiveConnectionManager {
         return cachedSnapshot(entry);
     }
 
-    /** Stops a producer's stream. Events already received stay in the store. */
-    async remove(id: string): Promise<void> {
+    /**
+     * Stops a producer's stream. Events already received stay in the store. Resolves with the connection as it
+     * stands after the final flush (counters included), or undefined when the id is unknown.
+     */
+    async remove(id: string): Promise<ProducerConnection | undefined> {
         const entry = this.entries.get(id);
         if (!entry) {
-            return;
+            return undefined;
         }
         entry.removed = true;
         this.stopIdentityRepoll(entry);
@@ -681,9 +684,12 @@ export class LiveConnectionManager {
         this.entries.delete(id);
         if (client) {
             await client.stop();
+            // The status listener was detached before stop(), so take the post-flush status from the client.
+            entry.connection.status = client.status;
         }
         this.updateSourceLabel();
         this.notify();
+        return snapshot(entry);
     }
 
     async disconnectAll(): Promise<void> {

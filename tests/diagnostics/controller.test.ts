@@ -26,6 +26,22 @@ describe("FindingsController", () => {
         expect(c.selected()?.id).toBe(f.id);
     });
 
+    it("re-highlights when the selected finding gains evidence in a refreshed list", () => {
+        const { host, calls } = fakeHost();
+        const c = new FindingsController(host);
+        const f = findings.find((x) => x.evidenceEventIds.length > 0)!;
+        c.setFindings([f]);
+        c.select(f.id);
+        const selectedBefore = calls.selected.length;
+        const grown = { ...f, evidenceEventIds: [...f.evidenceEventIds, "evt_late_extra"] };
+        c.setFindings([grown]);
+        expect(calls.highlighted.at(-1)).toEqual(grown.evidenceEventIds);
+        expect(calls.selected.length).toBe(selectedBefore);
+        const count = calls.highlighted.length;
+        c.setFindings([{ ...grown }]);
+        expect(calls.highlighted.length).toBe(count);
+    });
+
     it("inspectEvidence only accepts evidence of the selected finding", () => {
         const { host, calls } = fakeHost();
         const c = new FindingsController(host);

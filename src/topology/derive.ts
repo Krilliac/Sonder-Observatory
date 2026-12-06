@@ -95,6 +95,8 @@ interface ToolCallRecord {
     agentNode: string | null;
     toolNode: string;
     edge: string | null;
+    /** Terminal event already applied; records are replaced (never mutated) because snapshots share them. */
+    done?: true;
 }
 
 class GraphBuilder {
@@ -103,10 +105,23 @@ class GraphBuilder {
     readonly unattached: TopologyDiagnostic[] = [];
     readonly unmapped: string[] = [];
     readonly toolCalls = new Map<string, ToolCallRecord>();
+    /** In-flight identified calls per shared tool node ("n:<id>") and edge ("e:<id>"). */
+    readonly activeCalls = new Map<string, number>();
     /** agent node id -> active route edge id */
     readonly activeRoute = new Map<string, string>();
     mapped = 0;
     private touched = false;
+
+    /** Adjusts an in-flight counter (floored at 0) and returns the new value. */
+    bumpActive(key: string, delta: 1 | -1): number {
+        const next = Math.max(0, (this.activeCalls.get(key) ?? 0) + delta);
+        if (next === 0) {
+            this.activeCalls.delete(key);
+        } else {
+            this.activeCalls.set(key, next);
+        }
+        return next;
+    }
 
     begin(): void {
         this.touched = false;
@@ -340,6 +355,13 @@ function applyTool(b: GraphBuilder, e: ObservatoryEvent): void {
             setEdgeStatus(edge, "active");
         }
         if (callId) {
+            const prior = b.toolCalls.get(callId);
+            if (!prior || prior.done) {
+                b.bumpActive(`n:${tool.id}`, 1);
+                if (edge) {
+                    b.bumpActive(`e:${edge.id}`, 1);
+                }
+            }
             b.toolCalls.set(callId, { agentNode: agent ? agent.id : null, toolNode: tool.id, edge: edge ? edge.id : null });
         }
         return;
@@ -366,9 +388,24 @@ function applyTool(b: GraphBuilder, e: ObservatoryEvent): void {
     }
     const failed = e.event_type === "tool.failed";
     if (e.event_type === "tool.completed" || failed) {
-        setStatus(toolNode, failed ? "failed" : "completed");
+        let nodeBusy = false;
+        let edgeBusy = false;
+        if (known && !known.done && callId) {
+            nodeBusy = b.bumpActive(`n:${known.toolNode}`, -1) > 0;
+            edgeBusy = known.edge ? b.bumpActive(`e:${known.edge}`, -1) > 0 : false;
+            b.toolCalls.set(callId, { ...known, done: true });
+        } else if (known) {
+            // Duplicate terminal event: no second decrement, but other calls may still be running.
+            nodeBusy = (b.activeCalls.get(`n:${known.toolNode}`) ?? 0) > 0;
+            edgeBusy = known.edge ? (b.activeCalls.get(`e:${known.edge}`) ?? 0) > 0 : false;
+        }
+        if (!nodeBusy) {
+            setStatus(toolNode, failed ? "failed" : "completed");
+        }
         if (edge) {
-            setEdgeStatus(edge, failed ? "failed" : "ok");
+            if (!edgeBusy) {
+                setEdgeStatus(edge, failed ? "failed" : "ok");
+            }
             if (failed) {
                 edge.failures += 1;
             }
@@ -566,6 +603,7 @@ interface BuilderSnapshot {
     unattached: number;
     unmapped: number;
     toolCalls: Map<string, ToolCallRecord>;
+    activeCalls: Map<string, number>;
     activeRoute: Map<string, string>;
     mapped: number;
 }
@@ -621,6 +659,7 @@ class TimelineCore {
             unattached: b.unattached.length,
             unmapped: b.unmapped.length,
             toolCalls: new Map(b.toolCalls),
+            activeCalls: new Map(b.activeCalls),
             activeRoute: new Map(b.activeRoute),
             mapped: b.mapped,
         };
@@ -657,6 +696,9 @@ class TimelineCore {
             }
             for (const [key, value] of snap.toolCalls) {
                 b.toolCalls.set(key, value);
+            }
+            for (const [key, value] of snap.activeCalls) {
+                b.activeCalls.set(key, value);
             }
             for (const [key, value] of snap.activeRoute) {
                 b.activeRoute.set(key, value);
