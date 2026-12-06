@@ -165,6 +165,32 @@ export interface KvPhysical {
     shifts: number;
     shiftedTokens: number;
     shiftedBytes: number;
+    /** Newest `kv.sequence.usage` snapshot (who holds each sequence), null until reported or after a reconfigure. */
+    sequences: KvSequenceSnapshot | null;
+}
+
+/** One sequence (slot) of a physical KV context, from `kv.sequence.usage`. */
+export interface KvSequence {
+    seqId: number;
+    state: "active" | "idle" | "empty";
+    cells: number;
+    requestId: string | null;
+    idleMs: number | null;
+}
+
+/** The newest `kv.sequence.usage` of one model: the sequences as reported (at most 64) and how the event arrived. */
+export interface KvSequenceSnapshot {
+    observedMs: number | null;
+    /** `mono_ns` of the event, to age the report against the replay cursor. */
+    atNs: number;
+    delivery: "direct" | "batched" | null;
+    nCtx: number | null;
+    sharedPossible: boolean | null;
+    sequences: KvSequence[];
+    /** Entries of the newest event that were malformed and left out (entries past 64 are not counted here: see `truncated`). */
+    dropped: number;
+    /** The producer cut its list (`sequences_truncated`) or more than 64 entries came. */
+    truncated: boolean;
 }
 
 /**
