@@ -438,7 +438,8 @@ async function expectChip(tab: ReturnType<typeof memory>, full: string, forms: r
 
 /** The axe violations of the focus row of one tab (ids and targets), under the tags of the page's a11y spec. */
 async function axeViolations(page: Page, view: "#view-3d" | "#view-xray3d"): Promise<{ id: string; targets: string[] }[]> {
-    // The focus row of the view: the wide font makes other controls of the view fail `target-size`, which is not the row's.
+    // The focus row of the view only: this test is about the row. (The view's radios pass `target-size` through its
+    // spacing exception in both fonts, checked on Linux 2026-12-05; an earlier note here said otherwise.)
     const results = await new AxeBuilder({ page }).include(`${view} .focus-row`).withTags(TAGS).analyze();
     return results.violations.map((v) => ({ id: v.id, targets: v.nodes.map((n) => n.target.join(" ")) }));
 }
