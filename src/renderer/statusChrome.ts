@@ -4,7 +4,7 @@
  */
 import type { ProducerConnection } from "../ingest/live/manager";
 import { RECORDING_EXTENSION } from "../recording/sobs";
-import type { SessionStore } from "../replay/session";
+import { MAX_SEQUENCE_GAPS_PER_STREAM, type SessionStore } from "../replay/session";
 import { byId, h } from "./dom";
 import { producersInSession, syntheticBannerText } from "./navigation";
 import { producerCardModel } from "./producersPanel";
@@ -156,6 +156,22 @@ export function renderHeaderStatus(input: HeaderStatusInput): void {
     byId<HTMLButtonElement>("play-btn").textContent = input.playing ? "Pause" : "Play";
 }
 
+/**
+ * The missing-sequence warning, or null without gaps. Past MAX_SEQUENCE_GAPS_PER_STREAM gaps a stream's further
+ * gaps are not kept (`gapsTruncated`), so both numbers are then lower bounds and the text says so. Pure.
+ */
+export function sequenceGapNotice(store: Pick<SessionStore, "gaps" | "gapsTruncated">): string | null {
+    const gaps = store.gaps;
+    if (gaps.length === 0) {
+        return null;
+    }
+    const missing = gaps.reduce((n, g) => n + (g.to - g.from + 1), 0);
+    return store.gapsTruncated
+        ? `at least ${missing} sequence number(s) missing across at least ${gaps.length} gap(s) ` +
+              `(only the first ${MAX_SEQUENCE_GAPS_PER_STREAM} gaps of a stream are counted): possible dropped telemetry`
+        : `${missing} sequence number(s) missing across ${gaps.length} gap(s): possible dropped telemetry`;
+}
+
 /** #warnings is a polite live region: it is rewritten only when its text changes. */
 export function renderWarningsRegion(input: WarningsInput, previousText: string): string {
     const s = input.store;
@@ -177,9 +193,9 @@ export function renderWarningsRegion(input: WarningsInput, previousText: string)
     if (rejected !== null) {
         items.push(rejected);
     }
-    if (s.gaps.length > 0) {
-        const missing = s.gaps.reduce((n, g) => n + (g.to - g.from + 1), 0);
-        items.push(`${missing} sequence number(s) missing across ${s.gaps.length} gap(s): possible dropped telemetry`);
+    const gapNotice = sequenceGapNotice(s);
+    if (gapNotice !== null) {
+        items.push(gapNotice);
     }
     if (s.duplicates > 0) {
         items.push(`${s.duplicates} duplicate event id(s) ignored`);

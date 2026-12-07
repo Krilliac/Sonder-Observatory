@@ -3,6 +3,7 @@ import type { ObservatoryEvent } from "../src/protocol/events";
 import type { RejectedLine } from "../src/recording/ndjson";
 import { findSequenceGaps, orderEvents } from "../src/replay/order";
 import { SessionStore } from "../src/replay/session";
+import { sequenceGapNotice } from "../src/renderer/statusChrome";
 import { makeEvent } from "./helpers";
 
 function ev(i: number, extra: Partial<ObservatoryEvent> = {}): ObservatoryEvent {
@@ -215,6 +216,15 @@ describe("SessionStore sequence gap scaling and bounds (M09-07)", () => {
         descStore.append(descEvents);
         expect(descStore.gaps.length).toBeLessThanOrEqual(4096);
         expect(descStore.gaps.length).toBeGreaterThan(0);
+        // The cut is reported, and the warning text says its numbers are lower bounds.
+        expect(smallStore.gapsTruncated).toBe(false);
+        expect(sequenceGapNotice(smallStore)).toMatch(/^\d+ sequence number\(s\) missing across \d+ gap\(s\): possible dropped telemetry$/);
+        expect(descStore.gaps).toHaveLength(4096);
+        expect(descStore.gapsTruncated).toBe(true);
+        expect(sequenceGapNotice(descStore)).toBe(
+            "at least 4096 sequence number(s) missing across at least 4096 gap(s) (only the first 4096 gaps of a stream are counted): possible dropped telemetry",
+        );
+        expect(sequenceGapNotice(new SessionStore())).toBeNull();
         // Reported gaps are sorted ascending and disjoint.
         for (let i = 1; i < descStore.gaps.length; i += 1) {
             expect(descStore.gaps[i]!.from).toBeGreaterThan(descStore.gaps[i - 1]!.to);

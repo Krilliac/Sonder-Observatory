@@ -294,6 +294,21 @@ export class SessionStore {
         return this.gapsCache;
     }
 
+    /**
+     * True when a stream has more gaps than MAX_SEQUENCE_GAPS_PER_STREAM among the retained events, so `gaps`
+     * holds only the first of them and a count made from it is a lower bound.
+     */
+    get gapsTruncated(): boolean {
+        // Reading `gaps` first rebuilds the per-stream state when it is stale.
+        void this.gaps;
+        for (const s of this.streams.values()) {
+            if (s.truncated) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     append(events: readonly ObservatoryEvent[]): void {
         let fresh: ObservatoryEvent[] = [];
         let freshSizes: number[] = [];
