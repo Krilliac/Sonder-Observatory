@@ -161,12 +161,19 @@ job covers `cargo check/test`).
 
 - `--connect` / `--endpoint` repeatedly, with `ws`, `wss`, `http` or `https`
   URLs. Plain `ws` / `http` only to loopback; URLs with credentials or a
-  `token` / `access_token` query parameter are rejected (the warning does not
-  echo the URL).
+  `token` / `access_token` / `api_key` parameter are rejected (the warning
+  does not echo the URL). The name is matched without regard to case and
+  after percent-decoding, as a query parameter (separated by `&` or `;`) and
+  as a `;` matrix parameter of a path segment (`/v1/events;api_key=...`).
 - `--token-file <path>`, an alias of `--capability-file`: read once, at most
   4 KiB, trimmed, never logged. Given right after a `--connect`, the token
-  binds to that URL; a token file without a preceding `--connect` is the
-  legacy `capability`, applied only when exactly one http(s) URL is launched.
+  binds to that URL; "right after" is strict: an empty or missing value, an
+  unknown flag or a positional argument in between ends the binding. A token
+  file without a preceding `--connect` is the legacy `capability`. It is
+  applied only when exactly one `--connect` / `--endpoint` was given, that
+  URL is http(s) and was accepted, it has no token of its own, and no
+  `--connect` was empty or rejected; otherwise it is applied to nothing and
+  a warning says so (the token is not echoed).
   Tokens are never applied to ws(s) URLs and must be printable ASCII without
   spaces (the same rule as `LiveConnectionManager`; others are rejected with a
   warning at startup).
