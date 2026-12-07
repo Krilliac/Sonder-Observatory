@@ -38,8 +38,8 @@ use tauri::Url;
 /// Upper bound for a capability token read from a file or argument.
 const MAX_CAPABILITY_BYTES: usize = 4096;
 
-/// Query parameters that would carry a secret in a URL.
-const SECRET_QUERY_PARAMS: [&str; 2] = ["token", "access_token"];
+/// Query or path matrix parameters that would carry a secret in a URL.
+const SECRET_QUERY_PARAMS: [&str; 3] = ["token", "access_token", "api_key"];
 
 /// One `--connect` argument and the token given right after it, if any.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -318,6 +318,77 @@ fn is_loopback(host: &str) -> bool {
     )
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_param_key(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.replace('+', " "))
+}
+
+fn is_secret_param_key(raw_key: &str) -> bool {
+    let decoded = decode_param_key(raw_key);
+    let lower = decoded.trim().to_ascii_lowercase();
+    SECRET_QUERY_PARAMS.contains(&lower.as_str())
+}
+
+fn has_secret_url_param(url: &Url) -> bool {
+    if url
+        .query_pairs()
+        .any(|(k, _)| SECRET_QUERY_PARAMS.contains(&k.trim().to_ascii_lowercase().as_str()))
+    {
+        return true;
+    }
+    if let Some(query) = url.query() {
+        for part in query.split(['&', ';']) {
+            let key = part.split_once('=').map_or(part, |(k, _)| k);
+            if is_secret_param_key(key) {
+                return true;
+            }
+        }
+    }
+    for segment in url.path().split('/') {
+        if let Some((_, matrix)) = segment.split_once(';') {
+            for part in matrix.split(';') {
+                let key = part.split_once('=').map_or(part, |(k, _)| k);
+                if is_secret_param_key(key) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Live telemetry URL policy (docs/SECURITY_PRIVACY.md): `wss`/`https` to any
 /// host, plain `ws`/`http` only to CSP-permitted loopback hosts (`127.0.0.1`
 /// or `localhost`; CSP host sources cannot express IPv6 literals, so `[::1]` is refused). Credentials and token query parameters in the URL
@@ -327,10 +398,7 @@ pub fn validate_connect_url(input: &str) -> Result<String, String> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err("credentials in URL are not allowed".into());
     }
-    if url
-        .query_pairs()
-        .any(|(k, _)| SECRET_QUERY_PARAMS.contains(&k.to_ascii_lowercase().as_str()))
-    {
+    if has_secret_url_param(&url) {
         return Err("token query parameters are not allowed; use --token-file".into());
     }
     let host = url.host_str().ok_or("URL has no host")?;
@@ -740,5 +808,22 @@ mod tests {
         assert_eq!(v_bad_bound.connect_tokens, vec![None]);
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn url_policy_refuses_api_key_and_semicolon_secrets() {
+        for bad in [
+            "http://127.0.0.1:11435/?api_key=abc",
+            "https://node.example/sse?format=ndjson;token=abc",
+            "https://node.example/sse?format=ndjson;API_KEY=abc",
+            "http://127.0.0.1:11435/;token=abc",
+            "http://127.0.0.1:11435/v1/events;api_key=abc",
+            "https://node.example/v1;access_token=abc/events",
+            "http://127.0.0.1:11435/;%74oken=abc",
+        ] {
+            assert!(validate_connect_url(bad).is_err(), "expected error for {bad}");
+        }
+        // Non-secret matrix or query parameters remain allowed.
+        assert!(validate_connect_url("http://127.0.0.1:11435/v1/events;format=ndjson").is_ok());
     }
 }

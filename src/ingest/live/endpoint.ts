@@ -160,6 +160,66 @@ export function stripSecretQueryParams(rawSearch: string): { search: string; cha
 }
 
 /**
+ * Scans URL path segments for semicolon-delimited matrix parameters carrying
+ * secret names (e.g. `/;token=...`, `/v1/events;api_key=...`).
+ */
+export function findSecretPathParams(pathname: string): string[] {
+    if (!pathname.includes(";")) {
+        return [];
+    }
+    const found: string[] = [];
+    const seen = new Set<string>();
+    for (const segment of pathname.split("/")) {
+        const semi = segment.indexOf(";");
+        if (semi < 0) {
+            continue;
+        }
+        for (const rawParam of segment.slice(semi + 1).split(";")) {
+            const eq = rawParam.indexOf("=");
+            const rawKey = eq >= 0 ? rawParam.slice(0, eq) : rawParam;
+            const key = decodeQueryKey(rawKey).trim();
+            const lowerKey = key.toLowerCase();
+            if (SECRET_QUERY_PARAM_SET.has(lowerKey) && !seen.has(lowerKey)) {
+                seen.add(lowerKey);
+                found.push(key);
+            }
+        }
+    }
+    return found;
+}
+
+/**
+ * Removes semicolon-delimited secret matrix parameters from URL path segments
+ * while keeping non-secret path segments and non-secret matrix parameters intact.
+ */
+export function stripSecretPathParams(pathname: string): { pathname: string; changed: boolean } {
+    if (!pathname.includes(";")) {
+        return { pathname, changed: false };
+    }
+    let changed = false;
+    const segments = pathname.split("/").map((segment) => {
+        const semi = segment.indexOf(";");
+        if (semi < 0) {
+            return segment;
+        }
+        const base = segment.slice(0, semi);
+        const kept: string[] = [];
+        for (const rawParam of segment.slice(semi + 1).split(";")) {
+            const eq = rawParam.indexOf("=");
+            const rawKey = eq >= 0 ? rawParam.slice(0, eq) : rawParam;
+            const lowerKey = decodeQueryKey(rawKey).trim().toLowerCase();
+            if (SECRET_QUERY_PARAM_SET.has(lowerKey)) {
+                changed = true;
+                continue;
+            }
+            kept.push(rawParam);
+        }
+        return kept.length > 0 ? `${base};${kept.join(";")}` : base;
+    });
+    return changed ? { pathname: segments.join("/"), changed: true } : { pathname, changed: false };
+}
+
+/**
  * True only when `url` is a policy-valid http(s)/ws(s) endpoint targeting a
  * canonical loopback host on an explicitly allowlisted local Sonder port.
  * Query-supplied endpoints outside this allowlist require explicit user
@@ -196,6 +256,10 @@ export function endpointPolicyViolation(parsed: URL): string | null {
     const rawSecrets = findSecretQueryParams(parsed.search);
     if (rawSecrets.length > 0) {
         return `the "${rawSecrets[0]}" query parameter is not allowed: tokens never go in URLs; pass a bearer token separately`;
+    }
+    const pathSecrets = findSecretPathParams(parsed.pathname);
+    if (pathSecrets.length > 0) {
+        return `the "${pathSecrets[0]}" path parameter is not allowed: tokens never go in URLs; pass a bearer token separately`;
     }
     for (const name of parsed.searchParams.keys()) {
         if (SECRET_QUERY_PARAM_SET.has(name.toLowerCase())) {

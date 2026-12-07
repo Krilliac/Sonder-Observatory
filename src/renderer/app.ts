@@ -232,10 +232,10 @@ export class ObservatoryApp {
         const secretWarning = secretParamWarning(params.ignoredSecrets, params.ignoredConnectSecrets);
         if (secretWarning) {
             this.launchNotices.push(secretWarning);
-            const clean = urlWithoutSecrets(window.location.href);
-            if (clean) {
-                window.history.replaceState(window.history.state, "", clean);
-            }
+        }
+        const clean = urlWithoutSecrets(window.location.href);
+        if (clean) {
+            window.history.replaceState(window.history.state, "", clean);
         }
         this.connectionPanel = new ConnectionPanel(this.storage, { onConnect: (input) => this.live.addProducer(input) }, params.connect[0] ?? "");
         this.producersPanel = new ProducersPanel({
