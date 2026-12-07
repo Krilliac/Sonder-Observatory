@@ -161,12 +161,46 @@ job covers `cargo check/test`).
 
 - `--connect` / `--endpoint` repeatedly, with `ws`, `wss`, `http` or `https`
   URLs. Plain `ws` / `http` only to loopback; URLs with credentials or a
-  `token` / `access_token` query parameter are rejected (the warning does not
-  echo the URL).
+  `token` / `access_token` / `api_key` parameter are rejected (the warning
+  does not echo the URL). The name is matched without regard to case and
+  after percent-decoding, as a query parameter (separated by `&` or `;`) and
+  as a `;` matrix parameter of a path segment (`/v1/events;api_key=...`).
 - `--token-file <path>`, an alias of `--capability-file`: read once, at most
   4 KiB, trimmed, never logged. Given right after a `--connect`, the token
-  binds to that URL; a token file without a preceding `--connect` is the
-  legacy `capability`, applied only when exactly one http(s) URL is launched.
+  binds to that URL; "right after" is strict: an empty or missing value, an
+  unknown flag, a positional argument, or a `--session`, `--open` or
+  `--capability` argument in between ends the binding, and so does a token
+  file that could not be read. A token
+  file without a preceding `--connect` is the legacy `capability`. When
+  more than one such token is given, only the last one is kept: each
+  earlier one is dropped with a warning ("more than one token without a
+  preceding `--connect`; the last one is used"). That holds across
+  `--token-file`, `--capability-file` and `--capability`, so a
+  `--capability <token>` argument after the token file replaces it and the
+  file's token is then never applied (a token file after the `--capability`
+  argument replaces that one and is used as usual). The token file that
+  is kept is
+  applied only when exactly one `--connect` / `--endpoint` was given, that
+  URL is http(s) and was accepted, it has no token file of its own, and no
+  `--connect` was empty or rejected. In every other case it is applied to
+  no URL and is still reported as `capability`. A warning says so (without
+  the token) in these cases:
+  - a `--connect` was empty or rejected and at least one other URL was
+    accepted;
+  - several `--connect` URLs were given, all were accepted, and at least one
+    of them is http(s).
+
+  No warning about it is given in these cases:
+  - the only `--connect` is ws(s);
+  - the only `--connect` has a token file of its own (that one is used, or
+    was rejected with its own warning);
+  - several `--connect` URLs were given, all were accepted, and all of
+    them are ws(s);
+  - no `--connect` was given, or none was accepted (each rejected URL has
+    its own warning).
+
+  A token file bound to a ws(s) URL is not applied either, with a warning
+  that names the `--connect` by its position.
   Tokens are never applied to ws(s) URLs and must be printable ASCII without
   spaces (the same rule as `LiveConnectionManager`; others are rejected with a
   warning at startup).

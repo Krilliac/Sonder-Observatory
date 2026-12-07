@@ -232,10 +232,10 @@ export class ObservatoryApp {
         const secretWarning = secretParamWarning(params.ignoredSecrets, params.ignoredConnectSecrets);
         if (secretWarning) {
             this.launchNotices.push(secretWarning);
-            const clean = urlWithoutSecrets(window.location.href);
-            if (clean) {
-                window.history.replaceState(window.history.state, "", clean);
-            }
+        }
+        const clean = urlWithoutSecrets(window.location.href);
+        if (clean) {
+            window.history.replaceState(window.history.state, "", clean);
         }
         this.connectionPanel = new ConnectionPanel(this.storage, { onConnect: (input) => this.live.addProducer(input) }, params.connect[0] ?? "");
         this.producersPanel = new ProducersPanel({
@@ -303,7 +303,7 @@ export class ObservatoryApp {
             }
         });
         if (params.autoConnect.length > 0) {
-            this.connectProducers(params.autoConnect.map((url) => ({ url })));
+            this.connectProducers(params.autoConnect.map((url) => ({ url, sameOriginOnly: true })));
         }
         if (params.pendingConnect.length > 0) {
             this.live.setPendingQueryConnects(params.pendingConnect);

@@ -263,7 +263,9 @@ describe("token ridge: bounds of the read model", () => {
             rec.request(`r${r}`);
             rec.token(`r${r}`, 0);
         }
-        const m = derivePipeline(rec.events, { maxFinished: 200 });
+        // All 130 requests are in flight; the scene bound on those (MAX_ACTIVE_REQUESTS) is lifted so that r0 can be selected.
+        const m = derivePipeline(rec.events, { maxFinished: 200, maxActive: 200 });
+        expect(m.omittedActive).toBeUndefined();
         expect(MAX_RIDGE_REQUESTS).toBe(128);
         expect(m.tokenRidgeSources.size).toBe(128);
         const kept = new Set([...m.tokenRidgeSources.values()].map((source) => source.requestId));
@@ -279,6 +281,34 @@ describe("token ridge: bounds of the read model", () => {
         expect(wordsOf(m, "pipeline", requestEntity(m, "r0").id).note).toContain(
             "The candidates of the selected request r0 are no longer kept (the 128 requests with the newest candidates events are); the rows are those of request r2.",
         );
+    });
+
+    it("keeps the ridge of a request in flight that the scene bound left out, and words it without that request's entity", () => {
+        const rec = new Recording().start();
+        for (let r = 0; r < 130; r += 1) {
+            rec.request(`r${r}`);
+        }
+        // r0 and r1 report candidates first and nothing after, so they are the two requests in flight left undrawn.
+        for (let r = 0; r < 130; r += 1) {
+            rec.token(`r${r}`, 0);
+        }
+        const all = derivePipeline(rec.events, { maxActive: 200 });
+        const m = derivePipeline(rec.events);
+        expect(m.omittedActive).toBe(2);
+        expect(m.requests).toHaveLength(128);
+        expect(m.requests.some((r) => r.requestId === "r0" || r.requestId === "r1")).toBe(false);
+        // Ridge sources are kept by their own bound (the 128 requests with the newest candidates), not by what is
+        // drawn: r2 started first of those, so its rows are the default.
+        const r2 = requestEntity(all, "r2").id;
+        expect(m.tokenRidgeKey).toBe(r2);
+        expect(m.tokenRidge.map((row) => row.requestId)).toEqual(["r2"]);
+        // Selecting the id of a request that is not in the model falls back to the default and builds no selection.
+        const r0 = requestEntity(all, "r0").id;
+        expect(chooseTokenRidge(m, r0).rows).toBe(m.tokenRidge);
+        expect(ridgeWordsInput(m, chooseTokenRidge(m, r0), "pipeline", r0, true).selection).toBeNull();
+        expect(wordsOf(m, "pipeline", r0).note).toContain("Request r2: 1 candidates event at the cursor");
+        expect(m.tokenRidgeFacts.get(r0)).toMatchObject({ events: 1, readable: 1 });
+        expect(() => buildEntityRows(m, rec.events, () => "0s")).not.toThrow();
     });
 
     it("counts every candidates event of a request although only 32 rows are kept", () => {

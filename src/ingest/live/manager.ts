@@ -51,6 +51,8 @@ export interface ProducerEndpointInput {
     token?: string;
     transport?: TransportPreference;
     label?: string;
+    /** When true (e.g. `?connect=` auto-connect), discovered streams must stay on the discovery origin. */
+    sameOriginOnly?: boolean;
 }
 
 export interface ProducerIdentity {
@@ -788,6 +790,7 @@ export class LiveConnectionManager {
             const selected = selectStream(fetched.discovery, classified.discoveryUrl!, {
                 transport: input.transport,
                 hasToken: token !== undefined,
+                sameOriginOnly: input.sameOriginOnly,
             });
             if (!selected.ok || selected.url === null || selected.transport === null) {
                 this.fail(entry, selected.message ?? "no usable stream");

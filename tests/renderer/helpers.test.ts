@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { endpointPolicyViolation, isAutoConnectAllowedUrl } from "../../src/ingest/live/endpoint";
 import type { ProducerConnection } from "../../src/ingest/live/manager";
 import type { LiveIngestStatus } from "../../src/ingest/live/client";
 import { relatedGroups } from "../../src/inspector/related";
@@ -193,6 +194,42 @@ describe("URL parameters", () => {
         expect(rememberable("http://127.0.0.1:11435/sse?format=ndjson;token=SECRET")).toBe(false);
         expect(rememberable("http://127.0.0.1:11435/sse?format=ndjson;api_key=SECRET")).toBe(false);
         expect(rememberEndpoint([], { url: "http://127.0.0.1:11435/sse?format=ndjson;token=SECRET", transport: "auto" })).toEqual([]);
+    });
+
+    it("strips and blocks semicolon-delimited path secrets after connect/ws URLs (M09-06)", () => {
+        const trailing = parseLaunchParams(new URLSearchParams("connect=http://127.0.0.1:11435/;token=DUMMY_TEST_SECRET"));
+        expect(trailing.connect).toEqual(["http://127.0.0.1:11435/"]);
+        expect(trailing.ignoredConnectSecrets).toBe(true);
+        expect(secretParamWarning(trailing.ignoredSecrets, trailing.ignoredConnectSecrets)).not.toBeNull();
+        expect(JSON.stringify(trailing)).not.toContain("DUMMY_TEST_SECRET");
+
+        const matrix = parseLaunchParams(
+            new URLSearchParams("connect=http://127.0.0.1:11435/v1/events;api_key=DUMMY_SECRET_1&ws=ws://127.0.0.1:8765/ws;access_token=DUMMY_SECRET_2"),
+        );
+        expect(matrix.connect).toEqual(["http://127.0.0.1:11435/v1/events", "ws://127.0.0.1:8765/ws"]);
+        expect(matrix.ignoredConnectSecrets).toBe(true);
+        expect(JSON.stringify(matrix)).not.toContain("DUMMY_SECRET");
+
+        expect(redactUrlSecrets("http://127.0.0.1:11435/;token=DUMMY_SECRET")).toBe("http://127.0.0.1:11435/");
+        expect(redactUrlSecrets("http://127.0.0.1:11435/v1/events;api_key=DUMMY_SECRET")).toBe("http://127.0.0.1:11435/v1/events");
+        expect(redactUrlSecrets("http://127.0.0.1:11435/v1;token=DUMMY_SECRET/events;a=1;access_token=DUMMY_SECRET2;b=2")).toBe(
+            "http://127.0.0.1:11435/v1/events;a=1;b=2",
+        );
+
+        const cleanRaw = urlWithoutSecrets("http://127.0.0.1:4173/?connect=http://127.0.0.1:11435/;token=DUMMY_TEST_SECRET");
+        expect(cleanRaw).not.toBeNull();
+        expect(cleanRaw).not.toContain("DUMMY_TEST_SECRET");
+
+        const cleanEncoded = urlWithoutSecrets("http://127.0.0.1:4173/?connect=http%3A%2F%2F127.0.0.1%3A11435%2Fv1%2Fevents%3Bapi_key%3DDUMMY_TEST_SECRET");
+        expect(cleanEncoded).not.toBeNull();
+        expect(cleanEncoded).not.toContain("DUMMY_TEST_SECRET");
+
+        const policyErr = endpointPolicyViolation(new URL("http://127.0.0.1:11435/;token=DUMMY_TEST_SECRET"));
+        expect(policyErr).not.toBeNull();
+        expect(endpointPolicyViolation(new URL("http://127.0.0.1:11435/v1/events;api_key=DUMMY_TEST_SECRET"))).not.toBeNull();
+        expect(isAutoConnectAllowedUrl("http://127.0.0.1:11435/;token=DUMMY_TEST_SECRET")).toBe(false);
+        expect(rememberable("http://127.0.0.1:11435/;token=DUMMY_TEST_SECRET")).toBe(false);
+        expect(connectionAdvice(policyErr!, false)).toMatch(/Remove the credentials/);
     });
 
     it("gates unallowlisted query endpoints while allowing local Sonder loopback ports (F1)", () => {

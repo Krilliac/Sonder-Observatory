@@ -131,7 +131,7 @@ export function saveRecentEndpoints(storage: Storage | null, list: readonly Rece
 
 const TOKEN_ERROR = /bearer token|HTTP 401|unauthori[sz]ed/i;
 /** The endpoint policy refused a URL that carries a secret (src/ingest/live/endpoint.ts). */
-const SECRET_IN_URL = /credentials in the URL are not allowed|query parameter is not allowed: tokens never go in URLs/i;
+const SECRET_IN_URL = /credentials in the URL are not allowed|(?:query|path) parameter is not allowed: tokens never go in URLs/i;
 const CORS_SETTINGS = /SONDER_OBSERVATORY_ORIGINS|SONDER_CORS_ORIGINS|--cors-origin/;
 
 /**

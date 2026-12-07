@@ -12,6 +12,7 @@ import {
     assessExportSensitivity,
     buildReport,
     describeRange,
+    exportSession,
     filterEvents,
     mdEscape,
     metricRows,
@@ -21,6 +22,7 @@ import {
     renderMarkdown,
     renderSobs,
     resolveColor,
+    SensitiveExportError,
     sensitiveExportWarning,
     suggestedFileName,
     type JsonExport,
@@ -233,6 +235,79 @@ describe("sensitivity & secret redaction hardening", () => {
         }
         // Redacted secret keys stay non-sensitive.
         expect(assessExportSensitivity([at(1, "backend.error", { attributes: { api_key: "[redacted]" } })]).sensitive).toBe(false);
+    });
+
+    it("detects plaintext, tool payloads, and secrets in additive root/producer/sampling fields and envelope IDs (M09-04)", async () => {
+        // Additive root fields (preserved verbatim in .sobs exports)
+        const rootPrompt = { ...at(1, "request.started"), prompt: "private user prompt" } as ObservatoryEvent;
+        expect(assessExportSensitivity([rootPrompt])).toMatchObject({ sensitive: true, fullText: true });
+
+        const rootAuth = { ...at(1, "request.started"), authorization: "Bearer real_bearer_token_987654321" } as ObservatoryEvent;
+        expect(assessExportSensitivity([rootAuth])).toMatchObject({ sensitive: true, secrets: true, secretEvents: 1 });
+
+        const rootToolArgs = { ...at(1, "tool.called"), args: "cat ~/.ssh/id_rsa" } as ObservatoryEvent;
+        expect(assessExportSensitivity([rootToolArgs])).toMatchObject({ sensitive: true, toolPayloads: true, toolPayloadEvents: 1 });
+
+        const rootTokenText = { ...at(1, "inference.token.generated"), text: "secret completion token" } as ObservatoryEvent;
+        expect(assessExportSensitivity([rootTokenText])).toMatchObject({ sensitive: true, fullText: true });
+
+        // Root additive `messages` must not inherit the sonder-inference attributes.messages count exemption.
+        const rootMessages = {
+            ...at(1, "request.queued", {
+                producer: { name: "sonder-inference", version: "0.4.0", node_id: "n" },
+                attributes: { kind: "chat", messages: 3 },
+            }),
+            messages: [{ role: "user", content: "secret prompt" }],
+        } as ObservatoryEvent;
+        expect(assessExportSensitivity([rootMessages])).toMatchObject({ sensitive: true, fullText: true });
+
+        // Additive producer.* and sampling.* fields
+        const producerSecret = at(1, "request.started", {
+            producer: { name: "p", version: "1", node_id: "n", api_key: "sk-proj-abcdefghijklmnopqrstuvwxyz123456" },
+        });
+        expect(assessExportSensitivity([producerSecret])).toMatchObject({ sensitive: true, secrets: true, secretEvents: 1 });
+
+        const samplingPrompt = at(1, "request.started", {
+            sampling: { level: "standard", sampled: true, prompt: "captured in sampling extra" },
+        });
+        expect(assessExportSensitivity([samplingPrompt])).toMatchObject({ sensitive: true, fullText: true });
+
+        // Envelope string fields carrying secret-shaped values (exported into HTML/MD/JSON/SOBS)
+        const secretSession = at(1, "request.started", { session_id: "ses Bearer real_bearer_token_987654321" });
+        expect(assessExportSensitivity([secretSession])).toMatchObject({ sensitive: true, secrets: true, secretEvents: 1 });
+
+        const secretReqId = at(1, "request.started", { request_id: "sk-proj-abcdefghijklmnopqrstuvwxyz123456" });
+        expect(assessExportSensitivity([secretReqId])).toMatchObject({ sensitive: true, secrets: true, secretEvents: 1 });
+
+        const secretNode = at(1, "request.started", {
+            producer: { name: "p", version: "1", node_id: "https://alice:s3cr3tpass@internal.example/api" },
+        });
+        expect(assessExportSensitivity([secretNode])).toMatchObject({ sensitive: true, secrets: true, secretEvents: 1 });
+
+        // exportSession("sobs") must refuse unacknowledged export when additive fields carry sensitive data.
+        await expect(exportSession("sobs", { events: [rootPrompt, producerSecret], generatedAt: GENERATED_AT })).rejects.toThrow(
+            SensitiveExportError,
+        );
+
+        // Fail closed when an unvalidated event exceeds scan depth limits.
+        let deep: unknown = { api_key: "sk-proj-abcdefghijklmnopqrstuvwxyz123456" };
+        for (let i = 0; i < 20; i += 1) {
+            deep = [deep];
+        }
+        const deepEvent = { ...at(1, "request.started"), extra_deep: deep } as ObservatoryEvent;
+        const deepRes = assessExportSensitivity([deepEvent]);
+        expect(deepRes.sensitive).toBe(true);
+        expect(sensitiveExportWarning(deepRes).items.length).toBeGreaterThan(1);
+
+        // Clean additive metadata stays non-sensitive.
+        const cleanExtra = {
+            ...at(1, "request.started", {
+                producer: { name: "p", version: "1", node_id: "n", region: "local" },
+                sampling: { level: "standard", sampled: true, reason: "periodic" },
+            }),
+            extra_tag: "harmless",
+        } as ObservatoryEvent;
+        expect(assessExportSensitivity([cleanExtra]).sensitive).toBe(false);
     });
 
     it("produces zero false positives on clean synthetic and real Sonder-Inference fixtures", () => {

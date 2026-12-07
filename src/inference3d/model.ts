@@ -446,10 +446,22 @@ export interface PipelineModel {
     memoryPresent: boolean;
     lanes: Lane[];
     nodes: string[];
-    /** Active requests plus the most recent finished ones (see omittedFinished). */
+    /** Active requests plus the most recent finished ones (see omittedFinished / omittedActive). */
     requests: RequestEntity[];
     /** Finished requests left out of `requests` to bound the scene (still counted in stages). */
     omittedFinished: number;
+    /** Active requests left out of `requests` to bound the scene (present when > 0; still counted in stages). */
+    omittedActive?: number;
+    /** Layer planes currently left out of `layers` to bound the scene (present when > 0). Planes of an unloaded model are not counted. */
+    omittedLayers?: number;
+    /** True when `omittedLayers` is a lower bound: more distinct planes were left out than are remembered (derive.ts MAX_OMITTED_ID_TRACK). */
+    omittedLayersAtLeast?: true;
+    /** Operator entities left out of `operators` to bound the scene (present when > 0). */
+    omittedOperators?: number;
+    /** True when `omittedOperators` is a lower bound: more distinct operators were left out than are remembered (derive.ts MAX_OMITTED_ID_TRACK). */
+    omittedOperatorsAtLeast?: true;
+    /** Lanes left out of `lanes` to bound the scene (present when > 0). */
+    omittedLanes?: number;
     chunks: ChunkEntity[];
     kvPools: KvPool[];
     layers: LayerEntity[];

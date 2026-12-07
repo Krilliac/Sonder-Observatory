@@ -22,6 +22,14 @@ const STATUS_WORD: Record<PanelAvailability["status"], string> = {
 };
 
 const MAX_OUTPUT_ROWS = 10;
+/** Maximum layer buttons rendered in the stage rail (selected/linked layer outside the slice is appended). */
+export const MAX_STAGE_RAIL_LAYERS = 128;
+/** Maximum distinct layer label sizes cached per container. */
+export const MAX_LAYER_LABEL_CACHE = 512;
+/** Maximum unseen layer labels measured via hidden DOM probes in one frame. */
+export const MAX_LABEL_PROBES_PER_FRAME = 128;
+/** Maximum projected DOM label spans rendered simultaneously. */
+export const MAX_PROJECTED_LABELS = 160;
 
 export function fmtRate(r: number): string {
     return r === 0 ? "idle" : `${r < 10 ? r.toFixed(1) : Math.round(r)}/s`;
@@ -202,7 +210,18 @@ export function renderStageRail(
         const li = h("li", { "data-stage": s.id }, btn);
         if (s.id === "layers") {
             const layers = h("ol", { class: "i3d-layers", "aria-label": "Layers" });
-            for (const l of model.layers) {
+            const shownLayers = model.layers.slice(0, MAX_STAGE_RAIL_LAYERS);
+            const shownIds = new Set(shownLayers.map((l) => l.id));
+            for (const pin of [selected, linked]) {
+                if (pin && !shownIds.has(pin)) {
+                    const extra = model.layers.find((l) => l.id === pin);
+                    if (extra) {
+                        shownLayers.push(extra);
+                        shownIds.add(extra.id);
+                    }
+                }
+            }
+            for (const l of shownLayers) {
                 const number = runNumbers.get(l.id);
                 const ofName = severalModels && l.model !== null ? ` · ${l.model}` : "";
                 const of = number === undefined ? ofName : `${ofName === "" ? " ·" : ofName} ${instanceMark(number)}`;
@@ -220,6 +239,10 @@ export function renderStageRail(
                         ? h("li", { "data-linked": "true" }, b, h("span", { class: "tag i3d-linked", text: LINKED_MARK }))
                         : h("li", {}, b),
                 );
+            }
+            const hiddenLayers = (model.layers.length - shownLayers.length) + (model.omittedLayers ?? 0);
+            if (hiddenLayers > 0) {
+                layers.append(h("li", { class: "muted small i3d-layers-more", text: `…and ${hiddenLayers} more layer(s) not listed` }));
             }
             li.append(layers);
         }
@@ -428,19 +451,46 @@ export function renderLegend(container: HTMLElement, model: PipelineCore, ridge:
     );
 }
 
-/** The canvas summary. `ridgeClause` is the finished clause of the "Token alternatives" view (`ridgeWords`), empty in any other view. */
+/**
+ * The canvas summary. `ridgeClause` is the finished clause of the "Token alternatives" view (`ridgeWords`), empty in any other view.
+ *
+ * What the scene bounds left out (derive.ts MAX_ACTIVE_REQUESTS, MAX_LANES, MAX_REPORTED_LAYERS, MAX_OPERATORS) is
+ * said once, beside the total it belongs to; without any of it the text is what it was before the bounds. A total
+ * that is a lower bound (omittedLayersAtLeast, omittedOperatorsAtLeast) is worded "of at least N", never as exact.
+ */
 export function renderPipelineSummary(summaryEl: HTMLElement, canvasEl: HTMLCanvasElement, model: PipelineCore, ridgeClause = ""): void {
-    const active = model.requests.filter((r) => r.state === "active").length;
+    // Every request in flight is counted, drawn or not (omittedActive), like the per-stage counts that follow.
+    const drawnActive = model.requests.filter((r) => r.state === "active").length;
+    const omittedActive = model.omittedActive ?? 0;
     const omittedPhysical = model.kvPools.reduce((sum, p) => sum + (p.omittedPhysical ?? 0), 0);
+    const omittedLanes = model.omittedLanes ?? 0;
+    const omittedLayers = model.omittedLayers ?? 0;
+    const omittedOperators = model.omittedOperators ?? 0;
+    const structure = structureClause(model.layers.filter((l) => l.structure).length);
+    // With planes left out the count is said also when none is drawn (a model whose layer count does not fit).
+    const layerClause =
+        omittedLayers > 0
+            ? `; ${model.layers.length} of ${model.omittedLayersAtLeast ? "at least " : ""}${model.layers.length + omittedLayers} layer plane(s) drawn${structure}`
+            : model.hasLayers
+              ? `; ${model.layers.length} layer plane(s)${structure}`
+              : "; layer internals not reported";
+    // The table is built from model.requests, so finished requests that are left out are missing from it too.
+    const bounded = omittedActive > 0 || omittedLanes > 0 || omittedLayers > 0 || omittedOperators > 0 || model.omittedFinished > 0;
     const text =
-        `${model.lanes.length} lane(s) on ${model.nodes.length} node(s); ${active} request(s) in flight, ` +
+        (omittedLanes > 0 ? `${model.lanes.length} of ${model.lanes.length + omittedLanes} lane(s) drawn, on` : `${model.lanes.length} lane(s) on`) +
+        ` ${model.nodes.length} node(s); ${drawnActive + omittedActive} request(s) in flight${omittedActive > 0 ? ` (${drawnActive} drawn)` : ""}, ` +
         model.stages.map((s) => `${s.label} ${s.requests}`).join(", ") +
         `; ${model.chunks.length} recent output event(s); ${model.kvPools.length} KV pool(s)` +
         (omittedPhysical > 0 ? ` (${omittedPhysical} physical model(s) not shown)` : "") +
-        (model.hasLayers ? `; ${model.layers.length} layer plane(s)${structureClause(model.layers.filter((l) => l.structure).length)}` : "; layer internals not reported") +
+        layerClause +
+        (omittedOperators > 0
+            ? `; ${model.operators.length} of ${model.omittedOperatorsAtLeast ? "at least " : ""}${model.operators.length + omittedOperators} operator(s) drawn`
+            : "") +
         ridgeClause +
-        (model.omittedFinished > 0 ? `; ${model.omittedFinished} older finished request(s) not drawn` : "") +
-        ". The table below lists every entity.";
+        (model.omittedFinished > 0 ? `; ${model.omittedFinished} finished request(s) not drawn` : "") +
+        (bounded
+            ? ". Some entities are left out to keep the view responsive; the table below lists only the ones that are drawn."
+            : ". The table below lists every entity.");
     if (summaryEl.textContent !== text) {
         summaryEl.textContent = text;
         canvasEl.setAttribute("aria-label", `3D inference pipeline: ${model.stages.map((s) => s.label).join(", ")}`);
@@ -584,7 +634,8 @@ function layerLabelSizer(container: HTMLElement, labels: readonly ProjectedLabel
         layerLabelSizes.set(container, sizes);
     }
     const known = sizes;
-    const unknown = [...new Set(labels.filter((l) => l.kind === "layer" && l.visible && !known.has(l.text)).map((l) => l.text))];
+    const unseen = [...new Set(labels.filter((l) => l.kind === "layer" && l.visible && !known.has(l.text)).map((l) => l.text))];
+    const unknown = unseen.slice(0, MAX_LABEL_PROBES_PER_FRAME);
     let measured = true;
     if (unknown.length > 0) {
         const probes = unknown.map((text) => h("span", { class: "i3d-label i3d-label-layer", style: "visibility: hidden", text }));
@@ -592,7 +643,14 @@ function layerLabelSizer(container: HTMLElement, labels: readonly ProjectedLabel
         probes.forEach((probe, i) => {
             const rect = probe.getBoundingClientRect();
             if (rect.width > 0 && rect.height > 0) {
-                known.set(unknown[i]!, { w: rect.width, h: rect.height });
+                const key = unknown[i]!;
+                if (!known.has(key) && known.size >= MAX_LAYER_LABEL_CACHE) {
+                    const oldest = known.keys().next().value;
+                    if (oldest !== undefined) {
+                        known.delete(oldest);
+                    }
+                }
+                known.set(key, { w: rect.width, h: rect.height });
             } else {
                 measured = false;
             }
@@ -600,6 +658,11 @@ function layerLabelSizer(container: HTMLElement, labels: readonly ProjectedLabel
         for (const probe of probes) {
             probe.remove();
         }
+    }
+    // Texts past the per-frame probe limit are estimated now and measured on a later frame, while the cache has
+    // room for them; once it is full the rest stay estimated, so a frame is not measured again without end.
+    if (unseen.length > unknown.length && known.size < MAX_LAYER_LABEL_CACHE) {
+        measured = false;
     }
     return { sizeOf: (l) => known.get(l.text) ?? estimateLayerLabelSize(l.text), measured };
 }
@@ -614,19 +677,25 @@ export function placeProjectedLabels(container: HTMLElement, labels: readonly Pr
     if (stamp === previousStamp) {
         return previousStamp;
     }
-    // Layer labels that would collide are left out (keptLayerLabels); stage, lane and node labels are all drawn.
+    // Layer labels that would collide are left out (keptLayerLabels); total rendered DOM labels are bounded.
     const sizer = layerLabelSizer(container, labels);
     const keptLayers = keptLayerLabels(labels, sizer.sizeOf, LAYER_LABEL_GAP_PX, selectedId);
+    const candidates = labels.filter((l) => l.visible && (l.kind !== "layer" || keptLayers.has(l.id)));
+    const drawn =
+        candidates.length <= MAX_PROJECTED_LABELS
+            ? candidates
+            : [
+                  ...candidates.filter((l) => l.kind === "stage" || l.kind === "ridge" || l.id === selectedId),
+                  ...candidates.filter((l) => l.kind !== "stage" && l.kind !== "ridge" && l.id !== selectedId),
+              ].slice(0, MAX_PROJECTED_LABELS);
     container.replaceChildren(
-        ...labels
-            .filter((l) => l.visible && (l.kind !== "layer" || keptLayers.has(l.id)))
-            .map((l) =>
-                h("span", {
-                    class: `i3d-label i3d-label-${l.kind}`,
-                    style: `transform: translate(${Math.round(l.x)}px, ${Math.round(l.y)}px)`,
-                    text: l.text,
-                }),
-            ),
+        ...drawn.map((l) =>
+            h("span", {
+                class: `i3d-label i3d-label-${l.kind}`,
+                style: `transform: translate(${Math.round(l.x)}px, ${Math.round(l.y)}px)`,
+                text: l.text,
+            }),
+        ),
     );
     // An estimated frame is not remembered, so the labels are placed again once they can be measured.
     return sizer.measured ? stamp : "";

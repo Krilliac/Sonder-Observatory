@@ -39,6 +39,15 @@ export const MAX_LIVE_REJECTED_KEPT = MAX_REJECTED_KEPT;
  */
 export const MAX_EVICTION_WATERMARKS = 4096;
 
+/** Maximum disjoint sequence gap intervals tracked per stream. */
+export const MAX_SEQUENCE_GAPS_PER_STREAM = 4096;
+
+/**
+ * Threshold above which front/interior array mutations (`unshift`/`splice`)
+ * defer to an O(N log N) sorted rebuild on `get gaps()`, avoiding O(N^2) shifts.
+ */
+const INLINE_GAP_SHIFT_LIMIT = 64;
+
 export interface SessionStoreOptions {
     /** Event-count retention limit for live sessions. Default DEFAULT_MAX_LIVE_EVENTS. */
     maxLiveEvents?: number;
@@ -54,8 +63,10 @@ export interface SessionStoreOptions {
 interface StreamSequences {
     min: number;
     max: number;
-    /** Missing ranges inside [min, max], ascending and disjoint. */
+    /** Missing ranges inside [min, max], ascending and disjoint, capped at MAX_SEQUENCE_GAPS_PER_STREAM. */
     gaps: { from: number; to: number }[];
+    /** True when gaps past MAX_SEQUENCE_GAPS_PER_STREAM were omitted. */
+    truncated: boolean;
 }
 
 /** Ordering key of an evicted event (never holds event attributes). */
@@ -175,6 +186,8 @@ export class SessionStore {
     private seen = new Set<string>();
     private streams = new Map<string, StreamSequences>();
     private gapsCache: SequenceGap[] | null = [];
+    /** True when `streams` must be rebuilt lazily in O(N log N) on the next `gaps` read. */
+    private gapsDirty = false;
     /**
      * Per producer stream, the ordering key of its last event evicted by
      * retention, least recently evicted first. Per stream, not global:
@@ -258,6 +271,7 @@ export class SessionStore {
         this.seen = new Set();
         this.streams = new Map();
         this.gapsCache = [];
+        this.gapsDirty = false;
         this.evictedUpTo = new Map();
         this.syntheticKnown = false;
         this.capturePolicyKnown = "unspecified";
@@ -266,6 +280,9 @@ export class SessionStore {
     /** Per-stream sequence gaps among retained events (all events for files). */
     get gaps(): SequenceGap[] {
         if (this.gapsCache === null) {
+            if (this.gapsDirty) {
+                this.rebuildStreamsFromItems();
+            }
             const gaps: SequenceGap[] = [];
             for (const [stream, s] of this.streams) {
                 for (const g of s.gaps) {
@@ -275,6 +292,21 @@ export class SessionStore {
             this.gapsCache = gaps;
         }
         return this.gapsCache;
+    }
+
+    /**
+     * True when a stream has more gaps than MAX_SEQUENCE_GAPS_PER_STREAM among the retained events, so `gaps`
+     * holds only the first of them and a count made from it is a lower bound.
+     */
+    get gapsTruncated(): boolean {
+        // Reading `gaps` first rebuilds the per-stream state when it is stale.
+        void this.gaps;
+        for (const s of this.streams.values()) {
+            if (s.truncated) {
+                return true;
+            }
+        }
+        return false;
     }
 
     append(events: readonly ObservatoryEvent[]): void {
@@ -424,13 +456,9 @@ export class SessionStore {
         if (drop > 0) {
             this.retainedBytesCount = this.evict(next, sizes, totalBytes, drop);
             // Live sequence history must follow the retained window, including
-            // streams whose last event was evicted.
-            this.streams = new Map();
-            this.gapsCache = [];
-            const sequenceKey = createSequenceKeys();
-            for (const e of next) {
-                this.trackSequence(e, sequenceKey(e));
-            }
+            // streams whose last event was evicted. Defer the rebuild to `get gaps()`
+            // in O(N log N) sorted order instead of replaying trackSequence in mono_ns order.
+            this.markGapsDirty();
             // What was evicted may have been the only synthetic or policy event.
             if (this.syntheticKnown === true) {
                 this.syntheticKnown = null;
@@ -438,9 +466,14 @@ export class SessionStore {
             this.capturePolicyKnown = null;
         } else {
             this.retainedBytesCount = totalBytes;
-            const sequenceKey = createSequenceKeys();
-            for (const e of fresh) {
-                this.trackSequence(e, sequenceKey(e));
+            if (!this.gapsDirty) {
+                const sequenceKey = createSequenceKeys();
+                for (const e of fresh) {
+                    this.trackSequence(e, sequenceKey(e));
+                    if (this.gapsDirty) {
+                        break;
+                    }
+                }
             }
             if (freshPolicy) {
                 this.capturePolicyKnown = null;
@@ -581,31 +614,91 @@ export class SessionStore {
         return Math.max(0, totalBytes - removedBytes);
     }
 
+    private markGapsDirty(): void {
+        this.streams = new Map();
+        this.gapsCache = null;
+        this.gapsDirty = true;
+    }
+
+    /** Recomputes per-stream sequence gaps from `this.items` in O(N log N) time, capped per stream. */
+    private rebuildStreamsFromItems(): void {
+        const byStream = new Map<string, number[]>();
+        const sequenceKey = createSequenceKeys();
+        for (let i = 0; i < this.items.length; i += 1) {
+            const e = this.items[i]!;
+            const key = sequenceKey(e);
+            const seqs = byStream.get(key);
+            if (seqs === undefined) {
+                byStream.set(key, [e.sequence]);
+            } else {
+                seqs.push(e.sequence);
+            }
+        }
+        const streams = new Map<string, StreamSequences>();
+        for (const [key, seqs] of byStream) {
+            seqs.sort((a, b) => a - b);
+            const gaps: { from: number; to: number }[] = [];
+            let truncated = false;
+            let prev = seqs[0]!;
+            const min = prev;
+            for (let i = 1; i < seqs.length; i += 1) {
+                const cur = seqs[i]!;
+                if (cur > prev + 1) {
+                    if (gaps.length < MAX_SEQUENCE_GAPS_PER_STREAM) {
+                        gaps.push({ from: prev + 1, to: cur - 1 });
+                    } else {
+                        truncated = true;
+                    }
+                }
+                prev = cur;
+            }
+            streams.set(key, { min, max: prev, gaps, truncated });
+        }
+        this.streams = streams;
+        this.gapsDirty = false;
+    }
+
     /**
-     * Same result as findSequenceGaps over the retained events, kept
-     * incrementally: a stream's gaps are the unseen numbers in [min, max].
+     * Same result as findSequenceGaps over the retained events (up to
+     * MAX_SEQUENCE_GAPS_PER_STREAM per stream), kept incrementally on the fast
+     * path and rebuilt in O(N log N) if front/interior array shifts would grow large.
      * `key` is the event's sequenceStreamKey.
      */
     private trackSequence(e: ObservatoryEvent, key: string): void {
+        if (this.gapsDirty) {
+            return;
+        }
         const seq = e.sequence;
         const s = this.streams.get(key);
         if (s === undefined) {
-            this.streams.set(key, { min: seq, max: seq, gaps: [] });
+            this.streams.set(key, { min: seq, max: seq, gaps: [], truncated: false });
             return;
         }
         if (seq > s.max) {
             if (seq > s.max + 1) {
-                s.gaps.push({ from: s.max + 1, to: seq - 1 });
+                if (s.gaps.length < MAX_SEQUENCE_GAPS_PER_STREAM) {
+                    s.gaps.push({ from: s.max + 1, to: seq - 1 });
+                } else {
+                    s.truncated = true;
+                }
                 this.gapsCache = null;
             }
             s.max = seq;
         } else if (seq < s.min) {
             if (seq < s.min - 1) {
+                if (s.gaps.length >= INLINE_GAP_SHIFT_LIMIT) {
+                    this.markGapsDirty();
+                    return;
+                }
                 s.gaps.unshift({ from: seq + 1, to: s.min - 1 });
                 this.gapsCache = null;
             }
             s.min = seq;
         } else {
+            if (s.truncated) {
+                this.markGapsDirty();
+                return;
+            }
             // Binary search: the last gap starting at or before seq.
             let lo = 0;
             let hi = s.gaps.length;
@@ -628,6 +721,15 @@ export class SessionStore {
             }
             if (seq < g.to) {
                 parts.push({ from: seq + 1, to: g.to });
+            }
+            if (parts.length === 1) {
+                s.gaps[i] = parts[0]!;
+                this.gapsCache = null;
+                return;
+            }
+            if (s.gaps.length >= INLINE_GAP_SHIFT_LIMIT) {
+                this.markGapsDirty();
+                return;
             }
             s.gaps.splice(i, 1, ...parts);
             this.gapsCache = null;

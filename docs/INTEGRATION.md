@@ -107,19 +107,34 @@ sonder-observatory
 ```
 
 - `--connect` / `--endpoint` are repeatable; `ws`, `wss`, `http`, `https`;
-  plain `ws` / `http` only to loopback; credentials and token query
-  parameters are rejected.
+  plain `ws` / `http` only to loopback; credentials and `token` /
+  `access_token` / `api_key` parameters are rejected, as query parameters
+  and as `;` matrix parameters of a path segment.
 - `--token-file` (alias `--capability-file`) is read once (max 4 KiB,
   trimmed, printable ASCII without spaces), kept in memory only, never
-  logged. It binds to the `--connect` it follows and becomes that producer's
-  `Authorization: Bearer` token. Tokens are never taken from the command
+  logged. It binds to the `--connect` it directly follows and becomes that
+  producer's `Authorization: Bearer` token. Without a preceding `--connect`
+  only the last such token is kept (earlier ones are dropped with a
+  warning, and a `--capability <token>` argument after the file replaces
+  it, so the file's token is then never applied);
+  it is applied only when exactly one `--connect` / `--endpoint` was given
+  and it is http(s), it was accepted and has no token file of its own;
+  otherwise it is not applied. A warning says so when a `--connect` was
+  empty or rejected while another was accepted, and when several URLs were
+  given of which at least one is http(s); there is no warning when the only
+  URL is ws(s) or has its own token file, when every URL was accepted and
+  is ws(s), or when
+  no URL was accepted (docs/integration/desktop.md has the full list).
+  Tokens are never taken from the command
   line or URLs: the legacy `--capability <token>` argument is passed to the
   frontend as `capability` for older frontends but never used to
   authenticate a `--connect` URL.
 - Browser URL parameters (contract section 8.2, renderer work):
   `?connect=` (repeatable), `?ws=` (legacy alias), `?fixture=0`, `?view=`,
-  `?theme=`; `?token=` / `?access_token=` are ignored with a visible warning.
-  The manager already refuses any URL that carries a token.
+  `?theme=`; `?token=` / `?access_token=` / `?api_key=` (delimited by `&`
+  or `;`) are ignored with a visible warning, and the same names as `;`
+  matrix parameters in a `?connect=` URL's path are removed before it is
+  connected or shown. The manager already refuses any URL that carries a token.
 
 Not specified yet: a short-lived, read-only telemetry capability issued by
 Runtime. Until it exists, Runtime telemetry needs Runtime's admin

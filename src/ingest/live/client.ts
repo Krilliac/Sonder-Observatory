@@ -168,6 +168,20 @@ export const MAX_CURSOR_ID_CHARS = 256;
 export const MAX_CURSOR_HEADER_CHARS = 1024;
 const CURSOR_STREAM_NAME = /^[A-Za-z0-9._-]*$/;
 
+/** True when a single resume cursor member is non-empty, bounded, and free of commas, whitespace, and control chars. */
+function isValidCursorId(id: string): boolean {
+    if (id.length === 0 || id.length > MAX_CURSOR_ID_CHARS) {
+        return false;
+    }
+    for (let i = 0; i < id.length; i += 1) {
+        const c = id.charCodeAt(i);
+        if (c <= 0x20 || c === 0x7f || c === 0x2c) {
+            return false;
+        }
+    }
+    return !/\s/.test(id);
+}
+
 /** Producer instance an event id belongs to: the text before its last '-'. */
 function cursorInstance(id: string): string {
     const dash = id.lastIndexOf("-");
@@ -295,8 +309,10 @@ export class LiveIngestClient {
     private lineCounter = 0;
     /** Last completed event id per sequence stream ("" is the default stream). */
     private readonly cursors = new Map<string, string>();
-    /** Stream of the last source line seen in the current SSE message. */
+    /** Stream of the last valid source line seen in the current SSE message. */
     private messageStream = "";
+    /** True only after at least one valid envelope line established `messageStream` for the current SSE message. */
+    private messageHadValidCursor = false;
     /** Cursor stream names in header order ("" first, then sorted); null after the stream set changed. */
     private cursorOrder: string[] | null = null;
     /** Size of the event most recently measured, so the buffer's sizeOf does not walk it again. */
@@ -595,6 +611,8 @@ export class LiveIngestClient {
     private onDisconnected(reason: string, failed: boolean, terminal = false): void {
         this.clearWatchdog();
         this.connectionOpen = false;
+        this.messageStream = "";
+        this.messageHadValidCursor = false;
         this.releaseWaiters();
         if (this.stopped) {
             return;
@@ -798,11 +816,12 @@ export class LiveIngestClient {
     }
 
     private finishPayload(sseId: string | null): void {
-        if (sseId !== null) {
-            // The stream of an SSE message is that of its last source line.
+        if (sseId !== null && this.messageHadValidCursor) {
+            // The stream of an SSE message is that of its last valid source line.
             this.recordCursor(sseId, this.messageStream);
-            this.messageStream = "";
         }
+        this.messageStream = "";
+        this.messageHadValidCursor = false;
         this.scheduleFlush();
     }
 
@@ -815,7 +834,7 @@ export class LiveIngestClient {
      */
     private recordCursor(id: string, stream: string): void {
         if (
-            id.length > MAX_CURSOR_ID_CHARS ||
+            !isValidCursorId(id) ||
             stream.length > MAX_CURSOR_STREAM_NAME_CHARS ||
             !CURSOR_STREAM_NAME.test(stream)
         ) {
@@ -851,6 +870,8 @@ export class LiveIngestClient {
     }
 
     private ingest(text: string, sseId: string | null, trackSourceCursor: boolean): void {
+        this.messageStream = "";
+        this.messageHadValidCursor = false;
         for (const part of this.decode(text, sseId !== null || this.statusValue.transport === "sse")) {
             if (this.stopped) {
                 return;
@@ -860,6 +881,7 @@ export class LiveIngestClient {
                 this.accept(part.event, !trackSourceCursor, bytes);
             } else if (part.cursor !== null) {
                 this.messageStream = part.stream;
+                this.messageHadValidCursor = true;
                 if (trackSourceCursor && sseId === null) {
                     // HTTP drop mode consumes the whole line synchronously, including fanout.
                     this.recordCursor(part.cursor, part.stream);
@@ -874,6 +896,8 @@ export class LiveIngestClient {
 
     /** A single HTTP chunk or adapter result can exceed the whole queue. */
     private async ingestHttp(text: string, sseId: string | null, current: () => boolean): Promise<void> {
+        this.messageStream = "";
+        this.messageHadValidCursor = false;
         for (const part of this.decode(text, sseId !== null || this.statusValue.transport === "sse")) {
             if (!current()) {
                 return;
@@ -882,6 +906,7 @@ export class LiveIngestClient {
                 // SSE commits only at the message boundary; NDJSON at each full source line.
                 if (part.cursor !== null) {
                     this.messageStream = part.stream;
+                    this.messageHadValidCursor = true;
                     if (sseId === null) {
                         this.recordCursor(part.cursor, part.stream);
                     }

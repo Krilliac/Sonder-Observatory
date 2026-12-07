@@ -11,15 +11,19 @@
 //!
 //! - `--connect` (alias `--endpoint`) is repeatable. Each URL is `ws`, `wss`,
 //!   `http` or `https`; plain `ws`/`http` only to a loopback host. URLs with
-//!   credentials or a `token`/`access_token` query parameter are refused.
+//!   credentials or a `token`/`access_token`/`api_key` parameter (a query
+//!   parameter, or a `;` matrix parameter of a path segment) are refused.
 //!   `connect` keeps the first accepted URL; `connectAll` lists all of them.
 //! - `--token-file` is an alias of `--capability-file`: the file is read
 //!   once (at most 4 KiB, trimmed) and the token is kept in memory only and
 //!   never logged. A token file given right after a `--connect` binds to that
 //!   URL (`connectTokens[i]`), so each producer only ever receives its own
-//!   token. A token file not bound to a URL is the `capability`; it is
-//!   applied to the launched http(s) connection only when exactly one
-//!   http(s) URL was given, and never to ws(s) URLs (browsers cannot send it
+//!   token. A token file not bound to a URL is the `capability`: only the
+//!   last unbound token is kept (earlier ones are dropped with a warning,
+//!   and an argv `--capability` after the file replaces it). It is applied
+//!   only when exactly one `--connect` was given, that URL is http(s) and
+//!   was accepted, it has no token file of its own, and no `--connect` was
+//!   empty or rejected; never to ws(s) URLs (browsers cannot send it
 //!   there). Tokens are printable ASCII without spaces (the frontend's rule).
 //! - `--capability <token>` (argv) is kept for older frontends as
 //!   `capability` only. Tokens never come from argv (other local users can
@@ -38,8 +42,8 @@ use tauri::Url;
 /// Upper bound for a capability token read from a file or argument.
 const MAX_CAPABILITY_BYTES: usize = 4096;
 
-/// Query parameters that would carry a secret in a URL.
-const SECRET_QUERY_PARAMS: [&str; 2] = ["token", "access_token"];
+/// Query or path matrix parameters that would carry a secret in a URL.
+const SECRET_QUERY_PARAMS: [&str; 3] = ["token", "access_token", "api_key"];
 
 /// One `--connect` argument and the token given right after it, if any.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -51,6 +55,8 @@ pub struct RawConnect {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RawLaunchArgs {
     pub connect: Vec<RawConnect>,
+    /// Number of `--connect` / `--endpoint` flags encountered with a missing or empty value.
+    pub dropped_connect_flags: usize,
     pub session: Option<String>,
     /// Token not bound to a `--connect` URL.
     pub capability: Option<String>,
@@ -124,6 +130,9 @@ where
                 | "--open"
         );
         if !known {
+            // Any intervening flag or positional argument breaks adjacency to the
+            // preceding `--connect`, so a later `--token-file` cannot misbind to it.
+            bindable = None;
             // Tauri dev / OS launchers may inject their own args; ignore quietly
             // unless it looks like one of ours.
             if flag.starts_with("--") {
@@ -139,6 +148,10 @@ where
             },
         };
         let Some(value) = value.filter(|v| !v.is_empty()) else {
+            bindable = None;
+            if matches!(flag.as_str(), "--connect" | "--endpoint") {
+                out.dropped_connect_flags += 1;
+            }
             out.warnings.push(format!("{flag} requires a value"));
             continue;
         };
@@ -211,10 +224,12 @@ pub fn validate(raw: &RawLaunchArgs) -> LaunchArgs {
     let mut warnings = raw.warnings.clone();
     let mut connect_all = Vec::new();
     let mut connect_tokens = Vec::new();
+    let mut rejected_connects = raw.dropped_connect_flags;
     for (i, entry) in raw.connect.iter().enumerate() {
         let url = match validate_connect_url(&entry.url) {
             Ok(url) => url,
             Err(e) => {
+                rejected_connects += 1;
                 warnings.push(format!("--connect #{} rejected: {e}", i + 1));
                 continue;
             }
@@ -255,21 +270,35 @@ pub fn validate(raw: &RawLaunchArgs) -> LaunchArgs {
         }
         ok.then(|| c.to_string())
     });
-    // Only a file-sourced capability may authenticate a connection.
+    // Only a file-sourced capability may authenticate a connection, and only when
+    // a single `--connect`/`--endpoint` was given, passed validation as http(s),
+    // and did not already have a bound token.
     if let Some(token) = capability.as_deref().filter(|_| !raw.capability_from_argv) {
-        let http: Vec<usize> = (0..connect_all.len()).filter(|&i| !is_ws(&connect_all[i])).collect();
-        match http.as_slice() {
-            [only] => {
-                if connect_tokens[*only].is_none() {
-                    connect_tokens[*only] = Some(token.to_string());
+        if !connect_all.is_empty() {
+            let http: Vec<usize> = (0..connect_all.len()).filter(|&i| !is_ws(&connect_all[i])).collect();
+            if rejected_connects > 0 {
+                warnings.push(
+                    "a token without a preceding --connect is not applied when another --connect argument was \
+                     empty or rejected; put --token-file right after the --connect it belongs to"
+                        .into(),
+                );
+            } else if raw.connect.len() == 1 {
+                if http.as_slice() == [0] && raw.connect[0].token.is_none() && connect_tokens[0].is_none() {
+                    connect_tokens[0] = Some(token.to_string());
                 }
+            } else if http.len() > 1 {
+                warnings.push(
+                    "a token without a preceding --connect is not applied when several http(s) URLs are given; \
+                     put --token-file right after the --connect it belongs to"
+                        .into(),
+                );
+            } else if !http.is_empty() {
+                warnings.push(
+                    "a token without a preceding --connect is not applied when multiple --connect URLs are given; \
+                     put --token-file right after the --connect it belongs to"
+                        .into(),
+                );
             }
-            [] => {}
-            _ => warnings.push(
-                "a token without a preceding --connect is not applied when several http(s) URLs are given; \
-                 put --token-file right after the --connect it belongs to"
-                    .into(),
-            ),
         }
     }
     LaunchArgs {
@@ -293,6 +322,77 @@ fn is_loopback(host: &str) -> bool {
     )
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_param_key(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.replace('+', " "))
+}
+
+fn is_secret_param_key(raw_key: &str) -> bool {
+    let decoded = decode_param_key(raw_key);
+    let lower = decoded.trim().to_ascii_lowercase();
+    SECRET_QUERY_PARAMS.contains(&lower.as_str())
+}
+
+fn has_secret_url_param(url: &Url) -> bool {
+    if url
+        .query_pairs()
+        .any(|(k, _)| SECRET_QUERY_PARAMS.contains(&k.trim().to_ascii_lowercase().as_str()))
+    {
+        return true;
+    }
+    if let Some(query) = url.query() {
+        for part in query.split(['&', ';']) {
+            let key = part.split_once('=').map_or(part, |(k, _)| k);
+            if is_secret_param_key(key) {
+                return true;
+            }
+        }
+    }
+    for segment in url.path().split('/') {
+        if let Some((_, matrix)) = segment.split_once(';') {
+            for part in matrix.split(';') {
+                let key = part.split_once('=').map_or(part, |(k, _)| k);
+                if is_secret_param_key(key) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Live telemetry URL policy (docs/SECURITY_PRIVACY.md): `wss`/`https` to any
 /// host, plain `ws`/`http` only to CSP-permitted loopback hosts (`127.0.0.1`
 /// or `localhost`; CSP host sources cannot express IPv6 literals, so `[::1]` is refused). Credentials and token query parameters in the URL
@@ -302,10 +402,7 @@ pub fn validate_connect_url(input: &str) -> Result<String, String> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err("credentials in URL are not allowed".into());
     }
-    if url
-        .query_pairs()
-        .any(|(k, _)| SECRET_QUERY_PARAMS.contains(&k.to_ascii_lowercase().as_str()))
-    {
+    if has_secret_url_param(&url) {
         return Err("token query parameters are not allowed; use --token-file".into());
     }
     let host = url.host_str().ok_or("URL has no host")?;
@@ -590,5 +687,147 @@ mod tests {
         assert_eq!(v.connect_tokens, vec![None]);
         assert!(v.warnings.iter().any(|w| w.contains("token for --connect #1 rejected")));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn empty_or_intervening_flags_do_not_misbind_token_file() {
+        let dir = temp_dir("m09-02-stale-bindable");
+        let tok_b = token_file(&dir, "b.tok", b"secret-producer-b");
+
+        for (label, args) in [
+            (
+                "empty connect value",
+                vec!["--connect", "https://producer-a.example", "--connect", "", "--token-file", &tok_b],
+            ),
+            (
+                "empty inline connect",
+                vec!["--connect", "https://producer-a.example", "--connect=", "--token-file", &tok_b],
+            ),
+            (
+                "missing connect value",
+                vec!["--connect", "https://producer-a.example", "--connect", "--token-file", &tok_b],
+            ),
+            (
+                "leading empty connect before valid connect",
+                vec!["--connect", "", "--token-file", &tok_b, "--connect", "https://producer-a.example"],
+            ),
+        ] {
+            let raw = parse(args);
+            assert_eq!(raw.connect[0].token, None, "{label}: raw token misbound");
+            let v = validate(&raw);
+            assert_eq!(v.connect_all, vec!["https://producer-a.example/"], "{label}");
+            assert_eq!(v.connect_tokens, vec![None], "{label}: validated token misbound");
+            assert!(v.warnings.iter().all(|w| !w.contains("secret-producer-b")), "{label}: {:?}", v.warnings);
+        }
+
+        for (label, args) in [
+            (
+                "empty session between connect and token",
+                vec![
+                    "--connect",
+                    "https://producer-a.example",
+                    "--session",
+                    "",
+                    "--token-file",
+                    &tok_b,
+                    "--connect",
+                    "https://producer-b.example",
+                ],
+            ),
+            (
+                "unknown flag between connect and token",
+                vec![
+                    "--connect",
+                    "https://producer-a.example",
+                    "--unknown-flag",
+                    "--token-file",
+                    &tok_b,
+                    "--connect",
+                    "https://producer-b.example",
+                ],
+            ),
+            (
+                "positional arg between connect and token",
+                vec![
+                    "--connect",
+                    "https://producer-a.example",
+                    "positional",
+                    "--token-file",
+                    &tok_b,
+                    "--connect",
+                    "https://producer-b.example",
+                ],
+            ),
+        ] {
+            let raw = parse(args);
+            assert_eq!(raw.connect[0].token, None, "{label}: raw token misbound to producer-a");
+            let v = validate(&raw);
+            assert_eq!(v.connect_tokens, vec![None, None], "{label}: validated token misbound");
+            assert!(v.warnings.iter().all(|w| !w.contains("secret-producer-b")), "{label}: {:?}", v.warnings);
+        }
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn unbound_token_not_applied_when_another_connect_rejected_or_multiple_given() {
+        let dir = temp_dir("m09-02-rejected-connect");
+        let tok_b = token_file(&dir, "b.tok", b"secret-producer-b");
+        let bad_tok = token_file(&dir, "bad.tok", b"invalid token");
+
+        let v_rejected = validate(&parse([
+            "--token-file",
+            &tok_b,
+            "--connect",
+            "https://producer-a.example",
+            "--connect",
+            "http://10.0.0.2:11437",
+        ]));
+        assert_eq!(v_rejected.connect_all, vec!["https://producer-a.example/"]);
+        assert_eq!(v_rejected.connect_tokens, vec![None]);
+        assert!(v_rejected.warnings.iter().any(|w| w.contains("not applied")), "{:?}", v_rejected.warnings);
+        assert!(v_rejected.warnings.iter().all(|w| !w.contains("secret-producer-b")), "{:?}", v_rejected.warnings);
+
+        let v_mixed = validate(&parse([
+            "--token-file",
+            &tok_b,
+            "--connect",
+            "ws://127.0.0.1:8765",
+            "--connect",
+            "https://producer-a.example",
+        ]));
+        assert_eq!(v_mixed.connect_tokens, vec![None, None]);
+        assert!(v_mixed.warnings.iter().any(|w| w.contains("not applied")), "{:?}", v_mixed.warnings);
+
+        let v_bad_bound = validate(&parse([
+            "--connect",
+            "https://producer-a.example",
+            "--token-file",
+            &bad_tok,
+            "--session",
+            "s1",
+            "--token-file",
+            &tok_b,
+        ]));
+        assert_eq!(v_bad_bound.connect_tokens, vec![None]);
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn url_policy_refuses_api_key_and_semicolon_secrets() {
+        for bad in [
+            "http://127.0.0.1:11435/?api_key=abc",
+            "https://node.example/sse?format=ndjson;token=abc",
+            "https://node.example/sse?format=ndjson;API_KEY=abc",
+            "http://127.0.0.1:11435/;token=abc",
+            "http://127.0.0.1:11435/v1/events;api_key=abc",
+            "https://node.example/v1;access_token=abc/events",
+            "http://127.0.0.1:11435/;%74oken=abc",
+        ] {
+            assert!(validate_connect_url(bad).is_err(), "expected error for {bad}");
+        }
+        // Non-secret matrix or query parameters remain allowed.
+        assert!(validate_connect_url("http://127.0.0.1:11435/v1/events;format=ndjson").is_ok());
     }
 }

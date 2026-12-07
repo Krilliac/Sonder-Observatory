@@ -5,7 +5,15 @@
  * every save path (browser download and the desktop `save_export` command)
  * goes through the same check.
  */
-import { MAX_ATTRIBUTE_DEPTH, MAX_ATTRIBUTE_NODES, type ObservatoryEvent } from "../protocol/events";
+import {
+    KNOWN_EVENT_KEYS,
+    KNOWN_PRODUCER_KEYS,
+    KNOWN_SAMPLING_KEYS,
+    MAX_ATTRIBUTE_DEPTH,
+    MAX_ATTRIBUTE_NODES,
+    NULLABLE_ID_FIELDS,
+    type ObservatoryEvent,
+} from "../protocol/events";
 import { filterEvents, type ExportRange } from "./filter";
 import { stripUnsafeControls } from "./svg";
 
@@ -18,6 +26,8 @@ export interface ExportSensitivity {
     toolPayloads: boolean;
     /** Exported events carry credential/secret keys or secret-shaped token values. */
     secrets: boolean;
+    /** True when any payload exceeded the scan depth or node budget (fail-closed). */
+    unverifiedPayloads?: boolean;
     /** Declared capture policy of the source session(s); "unspecified" if absent. */
     capturePolicy: string;
     /** Number of exported tool events with an unredacted payload. */
@@ -174,7 +184,12 @@ function isNonCountToolCalls(value: unknown): boolean {
     return true;
 }
 
-function inspectEventSensitivity(e: ObservatoryEvent): { text: boolean; toolPayload: boolean; secret: boolean } {
+function inspectEventSensitivity(e: ObservatoryEvent): {
+    text: boolean;
+    toolPayload: boolean;
+    secret: boolean;
+    truncated: boolean;
+} {
     const isToolEvent = e.event_type.startsWith("tool.");
     const isTextFieldEvent = TEXT_FIELD_EVENTS.has(e.event_type);
     const seen = new WeakSet<object>();
@@ -182,9 +197,35 @@ function inspectEventSensitivity(e: ObservatoryEvent): { text: boolean; toolPayl
     let text = false;
     let toolPayload = false;
     let secret = false;
+    let truncated = false;
 
-    const visit = (value: unknown, depth: number): void => {
-        if ((text && toolPayload && secret) || depth > SCAN_MAX_DEPTH || nodes >= SCAN_MAX_NODES) {
+    const scanString = (value: unknown): void => {
+        if (!secret && typeof value === "string" && containsSecretValue(value)) {
+            secret = true;
+        }
+    };
+
+    const checkEntry = (rawKey: string, v: unknown, depth: number, inAttributes: boolean): void => {
+        const k = normalizeKey(rawKey);
+        if (!secret && SECRET_KEYS.has(k) && !isRedacted(v)) {
+            secret = true;
+        }
+        if (!text) {
+            const exemptMessages = inAttributes && depth === 0 && k === "messages" && isInferenceChatMessageCount(e);
+            if (!exemptMessages && (TEXT_KEYS.has(k) || (depth === 0 && isTextFieldEvent && k === "text")) && !isRedacted(v)) {
+                text = true;
+            }
+        }
+        if (!toolPayload) {
+            if ((isToolEvent && TOOL_PAYLOAD_KEYS.has(k) && !isRedacted(v)) || (k === "tool_calls" && isNonCountToolCalls(v))) {
+                toolPayload = true;
+            }
+        }
+        visit(v, depth + 1, false);
+    };
+
+    const visit = (value: unknown, depth: number, inAttributes: boolean): void => {
+        if (text && toolPayload && secret) {
             return;
         }
         if (typeof value === "string") {
@@ -199,12 +240,16 @@ function inspectEventSensitivity(e: ObservatoryEvent): { text: boolean; toolPayl
         if (seen.has(value)) {
             return;
         }
+        if (depth > SCAN_MAX_DEPTH || nodes >= SCAN_MAX_NODES) {
+            truncated = true;
+            return;
+        }
         seen.add(value);
         nodes += 1;
 
         if (Array.isArray(value)) {
-            for (let i = 0; i < value.length && nodes < SCAN_MAX_NODES; i += 1) {
-                visit(value[i], depth + 1);
+            for (let i = 0; i < value.length; i += 1) {
+                visit(value[i], depth + 1, false);
                 if (text && toolPayload && secret) {
                     return;
                 }
@@ -213,30 +258,55 @@ function inspectEventSensitivity(e: ObservatoryEvent): { text: boolean; toolPayl
         }
 
         for (const [rawKey, v] of Object.entries(value as Record<string, unknown>)) {
-            const k = normalizeKey(rawKey);
-            if (!secret && SECRET_KEYS.has(k) && !isRedacted(v)) {
-                secret = true;
-            }
-            if (!text) {
-                const exemptMessages = depth === 0 && k === "messages" && isInferenceChatMessageCount(e);
-                if (!exemptMessages && (TEXT_KEYS.has(k) || (depth === 0 && isTextFieldEvent && k === "text")) && !isRedacted(v)) {
-                    text = true;
-                }
-            }
-            if (!toolPayload) {
-                if ((isToolEvent && TOOL_PAYLOAD_KEYS.has(k) && !isRedacted(v)) || (k === "tool_calls" && isNonCountToolCalls(v))) {
-                    toolPayload = true;
-                }
-            }
-            visit(v, depth + 1);
+            checkEntry(rawKey, v, depth, inAttributes);
             if (text && toolPayload && secret) {
                 return;
             }
         }
     };
 
-    visit(e.attributes, 0);
-    return { text, toolPayload, secret };
+    const visitAdditive = (obj: Record<string, unknown>, knownKeys: ReadonlySet<string>): void => {
+        if ((text && toolPayload && secret) || seen.has(obj)) {
+            return;
+        }
+        seen.add(obj);
+        for (const [rawKey, v] of Object.entries(obj)) {
+            if (knownKeys.has(rawKey)) {
+                continue;
+            }
+            checkEntry(rawKey, v, 0, false);
+            if (text && toolPayload && secret) {
+                return;
+            }
+        }
+    };
+
+    // Scan envelope string fields that appear in HTML/Markdown/JSON/SOBS exports.
+    scanString(e.event_id);
+    scanString(e.event_type);
+    scanString(e.session_id);
+    scanString(e.wall_time);
+    for (const field of NULLABLE_ID_FIELDS) {
+        scanString(e[field]);
+    }
+    if (e.producer && typeof e.producer === "object") {
+        scanString(e.producer.name);
+        scanString(e.producer.version);
+        scanString(e.producer.node_id);
+        scanString(e.producer.instance_id);
+        scanString(e.producer.role);
+        scanString(e.producer.stream);
+    }
+
+    visit(e.attributes, 0, true);
+    visitAdditive(e as Record<string, unknown>, KNOWN_EVENT_KEYS);
+    if (e.producer && typeof e.producer === "object") {
+        visitAdditive(e.producer as Record<string, unknown>, KNOWN_PRODUCER_KEYS);
+    }
+    if (e.sampling && typeof e.sampling === "object") {
+        visitAdditive(e.sampling as Record<string, unknown>, KNOWN_SAMPLING_KEYS);
+    }
+    return { text, toolPayload, secret, truncated };
 }
 
 /**
@@ -272,6 +342,7 @@ export function assessExportSensitivity(events: readonly ObservatoryEvent[], ran
     let fullText = capturePolicy.split(",").some((p) => FULL_TEXT_POLICIES.has(p.trim().toLowerCase()));
     let toolPayloadEvents = 0;
     let secretEvents = 0;
+    let unverifiedPayloads = false;
     for (const e of selected) {
         const hit = inspectEventSensitivity(e);
         if (!fullText && hit.text) {
@@ -283,14 +354,18 @@ export function assessExportSensitivity(events: readonly ObservatoryEvent[], ran
         if (hit.secret) {
             secretEvents += 1;
         }
+        if (hit.truncated) {
+            unverifiedPayloads = true;
+        }
     }
     const toolPayloads = toolPayloadEvents > 0;
     const secrets = secretEvents > 0;
     return {
-        sensitive: fullText || toolPayloads || secrets,
+        sensitive: fullText || toolPayloads || secrets || unverifiedPayloads,
         fullText,
         toolPayloads,
         secrets,
+        ...(unverifiedPayloads ? { unverifiedPayloads: true } : {}),
         capturePolicy,
         toolPayloadEvents,
         secretEvents,
@@ -327,6 +402,9 @@ export function sensitiveExportWarning(a: ExportSensitivity): SensitiveExportWar
     }
     if (a.secrets) {
         items.push(`${a.secretEvents} event${a.secretEvents === 1 ? "" : "s"} appear to contain credentials, tokens, or secret keys.`);
+    }
+    if (a.unverifiedPayloads) {
+        items.push("Some event payloads exceeded the sensitivity scan depth or node budget and could not be verified clean.");
     }
     items.push("Treat the exported file like user data: it may contain secrets or personal information.");
     return { title: "This export may contain sensitive data", items, confirmLabel: "Export anyway", cancelLabel: "Cancel" };

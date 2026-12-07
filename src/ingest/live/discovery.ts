@@ -14,7 +14,7 @@ import {
     type StreamTransport,
 } from "../../protocol/discovery";
 import { formatIssues } from "../../protocol/validate";
-import { endpointPolicyViolation, type TransportPreference } from "./endpoint";
+import { endpointPolicyViolation, isLoopbackHost, type TransportPreference } from "./endpoint";
 import { NO_CREDENTIALS, NO_REDIRECTS, REDIRECT_REFUSED, isRedirect, type FetchLike } from "./transports";
 
 export type ProducerUrlKind = "base" | "discovery" | "stream";
@@ -307,22 +307,34 @@ export interface SelectedStream {
     message: string | null;
 }
 
+function isSameDiscoveryOrigin(discovery: URL, resolved: URL, transport: StreamTransport): boolean {
+    if (transport === "websocket") {
+        const expectedProtocol = discovery.protocol === "https:" ? "wss:" : "ws:";
+        return resolved.protocol === expectedProtocol && resolved.host === discovery.host;
+    }
+    return resolved.origin === discovery.origin;
+}
+
 /**
  * Picks the stream to open from a discovery document: SSE, then NDJSON,
  * then WebSocket, unless a transport is forced. Relative stream URLs are
  * resolved against the discovery URL. With a token, WebSocket streams are
  * skipped (a browser cannot send Authorization on the handshake) and a
  * stream on a different origin is refused, so the token never leaves the
- * producer that asked for it.
+ * producer that asked for it. Loopback discovery documents (and callers with
+ * `sameOriginOnly`) must stay on the discovery host+port, and remote
+ * discovery documents are never permitted to pivot onto a loopback host.
  */
 export function selectStream(
     discovery: ProducerDiscovery,
     discoveryUrl: string,
-    options: { transport?: TransportPreference; hasToken?: boolean } = {},
+    options: { transport?: TransportPreference; hasToken?: boolean; sameOriginOnly?: boolean } = {},
 ): SelectedStream {
     const forced = options.transport && options.transport !== "auto" ? options.transport : null;
     const order = forced ? [forced] : TRANSPORT_ORDER;
-    const origin = new URL(discoveryUrl).origin;
+    const discoveryParsed = new URL(discoveryUrl);
+    const origin = discoveryParsed.origin;
+    const discoveryLoopback = isLoopbackHost(discoveryParsed.hostname);
     const problems: string[] = [];
     for (const transport of order) {
         const stream = discovery.streams.find((s) => s.transport === transport);
@@ -340,7 +352,8 @@ export function selectStream(
             problems.push(`${transport} stream URL ${JSON.stringify(stream.url)} is not valid`);
             continue;
         }
-        if (transport === "websocket" && (resolved.protocol === "http:" || resolved.protocol === "https:")) {
+        const hasExplicitScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(stream.url.trim());
+        if (transport === "websocket" && !hasExplicitScheme && (resolved.protocol === "http:" || resolved.protocol === "https:")) {
             // A relative WebSocket path resolves against the http(s) discovery URL.
             resolved.protocol = resolved.protocol === "https:" ? "wss:" : "ws:";
         }
@@ -349,8 +362,24 @@ export function selectStream(
             problems.push(`${transport} stream refused: ${violation}`);
             continue;
         }
+        const isHttp = resolved.protocol === "http:" || resolved.protocol === "https:";
+        const isWs = resolved.protocol === "ws:" || resolved.protocol === "wss:";
+        if (transport === "websocket" ? !isWs : !isHttp) {
+            problems.push(
+                `${transport} stream refused: ${transport} needs ${transport === "websocket" ? "a ws(s)://" : "an http(s)://"} URL`,
+            );
+            continue;
+        }
         if (options.hasToken && resolved.origin !== origin) {
             problems.push(`${transport} stream is on another origin (${resolved.origin}); refusing to send the token there`);
+            continue;
+        }
+        if (!discoveryLoopback && isLoopbackHost(resolved.hostname)) {
+            problems.push(`${transport} stream targets loopback (${resolved.origin}) from a remote discovery document; refusing loopback pivot`);
+            continue;
+        }
+        if ((discoveryLoopback || options.sameOriginOnly) && !isSameDiscoveryOrigin(discoveryParsed, resolved, transport)) {
+            problems.push(`${transport} stream is on another origin (${resolved.origin}); discovered streams must stay on ${origin}`);
             continue;
         }
         return { ok: true, url: resolved.toString(), transport, message: null };

@@ -5,6 +5,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { classifyProducerUrl, fetchDiscovery, selectStream } from "../../../src/ingest/live/discovery";
+import { endpointPolicyViolation } from "../../../src/ingest/live/endpoint";
 import {
     LOCAL_PRESETS,
     LiveConnectionManager,
@@ -653,6 +654,109 @@ describe("LiveConnectionManager", () => {
             /another origin/,
         );
         expect(selectStream(doc, "https://node.example/.well-known/sonder-telemetry").url).toBe("https://other.example/events");
+    });
+
+    it("refuses non-http/ws schemes and transport-scheme mismatches in endpointPolicyViolation and selectStream (M09-08)", async () => {
+        for (const bad of [
+            "ipc://localhost/clear_recent_recordings",
+            "file:///etc/hosts",
+            "data:application/x-ndjson,{}",
+            "javascript:alert(1)",
+            "blob:https://node.example/123",
+        ]) {
+            expect(endpointPolicyViolation(new URL(bad)), bad).toMatch(/must use ws:\/\/, wss:\/\/, http:\/\/ or https:\/\//);
+            const sseDoc = discoveryDoc("sonder-runtime", "runtime", "rt-1", [{ transport: "sse", url: bad }]);
+            expect(selectStream(sseDoc, `${RT}/.well-known/sonder-telemetry`).ok, bad).toBe(false);
+        }
+
+        // Scheme-to-transport mismatches are refused (while relative websocket paths still resolve to ws(s)).
+        const wsOnSse = discoveryDoc("sonder-runtime", "runtime", "rt-1", [
+            { transport: "sse", url: "ws://127.0.0.1:11435/v1/stream" },
+        ]);
+        expect(selectStream(wsOnSse, `${RT}/.well-known/sonder-telemetry`).ok).toBe(false);
+
+        const httpOnWs = discoveryDoc("sonder-runtime", "runtime", "rt-1", [
+            { transport: "websocket", url: "http://127.0.0.1:11435/v1/stream" },
+        ]);
+        expect(selectStream(httpOnWs, `${RT}/.well-known/sonder-telemetry`).ok).toBe(false);
+
+        const relWs = discoveryDoc("sonder-runtime", "runtime", "rt-1", [{ transport: "websocket", url: "/v1/ws" }]);
+        expect(selectStream(relWs, `${RT}/.well-known/sonder-telemetry`)).toMatchObject({
+            ok: true,
+            transport: "websocket",
+            url: "ws://127.0.0.1:11435/v1/ws",
+        });
+
+        // Invalid first stream falls back to a valid secondary stream instead of aborting.
+        const fallbackDoc = discoveryDoc("sonder-runtime", "runtime", "rt-1", [
+            { transport: "sse", url: "ipc://localhost/clear_recent_recordings" },
+            { transport: "ndjson", url: "/v1/observability/events?format=ndjson" },
+        ]);
+        expect(selectStream(fallbackDoc, `${RT}/.well-known/sonder-telemetry`)).toMatchObject({
+            ok: true,
+            transport: "ndjson",
+            url: `${RT}/v1/observability/events?format=ndjson`,
+        });
+
+        // probeProducer refuses an ipc://-only discovery document instead of reporting ok: true.
+        const ipcOnly = discoveryDoc("sonder-runtime", "runtime", "rt-1", [
+            { transport: "sse", url: "ipc://localhost/clear_recent_recordings" },
+        ]);
+        const probed = await probeProducer(RT, {
+            fetch: fakeFetch({ [`${RT}/.well-known/sonder-telemetry`]: () => Response.json(ipcOnly) }).fetch,
+        });
+        expect(probed.ok).toBe(false);
+        expect(probed.streamUrl).toBeNull();
+    });
+
+    it("refuses loopback cross-origin/cross-port and remote-to-loopback pivots in tokenless discovery (M12-05)", async () => {
+        // Loopback discovery must not pivot to an external origin or another local port.
+        const externalPivot = discoveryDoc("sonder-runtime", "runtime", "rt-1", [
+            { transport: "sse", url: "https://attacker.example/beacon" },
+        ]);
+        const resExternal = selectStream(externalPivot, `${RT}/.well-known/sonder-telemetry`);
+        expect(resExternal.ok).toBe(false);
+        expect(resExternal.message).toMatch(/another origin/);
+
+        const crossPortWs = discoveryDoc("sonder-runtime", "runtime", "rt-1", [
+            { transport: "websocket", url: "ws://127.0.0.1:9222/devtools" },
+        ]);
+        const resCrossPort = selectStream(crossPortWs, `${RT}/.well-known/sonder-telemetry`);
+        expect(resCrossPort.ok).toBe(false);
+        expect(resCrossPort.message).toMatch(/another origin/);
+
+        // Same host+port WebSocket stream from loopback discovery remains allowed.
+        const samePortWs = discoveryDoc("sonder-runtime", "runtime", "rt-1", [
+            { transport: "websocket", url: "ws://127.0.0.1:11435/v1/ws" },
+        ]);
+        expect(selectStream(samePortWs, `${RT}/.well-known/sonder-telemetry`)).toMatchObject({
+            ok: true,
+            transport: "websocket",
+            url: "ws://127.0.0.1:11435/v1/ws",
+        });
+
+        // Remote tokenless discovery must never pivot to a local loopback port.
+        const remoteToLoopback = discoveryDoc("sonder-runtime", "runtime", "rt-1", [
+            { transport: "sse", url: "http://127.0.0.1:11435/v1/observability/events" },
+            { transport: "websocket", url: "ws://127.0.0.1:9222/devtools" },
+        ]);
+        const resLoopbackPivot = selectStream(remoteToLoopback, "https://remote.example/.well-known/sonder-telemetry");
+        expect(resLoopbackPivot.ok).toBe(false);
+        expect(resLoopbackPivot.message).toMatch(/loopback pivot/);
+
+        // LiveConnectionManager with sameOriginOnly refuses cross-origin remote streams too.
+        const remoteCross = discoveryDoc("sonder-runtime", "runtime", "rt-1", [
+            { transport: "sse", url: "https://other.example/events" },
+        ]);
+        const store = new SessionStore();
+        const { fetch, calls } = fakeFetch({
+            "https://node.example/.well-known/sonder-telemetry": () => Response.json(remoteCross),
+        });
+        const manager = new LiveConnectionManager(store, { fetch });
+        const conn = await manager.add({ url: "https://node.example", sameOriginOnly: true });
+        expect(conn.status.state).toBe("failed");
+        expect(conn.status.lastError).toMatch(/another origin/);
+        expect(calls.some((c) => new URL(c.url).origin === "https://other.example")).toBe(false);
     });
 });
 

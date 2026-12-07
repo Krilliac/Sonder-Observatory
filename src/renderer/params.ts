@@ -20,6 +20,7 @@ import {
     SECRET_QUERY_PARAMS,
     findSecretQueryParams,
     isAutoConnectAllowedUrl,
+    stripSecretPathParams,
     stripSecretQueryParams,
 } from "../ingest/live/endpoint";
 import { parseTheme, type ThemeName } from "./theme";
@@ -87,6 +88,11 @@ export function redactUrlSecrets(url: string): string {
     if (parsed.username !== "" || parsed.password !== "") {
         parsed.username = "";
         parsed.password = "";
+        changed = true;
+    }
+    const strippedPath = stripSecretPathParams(parsed.pathname);
+    if (strippedPath.changed) {
+        parsed.pathname = strippedPath.pathname;
         changed = true;
     }
     const stripped = stripSecretQueryParams(parsed.search);

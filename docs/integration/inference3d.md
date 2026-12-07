@@ -444,8 +444,9 @@ cursor again, like the Agents topology (docs/integration/topology.md).
 ## Accessibility and motion
 
 - The canvas is `role="img"` with a text summary; the "Scene entities" table
-  lists every entity with kind, place, state, measures and evidence count,
-  and is the keyboard path (buttons). Camera buttons rotate, tilt, zoom and
+  lists every drawn entity with kind, place, state, measures and evidence
+  count, and is the keyboard path (buttons). Entities the scene bounds leave
+  out (see Bounds) are not in the table; the summary then says so. Camera buttons rotate, tilt, zoom and
   reset; "Token alternatives" switches to the close view of the candidates
   (a cut, not a camera move) when there is more than one row of them. The
   mouse wheel scrolls the page (Ctrl/Cmd + wheel zooms).
@@ -457,10 +458,56 @@ cursor again, like the Agents topology (docs/integration/topology.md).
 
 ## Bounds
 
-At most 160 recent output events, 40 recent token-candidate entries, every
-active request plus the 120 most recent finished requests are drawn
-(`omittedFinished` is reported in the summary); stage counts use every
-request. The token alternatives keep the last 32 tokens with candidates per
+At most 160 recent output events and 40 recent token-candidate entries are
+drawn. The scene entities are bounded too (`src/inference3d/derive.ts`);
+what a bound currently leaves out is counted in a field of the model, which
+is absent when nothing is left out (`omittedFinished` is always present, 0
+for none):
+
+| Entity | Bound | Kept | Field |
+| --- | --- | --- | --- |
+| Finished requests | `MAX_FINISHED` 120 | the most recent | `omittedFinished` |
+| Requests in flight | `MAX_ACTIVE_REQUESTS` 128 | the most recent | `omittedActive` |
+| Layer planes (reported and structure together) | `MAX_REPORTED_LAYERS` 512 | the first reported | `omittedLayers` |
+| Operators | `MAX_OPERATORS` 256 | the first reported | `omittedOperators` |
+| Lanes (node, model) | `MAX_LANES` 64 | those with requests in flight first (most first), then the most recently active | `omittedLanes` |
+
+Stage counts use every request, drawn or not, and a request of a lane that
+is not drawn is not drawn either (it is counted in `omittedActive` or
+`omittedFinished`). A model's structure planes
+are all or nothing: they are drawn only when its layer count is at most
+`MAX_STRUCTURE_LAYERS` (512) and all of its planes fit in what is left of
+the 512 after the reported planes and the structure planes of the models
+before it; otherwise none is drawn and the whole layer count is added to
+`omittedLayers` (less its reported planes that are already counted there),
+because the first k planes of a model would read as a k-layer model.
+
+`omittedLayers` and `omittedOperators` count the distinct ids that are left
+out now, not events. A plane stops being counted when its model is unloaded
+(the model's drawn planes go at the same time) and when the plane is drawn
+after all, so a reload starts from what the scene holds then. Operators are
+not tied to a model: they stay, drawn or counted, after an unload. At most
+4,096 left-out ids of each kind are remembered (`MAX_OMITTED_ID_TRACK`).
+Past that a further id cannot be told from a repeat and is not counted, so
+the count is a lower bound; the model then carries
+`omittedLayersAtLeast` / `omittedOperatorsAtLeast`, and the summary says
+"of at least": `256 of at least 4352 operator(s) drawn`.
+Once set, it applies whenever a left-out count is shown for the rest of the
+session, even after an unload: an id past the cap was never remembered, so
+it cannot be cleared.
+
+The canvas summary says each drawn count once, beside its total, and only
+for what was left out: `64 of 70 lane(s) drawn, on 64 node(s)`,
+`300 request(s) in flight (128 drawn)`, `512 of 600 layer plane(s) drawn`,
+`256 of 300 operator(s) drawn`, `N finished request(s) not drawn`.
+When requests (in flight or finished), lanes, layer planes or operators
+were left out it ends with "Some entities are left out to keep the view
+responsive; the table below lists only the ones that are drawn."; otherwise
+with "The table below lists every entity." (the table lists the requests of
+the model, so finished requests that are left out are missing from it
+too). Tests: `tests/inference3d/bounds.test.ts`.
+
+The token alternatives keep the last 32 tokens with candidates per
 request, for the 128 requests with the most recent candidates events
 (`MAX_RIDGE_REQUESTS`). They are kept apart from the 40 token-candidate
 entries, so interleaved requests do not shorten each other's ridge. The

@@ -54,16 +54,42 @@ export const MAX_CHUNKS = 160;
 export const MAX_TOKENS = 40;
 /** Maximum alternative candidates kept per token after sorting by probability. */
 export const MAX_ALTERNATIVES = 16;
-/** Finished requests kept in the scene; active ones are always kept. */
+/** Finished requests kept in the scene. */
 export const MAX_FINISHED = 120;
+/** Most recent active requests kept in the scene; older active ones are counted in omittedActive. */
+export const MAX_ACTIVE_REQUESTS = 128;
 /** Most distinct physical KV model_id entries retained per producer stream; older entries are evicted and counted. */
 export const MAX_KV_PHYSICAL = 64;
 const MAX_PROBABILITY = 1 + 1e-6;
 const MAX_EVIDENCE = 60;
 const EVIDENCE_HEAD = 5;
 const MAX_STAGE_TRANSITIONS = 64;
-/** Most layers a model's layer count alone is drawn as planes for; a larger count draws none. */
+/** Most layers a model's layer count alone is drawn as planes for; a larger count draws none (all are counted in omittedLayers). */
 export const MAX_STRUCTURE_LAYERS = 512;
+/**
+ * Most total layer planes (reported + structure) kept in the scene. Reported planes past it are counted in
+ * omittedLayers; a model's structure planes are drawn only when all of them fit (else all are counted).
+ */
+export const MAX_REPORTED_LAYERS = 512;
+/** Most distinct operator entities kept in the scene. */
+export const MAX_OPERATORS = 256;
+/** Most distinct (node, model) lanes kept in the scene. */
+export const MAX_LANES = 64;
+/**
+ * Most distinct left-out layer plane ids, and most distinct left-out operator ids, that are remembered. Past it
+ * further ids are not told apart from repeats, so they are not counted: the count is then a lower bound
+ * (omittedLayersAtLeast / omittedOperatorsAtLeast).
+ */
+export const MAX_OMITTED_ID_TRACK = 4096;
+
+/** What is remembered of a reported layer plane that was left out: enough to drop, rename and match it like a drawn one. */
+interface OmittedLayer {
+    stream: string;
+    model: string | null;
+    modelInstanceId: string | null;
+    layer: number;
+    owner: LoadedModel | null;
+}
 
 /**
  * True when a layer plane belongs to a loaded model: on its stream, of its name and not of another model instance
@@ -157,6 +183,14 @@ export interface DeriveOptions {
     followLive?: boolean;
     /** Most recent finished requests to keep (default MAX_FINISHED). */
     maxFinished?: number;
+    /** Most recent active requests to keep (default MAX_ACTIVE_REQUESTS). */
+    maxActive?: number;
+    /** Most total layer planes to keep (default MAX_REPORTED_LAYERS). */
+    maxLayers?: number;
+    /** Most distinct operator entities to keep (default MAX_OPERATORS). */
+    maxOperators?: number;
+    /** Most distinct (node, model) lanes to keep (default MAX_LANES). */
+    maxLanes?: number;
 }
 
 function num(v: unknown): number | null {
@@ -320,8 +354,22 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     const stageEvents = new Map<StageId, { count: number; recent: number; evidence: string[] }>();
     const kv = new Map<string, KvPool>();
     const physStates = new Map<string, PhysicalPoolState>();
+    const maxFinished = Math.max(0, Math.floor(options.maxFinished ?? MAX_FINISHED));
+    const maxActive = Math.max(0, Math.floor(options.maxActive ?? MAX_ACTIVE_REQUESTS));
+    const maxLayers = Math.max(0, Math.floor(options.maxLayers ?? MAX_REPORTED_LAYERS));
+    const maxOperators = Math.max(0, Math.floor(options.maxOperators ?? MAX_OPERATORS));
+    const maxLanes = Math.max(0, Math.floor(options.maxLanes ?? MAX_LANES));
     const layers = new Map<string, LayerEntity>();
+    /** Reported planes that are currently left out, by the id the plane would have. Never holds the id of a drawn plane. */
+    const omittedLayerIds = new Map<string, OmittedLayer>();
+    /** True once a left-out plane could not be remembered (MAX_OMITTED_ID_TRACK): the count is a lower bound from then on. */
+    let omittedLayerOverflow = false;
+    /** Structure planes left out (whole models), less those already counted as reported planes. */
+    let omittedStructureLayers = 0;
     const operators = new Map<string, OperatorEntity>();
+    const omittedOperatorIds = new Set<string>();
+    /** True once a left-out operator could not be remembered (MAX_OMITTED_ID_TRACK): the count is a lower bound from then on. */
+    let omittedOperatorOverflow = false;
     const chunks: ChunkEntity[] = [];
     const tokens: TokenCandidates[] = [];
     let synthetic = false;
@@ -447,9 +495,17 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     /**
      * A model that was unloaded takes its planes with it: the planes it owns and those of its model instance
      * ID, whether their events name the model or carry the ID alone. Timing of an unloaded instance draws
-     * nothing, before or after the unload. Planes of events that tell no model at all stay.
+     * nothing, before or after the unload. Planes of events that tell no model at all stay. Its planes that were
+     * left out go the same way: they are no longer counted as left out.
      */
     const dropLayers = (stream: string, gone: LoadedModel | null, goneId: string | null): void => {
+        for (const [id, o] of omittedLayerIds) {
+            if ((gone !== null && o.owner === gone) || (goneId !== null && o.stream === stream && o.modelInstanceId === goneId)) {
+                omittedLayerIds.delete(id);
+            }
+        }
+        // omittedLayerOverflow stays set: an id past the cap was never remembered, so it
+        // may belong to a model that is still loaded, and "at least" stays true.
         for (const [id, owner] of layerOwner) {
             if (owner === gone) {
                 layerOwner.delete(id);
@@ -660,6 +716,17 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                             layerOwner.delete(oldId);
                             layers.set(newId, { ...old, id: newId, modelInstanceId: owner.modelInstanceId });
                             layerOwner.set(newId, owner);
+                            omittedLayerIds.delete(newId);
+                        }
+                    }
+                    // The same for its planes that were left out: one plane is not counted under both ids.
+                    for (const [oldId, o] of [...omittedLayerIds]) {
+                        if (o.owner === owner && o.model !== null && o.modelInstanceId === null) {
+                            const newId = tupleKey("layer", stream, owner.modelInstanceId, String(o.layer));
+                            omittedLayerIds.delete(oldId);
+                            if (!layers.has(newId)) {
+                                omittedLayerIds.set(newId, { ...o, modelInstanceId: owner.modelInstanceId });
+                            }
                         }
                     }
                 }
@@ -668,41 +735,53 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                     nameKeyed.add(owner);
                 }
                 let l = layers.get(id);
-                if (!l) {
-                    l = {
-                        id,
-                        stream,
-                        model: named,
-                        modelInstanceId,
-                        structure: false,
-                        layer: index,
-                        layerCount: null,
-                        events: 0,
-                        lastDurationMs: null,
-                        totalDurationMs: 0,
-                        activationRms: null,
-                        attentionEntropy: null,
-                        ratePerSec: 0,
-                        evidence: [],
-                    };
-                    layers.set(id, l);
+                if (!l && layers.size >= maxLayers) {
+                    if (!omittedLayerIds.has(id)) {
+                        if (omittedLayerIds.size < MAX_OMITTED_ID_TRACK) {
+                            omittedLayerIds.set(id, { stream, model: named, modelInstanceId, layer: index, owner });
+                        } else {
+                            omittedLayerOverflow = true;
+                        }
+                    }
+                } else {
+                    if (!l) {
+                        // Left out before (the scene was full) and drawn now: no longer counted as left out.
+                        omittedLayerIds.delete(id);
+                        l = {
+                            id,
+                            stream,
+                            model: named,
+                            modelInstanceId,
+                            structure: false,
+                            layer: index,
+                            layerCount: null,
+                            events: 0,
+                            lastDurationMs: null,
+                            totalDurationMs: 0,
+                            activationRms: null,
+                            attentionEntropy: null,
+                            ratePerSec: 0,
+                            evidence: [],
+                        };
+                        layers.set(id, l);
+                    }
+                    if (owner) {
+                        layerOwner.set(id, owner);
+                    }
+                    l.events += 1;
+                    l.layerCount = int(e.attributes.layer_count) ?? l.layerCount;
+                    const d = num(e.attributes.duration_ms);
+                    if (d !== null) {
+                        l.lastDurationMs = d;
+                        l.totalDurationMs += d;
+                    }
+                    l.activationRms = num(e.attributes.activation_rms) ?? l.activationRms;
+                    l.attentionEntropy = num(e.attributes.attention_entropy) ?? l.attentionEntropy;
+                    if (recent) {
+                        l.ratePerSec += 1;
+                    }
+                    pushEvidence(l.evidence, e.event_id);
                 }
-                if (owner) {
-                    layerOwner.set(id, owner);
-                }
-                l.events += 1;
-                l.layerCount = int(e.attributes.layer_count) ?? l.layerCount;
-                const d = num(e.attributes.duration_ms);
-                if (d !== null) {
-                    l.lastDurationMs = d;
-                    l.totalDurationMs += d;
-                }
-                l.activationRms = num(e.attributes.activation_rms) ?? l.activationRms;
-                l.attentionEntropy = num(e.attributes.attention_entropy) ?? l.attentionEntropy;
-                if (recent) {
-                    l.ratePerSec += 1;
-                }
-                pushEvidence(l.evidence, e.event_id);
             }
         } else if (t.startsWith("backend.operator.")) {
             f.operatorEvents += 1;
@@ -712,19 +791,29 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 const layer = int(e.attributes.layer);
                 const id = tupleKey("operator", stream, name, String(layer ?? "-"));
                 let o = operators.get(id);
-                if (!o) {
-                    o = { id, stream, operator: name, layer, events: 0, totalDurationMs: null, ratePerSec: 0, evidence: [] };
-                    operators.set(id, o);
+                if (!o && operators.size >= maxOperators) {
+                    if (!omittedOperatorIds.has(id)) {
+                        if (omittedOperatorIds.size < MAX_OMITTED_ID_TRACK) {
+                            omittedOperatorIds.add(id);
+                        } else {
+                            omittedOperatorOverflow = true;
+                        }
+                    }
+                } else {
+                    if (!o) {
+                        o = { id, stream, operator: name, layer, events: 0, totalDurationMs: null, ratePerSec: 0, evidence: [] };
+                        operators.set(id, o);
+                    }
+                    o.events += 1;
+                    const d = num(e.attributes.duration_ms);
+                    if (d !== null) {
+                        o.totalDurationMs = (o.totalDurationMs ?? 0) + d;
+                    }
+                    if (recent) {
+                        o.ratePerSec += 1;
+                    }
+                    pushEvidence(o.evidence, e.event_id);
                 }
-                o.events += 1;
-                const d = num(e.attributes.duration_ms);
-                if (d !== null) {
-                    o.totalDurationMs = (o.totalDurationMs ?? 0) + d;
-                }
-                if (recent) {
-                    o.ratePerSec += 1;
-                }
-                pushEvidence(o.evidence, e.event_id);
             }
         }
 
@@ -995,6 +1084,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
 
     // ----- lanes (node x model), resolved after the pass so late route/model facts apply
     const laneMap = new Map<string, Lane>();
+    const laneStats = new Map<string, { active: number; lastNs: number }>();
     for (const w of requests.values()) {
         const { model, source } = modelFor(w, w.entity.stream, sessionModel, instanceModel);
         const node = w.entity.nodeId;
@@ -1003,6 +1093,14 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         if (!lane) {
             lane = { key, nodeId: node, model, modelSource: source, producers: [], roles: [], deviceIds: [], index: 0, nodeIndex: 0, requests: 0 };
             laneMap.set(key, lane);
+            laneStats.set(key, { active: 0, lastNs: w.entity.lastNs });
+        }
+        const stat = laneStats.get(key)!;
+        if (w.entity.state === "active") {
+            stat.active += 1;
+        }
+        if (w.entity.lastNs > stat.lastNs) {
+            stat.lastNs = w.entity.lastNs;
         }
         if (lane.modelSource === "unknown" || lane.modelSource === "model_instance_id") {
             lane.modelSource = source;
@@ -1021,7 +1119,30 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         w.entity.laneKey = key;
         w.entity.model = model;
     }
-    const lanes = [...laneMap.values()].sort((a, b) => a.nodeId.localeCompare(b.nodeId) || a.model.localeCompare(b.model));
+    const allLanes = [...laneMap.values()];
+    let omittedLanes = 0;
+    let keptLanes: Lane[];
+    if (allLanes.length <= maxLanes) {
+        keptLanes = allLanes;
+    } else {
+        keptLanes = allLanes
+            .sort((a, b) => {
+                const sa = laneStats.get(a.key)!;
+                const sb = laneStats.get(b.key)!;
+                return (
+                    (sb.active > 0 ? 1 : 0) - (sa.active > 0 ? 1 : 0) ||
+                    sb.active - sa.active ||
+                    sb.lastNs - sa.lastNs ||
+                    b.requests - a.requests ||
+                    a.nodeId.localeCompare(b.nodeId) ||
+                    a.model.localeCompare(b.model)
+                );
+            })
+            .slice(0, maxLanes);
+        omittedLanes = allLanes.length - keptLanes.length;
+    }
+    const lanes = keptLanes.sort((a, b) => a.nodeId.localeCompare(b.nodeId) || a.model.localeCompare(b.model));
+    const keptLaneKeys = new Set(lanes.map((l) => l.key));
     const nodes = [...new Set(lanes.map((l) => l.nodeId))];
     lanes.forEach((l, i) => {
         l.index = i;
@@ -1029,9 +1150,23 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     });
 
     const allRequests = [...requests.values()].map((w) => w.entity).sort((a, b) => a.startNs - b.startNs || a.id.localeCompare(b.id));
-    const finished = allRequests.filter((r) => r.state !== "active").sort((a, b) => (b.endNs ?? b.lastNs) - (a.endNs ?? a.lastNs));
-    const keepFinished = new Set(finished.slice(0, options.maxFinished ?? MAX_FINISHED));
-    const requestList = allRequests.filter((r) => r.state === "active" || keepFinished.has(r));
+    const allActive = allRequests.filter((r) => r.state === "active");
+    const allFinished = allRequests.filter((r) => r.state !== "active");
+    const keepActive = new Set(
+        allActive
+            .filter((r) => keptLaneKeys.has(r.laneKey))
+            .sort((a, b) => b.lastNs - a.lastNs || b.startNs - a.startNs || b.id.localeCompare(a.id))
+            .slice(0, maxActive),
+    );
+    const keepFinished = new Set(
+        allFinished
+            .filter((r) => keptLaneKeys.has(r.laneKey))
+            .sort((a, b) => (b.endNs ?? b.lastNs) - (a.endNs ?? a.lastNs))
+            .slice(0, maxFinished),
+    );
+    const omittedActive = allActive.length - keepActive.size;
+    const omittedFinished = allFinished.length - keepFinished.size;
+    const requestList = allRequests.filter((r) => keepActive.has(r) || keepFinished.has(r));
     for (const c of chunks) {
         if (c.requestEntityId) {
             c.laneKey = requests.get(c.requestEntityId)?.entity.laneKey ?? null;
@@ -1099,11 +1234,34 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     loadedList.forEach((m, i) => {
         // Only where there is a layer to link and nothing reported to draw: a model no model file names, a model
         // with layer events of its own, and a stream whose layer events name no model keep what they have today.
-        if (modelLinks.matches[i] === null || m.totalLayers === null || m.totalLayers > MAX_STRUCTURE_LAYERS || owners.has(m) || unowned.has(m.stream)) {
+        if (modelLinks.matches[i] === null || m.totalLayers === null || owners.has(m) || unowned.has(m.stream)) {
             return;
+        }
+        // All or nothing, for a count past MAX_STRUCTURE_LAYERS and for one that does not fit in what is left of
+        // the scene: the first k planes of a model would read as a k-layer model. Either way the planes are counted.
+        if (m.totalLayers > MAX_STRUCTURE_LAYERS || m.totalLayers > maxLayers - layers.size) {
+            // Its reported planes that were left out are among these planes: each is counted once. Timing that
+            // carries the model instance ID alone is the model's by its owner (its id is the stream's, not the name's).
+            let counted = 0;
+            for (const o of omittedLayerIds.values()) {
+                const named = o.stream === m.stream && o.model !== null && (o.modelInstanceId ?? o.model) === (m.modelInstanceId ?? m.name);
+                if ((o.owner === m || named) && o.layer < m.totalLayers) {
+                    counted += 1;
+                }
+            }
+            omittedStructureLayers += m.totalLayers - counted;
+            return;
+        }
+        // Its planes are drawn: those of its reported planes that were left out under another id (timing that
+        // carries the model instance ID alone) are among them and are no longer counted.
+        for (const [oldId, o] of [...omittedLayerIds]) {
+            if (o.owner === m && o.layer < m.totalLayers) {
+                omittedLayerIds.delete(oldId);
+            }
         }
         for (let index = 0; index < m.totalLayers; index += 1) {
             const id = tupleKey("layer", m.stream, m.modelInstanceId ?? m.name, String(index));
+            omittedLayerIds.delete(id);
             layers.set(id, {
                 id,
                 stream: m.stream,
@@ -1237,6 +1395,11 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         }
     }
 
+    // Past MAX_OMITTED_ID_TRACK the left-out ids that were not remembered are not counted (a repeat cannot be told
+    // from a new one): the count is then a lower bound, and the model says so.
+    const omittedLayers = omittedLayerIds.size + omittedStructureLayers;
+    const omittedOperators = omittedOperatorIds.size;
+
     return {
         nowNs,
         stages,
@@ -1248,7 +1411,13 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         lanes,
         nodes,
         requests: requestList,
-        omittedFinished: allRequests.length - requestList.length,
+        omittedFinished,
+        ...(omittedActive > 0 ? { omittedActive } : {}),
+        ...(omittedLayers > 0 ? { omittedLayers } : {}),
+        ...(omittedLayers > 0 && omittedLayerOverflow ? { omittedLayersAtLeast: true } : {}),
+        ...(omittedOperators > 0 ? { omittedOperators } : {}),
+        ...(omittedOperators > 0 && omittedOperatorOverflow ? { omittedOperatorsAtLeast: true } : {}),
+        ...(omittedLanes > 0 ? { omittedLanes } : {}),
         chunks: chunks.slice(-MAX_CHUNKS),
         kvPools: [...kv.values()].sort((a, b) => a.nodeId.localeCompare(b.nodeId) || a.stream.localeCompare(b.stream)),
         layers: [...layers.values()].sort(layerOrder),

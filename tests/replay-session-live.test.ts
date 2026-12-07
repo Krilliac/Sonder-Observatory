@@ -3,6 +3,7 @@ import type { ObservatoryEvent } from "../src/protocol/events";
 import type { RejectedLine } from "../src/recording/ndjson";
 import { findSequenceGaps, orderEvents } from "../src/replay/order";
 import { SessionStore } from "../src/replay/session";
+import { sequenceGapNotice } from "../src/renderer/statusChrome";
 import { makeEvent } from "./helpers";
 
 function ev(i: number, extra: Partial<ObservatoryEvent> = {}): ObservatoryEvent {
@@ -186,5 +187,75 @@ describe("live SessionStore array identity", () => {
         expect(second).toHaveLength(2);
         store.append(Array.from({ length: 60 }, (_, i) => ev(10 + i)));
         expect(store.events.length).toBeLessThanOrEqual(50);
+    });
+});
+
+describe("SessionStore sequence gap scaling and bounds (M09-07)", () => {
+    it("bounds per-stream tracked gaps and avoids O(N^2) shifts on descending and interior-split sequences", () => {
+        // Small out-of-order descending + interior-split workload must remain exact vs findSequenceGaps.
+        const smallStore = new SessionStore();
+        smallStore.reset("file", "small-desc.sobs");
+        const smallEvents: ObservatoryEvent[] = [];
+        for (let i = 0; i < 200; i += 1) {
+            smallEvents.push(ev(i, { event_id: `sd-${i}`, mono_ns: i * 1000, sequence: (200 - i) * 2 }));
+        }
+        // Fill some interior gaps out of order.
+        for (let i = 0; i < 50; i += 1) {
+            smallEvents.push(ev(200 + i, { event_id: `si-${i}`, mono_ns: (200 + i) * 1000, sequence: i * 4 + 3 }));
+        }
+        smallStore.append(smallEvents);
+        expect(smallStore.gaps).toEqual(findSequenceGaps(smallStore.events));
+
+        // Large descending gapped stream (increasing mono_ns, descending even sequences) must stay bounded and fast.
+        const n = 20_000;
+        const descEvents: ObservatoryEvent[] = Array.from({ length: n }, (_, i) =>
+            ev(i, { event_id: `d-${i}`, mono_ns: i * 1000, sequence: (n - i) * 2 }),
+        );
+        const descStore = new SessionStore();
+        descStore.reset("file", "desc.sobs");
+        descStore.append(descEvents);
+        expect(descStore.gaps.length).toBeLessThanOrEqual(4096);
+        expect(descStore.gaps.length).toBeGreaterThan(0);
+        // The cut is reported, and the warning text says its numbers are lower bounds.
+        expect(smallStore.gapsTruncated).toBe(false);
+        expect(sequenceGapNotice(smallStore)).toMatch(/^\d+ sequence number\(s\) missing across \d+ gap\(s\): possible dropped telemetry$/);
+        expect(descStore.gaps).toHaveLength(4096);
+        expect(descStore.gapsTruncated).toBe(true);
+        expect(sequenceGapNotice(descStore)).toBe(
+            "at least 4096 sequence number(s) missing across more than 4096 gap(s): possible dropped telemetry (counting stops after 4096 gaps per stream)",
+        );
+        expect(sequenceGapNotice(new SessionStore())).toBeNull();
+        // Reported gaps are sorted ascending and disjoint.
+        for (let i = 1; i < descStore.gaps.length; i += 1) {
+            expect(descStore.gaps[i]!.from).toBeGreaterThan(descStore.gaps[i - 1]!.to);
+        }
+
+        // Large interior-split stream (0, 2*n, then 2, 4, 6, ... splitting gap[0] repeatedly).
+        const splitEvents: ObservatoryEvent[] = [
+            ev(0, { event_id: "sp-lo", mono_ns: 0, sequence: 0 }),
+            ev(1, { event_id: "sp-hi", mono_ns: 1000, sequence: n * 2 }),
+            ...Array.from({ length: n - 2 }, (_, i) =>
+                ev(i + 2, { event_id: `sp-${i}`, mono_ns: (i + 2) * 1000, sequence: (i + 1) * 2 }),
+            ),
+        ];
+        const splitStore = new SessionStore();
+        splitStore.reset("file", "split.sobs");
+        splitStore.append(splitEvents);
+        expect(splitStore.gaps.length).toBeLessThanOrEqual(4096);
+        expect(splitStore.gaps[0]).toMatchObject({ from: 1, to: 1 });
+
+        // Live retention eviction over descending gapped sequences stays bounded and matches retained window up to cap.
+        const liveStore = new SessionStore({ maxLiveEvents: 6000 });
+        liveStore.reset("live", "http://127.0.0.1:11437/events");
+        for (let b = 0; b < 8; b += 1) {
+            const batch = Array.from({ length: 1000 }, (_, j) => {
+                const idx = b * 1000 + j;
+                return ev(idx, { event_id: `ld-${idx}`, mono_ns: idx * 1000, sequence: (20_000 - idx) * 2 });
+            });
+            liveStore.append(batch);
+        }
+        expect(liveStore.droppedByRetention).toBeGreaterThan(0);
+        expect(liveStore.gaps.length).toBeLessThanOrEqual(4096);
+        expect(liveStore.gaps.length).toBeGreaterThan(0);
     });
 });
