@@ -45,6 +45,20 @@ export const XRAY3D_CHANGE_MIN = 0.05;
 /** Keeps a difference of exactly 5 points (0.6 - 0.55 is a little under 0.05 in binary) on the counting side. */
 const CHANGE_EPSILON = 1e-9;
 
+/** Maximum tensors accepted per model in `buildXray3dView` to keep 3D memory views bounded. */
+export const MAX_XRAY3D_TENSORS = 16_384;
+/** Maximum `xray.model.tensors` parts accepted per table in `buildXray3dView`. */
+export const MAX_XRAY3D_TABLE_PARTS = 1_024;
+
+export interface Xray3dTensorsTruncated {
+    /** Tensors retained for display (0 when an oversized `parts` count caused the table to be skipped). */
+    shown: number;
+    /** Total `tensor_count` declared by X-ray, or null if not reported. */
+    reported: number | null;
+    /** Declared `parts` count when the table exceeded `MAX_XRAY3D_TABLE_PARTS`. */
+    parts?: number;
+}
+
 /** The first Sonder X-ray version that sends xray.model.tensors (Sonder-Xray docs/EVENTS.md). */
 export const XRAY_TABLE_MIN_VERSION: readonly [number, number, number] = [0, 2, 0];
 
@@ -140,6 +154,8 @@ export interface Xray3dModel {
     /** False exactly when `tableState` is "interrupted". */
     tableComplete: boolean;
     tensorCount: number;
+    /** Present when a tensor table exceeded `MAX_XRAY3D_TENSORS` or `MAX_XRAY3D_TABLE_PARTS`. */
+    tensorsTruncated?: Xray3dTensorsTruncated;
     /** File order. Empty unless mode is "tensors". */
     tensors: Xray3dTensor[];
     /** Latest resident ratio per layer slot (from xray.residency.sample.layers); empty when none. */
@@ -215,6 +231,8 @@ interface PartRec {
     ev: ObservatoryEvent;
     pos: number;
     rows: RawTensor[];
+    /** Total valid rows parsed from this part before applying `MAX_XRAY3D_TENSORS`. */
+    rawCount: number;
 }
 
 interface TableRec {
@@ -223,6 +241,12 @@ interface TableRec {
     /** `tensor_count` of the parts; null when they carry none (such a table never completes). */
     count: number | null;
     got: Map<number, PartRec>;
+    /** Sum of `rawCount` across all received parts (checked against `count`). */
+    rawRows: number;
+    /** Sum of retained `rows.length` across all received parts (bounded by `MAX_XRAY3D_TENSORS`). */
+    keptRows: number;
+    /** True when one or more rows were dropped to stay within `MAX_XRAY3D_TENSORS`. */
+    truncated: boolean;
 }
 
 interface ChangeRec {
@@ -275,6 +299,8 @@ interface ModelState {
     pending: TableRec | null;
     /** The complete table in use (the base). */
     best: TableRec | null;
+    /** Set when the latest accepted or skipped tensor table exceeded `MAX_XRAY3D_TENSORS` or `MAX_XRAY3D_TABLE_PARTS`. */
+    tableTruncated: Xray3dTensorsTruncated | null;
     /** True once any table part of this model was seen; a reset does not clear it. */
     partsSeen: boolean;
     /** True from a main-stream gap of the producer until the model's next complete table. */
@@ -337,6 +363,7 @@ function onMainStream(e: ObservatoryEvent): boolean {
 function resetPerTensor(s: ModelState): void {
     s.pending = null;
     s.best = null;
+    s.tableTruncated = null;
     s.changes.clear();
     s.faults.clear();
     s.baseline.clear();
@@ -493,6 +520,7 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
                 unmapped: false,
                 pending: null,
                 best: null,
+                tableTruncated: null,
                 partsSeen: false,
                 gapped: false,
                 changes: new Map(),
@@ -608,38 +636,57 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
                     layerCount: layerCount !== null && layerCount > 0 ? Math.trunc(layerCount) : (s.meta?.layerCount ?? null),
                     siModel: str(a.si_model) ?? s.meta?.siModel ?? null,
                 };
+                if (parts > MAX_XRAY3D_TABLE_PARTS) {
+                    s.pending = null;
+                    s.tableTruncated = {
+                        shown: s.best ? s.best.keptRows : 0,
+                        reported: total !== null && total >= 0 ? Math.trunc(total) : null,
+                        parts,
+                    };
+                    break;
+                }
                 let t = s.pending;
                 if (!t || t.seq !== seq || t.parts !== parts || t.count !== total) {
-                    t = { seq, parts, count: total, got: new Map() };
+                    t = { seq, parts, count: total, got: new Map(), rawRows: 0, keptRows: 0, truncated: false };
                     s.pending = t;
                 }
-                t.got.set(part, { ev: e, pos, rows: parseRows(a.tensors) });
-                if (t.count !== null && t.got.size === parts) {
-                    let rows = 0;
-                    for (const p of t.got.values()) rows += p.rows.length;
-                    if (rows === t.count) {
-                        // Complete: this part is the table's last. Everything recorded so far is before it.
-                        // A row 5 points or more away from the tensor's baseline changed without a change entry
-                        // (X-ray sends none for a model when it sends its table, and none for a smaller move): the
-                        // table dates that change and its ratio is the new baseline. A tensor's first row since a
-                        // reset only sets the baseline, so nothing is compared across a reset.
-                        for (const p of t.got.values()) {
-                            for (const r of p.rows) {
-                                const was = s.baseline.get(r.name);
-                                if (was === undefined) {
-                                    s.baseline.set(r.name, r.ratio);
-                                } else if (Math.abs(r.ratio - was) >= XRAY3D_CHANGE_MIN - CHANGE_EPSILON) {
-                                    noteChange(s, r.name, p.ev.mono_ns);
-                                    s.baseline.set(r.name, r.ratio);
-                                }
+                const parsed = parseRows(a.tensors);
+                const prevPart = t.got.get(part);
+                if (prevPart) {
+                    t.rawRows -= prevPart.rawCount;
+                    t.keptRows -= prevPart.rows.length;
+                }
+                const room = Math.max(0, MAX_XRAY3D_TENSORS - t.keptRows);
+                const kept = parsed.length <= room ? parsed : parsed.slice(0, room);
+                if (kept.length < parsed.length) {
+                    t.truncated = true;
+                }
+                t.rawRows += parsed.length;
+                t.keptRows += kept.length;
+                t.got.set(part, { ev: e, pos, rows: kept, rawCount: parsed.length });
+                if (t.count !== null && t.got.size === parts && t.rawRows === t.count) {
+                    // Complete: this part is the table's last. Everything recorded so far is before it.
+                    // A row 5 points or more away from the tensor's baseline changed without a change entry
+                    // (X-ray sends none for a model when it sends its table, and none for a smaller move): the
+                    // table dates that change and its ratio is the new baseline. A tensor's first row since a
+                    // reset only sets the baseline, so nothing is compared across a reset.
+                    for (const p of t.got.values()) {
+                        for (const r of p.rows) {
+                            const was = s.baseline.get(r.name);
+                            if (was === undefined) {
+                                s.baseline.set(r.name, r.ratio);
+                            } else if (Math.abs(r.ratio - was) >= XRAY3D_CHANGE_MIN - CHANGE_EPSILON) {
+                                noteChange(s, r.name, p.ev.mono_ns);
+                                s.baseline.set(r.name, r.ratio);
                             }
                         }
-                        s.best = t;
-                        s.pending = null;
-                        s.gapped = false;
-                        s.changes.clear();
-                        s.faults.clear();
                     }
+                    s.best = t;
+                    s.pending = null;
+                    s.gapped = false;
+                    s.tableTruncated = t.truncated ? { shown: t.keptRows, reported: t.count } : null;
+                    s.changes.clear();
+                    s.faults.clear();
                 }
                 break;
             }
@@ -810,6 +857,7 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
             tableState,
             tableComplete: tableState !== "interrupted",
             tensorCount: tensors.length,
+            ...(s.tableTruncated !== null ? { tensorsTruncated: s.tableTruncated } : {}),
             tensors,
             layers: layers.slice(),
             faultLayers: b?.faultLayers ?? null,

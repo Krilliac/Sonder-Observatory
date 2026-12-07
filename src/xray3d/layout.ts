@@ -212,12 +212,25 @@ export function blockDepth(bytes: number): number {
     return MIN_DEPTH * (bytes / DEPTH_FLOOR_BYTES) ** 0.25;
 }
 
-/** Row order: the groups of XRAY3D_GROUP_ORDER first, then every other group in code-unit order. */
-export function orderGroups(groups: Iterable<string>): string[] {
+/** Maximum distinct group rows in a 3D Memory layout; overflow unknown groups fold into "other". */
+export const MAX_LAYOUT_GROUPS = 32;
+
+const KNOWN_GROUP_SET: ReadonlySet<string> = new Set(XRAY3D_GROUP_ORDER);
+
+/** Row order: the groups of XRAY3D_GROUP_ORDER first, then every other group in code-unit order (capped at maxGroups, folding overflow into "other"). */
+export function orderGroups(groups: Iterable<string>, maxGroups: number = MAX_LAYOUT_GROUPS): string[] {
     const present = new Set(groups);
     const known = XRAY3D_GROUP_ORDER.filter((g) => present.has(g));
-    const unknown = [...present].filter((g) => !XRAY3D_GROUP_ORDER.includes(g)).sort();
-    return [...known, ...unknown];
+    const unknown = [...present].filter((g) => !KNOWN_GROUP_SET.has(g)).sort();
+    const limit = Math.max(XRAY3D_GROUP_ORDER.length, Math.floor(maxGroups));
+    if (known.length + unknown.length <= limit) {
+        return [...known, ...unknown];
+    }
+    const withOther = present.has("other")
+        ? known
+        : XRAY3D_GROUP_ORDER.filter((g) => present.has(g) || g === "other");
+    const keepUnknown = Math.max(0, limit - withOther.length);
+    return [...withOther, ...unknown.slice(0, keepUnknown)];
 }
 
 /** Every `step`-th layer gets a label in the scene: the smallest power of two that leaves at most `max` labels. */
@@ -268,6 +281,13 @@ function placeLabels(placed: Placed, gpu: readonly GpuSlot[], model: Xray3dModel
     const { blocks, columns, rows } = placed;
     let left = Infinity;
     const rowUsed = rows.map(() => false);
+    const firstCapX = new Map<ColumnSlot["kind"], number>();
+    for (let i = 0; i < columns.length; i += 1) {
+        const c = columns[i]!;
+        if (c.kind !== "layer" && !firstCapX.has(c.kind)) {
+            firstCapX.set(c.kind, c.x);
+        }
+    }
     const capFront = new Map<ColumnSlot["kind"], { x: number; y: number; z: number }>();
     let layerFront: { y: number; z: number } | null = null;
     for (const b of blocks) {
@@ -285,7 +305,7 @@ function placeLabels(placed: Placed, gpu: readonly GpuSlot[], model: Xray3dModel
             const seen = capFront.get(column.kind);
             if (!seen || front > seen.z) {
                 // The label goes under the cap's first column, in front of the cap's foremost block.
-                capFront.set(column.kind, { x: columns.find((c) => c.kind === column.kind)!.x, y: b.y, z: front });
+                capFront.set(column.kind, { x: firstCapX.get(column.kind)!, y: b.y, z: front });
             }
         }
     }
@@ -432,123 +452,182 @@ export function slotLayers(model: Pick<Xray3dModel, "layerBucket" | "layerCount"
  */
 function placeTensors(model: Xray3dModel): Placed {
     const tensors = model.tensors;
-    const inLayers = tensors.filter((t) => t.layer >= 0).map((t) => t.group);
-    const groups = orderGroups(inLayers.length > 0 ? inLayers : tensors.map((t) => t.group));
+    const inLayers: string[] = [];
+    for (let i = 0; i < tensors.length; i += 1) {
+        const t = tensors[i]!;
+        if (t.layer >= 0) {
+            inLayers.push(t.group);
+        }
+    }
+    const hasLayers = inLayers.length > 0;
+    const groups = orderGroups(hasLayers ? inLayers : tensors.map((t) => t.group));
     const rowOf = new Map(groups.map((g, i) => [g, i]));
+    const otherRow = rowOf.get("other");
     const rowCount = groups.length;
-    const depth = tensors.map((t) => blockDepth(t.bytes));
+    const depth = new Float64Array(tensors.length);
+    for (let i = 0; i < tensors.length; i += 1) {
+        depth[i] = blockDepth(tensors[i]!.bytes);
+    }
     const cellDepth = (ids: readonly number[]): number => {
         let sum = 0;
-        for (const i of ids) {
-            sum += depth[i]!;
+        for (let k = 0; k < ids.length; k += 1) {
+            sum += depth[ids[k]!]!;
         }
         return sum + TENSOR_GAP * Math.max(0, ids.length - 1);
     };
-    const emptyRows = (): number[][] => groups.map(() => []);
+    const pushCell = (column: Map<number, number[]>, row: number, index: number): void => {
+        const existing = column.get(row);
+        if (existing) {
+            existing.push(index);
+        } else {
+            column.set(row, [index]);
+        }
+    };
 
     // Layer columns by rank: a layer number nobody reports gets no column, and a wild one cannot stretch the axis.
-    const layerIds = [...new Set(tensors.filter((t) => t.layer >= 0).map((t) => t.layer))].sort((a, b) => a - b);
+    // Each column stores only populated (row -> tensor indices) buckets so memory and traversal stay O(T), never O(L * G).
+    const layerSet = new Set<number>();
+    for (let i = 0; i < tensors.length; i += 1) {
+        const layer = tensors[i]!.layer;
+        if (layer >= 0) {
+            layerSet.add(layer);
+        }
+    }
+    const layerIds = [...layerSet].sort((a, b) => a - b);
     const rankOf = new Map(layerIds.map((l, i) => [l, i]));
-    const layerCells = layerIds.map(emptyRows);
-    const front = emptyRows();
-    const back = emptyRows();
+    const layerCells: Map<number, number[]>[] = Array.from({ length: layerIds.length }, () => new Map());
+    const front = new Map<number, number[]>();
+    const back = new Map<number, number[]>();
     // Cap tensors whose group has no row, in file order.
     const frontLoose: number[] = [];
     const backLoose: number[] = [];
-    tensors.forEach((t, i) => {
-        const row = rowOf.get(t.group);
+    for (let i = 0; i < tensors.length; i += 1) {
+        const t = tensors[i]!;
+        const directRow = rowOf.get(t.group);
         if (t.layer >= 0) {
-            layerCells[rankOf.get(t.layer)!]![row!]!.push(i);
-        } else if (row === undefined) {
-            (t.group === "embd" ? frontLoose : backLoose).push(i);
+            const row = directRow ?? otherRow!;
+            pushCell(layerCells[rankOf.get(t.layer)!]!, row, i);
+        } else if (directRow !== undefined) {
+            pushCell(t.group === "embd" ? front : back, directRow, i);
+        } else if (!hasLayers && otherRow !== undefined) {
+            pushCell(t.group === "embd" ? front : back, otherRow, i);
         } else {
-            (t.group === "embd" ? front : back)[row]!.push(i);
+            (t.group === "embd" ? frontLoose : backLoose).push(i);
         }
-    });
+    }
 
     // A cap cell deeper than the row allows continues in another cap column.
-    // Loops, not Math.max(...): spreading throws RangeError past ~125k layers.
-    const wrapLimit = groups.map((_, row) => {
-        let limit = CAP_WRAP_DEPTH;
-        for (const cells of layerCells) {
-            const d = cellDepth(cells[row]!);
-            if (d > limit) {
-                limit = d;
+    const wrapLimit = new Float64Array(rowCount);
+    wrapLimit.fill(CAP_WRAP_DEPTH);
+    for (let c = 0; c < layerCells.length; c += 1) {
+        for (const [row, ids] of layerCells[c]!) {
+            const d = cellDepth(ids);
+            if (d > wrapLimit[row]!) {
+                wrapLimit[row] = d;
             }
         }
-        return limit;
-    });
-    const wrapCap = (cap: number[][]): number[][][] => {
-        const columns: number[][][] = [];
-        cap.forEach((ids, row) => {
+    }
+    const wrapCap = (cap: Map<number, number[]>): Map<number, number[]>[] => {
+        const cols: Map<number, number[]>[] = [];
+        for (const [row, ids] of cap) {
             let column = 0;
             let used = 0;
-            for (const i of ids) {
+            const limit = wrapLimit[row]!;
+            for (let k = 0; k < ids.length; k += 1) {
+                const i = ids[k]!;
                 const add = (used > 0 ? TENSOR_GAP : 0) + depth[i]!;
-                if (used > 0 && used + add > wrapLimit[row]!) {
+                if (used > 0 && used + add > limit) {
                     column += 1;
                     used = 0;
                 }
-                while (columns.length <= column) {
-                    columns.push(emptyRows());
+                while (cols.length <= column) {
+                    cols.push(new Map());
                 }
-                columns[column]![row]!.push(i);
+                pushCell(cols[column]!, row, i);
                 used += used > 0 ? TENSOR_GAP + depth[i]! : depth[i]!;
             }
-        });
-        return columns;
+        }
+        return cols;
     };
     const frontColumns = wrapCap(front);
     const backColumns = wrapCap(back);
 
     // The depth each row has before the loose cap tensors are stacked into it.
-    const natural = groups.map((_, row) => {
-        let deepest = MIN_DEPTH;
-        for (const list of [layerCells, frontColumns, backColumns]) {
-            for (const column of list) {
-                const d = cellDepth(column[row]!);
-                if (d > deepest) {
-                    deepest = d;
+    const natural = new Float64Array(rowCount);
+    natural.fill(MIN_DEPTH);
+    for (const list of [layerCells, frontColumns, backColumns]) {
+        for (let c = 0; c < list.length; c += 1) {
+            for (const [row, ids] of list[c]!) {
+                const d = cellDepth(ids);
+                if (d > natural[row]!) {
+                    natural[row] = d;
                 }
             }
         }
-        return deepest;
-    });
+    }
     let deepestRow = 0;
-    natural.forEach((d, row) => {
-        if (d > natural[deepestRow]!) {
+    for (let row = 1; row < rowCount; row += 1) {
+        if (natural[row]! > natural[deepestRow]!) {
             deepestRow = row;
         }
-    });
-    const stackCap = (columns: number[][][], ids: readonly number[]): void => {
+    }
+    const stackCap = (cols: Map<number, number[]>[], ids: readonly number[]): void => {
         let c = 0;
         let r = 0;
+        let colDepths = new Map<number, number>();
+        let loadedCol = -1;
+        const maxNatural = rowCount > 0 ? natural[deepestRow]! : 0;
         // The cursor (cap column, row) only moves forward, so file order is kept along x, then down the rows, then along z.
-        for (const i of ids) {
+        for (let k = 0; k < ids.length; k += 1) {
+            const i = ids[k]!;
+            const di = depth[i]!;
+            if (di > maxNatural + 1e-9) {
+                // Deeper than every row: move to the next empty cap column and place alone in the deepest row.
+                while (c < cols.length && cols[c]!.size > 0) {
+                    c += 1;
+                }
+                while (cols.length <= c) {
+                    cols.push(new Map());
+                }
+                cols[c]!.set(deepestRow, [i]);
+                c += 1;
+                r = 0;
+                loadedCol = -1;
+                continue;
+            }
             let placed = false;
             while (!placed) {
-                while (columns.length <= c) {
-                    columns.push(emptyRows());
+                while (cols.length <= c) {
+                    cols.push(new Map());
                 }
-                const column = columns[c]!;
+                const column = cols[c]!;
+                if (loadedCol !== c) {
+                    colDepths = new Map();
+                    for (const [row, cell] of column) {
+                        colDepths.set(row, cellDepth(cell));
+                    }
+                    loadedCol = c;
+                }
                 while (!placed && r < rowCount) {
-                    const cell = column[r]!;
-                    const need = cell.length > 0 ? cellDepth(cell) + TENSOR_GAP + depth[i]! : depth[i]!;
+                    const prev = colDepths.get(r);
+                    const need = prev !== undefined ? prev + TENSOR_GAP + di : di;
                     if (need <= natural[r]! + 1e-9) {
-                        cell.push(i);
+                        pushCell(column, r, i);
+                        colDepths.set(r, need);
                         placed = true;
                     } else {
                         r += 1;
                     }
                 }
                 if (!placed) {
-                    if (column.every((cell) => cell.length === 0)) {
+                    if (column.size === 0) {
                         // Deeper than every row: alone in this column, in the deepest row.
-                        column[deepestRow]!.push(i);
+                        column.set(deepestRow, [i]);
                         placed = true;
                     }
                     c += 1;
                     r = 0;
+                    loadedCol = -1;
                 }
             }
         }
@@ -557,9 +636,9 @@ function placeTensors(model: Xray3dModel): Placed {
     stackCap(backColumns, backLoose);
 
     const columns: ColumnSlot[] = [];
-    const cells: number[][][] = [];
+    const cells: Map<number, number[]>[] = [];
     let x = 0;
-    const addColumns = (kind: ColumnSlot["kind"], list: number[][][], label: (i: number) => string, layer: (i: number) => number | null): void => {
+    const addColumns = (kind: ColumnSlot["kind"], list: Map<number, number[]>[], label: (i: number) => string, layer: (i: number) => number | null): void => {
         if (list.length === 0) {
             return;
         }
@@ -581,22 +660,25 @@ function placeTensors(model: Xray3dModel): Placed {
     }
 
     // Terrace: row r starts on z where row r-1 ends, one step lower.
-    const rowDepth = groups.map((_, row) => {
-        let deepest = MIN_DEPTH;
-        for (const column of cells) {
-            const d = cellDepth(column[row]!);
-            if (d > deepest) {
-                deepest = d;
+    const rowDepth = new Float64Array(rowCount);
+    rowDepth.fill(MIN_DEPTH);
+    for (let c = 0; c < cells.length; c += 1) {
+        for (const [row, ids] of cells[c]!) {
+            const d = cellDepth(ids);
+            if (d > rowDepth[row]!) {
+                rowDepth[row] = d;
             }
         }
-        return deepest;
-    });
-    const total = rowDepth.reduce((s, d) => s + d, 0) + ROW_GAP * Math.max(0, rowCount - 1);
-    const rowStart: number[] = [];
+    }
+    let total = ROW_GAP * Math.max(0, rowCount - 1);
+    for (let row = 0; row < rowCount; row += 1) {
+        total += rowDepth[row]!;
+    }
+    const rowStart = new Float64Array(rowCount);
     let z = -total / 2;
-    for (const d of rowDepth) {
-        rowStart.push(z);
-        z += d + ROW_GAP;
+    for (let row = 0; row < rowCount; row += 1) {
+        rowStart[row] = z;
+        z += rowDepth[row]! + ROW_GAP;
     }
     const rows: RowSlot[] = groups.map((group, row) => ({
         group,
@@ -606,16 +688,19 @@ function placeTensors(model: Xray3dModel): Placed {
     }));
 
     const blocks: BlockSlot[] = new Array<BlockSlot>(tensors.length);
-    cells.forEach((column, c) => {
-        column.forEach((ids, row) => {
+    for (let c = 0; c < cells.length; c += 1) {
+        const colX = columns[c]!.x;
+        for (const [row, ids] of cells[c]!) {
+            const rowY = rows[row]!.y;
             let at = rowStart[row]!;
-            for (const i of ids) {
+            for (let k = 0; k < ids.length; k += 1) {
+                const i = ids[k]!;
                 const d = depth[i]!;
-                blocks[i] = { index: i, column: c, row, x: columns[c]!.x, y: rows[row]!.y, z: at + d / 2, sx: BLOCK_WIDTH, sy: BLOCK_THICKNESS, sz: d };
+                blocks[i] = { index: i, column: c, row, x: colX, y: rowY, z: at + d / 2, sx: BLOCK_WIDTH, sy: BLOCK_THICKNESS, sz: d };
                 at += d + TENSOR_GAP;
             }
-        });
-    });
+        }
+    }
     return { blocks, columns, rows };
 }
 
