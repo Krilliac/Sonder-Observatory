@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { derivePipeline } from "../../src/inference3d/derive";
+import { derivePipeline, MAX_REPORTED_LAYERS } from "../../src/inference3d/derive";
 import { producerStreamKey, tupleKey } from "../../src/query/identity";
 import { makeEvent } from "../helpers";
 import { validateEvent } from "../../src/protocol/validate";
@@ -91,8 +91,11 @@ describe("complete layer bounds without argument fan-out", () => {
         }));
         expect(validateEvent(events[0]).ok).toBe(true);
         expect(validateEvent(events.at(-1)).ok).toBe(true);
-        const model = derivePipeline(events);
+        // The scene bound on layer planes (MAX_REPORTED_LAYERS) is lifted here: this covers the layout and the
+        // bounds of every plane a model holds, at a size where spreading them into arguments would overflow.
+        const model = derivePipeline(events, { maxLayers: count });
         expect(model.synthetic).toBe(true);
+        expect(model.omittedLayers).toBeUndefined();
         expect(model.layers).toHaveLength(count);
         expect(model.stages.find((stage) => stage.id === "layers")!.events).toBe(count);
         const layout = layoutScene(model);
@@ -117,6 +120,33 @@ describe("complete layer bounds without argument fan-out", () => {
         expect(layout.xMax).toBe(layout.stageX.output);
         expect(maxLayerActivationRms(model.layers)).toBe(count - 1);
         expect(maxLayerActivationRms(model.layers)).toBe(nativeChunkBounds(model.layers.map((layer) => layer.activationRms ?? 0)).max);
+    });
+
+    it("draws the first 512 reported layer planes by default, counts the rest, and keeps the bounds of what is drawn", () => {
+        const count = 2048;
+        const producer = { name: "scene-layer-bound", version: "test", node_id: "synthetic-node", instance_id: "scene-layer-bound-1", synthetic: true };
+        const events = Array.from({ length: count }, (_, layer) => makeEvent({
+            event_id: `bound-layer-${layer}`,
+            sequence: layer,
+            mono_ns: 1000 + layer,
+            event_type: "backend.layer.completed",
+            producer,
+            attributes: { layer, layer_count: count, activation_rms: layer, duration_ms: 1 },
+        }));
+        const model = derivePipeline(events);
+        expect(MAX_REPORTED_LAYERS).toBe(512);
+        expect(model.layers).toHaveLength(512);
+        expect(model.layers.map((layer) => layer.layer)).toEqual(Array.from({ length: 512 }, (_, index) => index));
+        expect(model.omittedLayers).toBe(count - 512);
+        // What was reported stays complete: every layer event is counted, and a kept plane still names the full depth.
+        expect(model.stages.find((stage) => stage.id === "layers")!.events).toBe(count);
+        expect(model.layers.every((layer) => layer.layerCount === count && layer.events === 1)).toBe(true);
+        const layout = layoutScene(model);
+        expect(layout.planes.filter((plane) => plane.stage === "layers")).toHaveLength(512);
+        expect(layout.stageX.decode).toBe(15 + 511 * 0.9 + 5);
+        expect(layout.xMin).toBe(0);
+        expect(layout.xMax).toBe(layout.stageX.output);
+        expect(maxLayerActivationRms(model.layers)).toBe(511);
     });
 
     it("matches the native zero-seeded RMS maximum for null, signed zero and direct nonfinite values", () => {

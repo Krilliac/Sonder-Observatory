@@ -66,7 +66,10 @@ const EVIDENCE_HEAD = 5;
 const MAX_STAGE_TRANSITIONS = 64;
 /** Most layers a model's layer count alone is drawn as planes for; a larger count draws none. */
 export const MAX_STRUCTURE_LAYERS = 512;
-/** Most total layer planes (reported + structure) kept in the scene. */
+/**
+ * Most total layer planes (reported + structure) kept in the scene. Reported planes past it are counted in
+ * omittedLayers; a model's structure planes are drawn only when all of them fit (else all are counted).
+ */
 export const MAX_REPORTED_LAYERS = 512;
 /** Most distinct operator entities kept in the scene. */
 export const MAX_OPERATORS = 256;
@@ -1194,12 +1197,12 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         if (modelLinks.matches[i] === null || m.totalLayers === null || m.totalLayers > MAX_STRUCTURE_LAYERS || owners.has(m) || unowned.has(m.stream)) {
             return;
         }
-        const remaining = Math.max(0, maxLayers - layers.size);
-        const count = Math.min(m.totalLayers, remaining);
-        if (count < m.totalLayers) {
-            omittedLayerOverflow += m.totalLayers - count;
+        // All or nothing, like MAX_STRUCTURE_LAYERS: the first k planes of a model would read as a k-layer model.
+        if (m.totalLayers > maxLayers - layers.size) {
+            omittedLayerOverflow += m.totalLayers;
+            return;
         }
-        for (let index = 0; index < count; index += 1) {
+        for (let index = 0; index < m.totalLayers; index += 1) {
             const id = tupleKey("layer", m.stream, m.modelInstanceId ?? m.name, String(index));
             layers.set(id, {
                 id,

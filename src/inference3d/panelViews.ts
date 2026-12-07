@@ -451,19 +451,44 @@ export function renderLegend(container: HTMLElement, model: PipelineCore, ridge:
     );
 }
 
+/**
+ * What the scene bounds left out (derive.ts MAX_ACTIVE_REQUESTS, MAX_LANES, MAX_OPERATORS, MAX_REPORTED_LAYERS), as
+ * one clause of the canvas summary; empty when nothing was left out. Pure.
+ */
+export function sceneBoundsClause(model: Pick<PipelineCore, "omittedActive" | "omittedLanes" | "omittedOperators" | "omittedLayers">): string {
+    const parts = [
+        [model.omittedActive ?? 0, "request(s) in flight"],
+        [model.omittedLanes ?? 0, "lane(s)"],
+        [model.omittedOperators ?? 0, "operator(s)"],
+        [model.omittedLayers ?? 0, "layer plane(s)"],
+    ]
+        .filter(([count]) => (count as number) > 0)
+        .map(([count, noun]) => `${count} ${noun}`);
+    if (parts.length === 0) {
+        return "";
+    }
+    const list = parts.length === 1 ? parts[0]! : `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)!}`;
+    return `; ${list} not drawn, to keep the view responsive`;
+}
+
 /** The canvas summary. `ridgeClause` is the finished clause of the "Token alternatives" view (`ridgeWords`), empty in any other view. */
 export function renderPipelineSummary(summaryEl: HTMLElement, canvasEl: HTMLCanvasElement, model: PipelineCore, ridgeClause = ""): void {
-    const active = model.requests.filter((r) => r.state === "active").length;
+    // Every request in flight is counted, drawn or not (omittedActive), like the per-stage counts that follow.
+    const active = model.requests.filter((r) => r.state === "active").length + (model.omittedActive ?? 0);
     const omittedPhysical = model.kvPools.reduce((sum, p) => sum + (p.omittedPhysical ?? 0), 0);
+    const omittedLanes = model.omittedLanes ?? 0;
+    const bounded = sceneBoundsClause(model);
     const text =
-        `${model.lanes.length} lane(s) on ${model.nodes.length} node(s); ${active} request(s) in flight, ` +
+        (omittedLanes > 0 ? `${model.lanes.length} of ${model.lanes.length + omittedLanes} lane(s) drawn, on` : `${model.lanes.length} lane(s) on`) +
+        ` ${model.nodes.length} node(s); ${active} request(s) in flight, ` +
         model.stages.map((s) => `${s.label} ${s.requests}`).join(", ") +
         `; ${model.chunks.length} recent output event(s); ${model.kvPools.length} KV pool(s)` +
         (omittedPhysical > 0 ? ` (${omittedPhysical} physical model(s) not shown)` : "") +
         (model.hasLayers ? `; ${model.layers.length} layer plane(s)${structureClause(model.layers.filter((l) => l.structure).length)}` : "; layer internals not reported") +
         ridgeClause +
         (model.omittedFinished > 0 ? `; ${model.omittedFinished} older finished request(s) not drawn` : "") +
-        ". The table below lists every entity.";
+        bounded +
+        (bounded === "" ? ". The table below lists every entity." : ". The table below lists the entities that are drawn.");
     if (summaryEl.textContent !== text) {
         summaryEl.textContent = text;
         canvasEl.setAttribute("aria-label", `3D inference pipeline: ${model.stages.map((s) => s.label).join(", ")}`);
@@ -607,9 +632,8 @@ function layerLabelSizer(container: HTMLElement, labels: readonly ProjectedLabel
         layerLabelSizes.set(container, sizes);
     }
     const known = sizes;
-    const unknown = [
-        ...new Set(labels.filter((l) => l.kind === "layer" && l.visible && !known.has(l.text)).map((l) => l.text)),
-    ].slice(0, MAX_LABEL_PROBES_PER_FRAME);
+    const unseen = [...new Set(labels.filter((l) => l.kind === "layer" && l.visible && !known.has(l.text)).map((l) => l.text))];
+    const unknown = unseen.slice(0, MAX_LABEL_PROBES_PER_FRAME);
     let measured = true;
     if (unknown.length > 0) {
         const probes = unknown.map((text) => h("span", { class: "i3d-label i3d-label-layer", style: "visibility: hidden", text }));
@@ -632,6 +656,11 @@ function layerLabelSizer(container: HTMLElement, labels: readonly ProjectedLabel
         for (const probe of probes) {
             probe.remove();
         }
+    }
+    // Texts past the per-frame probe limit are estimated now and measured on a later frame, while the cache has
+    // room for them; once it is full the rest stay estimated, so a frame is not measured again without end.
+    if (unseen.length > unknown.length && known.size < MAX_LAYER_LABEL_CACHE) {
+        measured = false;
     }
     return { sizeOf: (l) => known.get(l.text) ?? estimateLayerLabelSize(l.text), measured };
 }

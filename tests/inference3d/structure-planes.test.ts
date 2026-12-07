@@ -171,6 +171,21 @@ describe("derivePipeline: loaded models and structure planes", () => {
         expect(model.layers).toHaveLength(4);
     });
 
+    it("draws a model's structure planes only when all of them fit the layer bound, and counts the ones left out", () => {
+        const events = [load("a", { total_layers: 3 }), load("b", { total_layers: 2 }), mapped("a", {}, undefined, 1), mapped("b", {}, undefined, 2)];
+        // Four planes of room: all three of a, and none of b (not its first one, which would read as a 1-layer model).
+        const model = derivePipeline(events, { maxLayers: 4 });
+        expect(model.layers.map((l) => `${l.model}:${l.layer}`)).toEqual(["a:0", "a:1", "a:2"]);
+        expect(model.omittedLayers).toBe(2);
+        expect(model.models.map((m) => m.totalLayers)).toEqual([3, 2]);
+        const none = derivePipeline(events, { maxLayers: 2 });
+        expect(none.layers.map((l) => `${l.model}:${l.layer}`)).toEqual(["b:0", "b:1"]);
+        expect(none.omittedLayers).toBe(3);
+        const all = derivePipeline(events, { maxLayers: 5 });
+        expect(all.layers).toHaveLength(5);
+        expect(all.omittedLayers).toBeUndefined();
+    });
+
     it("two models on one stream keep separate plane runs", () => {
         const events = [load("a", { total_layers: 3 }), load("b", { total_layers: 2 }), mapped("a", {}, undefined, 1), mapped("b", {}, undefined, 2)];
         const model = derivePipeline(events);

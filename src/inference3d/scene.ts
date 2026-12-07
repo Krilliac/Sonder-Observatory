@@ -1107,6 +1107,10 @@ export class InferenceScene {
             if (ageMs > CHUNK_FADE_MS) {
                 return;
             }
+            // An output event of a lane left out of the scene (omittedLanes) is not drawn on another lane's row.
+            if (c.laneKey !== null && !laneY.has(c.laneKey)) {
+                return;
+            }
             const t = Math.min(1, Math.max(0, ageMs / CHUNK_FADE_MS));
             const y = (c.laneKey ? laneY.get(c.laneKey) : undefined) ?? 0;
             const opacity = quantize(ageOpacity(ageMs, CHUNK_FADE_MS, 0.12), OPACITY_STEPS);
