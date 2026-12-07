@@ -8,7 +8,7 @@
  */
 import { xrayMappingSuffix, type XrayGpuAdapter } from "../xray/model";
 import { MAX_MODELS_SHOWN, type GpuSlot, type ModelPart } from "./layout";
-import { instanceProcessKey, type Xray3dModel, type Xray3dProcess } from "./model";
+import { MAX_XRAY3D_TABLE_PARTS, MAX_XRAY3D_TENSORS, instanceProcessKey, type Xray3dModel, type Xray3dProcess } from "./model";
 import {
     buildRows,
     capital,
@@ -610,6 +610,21 @@ function shownNoticeText(id: MemoryNotice["id"], model: Xray3dModel): Pick<Memor
             return { strong: "No residency sample at the replay cursor yet. ", text: "It has nothing to show until X-ray reports one." };
         case "table-waiting":
             return { strong: "Waiting for X-ray's tensor list. ", text: "Its per-layer residency is shown until the list arrives (X-ray repeats the list every 60 s by default)." };
+        case "table-truncated": {
+            const trunc = model.tensorsTruncated;
+            if (model.mode === "tensors" && trunc) {
+                const reportedText = trunc.reported !== null ? trunc.reported.toLocaleString("en-US") : "more";
+                return {
+                    strong: `Tensor list capped at ${MAX_XRAY3D_TENSORS.toLocaleString("en-US")} tensors. `,
+                    text: `Its X-ray reported ${reportedText} tensors; showing the first ${trunc.shown.toLocaleString("en-US")} to stay within memory and layout bounds.`,
+                };
+            }
+            const partsText = trunc?.parts !== undefined ? ` (${trunc.parts.toLocaleString("en-US")} parts; limit ${MAX_XRAY3D_TABLE_PARTS.toLocaleString("en-US")})` : "";
+            return {
+                strong: "Tensor list exceeds the 3D Memory display limit. ",
+                text: `Its per-tensor detail was skipped${partsText} to protect memory and UI responsiveness.`,
+            };
+        }
         case "layers":
             return {
                 strong: "Per-tensor detail needs Sonder X-ray 0.2.0 or newer. ",

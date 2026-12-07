@@ -699,7 +699,7 @@ export class LiveIngestClient {
 
     // --- decoding --------------------------------------------------------------
 
-    private *decodeLine(raw: string): Generator<{ event: ObservatoryEvent } | { cursor: string | null; stream: string }> {
+    private *decodeLine(raw: string): Generator<{ event: ObservatoryEvent; rawChars: number } | { cursor: string | null; stream: string }> {
         const adapter = this.options.adapter;
         const line = ++this.lineCounter;
         let value: unknown;
@@ -730,7 +730,7 @@ export class LiveIngestClient {
                 }
                 continue;
             }
-            yield { event: result.event };
+            yield { event: result.event, rawChars: !adapter && values.length === 1 ? raw.length : 0 };
         }
         // Reaching this marker means every output of this source line was consumed.
         yield { cursor, stream: cursorStream };
@@ -739,7 +739,7 @@ export class LiveIngestClient {
     private *decode(
         text: string,
         allowWholeJson = false,
-    ): Generator<{ event: ObservatoryEvent } | { cursor: string | null; stream: string }> {
+    ): Generator<{ event: ObservatoryEvent; rawChars: number } | { cursor: string | null; stream: string }> {
         if (allowWholeJson && text.includes("\n")) {
             const whole = text.trim();
             if (whole.startsWith("{") && whole.endsWith("}")) {
@@ -856,7 +856,8 @@ export class LiveIngestClient {
                 return;
             }
             if ("event" in part) {
-                this.accept(part.event, !trackSourceCursor);
+                const bytes = this.measuresBytes ? estimateEventBytes(part.event, part.rawChars * 2) : undefined;
+                this.accept(part.event, !trackSourceCursor, bytes);
             } else if (part.cursor !== null) {
                 this.messageStream = part.stream;
                 if (trackSourceCursor && sseId === null) {
@@ -887,7 +888,7 @@ export class LiveIngestClient {
                 }
                 continue;
             }
-            const eventBytes = estimateEventBytes(part.event);
+            const eventBytes = estimateEventBytes(part.event, part.rawChars * 2);
             while (this.needsBackpressure(eventBytes)) {
                 this.scheduleFlush();
                 await this.waitForCapacity(eventBytes);

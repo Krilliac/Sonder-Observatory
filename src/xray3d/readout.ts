@@ -9,7 +9,7 @@ import type { FocusLinkState, FocusTarget } from "../focus/words";
 import { fmtBytes, residencyTone, xrayMappingSuffix } from "../xray/model";
 import { historyColumn, type ModelHistory } from "./history";
 import { slotLayers, type MemoryLayout } from "./layout";
-import type { Xray3dModel } from "./model";
+import { MAX_XRAY3D_TABLE_PARTS, MAX_XRAY3D_TENSORS, type Xray3dModel } from "./model";
 import { placementAt, tensorPlacement, type PlacementAt, type XrayLayerExecution } from "./placement";
 import {
     FAULT_KEY,
@@ -966,7 +966,7 @@ function colourSummary(rows: readonly MemoryRow[], scale: ColourScale): string {
 
 /** A line above the scene: what is missing or different at the replay cursor. `strong` is the lead sentence. */
 export interface MemoryNotice {
-    id: "webgl" | "no-model" | "unmapped" | "table-reset" | "table-waiting" | "layers" | "waiting" | "placement-disagreement";
+    id: "webgl" | "no-model" | "unmapped" | "table-reset" | "table-waiting" | "table-truncated" | "layers" | "waiting" | "placement-disagreement";
     strong: string;
     text: string;
 }
@@ -1000,7 +1000,25 @@ export function memoryNotices(model: Xray3dModel | null, webgl: boolean): Memory
             text: "There are no tensors to show at the replay cursor; they return when the process maps the file again.",
         });
     } else if (model.mode === "tensors") {
-        // A complete table is drawn: nothing is missing.
+        // A complete table is drawn; surface a notice only if it exceeded the tensor/part cap.
+        if (model.tensorsTruncated) {
+            const { shown, reported } = model.tensorsTruncated;
+            const reportedText = reported !== null ? reported.toLocaleString("en-US") : "more";
+            items.push({
+                id: "table-truncated",
+                strong: `Tensor list capped at ${MAX_XRAY3D_TENSORS.toLocaleString("en-US")} tensors. `,
+                text: `X-ray reported ${reportedText} tensors; showing the first ${shown.toLocaleString("en-US")} to stay within memory and layout bounds.`,
+            });
+        }
+    } else if (model.tensorsTruncated) {
+        const { reported, parts } = model.tensorsTruncated;
+        const reportedText = reported !== null ? `${reported.toLocaleString("en-US")} tensors` : "an oversized tensor table";
+        const partsText = parts !== undefined ? ` across ${parts.toLocaleString("en-US")} parts (limit ${MAX_XRAY3D_TABLE_PARTS.toLocaleString("en-US")})` : "";
+        items.push({
+            id: "table-truncated",
+            strong: "Tensor list exceeds the 3D Memory display limit. ",
+            text: `X-ray reported ${reportedText}${partsText}; per-tensor detail was skipped to protect memory and UI responsiveness.`,
+        });
     } else if (model.tableState === "interrupted") {
         items.push({
             id: "table-reset",

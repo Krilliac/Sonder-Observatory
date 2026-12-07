@@ -202,7 +202,7 @@ export function parseNdjson(text: string, options: ParseOptions = {}): ParseResu
             const rec = value as Record<string, unknown>;
             if (line === 1 && !sawRecord && result.records.length === 0) {
                 if (trackBytes) {
-                    const recBytes = estimateObjectBytes(rec);
+                    const recBytes = estimateObjectBytes(rec, trimmed.length * 2);
                     if (loadedBytes + recBytes > maxHeapBytes) {
                         result.truncated = describeRecordingTruncation("heap-budget", maxHeapBytes, loadedEvents, loadedBytes);
                         break;
@@ -236,7 +236,7 @@ export function parseNdjson(text: string, options: ParseOptions = {}): ParseResu
             break;
         }
         if (trackBytes) {
-            const eventBytes = estimateEventBytes(validation.event);
+            const eventBytes = estimateEventBytes(validation.event, trimmed.length * 2);
             if (loadedBytes + eventBytes > maxHeapBytes) {
                 result.truncated = describeRecordingTruncation("heap-budget", maxHeapBytes, loadedEvents, loadedBytes);
                 break;

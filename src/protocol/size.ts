@@ -3,7 +3,12 @@
  * SessionStore: fast JS heap byte estimation (without JSON.stringify) and
  * bounded previews for rejected raw payloads.
  */
-import type { ObservatoryEvent } from "./events";
+import {
+    KNOWN_EVENT_KEYS,
+    KNOWN_PRODUCER_KEYS,
+    KNOWN_SAMPLING_KEYS,
+    type ObservatoryEvent,
+} from "./events";
 import type { RejectedLine } from "../recording/ndjson";
 
 /** Most UTF-16 characters retained for a rejected raw line/frame preview. */
@@ -14,37 +19,71 @@ const CONTAINER_OVERHEAD_BYTES = 64;
 const STRING_HEADER_BYTES = 40;
 const MAX_ESTIMATE_DEPTH = 16;
 
-const KNOWN_PRODUCER_KEYS: ReadonlySet<string> = new Set([
-    "name",
-    "version",
-    "node_id",
-    "instance_id",
-    "role",
-    "synthetic",
-    "stream",
-]);
-
-const KNOWN_EVENT_KEYS: ReadonlySet<string> = new Set([
-    "schema",
-    "event_id",
-    "sequence",
-    "event_type",
-    "wall_time",
-    "mono_ns",
-    "session_id",
-    "run_id",
-    "request_id",
-    "agent_id",
-    "task_id",
-    "model_instance_id",
-    "device_id",
-    "producer",
-    "sampling",
-    "attributes",
-]);
-
 function estimateStringBytes(value: string): number {
     return STRING_HEADER_BYTES + value.length * 2;
+}
+
+/**
+ * Iterative fallback for objects nested past MAX_ESTIMATE_DEPTH so deep
+ * structures (e.g. unvalidated events or manifests) are still measured in full
+ * without risking call-stack overflow or infinite loops on cyclic graphs.
+ */
+function estimateDeepValueBytes(root: object): number {
+    let total = 0;
+    const stack: object[] = [root];
+    const seen = new Set<object>();
+    while (stack.length > 0) {
+        const cur = stack.pop()!;
+        if (seen.has(cur)) {
+            total += 8;
+            continue;
+        }
+        seen.add(cur);
+        if (Array.isArray(cur)) {
+            total += CONTAINER_OVERHEAD_BYTES + cur.length * 8;
+            for (let i = 0; i < cur.length; i += 1) {
+                const elem = cur[i];
+                if (elem === null || elem === undefined) {
+                    total += 4;
+                } else {
+                    const kind = typeof elem;
+                    if (kind === "string") {
+                        total += estimateStringBytes(elem as string);
+                    } else if (kind === "number" || kind === "boolean") {
+                        total += 8;
+                    } else if (kind === "object") {
+                        stack.push(elem as object);
+                    } else {
+                        total += 16;
+                    }
+                }
+            }
+            continue;
+        }
+        total += CONTAINER_OVERHEAD_BYTES;
+        const obj = cur as Record<string, unknown>;
+        const keys = Object.keys(obj);
+        for (let i = 0; i < keys.length; i += 1) {
+            const key = keys[i]!;
+            total += STRING_HEADER_BYTES + key.length * 2;
+            const val = obj[key];
+            if (val === null || val === undefined) {
+                total += 4;
+            } else {
+                const kind = typeof val;
+                if (kind === "string") {
+                    total += estimateStringBytes(val as string);
+                } else if (kind === "number" || kind === "boolean") {
+                    total += 8;
+                } else if (kind === "object") {
+                    stack.push(val as object);
+                } else {
+                    total += 16;
+                }
+            }
+        }
+    }
+    return total;
 }
 
 function estimateValueBytes(value: unknown, depth: number): number {
@@ -58,8 +97,11 @@ function estimateValueBytes(value: unknown, depth: number): number {
     if (kind === "number" || kind === "boolean") {
         return 8;
     }
-    if (kind !== "object" || depth > MAX_ESTIMATE_DEPTH) {
+    if (kind !== "object") {
         return 16;
+    }
+    if (depth > MAX_ESTIMATE_DEPTH) {
+        return estimateDeepValueBytes(value as object);
     }
     if (Array.isArray(value)) {
         let total = CONTAINER_OVERHEAD_BYTES + value.length * 8;
@@ -82,8 +124,12 @@ function estimateValueBytes(value: unknown, depth: number): number {
  * Estimates retained JS heap bytes for one validated event without allocating
  * or serializing. Used to bound live buffers, live session retention and
  * recording loads independently of raw event count.
+ *
+ * `minBytes` is an optional defense-in-depth floor (e.g. derived from the raw
+ * serialized line/frame length) so the estimate can never drop far below the
+ * wire input size.
  */
-export function estimateEventBytes(event: ObservatoryEvent): number {
+export function estimateEventBytes(event: ObservatoryEvent, minBytes = 0): number {
     let total = BASE_EVENT_OVERHEAD_BYTES;
     total += event.schema.length * 2;
     total += event.event_id.length * 2;
@@ -112,10 +158,11 @@ export function estimateEventBytes(event: ObservatoryEvent): number {
     }
     const sampling = event.sampling;
     if (typeof sampling === "object" && sampling !== null) {
+        if (typeof sampling.level === "string") total += sampling.level.length * 2;
         const sKeys = Object.keys(sampling);
         for (let i = 0; i < sKeys.length; i += 1) {
             const key = sKeys[i]!;
-            if (key !== "level" && key !== "sampled") {
+            if (!KNOWN_SAMPLING_KEYS.has(key)) {
                 total += STRING_HEADER_BYTES + key.length * 2 + estimateValueBytes(sampling[key], 0);
             }
         }
@@ -129,7 +176,7 @@ export function estimateEventBytes(event: ObservatoryEvent): number {
             total += STRING_HEADER_BYTES + key.length * 2 + estimateValueBytes(event[key], 0);
         }
     }
-    return total;
+    return Number.isFinite(minBytes) && minBytes > total ? minBytes : total;
 }
 
 /** Truncates a rejected line's raw payload to a short bounded preview. */
@@ -156,8 +203,9 @@ export function estimateRejectedLineBytes(line: RejectedLine): number {
 }
 
 /** Estimates retained JS heap bytes for an arbitrary decoded JSON record (e.g. manifest). */
-export function estimateObjectBytes(value: Record<string, unknown>): number {
-    return estimateValueBytes(value, 0);
+export function estimateObjectBytes(value: Record<string, unknown>, minBytes = 0): number {
+    const total = estimateValueBytes(value, 0);
+    return Number.isFinite(minBytes) && minBytes > total ? minBytes : total;
 }
 
 /** Compact human-readable byte budget string (B, KiB, MiB, GiB). */

@@ -2,6 +2,9 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+    KNOWN_EVENT_KEYS,
+    KNOWN_PRODUCER_KEYS,
+    KNOWN_SAMPLING_KEYS,
     MAX_ATTRIBUTE_ARRAY_LENGTH,
     MAX_ATTRIBUTE_DEPTH,
     MAX_ATTRIBUTE_NODES,
@@ -176,5 +179,31 @@ describe("protocol schema mirror", () => {
         });
         expect(attrs.maxProperties).toBe(MAX_ATTRIBUTE_NODES);
         expect(attrs.propertyNames.maxLength).toBe(MAX_ATTRIBUTE_STRING_LENGTH);
+
+        const rawSchema = schema as unknown as {
+            propertyNames?: { maxLength: number };
+            additionalProperties?: { $ref: string };
+            properties: {
+                producer: {
+                    properties: Record<string, unknown>;
+                    propertyNames?: { maxLength: number };
+                    additionalProperties?: { $ref: string };
+                };
+                sampling: {
+                    properties: Record<string, unknown>;
+                    propertyNames?: { maxLength: number };
+                    additionalProperties?: { $ref: string };
+                };
+            };
+        };
+        expect([...KNOWN_EVENT_KEYS].sort()).toEqual(Object.keys(schema.properties).sort());
+        expect([...KNOWN_PRODUCER_KEYS].sort()).toEqual(Object.keys(rawSchema.properties.producer.properties).sort());
+        expect([...KNOWN_SAMPLING_KEYS].sort()).toEqual(Object.keys(rawSchema.properties.sampling.properties).sort());
+        expect(rawSchema.propertyNames?.maxLength).toBe(MAX_ATTRIBUTE_STRING_LENGTH);
+        expect(rawSchema.additionalProperties).toEqual({ $ref: "#/$defs/attributeDepth1" });
+        expect(rawSchema.properties.producer.propertyNames?.maxLength).toBe(MAX_ATTRIBUTE_STRING_LENGTH);
+        expect(rawSchema.properties.producer.additionalProperties).toEqual({ $ref: "#/$defs/attributeDepth1" });
+        expect(rawSchema.properties.sampling.propertyNames?.maxLength).toBe(MAX_ATTRIBUTE_STRING_LENGTH);
+        expect(rawSchema.properties.sampling.additionalProperties).toEqual({ $ref: "#/$defs/attributeDepth1" });
     });
 });

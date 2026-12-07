@@ -89,6 +89,8 @@ function columnsFor(mode: TableMode, withChange: boolean, withModel: boolean, na
 }
 
 const PAGE_ROWS = 10;
+/** Maximum DOM `<tr>` rows rendered in `TensorTable` at once to prevent DOM exhaustion on extreme tables. */
+export const MAX_TENSOR_TABLE_ROWS = 4_096;
 
 interface RowEls {
     tr: HTMLTableRowElement;
@@ -147,6 +149,8 @@ export interface TensorTableInput {
     nameHead?: string;
     /** The rows of the layer the linked focus is on, by row id, and the words such a row carries beside its name. Absent: none. */
     linked?: { ids: ReadonlySet<string>; text: string };
+    /** Optional cap on rendered DOM rows (default MAX_TENSOR_TABLE_ROWS). */
+    maxRows?: number;
 }
 
 /** Owns its DOM subtree and listeners (they go with the element). Main thread only. */
@@ -157,6 +161,7 @@ export class TensorTable {
     private readonly head: HTMLTableRowElement;
     private readonly body: HTMLTableSectionElement;
     private readonly empty: HTMLElement;
+    private readonly truncatedNote: HTMLElement;
     private readonly cb: TensorTableCallbacks;
     private readonly els = new Map<string, RowEls>();
     private readonly byId = new Map<string, MemoryRow>();
@@ -182,7 +187,8 @@ export class TensorTable {
         this.body = h("tbody");
         this.table = h("table", { class: "x3d-table" }, this.caption, h("thead", {}, this.head), this.body);
         this.empty = h("p", { class: "muted small x3d-table-empty", hidden: true });
-        this.element = h("div", { class: "x3d-table-wrap", tabindex: 0, role: "region", "aria-label": "Tensors (text alternative of the 3D scene)" }, this.table, this.empty);
+        this.truncatedNote = h("p", { class: "muted small x3d-table-truncated", hidden: true });
+        this.element = h("div", { class: "x3d-table-wrap", tabindex: 0, role: "region", "aria-label": "Tensors (text alternative of the 3D scene)" }, this.table, this.empty, this.truncatedNote);
 
         this.head.addEventListener("click", (ev) => {
             const key = (ev.target as HTMLElement).closest<HTMLElement>("[data-sort]")?.dataset.sort as SortKey | undefined;
@@ -445,20 +451,31 @@ export class TensorTable {
             }
         }
 
+        const limit =
+            input.maxRows !== undefined && Number.isFinite(input.maxRows)
+                ? Math.max(1, Math.floor(input.maxRows))
+                : MAX_TENSOR_TABLE_ROWS;
+        const visibleRows = rows.length > limit ? rows.slice(0, limit) : rows;
+        const truncated = visibleRows.length < rows.length;
+
         this.byId.clear();
-        for (const row of rows) {
+        for (const row of visibleRows) {
             this.byId.set(row.id, row);
         }
-        const order = rows.map((r) => r.id);
+        const order = visibleRows.map((r) => r.id);
         let moved = false;
-        // The rows are built again for another set of rows and for another set of columns.
+        // The rows are built again for another set of rows, another set of columns, or a changed truncated slice.
         const structure = `${input.structureKey}|${withChange ? "change" : ""}${withModel ? "|model" : ""}`;
-        if (structure !== this.structure) {
+        const sliceChanged =
+            structure !== this.structure ||
+            visibleRows.length !== this.els.size ||
+            visibleRows.some((r) => !this.els.has(r.id));
+        if (sliceChanged) {
             this.structure = structure;
             this.els.clear();
             this.tabStop = null;
             const fragment = document.createDocumentFragment();
-            for (const row of rows) {
+            for (const row of visibleRows) {
                 const els = this.buildRow(row, mode, withChange, withModel);
                 this.els.set(row.id, els);
                 fragment.append(els.tr);
@@ -479,18 +496,25 @@ export class TensorTable {
         }
         this.order = order;
         this.linkedIds = input.linked?.ids ?? null;
-        for (const row of rows) {
+        for (const row of visibleRows) {
             const els = this.els.get(row.id);
             if (els) {
                 this.patchRow(els, row, row.id === input.selectedId, input.colourOf?.(row) ?? input.colour, input.changeSample, input.placementText, input.linked?.ids.has(row.id) ? input.linked.text : "");
             }
         }
 
-        const hasRows = rows.length > 0;
+        const hasRows = visibleRows.length > 0;
         this.table.hidden = !hasRows;
         this.empty.hidden = hasRows;
         if (this.empty.textContent !== input.emptyText) {
             this.empty.textContent = input.emptyText;
+        }
+        this.truncatedNote.hidden = !truncated;
+        if (truncated) {
+            const text = `Showing first ${visibleRows.length.toLocaleString("en-US")} of ${rows.length.toLocaleString("en-US")} rows (sort to inspect others).`;
+            if (this.truncatedNote.textContent !== text) {
+                this.truncatedNote.textContent = text;
+            }
         }
 
         // One Tab stop: the row that has focus, else the stop it already had, else the selected row, else the first.
