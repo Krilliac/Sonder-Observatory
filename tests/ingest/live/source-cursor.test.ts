@@ -167,6 +167,43 @@ describe("per-stream resume cursors", () => {
         const { resumes } = await resumesFor(kind, [streamed("inst", "main", 4), streamed("inst", "main", 5)]);
         expect(resumes[1]).toBe("inst-5");
     });
+
+    it.each(["pause", "drop"] as const)(
+        "does not clobber the main stream cursor when a named-stream SSE frame fails JSON or schema validation in %s mode (M12-06)",
+        async (mode) => {
+            vi.useFakeTimers();
+            const resumes: (string | null)[] = [];
+            const goodMain = streamed("xr-abc", "main", 4);
+            const goodSamples = streamed("xr-abc", "samples", 4);
+            const firstBody =
+                `id: ${goodMain.event_id}\ndata: ${JSON.stringify(goodMain)}\n\n` +
+                `id: ${goodSamples.event_id}\ndata: ${JSON.stringify(goodSamples)}\n\n` +
+                `id: xr-abc-s5\ndata: {invalid json\n\n` +
+                `id: xr-abc-s6\ndata: {"schema":"wrong","producer":{"stream":"samples"}}\n\n` +
+                `id: bad,cursor\ndata: ${JSON.stringify(streamed("xr-abc", "samples", 7))}\n\n` +
+                `id: bad cursor\ndata: ${JSON.stringify(streamed("xr-abc", "samples", 8))}\n\n`;
+            const client = start({
+                url: "http://127.0.0.1:8766/sse",
+                httpBackpressure: mode,
+                maxRetries: 1,
+                backoff: { initialMs: 1, maxMs: 1, jitter: 0 },
+                bufferCapacity: 64,
+                flushIntervalMs: 1,
+                fetch: async (_url, init) => {
+                    resumes.push(new Headers(init?.headers).get("Last-Event-ID"));
+                    return new Response(resumes.length === 1 ? firstBody : "", {
+                        headers: { "Content-Type": contentType("sse") },
+                    });
+                },
+                sink: { append: () => {} },
+            });
+            await vi.advanceTimersByTimeAsync(200);
+            expect(resumes[0]).toBeNull();
+            expect(resumes[1]).toBe("xr-abc-4,xr-abc-s4");
+            expect(client.status.lastEventId).toBe("xr-abc-4,xr-abc-s4");
+            expect(client.status.rejected).toBe(2);
+        },
+    );
 });
 
 describe("real HTTP drop-mode fanout stress", () => {
