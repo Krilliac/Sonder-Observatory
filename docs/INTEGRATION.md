@@ -114,12 +114,16 @@ sonder-observatory
   trimmed, printable ASCII without spaces), kept in memory only, never
   logged. It binds to the `--connect` it directly follows and becomes that
   producer's `Authorization: Bearer` token. Without a preceding `--connect`
+  only the last such token is kept (earlier ones are dropped with a
+  warning, and a `--capability <token>` argument after the file replaces
+  it, so the file's token is then never applied);
   it is applied only when exactly one `--connect` / `--endpoint` was given
   and it is http(s), it was accepted and has no token file of its own;
   otherwise it is not applied. A warning says so when a `--connect` was
   empty or rejected while another was accepted, and when several URLs were
   given of which at least one is http(s); there is no warning when the only
-  URL is ws(s) or has its own token file, when every URL is ws(s), or when
+  URL is ws(s) or has its own token file, when every URL was accepted and
+  is ws(s), or when
   no URL was accepted (docs/integration/desktop.md has the full list).
   Tokens are never taken from the command
   line or URLs: the legacy `--capability <token>` argument is passed to the

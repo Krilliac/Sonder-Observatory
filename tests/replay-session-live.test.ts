@@ -222,7 +222,7 @@ describe("SessionStore sequence gap scaling and bounds (M09-07)", () => {
         expect(descStore.gaps).toHaveLength(4096);
         expect(descStore.gapsTruncated).toBe(true);
         expect(sequenceGapNotice(descStore)).toBe(
-            "at least 4096 sequence number(s) missing across 4096 or more gap(s): possible dropped telemetry (counting stops after 4096 gaps per stream)",
+            "at least 4096 sequence number(s) missing across more than 4096 gap(s): possible dropped telemetry (counting stops after 4096 gaps per stream)",
         );
         expect(sequenceGapNotice(new SessionStore())).toBeNull();
         // Reported gaps are sorted ascending and disjoint.

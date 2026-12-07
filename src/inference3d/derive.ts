@@ -75,7 +75,21 @@ export const MAX_REPORTED_LAYERS = 512;
 export const MAX_OPERATORS = 256;
 /** Most distinct (node, model) lanes kept in the scene. */
 export const MAX_LANES = 64;
-const MAX_OMITTED_ID_TRACK = 4096;
+/**
+ * Most distinct left-out layer plane ids, and most distinct left-out operator ids, that are remembered. Past it
+ * further ids are not told apart from repeats, so they are not counted: the count is then a lower bound
+ * (omittedLayersAtLeast / omittedOperatorsAtLeast).
+ */
+export const MAX_OMITTED_ID_TRACK = 4096;
+
+/** What is remembered of a reported layer plane that was left out: enough to drop, rename and match it like a drawn one. */
+interface OmittedLayer {
+    stream: string;
+    model: string | null;
+    modelInstanceId: string | null;
+    layer: number;
+    owner: LoadedModel | null;
+}
 
 /**
  * True when a layer plane belongs to a loaded model: on its stream, of its name and not of another model instance
@@ -346,11 +360,16 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     const maxOperators = Math.max(0, Math.floor(options.maxOperators ?? MAX_OPERATORS));
     const maxLanes = Math.max(0, Math.floor(options.maxLanes ?? MAX_LANES));
     const layers = new Map<string, LayerEntity>();
-    const omittedLayerIds = new Set<string>();
-    let omittedLayerOverflow = 0;
+    /** Reported planes that are currently left out, by the id the plane would have. Never holds the id of a drawn plane. */
+    const omittedLayerIds = new Map<string, OmittedLayer>();
+    /** True once a left-out plane could not be remembered (MAX_OMITTED_ID_TRACK): the count is a lower bound from then on. */
+    let omittedLayerOverflow = false;
+    /** Structure planes left out (whole models), less those already counted as reported planes. */
+    let omittedStructureLayers = 0;
     const operators = new Map<string, OperatorEntity>();
     const omittedOperatorIds = new Set<string>();
-    let omittedOperatorOverflow = 0;
+    /** True once a left-out operator could not be remembered (MAX_OMITTED_ID_TRACK): the count is a lower bound from then on. */
+    let omittedOperatorOverflow = false;
     const chunks: ChunkEntity[] = [];
     const tokens: TokenCandidates[] = [];
     let synthetic = false;
@@ -476,9 +495,15 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     /**
      * A model that was unloaded takes its planes with it: the planes it owns and those of its model instance
      * ID, whether their events name the model or carry the ID alone. Timing of an unloaded instance draws
-     * nothing, before or after the unload. Planes of events that tell no model at all stay.
+     * nothing, before or after the unload. Planes of events that tell no model at all stay. Its planes that were
+     * left out go the same way: they are no longer counted as left out.
      */
     const dropLayers = (stream: string, gone: LoadedModel | null, goneId: string | null): void => {
+        for (const [id, o] of omittedLayerIds) {
+            if ((gone !== null && o.owner === gone) || (goneId !== null && o.stream === stream && o.modelInstanceId === goneId)) {
+                omittedLayerIds.delete(id);
+            }
+        }
         for (const [id, owner] of layerOwner) {
             if (owner === gone) {
                 layerOwner.delete(id);
@@ -689,6 +714,17 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                             layerOwner.delete(oldId);
                             layers.set(newId, { ...old, id: newId, modelInstanceId: owner.modelInstanceId });
                             layerOwner.set(newId, owner);
+                            omittedLayerIds.delete(newId);
+                        }
+                    }
+                    // The same for its planes that were left out: one plane is not counted under both ids.
+                    for (const [oldId, o] of [...omittedLayerIds]) {
+                        if (o.owner === owner && o.model !== null && o.modelInstanceId === null) {
+                            const newId = tupleKey("layer", stream, owner.modelInstanceId, String(o.layer));
+                            omittedLayerIds.delete(oldId);
+                            if (!layers.has(newId)) {
+                                omittedLayerIds.set(newId, { ...o, modelInstanceId: owner.modelInstanceId });
+                            }
                         }
                     }
                 }
@@ -700,13 +736,15 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 if (!l && layers.size >= maxLayers) {
                     if (!omittedLayerIds.has(id)) {
                         if (omittedLayerIds.size < MAX_OMITTED_ID_TRACK) {
-                            omittedLayerIds.add(id);
+                            omittedLayerIds.set(id, { stream, model: named, modelInstanceId, layer: index, owner });
                         } else {
-                            omittedLayerOverflow += 1;
+                            omittedLayerOverflow = true;
                         }
                     }
                 } else {
                     if (!l) {
+                        // Left out before (the scene was full) and drawn now: no longer counted as left out.
+                        omittedLayerIds.delete(id);
                         l = {
                             id,
                             stream,
@@ -756,7 +794,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                         if (omittedOperatorIds.size < MAX_OMITTED_ID_TRACK) {
                             omittedOperatorIds.add(id);
                         } else {
-                            omittedOperatorOverflow += 1;
+                            omittedOperatorOverflow = true;
                         }
                     }
                 } else {
@@ -1200,11 +1238,19 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         // All or nothing, for a count past MAX_STRUCTURE_LAYERS and for one that does not fit in what is left of
         // the scene: the first k planes of a model would read as a k-layer model. Either way the planes are counted.
         if (m.totalLayers > MAX_STRUCTURE_LAYERS || m.totalLayers > maxLayers - layers.size) {
-            omittedLayerOverflow += m.totalLayers;
+            // Its reported planes that were left out are among these planes: each is counted once.
+            let counted = 0;
+            for (const o of omittedLayerIds.values()) {
+                if (o.stream === m.stream && o.model !== null && (o.modelInstanceId ?? o.model) === (m.modelInstanceId ?? m.name) && o.layer < m.totalLayers) {
+                    counted += 1;
+                }
+            }
+            omittedStructureLayers += m.totalLayers - counted;
             return;
         }
         for (let index = 0; index < m.totalLayers; index += 1) {
             const id = tupleKey("layer", m.stream, m.modelInstanceId ?? m.name, String(index));
+            omittedLayerIds.delete(id);
             layers.set(id, {
                 id,
                 stream: m.stream,
@@ -1338,8 +1384,10 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         }
     }
 
-    const omittedLayers = omittedLayerIds.size + omittedLayerOverflow;
-    const omittedOperators = omittedOperatorIds.size + omittedOperatorOverflow;
+    // Past MAX_OMITTED_ID_TRACK the left-out ids that were not remembered are not counted (a repeat cannot be told
+    // from a new one): the count is then a lower bound, and the model says so.
+    const omittedLayers = omittedLayerIds.size + omittedStructureLayers;
+    const omittedOperators = omittedOperatorIds.size;
 
     return {
         nowNs,
@@ -1355,7 +1403,9 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         omittedFinished,
         ...(omittedActive > 0 ? { omittedActive } : {}),
         ...(omittedLayers > 0 ? { omittedLayers } : {}),
+        ...(omittedLayers > 0 && omittedLayerOverflow ? { omittedLayersAtLeast: true } : {}),
         ...(omittedOperators > 0 ? { omittedOperators } : {}),
+        ...(omittedOperators > 0 && omittedOperatorOverflow ? { omittedOperatorsAtLeast: true } : {}),
         ...(omittedLanes > 0 ? { omittedLanes } : {}),
         chunks: chunks.slice(-MAX_CHUNKS),
         kvPools: [...kv.values()].sort((a, b) => a.nodeId.localeCompare(b.nodeId) || a.stream.localeCompare(b.stream)),

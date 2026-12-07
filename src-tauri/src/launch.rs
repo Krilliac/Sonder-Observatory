@@ -11,15 +11,19 @@
 //!
 //! - `--connect` (alias `--endpoint`) is repeatable. Each URL is `ws`, `wss`,
 //!   `http` or `https`; plain `ws`/`http` only to a loopback host. URLs with
-//!   credentials or a `token`/`access_token` query parameter are refused.
+//!   credentials or a `token`/`access_token`/`api_key` parameter (a query
+//!   parameter, or a `;` matrix parameter of a path segment) are refused.
 //!   `connect` keeps the first accepted URL; `connectAll` lists all of them.
 //! - `--token-file` is an alias of `--capability-file`: the file is read
 //!   once (at most 4 KiB, trimmed) and the token is kept in memory only and
 //!   never logged. A token file given right after a `--connect` binds to that
 //!   URL (`connectTokens[i]`), so each producer only ever receives its own
-//!   token. A token file not bound to a URL is the `capability`; it is
-//!   applied to the launched http(s) connection only when exactly one
-//!   http(s) URL was given, and never to ws(s) URLs (browsers cannot send it
+//!   token. A token file not bound to a URL is the `capability`: only the
+//!   last unbound token is kept (earlier ones are dropped with a warning,
+//!   and an argv `--capability` after the file replaces it). It is applied
+//!   only when exactly one `--connect` was given, that URL is http(s) and
+//!   was accepted, it has no token file of its own, and no `--connect` was
+//!   empty or rejected; never to ws(s) URLs (browsers cannot send it
 //!   there). Tokens are printable ASCII without spaces (the frontend's rule).
 //! - `--capability <token>` (argv) is kept for older frontends as
 //!   `capability` only. Tokens never come from argv (other local users can

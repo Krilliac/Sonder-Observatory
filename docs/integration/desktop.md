@@ -171,7 +171,15 @@ job covers `cargo check/test`).
   unknown flag, a positional argument, or a `--session`, `--open` or
   `--capability` argument in between ends the binding, and so does a token
   file that could not be read. A token
-  file without a preceding `--connect` is the legacy `capability`. It is
+  file without a preceding `--connect` is the legacy `capability`. When
+  more than one such token is given, only the last one is kept: each
+  earlier one is dropped with a warning ("more than one token without a
+  preceding `--connect`; the last one is used"). That holds across
+  `--token-file`, `--capability-file` and `--capability`, so a
+  `--capability <token>` argument after the token file replaces it and the
+  file's token is then never applied (a token file after the `--capability`
+  argument replaces that one and is used as usual). The token file that
+  is kept is
   applied only when exactly one `--connect` / `--endpoint` was given, that
   URL is http(s) and was accepted, it has no token file of its own, and no
   `--connect` was empty or rejected. In every other case it is applied to
@@ -186,7 +194,8 @@ job covers `cargo check/test`).
   - the only `--connect` is ws(s);
   - the only `--connect` has a token file of its own (that one is used, or
     was rejected with its own warning);
-  - several `--connect` URLs were given and all of them are ws(s);
+  - several `--connect` URLs were given, all were accepted, and all of
+    them are ws(s);
   - no `--connect` was given, or none was accepted (each rejected URL has
     its own warning).
 

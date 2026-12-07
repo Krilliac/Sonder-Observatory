@@ -455,7 +455,8 @@ export function renderLegend(container: HTMLElement, model: PipelineCore, ridge:
  * The canvas summary. `ridgeClause` is the finished clause of the "Token alternatives" view (`ridgeWords`), empty in any other view.
  *
  * What the scene bounds left out (derive.ts MAX_ACTIVE_REQUESTS, MAX_LANES, MAX_REPORTED_LAYERS, MAX_OPERATORS) is
- * said once, beside the total it belongs to; without any of it the text is what it was before the bounds.
+ * said once, beside the total it belongs to; without any of it the text is what it was before the bounds. A total
+ * that is a lower bound (omittedLayersAtLeast, omittedOperatorsAtLeast) is worded "of at least N", never as exact.
  */
 export function renderPipelineSummary(summaryEl: HTMLElement, canvasEl: HTMLCanvasElement, model: PipelineCore, ridgeClause = ""): void {
     // Every request in flight is counted, drawn or not (omittedActive), like the per-stage counts that follow.
@@ -469,11 +470,12 @@ export function renderPipelineSummary(summaryEl: HTMLElement, canvasEl: HTMLCanv
     // With planes left out the count is said also when none is drawn (a model whose layer count does not fit).
     const layerClause =
         omittedLayers > 0
-            ? `; ${model.layers.length} of ${model.layers.length + omittedLayers} layer plane(s) drawn${structure}`
+            ? `; ${model.layers.length} of ${model.omittedLayersAtLeast ? "at least " : ""}${model.layers.length + omittedLayers} layer plane(s) drawn${structure}`
             : model.hasLayers
               ? `; ${model.layers.length} layer plane(s)${structure}`
               : "; layer internals not reported";
-    const bounded = omittedActive > 0 || omittedLanes > 0 || omittedLayers > 0 || omittedOperators > 0;
+    // The table is built from model.requests, so finished requests that are left out are missing from it too.
+    const bounded = omittedActive > 0 || omittedLanes > 0 || omittedLayers > 0 || omittedOperators > 0 || model.omittedFinished > 0;
     const text =
         (omittedLanes > 0 ? `${model.lanes.length} of ${model.lanes.length + omittedLanes} lane(s) drawn, on` : `${model.lanes.length} lane(s) on`) +
         ` ${model.nodes.length} node(s); ${drawnActive + omittedActive} request(s) in flight${omittedActive > 0 ? ` (${drawnActive} drawn)` : ""}, ` +
@@ -481,9 +483,11 @@ export function renderPipelineSummary(summaryEl: HTMLElement, canvasEl: HTMLCanv
         `; ${model.chunks.length} recent output event(s); ${model.kvPools.length} KV pool(s)` +
         (omittedPhysical > 0 ? ` (${omittedPhysical} physical model(s) not shown)` : "") +
         layerClause +
-        (omittedOperators > 0 ? `; ${model.operators.length} of ${model.operators.length + omittedOperators} operator(s) drawn` : "") +
+        (omittedOperators > 0
+            ? `; ${model.operators.length} of ${model.omittedOperatorsAtLeast ? "at least " : ""}${model.operators.length + omittedOperators} operator(s) drawn`
+            : "") +
         ridgeClause +
-        (model.omittedFinished > 0 ? `; ${model.omittedFinished} older finished request(s) not drawn` : "") +
+        (model.omittedFinished > 0 ? `; ${model.omittedFinished} finished request(s) not drawn` : "") +
         (bounded
             ? ". Some entities are left out to keep the view responsive; the table below lists only the ones that are drawn."
             : ". The table below lists every entity.");

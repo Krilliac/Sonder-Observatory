@@ -460,9 +460,9 @@ cursor again, like the Agents topology (docs/integration/topology.md).
 
 At most 160 recent output events and 40 recent token-candidate entries are
 drawn. The scene entities are bounded too (`src/inference3d/derive.ts`);
-what a bound leaves out is counted in a field of the model, which is absent
-when nothing was left out (`omittedFinished` is always present, 0 for
-none):
+what a bound currently leaves out is counted in a field of the model, which
+is absent when nothing is left out (`omittedFinished` is always present, 0
+for none):
 
 | Entity | Bound | Kept | Field |
 | --- | --- | --- | --- |
@@ -477,19 +477,32 @@ is not drawn is not drawn either (it is counted in `omittedActive` or
 `omittedFinished`). A model's structure planes
 are all or nothing: they are drawn only when its layer count is at most
 `MAX_STRUCTURE_LAYERS` (512) and all of its planes fit in what is left of
-the 512 after the reported planes; otherwise none is drawn and the whole
-layer count is added to `omittedLayers`, because the first k planes of a
-model would read as a k-layer model.
+the 512 after the reported planes and the structure planes of the models
+before it; otherwise none is drawn and the whole layer count is added to
+`omittedLayers` (less its reported planes that are already counted there),
+because the first k planes of a model would read as a k-layer model.
+
+`omittedLayers` and `omittedOperators` count the distinct ids that are left
+out now, not events. A plane stops being counted when its model is unloaded
+(the model's drawn planes go at the same time) and when the plane is drawn
+after all, so a reload starts from what the scene holds then. Operators are
+not tied to a model: they stay, drawn or counted, after an unload. At most
+4,096 left-out ids of each kind are remembered (`MAX_OMITTED_ID_TRACK`).
+Past that a further id cannot be told from a repeat and is not counted, so
+the count is a lower bound; the model then carries
+`omittedLayersAtLeast` / `omittedOperatorsAtLeast`, and the summary says
+"of at least": `256 of at least 4352 operator(s) drawn`.
 
 The canvas summary says each drawn count once, beside its total, and only
 for what was left out: `64 of 70 lane(s) drawn, on 64 node(s)`,
 `300 request(s) in flight (128 drawn)`, `512 of 600 layer plane(s) drawn`,
-`256 of 300 operator(s) drawn`, `N older finished request(s) not drawn`.
-When requests in flight, lanes, layer planes or operators were left out it
-ends with "Some entities are left out to keep the view responsive; the
-table below lists only the ones that are drawn."; otherwise with "The table
-below lists every entity." (finished requests past the 120 do not change
-that sentence). Tests: `tests/inference3d/bounds.test.ts`.
+`256 of 300 operator(s) drawn`, `N finished request(s) not drawn`.
+When requests (in flight or finished), lanes, layer planes or operators
+were left out it ends with "Some entities are left out to keep the view
+responsive; the table below lists only the ones that are drawn."; otherwise
+with "The table below lists every entity." (the table lists the requests of
+the model, so finished requests that are left out are missing from it
+too). Tests: `tests/inference3d/bounds.test.ts`.
 
 The token alternatives keep the last 32 tokens with candidates per
 request, for the 128 requests with the most recent candidates events

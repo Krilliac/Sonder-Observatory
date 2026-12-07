@@ -62,7 +62,7 @@ test("3D detail labels keep omitted source IDs and policy text remains scoped", 
     await expect(output).toHaveCount(1);
     await expect(output.locator("td").nth(2)).toHaveText("old|original");
     await expect(token.locator("td").nth(2)).toHaveText("old|original");
-    await expect(page.locator(".i3d-summary")).toContainText("1 older finished request(s)");
+    await expect(page.locator(".i3d-summary")).toContainText("1 finished request(s) not drawn");
     await expect(page.locator(".i3d-table")).not.toContainText("obs-key/1:");
 
     const pa = { ...a, name: "n", node_id: "n", instance_id: "i|s" };

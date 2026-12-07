@@ -97,7 +97,10 @@ function oracleLegend(model: PipelineModel): string[] {
     return items.filter((x): x is string => x !== null);
 }
 
-/** panelViews.ts@f994bf7 `renderPipelineSummary`: the summary text. */
+/**
+ * panelViews.ts@f994bf7 `renderPipelineSummary`: the summary text, with the two later wording changes for finished
+ * requests that are left out (no "older"; the closing sentence no longer says the table lists every entity).
+ */
 function oracleSummary(model: PipelineModel): string {
     const active = model.requests.filter((r) => r.state === "active").length;
     return (
@@ -105,8 +108,9 @@ function oracleSummary(model: PipelineModel): string {
         model.stages.map((s) => `${s.label} ${s.requests}`).join(", ") +
         `; ${model.chunks.length} recent output event(s); ${model.kvPools.length} KV pool(s)` +
         (model.hasLayers ? `; ${model.layers.length} layer plane(s)` : "; layer internals not reported") +
-        (model.omittedFinished > 0 ? `; ${model.omittedFinished} older finished request(s) not drawn` : "") +
-        ". The table below lists every entity."
+        (model.omittedFinished > 0
+            ? `; ${model.omittedFinished} finished request(s) not drawn. Some entities are left out to keep the view responsive; the table below lists only the ones that are drawn.`
+            : ". The table below lists every entity.")
     );
 }
 

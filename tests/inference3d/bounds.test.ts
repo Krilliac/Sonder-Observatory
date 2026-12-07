@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { derivePipeline } from "../../src/inference3d/derive";
+import { derivePipeline, MAX_OMITTED_ID_TRACK } from "../../src/inference3d/derive";
 import { placeProjectedLabels, renderPipelineSummary, renderStageRail } from "../../src/inference3d/panelViews";
 import type { ProjectedLabel } from "../../src/inference3d/scene";
 import { SCHEMA_ID, type ObservatoryEvent } from "../../src/protocol/events";
@@ -107,7 +107,7 @@ describe("3D Inference scene bounds are said in the canvas summary (M09-05)", ()
         );
     });
 
-    it("words one omitted kind alone, and leaves the unbounded summary as it was", () => {
+    it("words one omitted kind alone, and says the table lists every entity only when nothing is left out", () => {
         const started = [1, 2, 3].map((i) => ev(i, "request.started", { request_id: `req-${i}`, attributes: { requested_model: "m" } }));
         const closing = ". Some entities are left out to keep the view responsive; the table below lists only the ones that are drawn.";
 
@@ -123,6 +123,20 @@ describe("3D Inference scene bounds are said in the canvas summary (M09-05)", ()
             "1 lane(s) on 1 node(s); 3 request(s) in flight (2 drawn), Route 0, Queue 0, Prefill 3, Decode 0, Output 0; 0 recent output event(s); 0 KV pool(s)" +
                 `; layer internals not reported${closing}`,
         );
+
+        // Finished requests alone: the table is built from the drawn requests, so it does not list every entity.
+        const finished = [1, 2, 3].flatMap((i) => [
+            ev(2 * i - 1, "request.started", { request_id: `req-${i}`, attributes: { requested_model: "m" } }),
+            ev(2 * i, "request.completed", { request_id: `req-${i}` }),
+        ]);
+        const finishedModel = derivePipeline(finished, { maxFinished: 2 });
+        expect(finishedModel.omittedFinished).toBe(1);
+        const finishedOnly = summaryOf(finishedModel);
+        expect(finishedOnly.endsWith(`; layer internals not reported; 1 finished request(s) not drawn${closing}`)).toBe(true);
+        expect(finishedOnly).not.toContain("lists every entity");
+        expect(finishedOnly).toContain("; 0 request(s) in flight, Route 0");
+        // All of them drawn: nothing is left out.
+        expect(summaryOf(derivePipeline(finished)).endsWith("; layer internals not reported. The table below lists every entity.")).toBe(true);
 
         // Operators alone.
         const operators = [1, 2, 3].map((i) => ev(i, "backend.operator.timing", { attributes: { operator: `OP_${i}`, layer: 0, duration_ms: 0.5 } }));
@@ -158,6 +172,110 @@ describe("3D Inference scene bounds are said in the canvas summary (M09-05)", ()
         ]);
         expect(fits.layers).toHaveLength(512);
         expect(fits.omittedLayers).toBeUndefined();
+    });
+});
+
+describe("3D Inference left-out totals stay true after an unload, a reload and past the id cap (review #139)", () => {
+    const layer = (seq: number, index: number, id = "mdl-m") =>
+        ev(seq, "backend.layer.timing", { model_instance_id: id, attributes: { model: "m", layer_index: index, duration_ms: 1 } });
+    const load = (seq: number, id = "mdl-m") => ev(seq, "model.load.completed", { model_instance_id: id, attributes: { model: "m" } });
+    const unload = (seq: number, id = "mdl-m") => ev(seq, "model.unload", { model_instance_id: id, attributes: { model: "m" } });
+
+    it("an unloaded model's left-out planes are no longer counted, and a reload counts from what the scene holds", () => {
+        const first = [load(1), layer(2, 0), layer(3, 1), layer(4, 2), layer(5, 3)];
+        const before = derivePipeline(first, { maxLayers: 2 });
+        expect(before.layers).toHaveLength(2);
+        expect(before.omittedLayers).toBe(2);
+        expect(summaryOf(before)).toContain("; 2 of 4 layer plane(s) drawn. Some entities are left out");
+
+        const unloaded = derivePipeline([...first, unload(6)], { maxLayers: 2 });
+        expect(unloaded.layers).toEqual([]);
+        expect(unloaded.omittedLayers).toBeUndefined();
+        const unloadedText = summaryOf(unloaded);
+        expect(unloadedText).not.toContain("layer plane(s) drawn");
+        expect(unloadedText.endsWith(". The table below lists every entity.")).toBe(true);
+
+        // The reload reports layers 2 and 3 only: both fit, and the two that were left out before are drawn now.
+        const reloaded = derivePipeline([...first, unload(6), load(7), layer(8, 2), layer(9, 3)], { maxLayers: 2 });
+        expect(reloaded.layers.map((l) => l.layer)).toEqual([2, 3]);
+        expect(reloaded.omittedLayers).toBeUndefined();
+        const reloadedText = summaryOf(reloaded);
+        expect(reloadedText).toContain("; 2 layer plane(s)");
+        expect(reloadedText).not.toContain(" of ");
+
+        // Another model's left-out planes stay counted when this one is unloaded.
+        const other = (seq: number, index: number) =>
+            ev(seq, "backend.layer.timing", { model_instance_id: "mdl-n", attributes: { model: "n", layer_index: index, duration_ms: 1 } });
+        const two = derivePipeline(
+            [...first, ev(6, "model.load.completed", { model_instance_id: "mdl-n", attributes: { model: "n" } }), other(7, 0), other(8, 1), other(9, 2), unload(10)],
+            { maxLayers: 2 },
+        );
+        expect(two.layers).toEqual([]);
+        expect(two.omittedLayers).toBe(3);
+        expect(summaryOf(two)).toContain("; 0 of 3 layer plane(s) drawn. Some entities are left out");
+    });
+
+    it("a model whose reported planes are left out is not counted twice when its structure planes do not fit either", () => {
+        const xray = { name: "sonder-xray", version: "0.2.0", node_id: "node-a", instance_id: "xr-1", role: "system" } as const;
+        const drawn = (seq: number, index: number) =>
+            ev(seq, "backend.layer.timing", { model_instance_id: "mdl-a", attributes: { model: "a", layer_index: index, duration_ms: 1 } });
+        const events = [
+            ev(1, "model.load.completed", { model_instance_id: "mdl-a", attributes: { model: "a" } }),
+            drawn(2, 0),
+            drawn(3, 1),
+            ev(4, "model.load.completed", { model_instance_id: "mdl-m", attributes: { model: "m", total_layers: 8 } }),
+            ev(5, "xray.model.mapped", { producer: xray, attributes: { model: "file-1", model_file: "file-1.gguf", mapping: 1, si_model: "m" } }),
+            layer(6, 0),
+            layer(7, 1),
+            layer(8, 2),
+        ];
+        const model = derivePipeline(events, { maxLayers: 2 });
+        expect(model.layers.map((l) => l.model)).toEqual(["a", "a"]);
+        // The model has 8 planes, 3 of them reported: 8 are left out, not 8 + 3.
+        expect(model.omittedLayers).toBe(8);
+        expect(model.omittedLayersAtLeast).toBeUndefined();
+        expect(summaryOf(model)).toContain("; 2 of 10 layer plane(s) drawn. Some entities are left out");
+    });
+
+    it("past the id cap a repeat is not counted and the total is worded as a lower bound", () => {
+        const distinct = MAX_OMITTED_ID_TRACK + 104;
+        expect(distinct).toBe(4200);
+        const events: ObservatoryEvent[] = [];
+        let seq = 1;
+        for (let round = 0; round < 3; round += 1) {
+            for (let i = 0; i < distinct; i += 1) {
+                events.push(ev(seq++, "backend.operator.timing", { attributes: { operator: `OP_${i}`, layer: 0, duration_ms: 0.5 } }));
+            }
+        }
+        const model = derivePipeline(events, { maxOperators: 2 });
+        expect(model.operators).toHaveLength(2);
+        // 4,198 distinct operators are left out; 4,096 of them are remembered. Before: 4096 + 3 * 102 repeats and more.
+        expect(model.omittedOperators).toBe(MAX_OMITTED_ID_TRACK);
+        expect(model.omittedOperatorsAtLeast).toBe(true);
+        expect(model.omittedOperators! + model.operators.length).toBeLessThanOrEqual(distinct);
+        const text = summaryOf(model);
+        expect(text).toContain("; 2 of at least 4098 operator(s) drawn. Some entities are left out");
+        // One round or three: the same text.
+        expect(summaryOf(derivePipeline(events.slice(0, distinct), { maxOperators: 2 }))).toBe(text);
+
+        // Under the cap the count is exact and worded as exact, however often an operator repeats.
+        const under = derivePipeline(
+            events.filter((e) => Number(String(e.attributes.operator).slice(3)) < 10),
+            { maxOperators: 2 },
+        );
+        expect(under.omittedOperators).toBe(8);
+        expect(under.omittedOperatorsAtLeast).toBeUndefined();
+        expect(summaryOf(under)).toContain("; 2 of 10 operator(s) drawn. Some entities are left out");
+
+        // Layer planes: the same wording.
+        const planes: ObservatoryEvent[] = [];
+        for (let i = 0; i < MAX_OMITTED_ID_TRACK + 3; i += 1) {
+            planes.push(ev(i + 1, "backend.layer.timing", { attributes: { layer_index: i, duration_ms: 1 } }));
+        }
+        const many = derivePipeline([...planes, ...planes], { maxLayers: 2 });
+        expect(many.omittedLayers).toBe(MAX_OMITTED_ID_TRACK);
+        expect(many.omittedLayersAtLeast).toBe(true);
+        expect(summaryOf(many)).toContain("; 2 of at least 4098 layer plane(s) drawn");
     });
 });
 
