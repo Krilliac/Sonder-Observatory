@@ -492,8 +492,8 @@ Past that a further id cannot be told from a repeat and is not counted, so
 the count is a lower bound; the model then carries
 `omittedLayersAtLeast` / `omittedOperatorsAtLeast`, and the summary says
 "of at least": `256 of at least 4352 operator(s) drawn`.
-For layer planes the count is exact again once an unload leaves no
-remembered left-out plane.
+Once set, this stays for the rest of the session, even after an unload:
+an id past the cap was never remembered, so it cannot be cleared.
 
 The canvas summary says each drawn count once, beside its total, and only
 for what was left out: `64 of 70 lane(s) drawn, on 64 node(s)`,

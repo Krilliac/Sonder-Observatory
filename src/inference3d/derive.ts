@@ -504,10 +504,8 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 omittedLayerIds.delete(id);
             }
         }
-        if (omittedLayerIds.size === 0) {
-            // Nothing that was remembered is left out any more: a count from here on is exact again.
-            omittedLayerOverflow = false;
-        }
+        // omittedLayerOverflow stays set: an id past the cap was never remembered, so it
+        // may belong to a model that is still loaded, and "at least" stays true.
         for (const [id, owner] of layerOwner) {
             if (owner === gone) {
                 layerOwner.delete(id);

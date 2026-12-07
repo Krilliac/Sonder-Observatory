@@ -330,7 +330,7 @@ describe("3D Inference left-out totals stay true after an unload, a reload and p
         expect(summaryOf(byId)).toContain("; 2 of 4 layer plane(s) drawn. Some entities are left out");
     });
 
-    it("after the id cap was passed and the model is unloaded, a small model's count is exact again", () => {
+    it("after the id cap was passed and the model is unloaded, a small model's count stays a lower bound", () => {
         const events: ObservatoryEvent[] = [load(1)];
         for (let i = 0; i < MAX_OMITTED_ID_TRACK + 3; i += 1) {
             events.push(layer(i + 2, i));
@@ -351,8 +351,8 @@ describe("3D Inference left-out totals stay true after an unload, a reload and p
             ["n", 1],
         ]);
         expect(after.omittedLayers).toBe(2);
-        expect(after.omittedLayersAtLeast).toBeUndefined();
-        expect(summaryOf(after)).toContain("; 2 of 4 layer plane(s) drawn. Some entities are left out");
+        expect(after.omittedLayersAtLeast).toBe(true);
+        expect(summaryOf(after)).toContain("; 2 of at least 4 layer plane(s) drawn. Some entities are left out");
     });
 
     it("past the id cap a repeat is not counted and the total is worded as a lower bound", () => {
