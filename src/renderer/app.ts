@@ -303,7 +303,7 @@ export class ObservatoryApp {
             }
         });
         if (params.autoConnect.length > 0) {
-            this.connectProducers(params.autoConnect.map((url) => ({ url })));
+            this.connectProducers(params.autoConnect.map((url) => ({ url, sameOriginOnly: true })));
         }
         if (params.pendingConnect.length > 0) {
             this.live.setPendingQueryConnects(params.pendingConnect);

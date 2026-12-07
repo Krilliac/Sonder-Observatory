@@ -708,6 +708,56 @@ describe("LiveConnectionManager", () => {
         expect(probed.ok).toBe(false);
         expect(probed.streamUrl).toBeNull();
     });
+
+    it("refuses loopback cross-origin/cross-port and remote-to-loopback pivots in tokenless discovery (M12-05)", async () => {
+        // Loopback discovery must not pivot to an external origin or another local port.
+        const externalPivot = discoveryDoc("sonder-runtime", "runtime", "rt-1", [
+            { transport: "sse", url: "https://attacker.example/beacon" },
+        ]);
+        const resExternal = selectStream(externalPivot, `${RT}/.well-known/sonder-telemetry`);
+        expect(resExternal.ok).toBe(false);
+        expect(resExternal.message).toMatch(/another origin/);
+
+        const crossPortWs = discoveryDoc("sonder-runtime", "runtime", "rt-1", [
+            { transport: "websocket", url: "ws://127.0.0.1:9222/devtools" },
+        ]);
+        const resCrossPort = selectStream(crossPortWs, `${RT}/.well-known/sonder-telemetry`);
+        expect(resCrossPort.ok).toBe(false);
+        expect(resCrossPort.message).toMatch(/another origin/);
+
+        // Same host+port WebSocket stream from loopback discovery remains allowed.
+        const samePortWs = discoveryDoc("sonder-runtime", "runtime", "rt-1", [
+            { transport: "websocket", url: "ws://127.0.0.1:11435/v1/ws" },
+        ]);
+        expect(selectStream(samePortWs, `${RT}/.well-known/sonder-telemetry`)).toMatchObject({
+            ok: true,
+            transport: "websocket",
+            url: "ws://127.0.0.1:11435/v1/ws",
+        });
+
+        // Remote tokenless discovery must never pivot to a local loopback port.
+        const remoteToLoopback = discoveryDoc("sonder-runtime", "runtime", "rt-1", [
+            { transport: "sse", url: "http://127.0.0.1:11435/v1/observability/events" },
+            { transport: "websocket", url: "ws://127.0.0.1:9222/devtools" },
+        ]);
+        const resLoopbackPivot = selectStream(remoteToLoopback, "https://remote.example/.well-known/sonder-telemetry");
+        expect(resLoopbackPivot.ok).toBe(false);
+        expect(resLoopbackPivot.message).toMatch(/loopback pivot/);
+
+        // LiveConnectionManager with sameOriginOnly refuses cross-origin remote streams too.
+        const remoteCross = discoveryDoc("sonder-runtime", "runtime", "rt-1", [
+            { transport: "sse", url: "https://other.example/events" },
+        ]);
+        const store = new SessionStore();
+        const { fetch, calls } = fakeFetch({
+            "https://node.example/.well-known/sonder-telemetry": () => Response.json(remoteCross),
+        });
+        const manager = new LiveConnectionManager(store, { fetch });
+        const conn = await manager.add({ url: "https://node.example", sameOriginOnly: true });
+        expect(conn.status.state).toBe("failed");
+        expect(conn.status.lastError).toMatch(/another origin/);
+        expect(calls.some((c) => c.url.startsWith("https://other.example"))).toBe(false);
+    });
 });
 
 describe("probeProducer", () => {

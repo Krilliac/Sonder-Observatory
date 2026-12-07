@@ -141,6 +141,7 @@ interface RememberedInput {
     url: string;
     transport: TransportPreference;
     label?: string;
+    sameOriginOnly?: boolean;
 }
 
 export interface LiveControllerHooks {
@@ -208,7 +209,12 @@ export class LiveController {
     addProducer(input: ProducerEndpointInput): void {
         this.hooks.onBeforeAddProducer();
         this.connectEpoch += 1;
-        const remembered: RememberedInput = { url: input.url, transport: input.transport ?? "auto", ...(input.label ? { label: input.label } : {}) };
+        const remembered: RememberedInput = {
+            url: input.url,
+            transport: input.transport ?? "auto",
+            ...(input.label ? { label: input.label } : {}),
+            ...(input.sameOriginOnly ? { sameOriginOnly: true } : {}),
+        };
         void this.manager.add(input).then((connection) => {
             const live = new Set(this.manager.list().map((c) => c.id));
             for (const id of this.inputs.keys()) {
@@ -252,7 +258,12 @@ export class LiveController {
         const input = this.inputs.get(id) ?? { url: connection.url, transport: "auto" as const };
         // The card is replaced by a new connection with a new id.
         this.inputs.delete(id);
-        this.addProducer({ url: input.url, transport: input.transport, ...(connection.label ? { label: connection.label } : {}) });
+        this.addProducer({
+            url: input.url,
+            transport: input.transport,
+            ...(connection.label ? { label: connection.label } : {}),
+            ...(input.sameOriginOnly ? { sameOriginOnly: true } : {}),
+        });
     }
 
     editProducer(id: string): void {
