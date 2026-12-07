@@ -974,16 +974,28 @@ export class InferenceScene {
             fill.visible = !structure;
             this.pickable(fill, plane.id, 0);
             this.planeX.set(plane.id, plane.x);
-            // The outline's opacity is animated per plane, so each plane keeps a material of its own.
-            const edgeMaterial = this.material(`edge|${plane.id}`, () => new LineBasicMaterial({ transparent: true, opacity: 0.5 }));
-            edgeMaterial.color.set(color);
+            const rate = isLayer ? (layer?.ratePerSec ?? 0) : (stageRate.get(plane.id) ?? 0);
+            const hz = structure ? 0 : pulseHz(rate);
+            const baseOpacity = rate > 0 ? 0.75 : 0.4;
+            let edgeMaterial: LineBasicMaterial;
+            if (hz > 0) {
+                // Quantise pulse rate so active planes share a small bounded set of animated LineBasicMaterials.
+                const hzBucket = quantize(hz, 10);
+                edgeMaterial = this.material(
+                    `edge-pulse|${color}|${hzBucket}`,
+                    () => new LineBasicMaterial({ color, transparent: true, opacity: baseOpacity }),
+                );
+                if (!this.pulsing.some((item) => item.material === edgeMaterial)) {
+                    this.pulsing.push({ material: edgeMaterial, hz: hzBucket, base: baseOpacity });
+                }
+            } else {
+                // Idle and structure planes share static line materials and do not enter `this.pulsing`.
+                edgeMaterial = this.lineMaterial(color, baseOpacity);
+            }
             const edges = this.segments(`plane:${plane.id}`, "planeEdges", edgeMaterial);
             edges.rotation.y = Math.PI / 2;
             edges.scale.set(PLANE_DEPTH, planeHeight, 1);
             edges.position.set(plane.x, 0, 0);
-            const rate = isLayer ? (layer?.ratePerSec ?? 0) : (stageRate.get(plane.id) ?? 0);
-            // Nothing is timed on a structure plane, so its outline never pulses.
-            this.pulsing.push({ material: edgeMaterial, hz: structure ? 0 : pulseHz(rate), base: rate > 0 ? 0.75 : 0.4 });
             this.positions.set(plane.id, new Vector3(plane.x, halfH, 0));
             this.labels.push({
                 id: plane.id,

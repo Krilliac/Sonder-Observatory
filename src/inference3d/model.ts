@@ -446,10 +446,18 @@ export interface PipelineModel {
     memoryPresent: boolean;
     lanes: Lane[];
     nodes: string[];
-    /** Active requests plus the most recent finished ones (see omittedFinished). */
+    /** Active requests plus the most recent finished ones (see omittedFinished / omittedActive). */
     requests: RequestEntity[];
     /** Finished requests left out of `requests` to bound the scene (still counted in stages). */
     omittedFinished: number;
+    /** Active requests left out of `requests` to bound the scene (present when > 0; still counted in stages). */
+    omittedActive?: number;
+    /** Layer planes left out of `layers` to bound the scene (present when > 0). */
+    omittedLayers?: number;
+    /** Operator entities left out of `operators` to bound the scene (present when > 0). */
+    omittedOperators?: number;
+    /** Lanes left out of `lanes` to bound the scene (present when > 0). */
+    omittedLanes?: number;
     chunks: ChunkEntity[];
     kvPools: KvPool[];
     layers: LayerEntity[];

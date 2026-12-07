@@ -22,6 +22,14 @@ const STATUS_WORD: Record<PanelAvailability["status"], string> = {
 };
 
 const MAX_OUTPUT_ROWS = 10;
+/** Maximum layer buttons rendered in the stage rail (selected/linked layer outside the slice is appended). */
+export const MAX_STAGE_RAIL_LAYERS = 128;
+/** Maximum distinct layer label sizes cached per container. */
+export const MAX_LAYER_LABEL_CACHE = 512;
+/** Maximum unseen layer labels measured via hidden DOM probes in one frame. */
+export const MAX_LABEL_PROBES_PER_FRAME = 128;
+/** Maximum projected DOM label spans rendered simultaneously. */
+export const MAX_PROJECTED_LABELS = 160;
 
 export function fmtRate(r: number): string {
     return r === 0 ? "idle" : `${r < 10 ? r.toFixed(1) : Math.round(r)}/s`;
@@ -202,7 +210,18 @@ export function renderStageRail(
         const li = h("li", { "data-stage": s.id }, btn);
         if (s.id === "layers") {
             const layers = h("ol", { class: "i3d-layers", "aria-label": "Layers" });
-            for (const l of model.layers) {
+            const shownLayers = model.layers.slice(0, MAX_STAGE_RAIL_LAYERS);
+            const shownIds = new Set(shownLayers.map((l) => l.id));
+            for (const pin of [selected, linked]) {
+                if (pin && !shownIds.has(pin)) {
+                    const extra = model.layers.find((l) => l.id === pin);
+                    if (extra) {
+                        shownLayers.push(extra);
+                        shownIds.add(extra.id);
+                    }
+                }
+            }
+            for (const l of shownLayers) {
                 const number = runNumbers.get(l.id);
                 const ofName = severalModels && l.model !== null ? ` · ${l.model}` : "";
                 const of = number === undefined ? ofName : `${ofName === "" ? " ·" : ofName} ${instanceMark(number)}`;
@@ -220,6 +239,10 @@ export function renderStageRail(
                         ? h("li", { "data-linked": "true" }, b, h("span", { class: "tag i3d-linked", text: LINKED_MARK }))
                         : h("li", {}, b),
                 );
+            }
+            const hiddenLayers = (model.layers.length - shownLayers.length) + (model.omittedLayers ?? 0);
+            if (hiddenLayers > 0) {
+                layers.append(h("li", { class: "muted small i3d-layers-more", text: `…and ${hiddenLayers} more layer(s) not listed` }));
             }
             li.append(layers);
         }
@@ -584,7 +607,9 @@ function layerLabelSizer(container: HTMLElement, labels: readonly ProjectedLabel
         layerLabelSizes.set(container, sizes);
     }
     const known = sizes;
-    const unknown = [...new Set(labels.filter((l) => l.kind === "layer" && l.visible && !known.has(l.text)).map((l) => l.text))];
+    const unknown = [
+        ...new Set(labels.filter((l) => l.kind === "layer" && l.visible && !known.has(l.text)).map((l) => l.text)),
+    ].slice(0, MAX_LABEL_PROBES_PER_FRAME);
     let measured = true;
     if (unknown.length > 0) {
         const probes = unknown.map((text) => h("span", { class: "i3d-label i3d-label-layer", style: "visibility: hidden", text }));
@@ -592,7 +617,14 @@ function layerLabelSizer(container: HTMLElement, labels: readonly ProjectedLabel
         probes.forEach((probe, i) => {
             const rect = probe.getBoundingClientRect();
             if (rect.width > 0 && rect.height > 0) {
-                known.set(unknown[i]!, { w: rect.width, h: rect.height });
+                const key = unknown[i]!;
+                if (!known.has(key) && known.size >= MAX_LAYER_LABEL_CACHE) {
+                    const oldest = known.keys().next().value;
+                    if (oldest !== undefined) {
+                        known.delete(oldest);
+                    }
+                }
+                known.set(key, { w: rect.width, h: rect.height });
             } else {
                 measured = false;
             }
@@ -614,19 +646,25 @@ export function placeProjectedLabels(container: HTMLElement, labels: readonly Pr
     if (stamp === previousStamp) {
         return previousStamp;
     }
-    // Layer labels that would collide are left out (keptLayerLabels); stage, lane and node labels are all drawn.
+    // Layer labels that would collide are left out (keptLayerLabels); total rendered DOM labels are bounded.
     const sizer = layerLabelSizer(container, labels);
     const keptLayers = keptLayerLabels(labels, sizer.sizeOf, LAYER_LABEL_GAP_PX, selectedId);
+    const candidates = labels.filter((l) => l.visible && (l.kind !== "layer" || keptLayers.has(l.id)));
+    const drawn =
+        candidates.length <= MAX_PROJECTED_LABELS
+            ? candidates
+            : [
+                  ...candidates.filter((l) => l.kind === "stage" || l.kind === "ridge" || l.id === selectedId),
+                  ...candidates.filter((l) => l.kind !== "stage" && l.kind !== "ridge" && l.id !== selectedId),
+              ].slice(0, MAX_PROJECTED_LABELS);
     container.replaceChildren(
-        ...labels
-            .filter((l) => l.visible && (l.kind !== "layer" || keptLayers.has(l.id)))
-            .map((l) =>
-                h("span", {
-                    class: `i3d-label i3d-label-${l.kind}`,
-                    style: `transform: translate(${Math.round(l.x)}px, ${Math.round(l.y)}px)`,
-                    text: l.text,
-                }),
-            ),
+        ...drawn.map((l) =>
+            h("span", {
+                class: `i3d-label i3d-label-${l.kind}`,
+                style: `transform: translate(${Math.round(l.x)}px, ${Math.round(l.y)}px)`,
+                text: l.text,
+            }),
+        ),
     );
     // An estimated frame is not remembered, so the labels are placed again once they can be measured.
     return sizer.measured ? stamp : "";
