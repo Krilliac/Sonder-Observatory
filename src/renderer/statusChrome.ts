@@ -167,8 +167,8 @@ export function sequenceGapNotice(store: Pick<SessionStore, "gaps" | "gapsTrunca
     }
     const missing = gaps.reduce((n, g) => n + (g.to - g.from + 1), 0);
     return store.gapsTruncated
-        ? `at least ${missing} sequence number(s) missing across at least ${gaps.length} gap(s) ` +
-              `(only the first ${MAX_SEQUENCE_GAPS_PER_STREAM} gaps of a stream are counted): possible dropped telemetry`
+        ? `at least ${missing} sequence number(s) missing across ${gaps.length} or more gap(s): possible dropped telemetry ` +
+              `(counting stops after ${MAX_SEQUENCE_GAPS_PER_STREAM} gaps per stream)`
         : `${missing} sequence number(s) missing across ${gaps.length} gap(s): possible dropped telemetry`;
 }
 

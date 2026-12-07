@@ -64,7 +64,7 @@ const MAX_PROBABILITY = 1 + 1e-6;
 const MAX_EVIDENCE = 60;
 const EVIDENCE_HEAD = 5;
 const MAX_STAGE_TRANSITIONS = 64;
-/** Most layers a model's layer count alone is drawn as planes for; a larger count draws none. */
+/** Most layers a model's layer count alone is drawn as planes for; a larger count draws none (all are counted in omittedLayers). */
 export const MAX_STRUCTURE_LAYERS = 512;
 /**
  * Most total layer planes (reported + structure) kept in the scene. Reported planes past it are counted in
@@ -1194,11 +1194,12 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     loadedList.forEach((m, i) => {
         // Only where there is a layer to link and nothing reported to draw: a model no model file names, a model
         // with layer events of its own, and a stream whose layer events name no model keep what they have today.
-        if (modelLinks.matches[i] === null || m.totalLayers === null || m.totalLayers > MAX_STRUCTURE_LAYERS || owners.has(m) || unowned.has(m.stream)) {
+        if (modelLinks.matches[i] === null || m.totalLayers === null || owners.has(m) || unowned.has(m.stream)) {
             return;
         }
-        // All or nothing, like MAX_STRUCTURE_LAYERS: the first k planes of a model would read as a k-layer model.
-        if (m.totalLayers > maxLayers - layers.size) {
+        // All or nothing, for a count past MAX_STRUCTURE_LAYERS and for one that does not fit in what is left of
+        // the scene: the first k planes of a model would read as a k-layer model. Either way the planes are counted.
+        if (m.totalLayers > MAX_STRUCTURE_LAYERS || m.totalLayers > maxLayers - layers.size) {
             omittedLayerOverflow += m.totalLayers;
             return;
         }

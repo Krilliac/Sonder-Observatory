@@ -168,12 +168,30 @@ job covers `cargo check/test`).
 - `--token-file <path>`, an alias of `--capability-file`: read once, at most
   4 KiB, trimmed, never logged. Given right after a `--connect`, the token
   binds to that URL; "right after" is strict: an empty or missing value, an
-  unknown flag or a positional argument in between ends the binding. A token
+  unknown flag, a positional argument, or a `--session`, `--open` or
+  `--capability` argument in between ends the binding, and so does a token
+  file that could not be read. A token
   file without a preceding `--connect` is the legacy `capability`. It is
   applied only when exactly one `--connect` / `--endpoint` was given, that
-  URL is http(s) and was accepted, it has no token of its own, and no
-  `--connect` was empty or rejected; otherwise it is applied to nothing and
-  a warning says so (the token is not echoed).
+  URL is http(s) and was accepted, it has no token file of its own, and no
+  `--connect` was empty or rejected. In every other case it is applied to
+  no URL and is still reported as `capability`. A warning says so (without
+  the token) in these cases:
+  - a `--connect` was empty or rejected and at least one other URL was
+    accepted;
+  - several `--connect` URLs were given, all were accepted, and at least one
+    of them is http(s).
+
+  No warning about it is given in these cases:
+  - the only `--connect` is ws(s);
+  - the only `--connect` has a token file of its own (that one is used, or
+    was rejected with its own warning);
+  - several `--connect` URLs were given and all of them are ws(s);
+  - no `--connect` was given, or none was accepted (each rejected URL has
+    its own warning).
+
+  A token file bound to a ws(s) URL is not applied either, with a warning
+  that names the `--connect` by its position.
   Tokens are never applied to ws(s) URLs and must be printable ASCII without
   spaces (the same rule as `LiveConnectionManager`; others are rejected with a
   warning at startup).

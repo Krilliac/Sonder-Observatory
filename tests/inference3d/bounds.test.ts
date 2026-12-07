@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { derivePipeline } from "../../src/inference3d/derive";
-import { placeProjectedLabels, renderPipelineSummary, renderStageRail, sceneBoundsClause } from "../../src/inference3d/panelViews";
+import { placeProjectedLabels, renderPipelineSummary, renderStageRail } from "../../src/inference3d/panelViews";
 import type { ProjectedLabel } from "../../src/inference3d/scene";
 import { SCHEMA_ID, type ObservatoryEvent } from "../../src/protocol/events";
 
@@ -74,7 +74,7 @@ function summaryOf(model: Parameters<typeof renderPipelineSummary>[2]): string {
 }
 
 describe("3D Inference scene bounds are said in the canvas summary (M09-05)", () => {
-    it("counts every request in flight and names each kind of entity that is not drawn", () => {
+    it("counts every request in flight and says each drawn count once, beside its total", () => {
         const events: ObservatoryEvent[] = [];
         let seq = 1;
         for (let i = 0; i < 300; i += 1) {
@@ -99,28 +99,65 @@ describe("3D Inference scene bounds are said in the canvas summary (M09-05)", ()
         expect(model.omittedOperators).toBe(44);
         expect(model.omittedLayers).toBe(88);
         const text = summaryOf(model);
-        expect(text.startsWith("64 of 70 lane(s) drawn, on 64 node(s); 300 request(s) in flight, ")).toBe(true);
-        expect(text).toContain("; 512 layer plane(s)");
-        expect(
-            text.endsWith(
-                `; ${model.omittedActive} request(s) in flight, 6 lane(s), 44 operator(s) and 88 layer plane(s) not drawn, to keep the view responsive. ` +
-                    "The table below lists the entities that are drawn.",
-            ),
-        ).toBe(true);
-        expect(text).not.toContain("every entity");
+        expect(text).toBe(
+            `64 of 70 lane(s) drawn, on 64 node(s); 300 request(s) in flight (${drawnActive} drawn), ` +
+                "Route 0, Queue 0, Prefill 300, Layers 0, Decode 0, Output 0; 0 recent output event(s); 0 KV pool(s)" +
+                "; 512 of 600 layer plane(s) drawn; 256 of 300 operator(s) drawn" +
+                ". Some entities are left out to keep the view responsive; the table below lists only the ones that are drawn.",
+        );
     });
 
-    it("words one, two and no omitted kinds, and leaves the unbounded summary as it was", () => {
-        expect(sceneBoundsClause({})).toBe("");
-        expect(sceneBoundsClause({ omittedLayers: 1200 })).toBe("; 1200 layer plane(s) not drawn, to keep the view responsive");
-        expect(sceneBoundsClause({ omittedActive: 3, omittedOperators: 40 })).toBe(
-            "; 3 request(s) in flight and 40 operator(s) not drawn, to keep the view responsive",
+    it("words one omitted kind alone, and leaves the unbounded summary as it was", () => {
+        const started = [1, 2, 3].map((i) => ev(i, "request.started", { request_id: `req-${i}`, attributes: { requested_model: "m" } }));
+        const closing = ". Some entities are left out to keep the view responsive; the table below lists only the ones that are drawn.";
+
+        const unbounded = summaryOf(derivePipeline(started));
+        expect(unbounded).toBe(
+            "1 lane(s) on 1 node(s); 3 request(s) in flight, Route 0, Queue 0, Prefill 3, Decode 0, Output 0; 0 recent output event(s); 0 KV pool(s)" +
+                "; layer internals not reported. The table below lists every entity.",
         );
-        const events = [1, 2, 3].map((i) => ev(i, "request.started", { request_id: `req-${i}`, attributes: { requested_model: "m" } }));
-        const text = summaryOf(derivePipeline(events));
-        expect(text.startsWith("1 lane(s) on 1 node(s); 3 request(s) in flight, ")).toBe(true);
-        expect(text.endsWith(". The table below lists every entity.")).toBe(true);
-        expect(text).not.toContain("not drawn");
+
+        // Requests alone: the layer and operator clauses are as without bounds.
+        const requestsOnly = summaryOf(derivePipeline(started, { maxActive: 2 }));
+        expect(requestsOnly).toBe(
+            "1 lane(s) on 1 node(s); 3 request(s) in flight (2 drawn), Route 0, Queue 0, Prefill 3, Decode 0, Output 0; 0 recent output event(s); 0 KV pool(s)" +
+                `; layer internals not reported${closing}`,
+        );
+
+        // Operators alone.
+        const operators = [1, 2, 3].map((i) => ev(i, "backend.operator.timing", { attributes: { operator: `OP_${i}`, layer: 0, duration_ms: 0.5 } }));
+        const operatorsOnly = summaryOf(derivePipeline(operators, { maxOperators: 2 }));
+        expect(operatorsOnly).toContain("; 0 request(s) in flight, Route 0");
+        expect(operatorsOnly.endsWith(`; 2 of 3 operator(s) drawn${closing}`)).toBe(true);
+        expect(operatorsOnly).not.toContain("layer plane(s) drawn");
+
+        // Layers alone.
+        const layers = [0, 1, 2].map((i) => ev(i + 1, "backend.layer.timing", { attributes: { layer_index: i, duration_ms: 1 } }));
+        const layersOnly = summaryOf(derivePipeline(layers, { maxLayers: 2 }));
+        expect(layersOnly.endsWith(`; 2 of 3 layer plane(s) drawn${closing}`)).toBe(true);
+        expect(layersOnly).not.toContain("operator(s) drawn");
+    });
+
+    it("a linked model with more layers than can be drawn is counted, not skipped silently", () => {
+        const xray = { name: "sonder-xray", version: "0.2.0", node_id: "node-a", instance_id: "xr-1", role: "system" } as const;
+        const events = [
+            ev(1, "model.load.completed", { model_instance_id: "mdl-m", attributes: { model: "m", total_layers: 600 } }),
+            ev(2, "xray.model.mapped", { producer: xray, attributes: { model: "file-1", model_file: "file-1.gguf", mapping: 1, si_model: "m" } }),
+        ];
+        const model = derivePipeline(events);
+        expect(model.modelLinks).toEqual(["name"]);
+        expect(model.layers).toEqual([]);
+        expect(model.omittedLayers).toBe(600);
+        const text = summaryOf(model);
+        expect(text).toContain("; 0 of 600 layer plane(s) drawn. Some entities are left out");
+        expect(text).not.toContain("layer internals not reported");
+        // A count that fits is drawn in full and nothing is counted as left out.
+        const fits = derivePipeline([
+            ev(1, "model.load.completed", { model_instance_id: "mdl-m", attributes: { model: "m", total_layers: 512 } }),
+            ev(2, "xray.model.mapped", { producer: xray, attributes: { model: "file-1", model_file: "file-1.gguf", mapping: 1, si_model: "m" } }),
+        ]);
+        expect(fits.layers).toHaveLength(512);
+        expect(fits.omittedLayers).toBeUndefined();
     });
 });
 

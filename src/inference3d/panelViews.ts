@@ -452,43 +452,41 @@ export function renderLegend(container: HTMLElement, model: PipelineCore, ridge:
 }
 
 /**
- * What the scene bounds left out (derive.ts MAX_ACTIVE_REQUESTS, MAX_LANES, MAX_OPERATORS, MAX_REPORTED_LAYERS), as
- * one clause of the canvas summary; empty when nothing was left out. Pure.
+ * The canvas summary. `ridgeClause` is the finished clause of the "Token alternatives" view (`ridgeWords`), empty in any other view.
+ *
+ * What the scene bounds left out (derive.ts MAX_ACTIVE_REQUESTS, MAX_LANES, MAX_REPORTED_LAYERS, MAX_OPERATORS) is
+ * said once, beside the total it belongs to; without any of it the text is what it was before the bounds.
  */
-export function sceneBoundsClause(model: Pick<PipelineCore, "omittedActive" | "omittedLanes" | "omittedOperators" | "omittedLayers">): string {
-    const parts = [
-        [model.omittedActive ?? 0, "request(s) in flight"],
-        [model.omittedLanes ?? 0, "lane(s)"],
-        [model.omittedOperators ?? 0, "operator(s)"],
-        [model.omittedLayers ?? 0, "layer plane(s)"],
-    ]
-        .filter(([count]) => (count as number) > 0)
-        .map(([count, noun]) => `${count} ${noun}`);
-    if (parts.length === 0) {
-        return "";
-    }
-    const list = parts.length === 1 ? parts[0]! : `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)!}`;
-    return `; ${list} not drawn, to keep the view responsive`;
-}
-
-/** The canvas summary. `ridgeClause` is the finished clause of the "Token alternatives" view (`ridgeWords`), empty in any other view. */
 export function renderPipelineSummary(summaryEl: HTMLElement, canvasEl: HTMLCanvasElement, model: PipelineCore, ridgeClause = ""): void {
     // Every request in flight is counted, drawn or not (omittedActive), like the per-stage counts that follow.
-    const active = model.requests.filter((r) => r.state === "active").length + (model.omittedActive ?? 0);
+    const drawnActive = model.requests.filter((r) => r.state === "active").length;
+    const omittedActive = model.omittedActive ?? 0;
     const omittedPhysical = model.kvPools.reduce((sum, p) => sum + (p.omittedPhysical ?? 0), 0);
     const omittedLanes = model.omittedLanes ?? 0;
-    const bounded = sceneBoundsClause(model);
+    const omittedLayers = model.omittedLayers ?? 0;
+    const omittedOperators = model.omittedOperators ?? 0;
+    const structure = structureClause(model.layers.filter((l) => l.structure).length);
+    // With planes left out the count is said also when none is drawn (a model whose layer count does not fit).
+    const layerClause =
+        omittedLayers > 0
+            ? `; ${model.layers.length} of ${model.layers.length + omittedLayers} layer plane(s) drawn${structure}`
+            : model.hasLayers
+              ? `; ${model.layers.length} layer plane(s)${structure}`
+              : "; layer internals not reported";
+    const bounded = omittedActive > 0 || omittedLanes > 0 || omittedLayers > 0 || omittedOperators > 0;
     const text =
         (omittedLanes > 0 ? `${model.lanes.length} of ${model.lanes.length + omittedLanes} lane(s) drawn, on` : `${model.lanes.length} lane(s) on`) +
-        ` ${model.nodes.length} node(s); ${active} request(s) in flight, ` +
+        ` ${model.nodes.length} node(s); ${drawnActive + omittedActive} request(s) in flight${omittedActive > 0 ? ` (${drawnActive} drawn)` : ""}, ` +
         model.stages.map((s) => `${s.label} ${s.requests}`).join(", ") +
         `; ${model.chunks.length} recent output event(s); ${model.kvPools.length} KV pool(s)` +
         (omittedPhysical > 0 ? ` (${omittedPhysical} physical model(s) not shown)` : "") +
-        (model.hasLayers ? `; ${model.layers.length} layer plane(s)${structureClause(model.layers.filter((l) => l.structure).length)}` : "; layer internals not reported") +
+        layerClause +
+        (omittedOperators > 0 ? `; ${model.operators.length} of ${model.operators.length + omittedOperators} operator(s) drawn` : "") +
         ridgeClause +
         (model.omittedFinished > 0 ? `; ${model.omittedFinished} older finished request(s) not drawn` : "") +
-        bounded +
-        (bounded === "" ? ". The table below lists every entity." : ". The table below lists the entities that are drawn.");
+        (bounded
+            ? ". Some entities are left out to keep the view responsive; the table below lists only the ones that are drawn."
+            : ". The table below lists every entity.");
     if (summaryEl.textContent !== text) {
         summaryEl.textContent = text;
         canvasEl.setAttribute("aria-label", `3D inference pipeline: ${model.stages.map((s) => s.label).join(", ")}`);
