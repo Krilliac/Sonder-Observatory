@@ -756,7 +756,7 @@ describe("LiveConnectionManager", () => {
         const conn = await manager.add({ url: "https://node.example", sameOriginOnly: true });
         expect(conn.status.state).toBe("failed");
         expect(conn.status.lastError).toMatch(/another origin/);
-        expect(calls.some((c) => c.url.startsWith("https://other.example"))).toBe(false);
+        expect(calls.some((c) => new URL(c.url).origin === "https://other.example")).toBe(false);
     });
 });
 
