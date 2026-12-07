@@ -68,6 +68,18 @@ export const PRODUCER_OPTIONAL_FIELDS = {
 export const KNOWN_PRODUCER_ROLES = ["inference", "runtime", "fixture", "system"] as const;
 export type ProducerRole = (typeof KNOWN_PRODUCER_ROLES)[number];
 
+/** Schema-declared keys on root event, producer, and sampling objects. */
+export const KNOWN_EVENT_KEYS: ReadonlySet<string> = new Set([
+    ...REQUIRED_FIELDS,
+    ...NULLABLE_ID_FIELDS,
+    "sampling",
+]);
+export const KNOWN_PRODUCER_KEYS: ReadonlySet<string> = new Set([
+    ...PRODUCER_REQUIRED_FIELDS,
+    ...Object.keys(PRODUCER_OPTIONAL_FIELDS),
+]);
+export const KNOWN_SAMPLING_KEYS: ReadonlySet<string> = new Set(["level", "sampled"]);
+
 export interface Producer {
     name: string;
     version: string;

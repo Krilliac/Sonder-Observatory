@@ -1,4 +1,7 @@
 import {
+    KNOWN_EVENT_KEYS,
+    KNOWN_PRODUCER_KEYS,
+    KNOWN_SAMPLING_KEYS,
     MAX_ATTRIBUTE_ARRAY_LENGTH,
     MAX_ATTRIBUTE_DEPTH,
     MAX_ATTRIBUTE_NODES,
@@ -69,25 +72,39 @@ export function isValidDateTime(value: string): boolean {
 
 const HAS_OWN = Object.prototype.hasOwnProperty;
 
-/** Returns the first attribute structural limit violation, or null when valid. Zero path strings allocated on the valid fast path. */
-function findAttributeLimitIssue(
+function buildLimitPath(root: string, segments: readonly (string | number)[]): string {
+    let p = root;
+    for (let i = 0; i < segments.length; i += 1) {
+        const seg = segments[i]!;
+        if (typeof seg === "number") {
+            p += `[${seg}]`;
+        } else {
+            p += p.length === 0 ? seg : `.${seg}`;
+        }
+    }
+    return p;
+}
+
+function nodeLimitIssue(root: string, segments: readonly (string | number)[]): ValidationIssue {
+    return {
+        path: root || buildLimitPath("", segments),
+        message: `exceeds maximum of ${MAX_ATTRIBUTE_NODES} attribute nodes`,
+        code: "limit",
+    };
+}
+
+/** Returns the first structural limit violation under `root`, or null when valid. Zero path strings allocated on the valid fast path. */
+function findValueLimitIssue(
+    root: string,
     value: unknown,
     depth: number,
     state: { nodes: number },
     segments: (string | number)[],
 ): ValidationIssue | null {
-    const buildPath = (): string => {
-        let p = "attributes";
-        for (let i = 0; i < segments.length; i += 1) {
-            const seg = segments[i]!;
-            p += typeof seg === "number" ? `[${seg}]` : `.${seg}`;
-        }
-        return p;
-    };
     if (typeof value === "string") {
         if (value.length > MAX_ATTRIBUTE_STRING_LENGTH) {
             return {
-                path: buildPath(),
+                path: buildLimitPath(root, segments),
                 message: `string exceeds maximum length of ${MAX_ATTRIBUTE_STRING_LENGTH} characters`,
                 code: "limit",
             };
@@ -99,7 +116,7 @@ function findAttributeLimitIssue(
     }
     if (depth > MAX_ATTRIBUTE_DEPTH) {
         return {
-            path: buildPath(),
+            path: buildLimitPath(root, segments),
             message: `exceeds maximum nesting depth of ${MAX_ATTRIBUTE_DEPTH}`,
             code: "limit",
         };
@@ -107,7 +124,7 @@ function findAttributeLimitIssue(
     if (Array.isArray(value)) {
         if (value.length > MAX_ATTRIBUTE_ARRAY_LENGTH) {
             return {
-                path: buildPath(),
+                path: buildLimitPath(root, segments),
                 message: `array exceeds maximum length of ${MAX_ATTRIBUTE_ARRAY_LENGTH}`,
                 code: "limit",
             };
@@ -115,18 +132,14 @@ function findAttributeLimitIssue(
         for (let i = 0; i < value.length; i += 1) {
             state.nodes += 1;
             if (state.nodes > MAX_ATTRIBUTE_NODES) {
-                return {
-                    path: "attributes",
-                    message: `exceeds maximum of ${MAX_ATTRIBUTE_NODES} attribute nodes`,
-                    code: "limit",
-                };
+                return nodeLimitIssue(root, segments);
             }
             const elem = value[i];
             if (typeof elem === "string") {
                 if (elem.length > MAX_ATTRIBUTE_STRING_LENGTH) {
                     segments.push(i);
                     const issue: ValidationIssue = {
-                        path: buildPath(),
+                        path: buildLimitPath(root, segments),
                         message: `string exceeds maximum length of ${MAX_ATTRIBUTE_STRING_LENGTH} characters`,
                         code: "limit",
                     };
@@ -135,7 +148,7 @@ function findAttributeLimitIssue(
                 }
             } else if (elem !== null && typeof elem === "object") {
                 segments.push(i);
-                const issue = findAttributeLimitIssue(elem, depth + 1, state, segments);
+                const issue = findValueLimitIssue(root, elem, depth + 1, state, segments);
                 segments.pop();
                 if (issue) {
                     return issue;
@@ -151,16 +164,12 @@ function findAttributeLimitIssue(
         }
         state.nodes += 1;
         if (state.nodes > MAX_ATTRIBUTE_NODES) {
-            return {
-                path: "attributes",
-                message: `exceeds maximum of ${MAX_ATTRIBUTE_NODES} attribute nodes`,
-                code: "limit",
-            };
+            return nodeLimitIssue(root, segments);
         }
         if (key.length > MAX_ATTRIBUTE_STRING_LENGTH) {
             segments.push(key.slice(0, 64));
             const issue: ValidationIssue = {
-                path: buildPath(),
+                path: buildLimitPath(root, segments),
                 message: `property name exceeds maximum length of ${MAX_ATTRIBUTE_STRING_LENGTH} characters`,
                 code: "limit",
             };
@@ -172,7 +181,7 @@ function findAttributeLimitIssue(
             if (prop.length > MAX_ATTRIBUTE_STRING_LENGTH) {
                 segments.push(key);
                 const issue: ValidationIssue = {
-                    path: buildPath(),
+                    path: buildLimitPath(root, segments),
                     message: `string exceeds maximum length of ${MAX_ATTRIBUTE_STRING_LENGTH} characters`,
                     code: "limit",
                 };
@@ -181,7 +190,57 @@ function findAttributeLimitIssue(
             }
         } else if (prop !== null && typeof prop === "object") {
             segments.push(key);
-            const issue = findAttributeLimitIssue(prop, depth + 1, state, segments);
+            const issue = findValueLimitIssue(root, prop, depth + 1, state, segments);
+            segments.pop();
+            if (issue) {
+                return issue;
+            }
+        }
+    }
+    return null;
+}
+
+/** Validates unknown additive own properties on an envelope object using the shared per-event node budget. */
+function findUnknownPropsLimitIssue(
+    root: string,
+    obj: Record<string, unknown>,
+    knownKeys: ReadonlySet<string>,
+    state: { nodes: number },
+    segments: (string | number)[],
+): ValidationIssue | null {
+    for (const key in obj) {
+        if (!HAS_OWN.call(obj, key) || knownKeys.has(key)) {
+            continue;
+        }
+        state.nodes += 1;
+        if (state.nodes > MAX_ATTRIBUTE_NODES) {
+            return nodeLimitIssue(root, segments);
+        }
+        if (key.length > MAX_ATTRIBUTE_STRING_LENGTH) {
+            segments.push(key.slice(0, 64));
+            const issue: ValidationIssue = {
+                path: buildLimitPath(root, segments),
+                message: `property name exceeds maximum length of ${MAX_ATTRIBUTE_STRING_LENGTH} characters`,
+                code: "limit",
+            };
+            segments.pop();
+            return issue;
+        }
+        const prop = obj[key];
+        if (typeof prop === "string") {
+            if (prop.length > MAX_ATTRIBUTE_STRING_LENGTH) {
+                segments.push(key);
+                const issue: ValidationIssue = {
+                    path: buildLimitPath(root, segments),
+                    message: `string exceeds maximum length of ${MAX_ATTRIBUTE_STRING_LENGTH} characters`,
+                    code: "limit",
+                };
+                segments.pop();
+                return issue;
+            }
+        } else if (prop !== null && typeof prop === "object") {
+            segments.push(key);
+            const issue = findValueLimitIssue(root, prop, 1, state, segments);
             segments.pop();
             if (issue) {
                 return issue;
@@ -193,16 +252,6 @@ function findAttributeLimitIssue(
 
 const ATTR_SEGMENTS: (string | number)[] = [];
 const ATTR_STATE = { nodes: 0 };
-
-function validateAttributes(attributes: Record<string, unknown>): ValidationIssue | null {
-    ATTR_STATE.nodes = 0;
-    ATTR_SEGMENTS.length = 0;
-    try {
-        return findAttributeLimitIssue(attributes, 0, ATTR_STATE, ATTR_SEGMENTS);
-    } finally {
-        ATTR_SEGMENTS.length = 0;
-    }
-}
 
 /**
  * Validates one decoded value against the v1 event envelope schema.
@@ -271,7 +320,15 @@ export function validateEvent(value: unknown): ValidationResult {
 
     if (!("wall_time" in value)) {
         addIssue({ path: "wall_time", message: "is required" });
-    } else if (typeof value.wall_time !== "string" || !isValidDateTime(value.wall_time)) {
+    } else if (typeof value.wall_time !== "string") {
+        addIssue({ path: "wall_time", message: "must be an RFC 3339 date-time string" });
+    } else if (value.wall_time.length > MAX_ATTRIBUTE_STRING_LENGTH) {
+        addIssue({
+            path: "wall_time",
+            message: `string exceeds maximum length of ${MAX_ATTRIBUTE_STRING_LENGTH} characters`,
+            code: "limit",
+        });
+    } else if (!isValidDateTime(value.wall_time)) {
         addIssue({ path: "wall_time", message: "must be an RFC 3339 date-time string" });
     }
 
@@ -305,6 +362,12 @@ export function validateEvent(value: unknown): ValidationResult {
                 addIssue({ path: `producer.${key}`, message: "is required" });
             } else if (typeof producer[key] !== "string") {
                 addIssue({ path: `producer.${key}`, message: "must be a string" });
+            } else if (producer[key].length > MAX_ATTRIBUTE_STRING_LENGTH) {
+                addIssue({
+                    path: `producer.${key}`,
+                    message: `string exceeds maximum length of ${MAX_ATTRIBUTE_STRING_LENGTH} characters`,
+                    code: "limit",
+                });
             }
         }
         for (let i = 0; i < PRODUCER_OPTIONAL_ENTRIES.length; i += 1) {
@@ -320,6 +383,12 @@ export function validateEvent(value: unknown): ValidationResult {
                 addIssue({ path: `producer.${key}`, message: `must be a ${type} or null` });
             } else if ((key === "instance_id" || key === "stream") && field === "") {
                 addIssue({ path: `producer.${key}`, message: "must be a non-empty string" });
+            } else if (typeof field === "string" && field.length > MAX_ATTRIBUTE_STRING_LENGTH) {
+                addIssue({
+                    path: `producer.${key}`,
+                    message: `string exceeds maximum length of ${MAX_ATTRIBUTE_STRING_LENGTH} characters`,
+                    code: "limit",
+                });
             }
         }
     }
@@ -348,11 +417,51 @@ export function validateEvent(value: unknown): ValidationResult {
         addIssue({ path: "attributes", message: "is required" });
     } else if (!isPlainObject(value.attributes)) {
         addIssue({ path: "attributes", message: "must be an object" });
-    } else {
-        const attrIssue = validateAttributes(value.attributes);
-        if (attrIssue !== null) {
-            addIssue(attrIssue);
+    }
+
+    // Apply structural limits with a single shared per-event node budget across
+    // attributes and all additive properties on producer, sampling, and root.
+    ATTR_STATE.nodes = 0;
+    ATTR_SEGMENTS.length = 0;
+    try {
+        if (isPlainObject(value.attributes)) {
+            const attrIssue = findValueLimitIssue("attributes", value.attributes, 0, ATTR_STATE, ATTR_SEGMENTS);
+            if (attrIssue !== null) {
+                addIssue(attrIssue);
+            }
         }
+        if (ATTR_STATE.nodes <= MAX_ATTRIBUTE_NODES && isPlainObject(value.producer)) {
+            const producerExtraIssue = findUnknownPropsLimitIssue(
+                "producer",
+                value.producer,
+                KNOWN_PRODUCER_KEYS,
+                ATTR_STATE,
+                ATTR_SEGMENTS,
+            );
+            if (producerExtraIssue !== null) {
+                addIssue(producerExtraIssue);
+            }
+        }
+        if (ATTR_STATE.nodes <= MAX_ATTRIBUTE_NODES && "sampling" in value && isPlainObject(value.sampling)) {
+            const samplingExtraIssue = findUnknownPropsLimitIssue(
+                "sampling",
+                value.sampling,
+                KNOWN_SAMPLING_KEYS,
+                ATTR_STATE,
+                ATTR_SEGMENTS,
+            );
+            if (samplingExtraIssue !== null) {
+                addIssue(samplingExtraIssue);
+            }
+        }
+        if (ATTR_STATE.nodes <= MAX_ATTRIBUTE_NODES) {
+            const rootExtraIssue = findUnknownPropsLimitIssue("", value, KNOWN_EVENT_KEYS, ATTR_STATE, ATTR_SEGMENTS);
+            if (rootExtraIssue !== null) {
+                addIssue(rootExtraIssue);
+            }
+        }
+    } finally {
+        ATTR_SEGMENTS.length = 0;
     }
 
     if (issues !== null) {

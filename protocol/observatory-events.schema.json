@@ -16,37 +16,39 @@
   ],
   "properties": {
     "schema": { "const": "sonder.observatory.event/1" },
-    "event_id": { "type": "string", "minLength": 1 },
+    "event_id": { "type": "string", "minLength": 1, "maxLength": 16384 },
     "sequence": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
-    "event_type": { "type": "string", "minLength": 1 },
-    "wall_time": { "type": "string", "format": "date-time" },
+    "event_type": { "type": "string", "minLength": 1, "maxLength": 16384 },
+    "wall_time": { "type": "string", "format": "date-time", "maxLength": 16384 },
     "mono_ns": {
       "type": "integer",
       "minimum": 0,
       "maximum": 9007199254740991,
       "description": "Host monotonic clock in nanoseconds. The maximum is 2^53 - 1, the largest integer an IEEE 754 double holds exactly; a since-boot clock passes it after about 104 days of host uptime. An event above the maximum is rejected, not rounded (docs/telemetry-schema.md, Clock)."
     },
-    "session_id": { "type": "string", "minLength": 1 },
-    "run_id": { "type": ["string", "null"] },
-    "request_id": { "type": ["string", "null"] },
-    "agent_id": { "type": ["string", "null"] },
-    "task_id": { "type": ["string", "null"] },
-    "model_instance_id": { "type": ["string", "null"] },
-    "device_id": { "type": ["string", "null"] },
+    "session_id": { "type": "string", "minLength": 1, "maxLength": 16384 },
+    "run_id": { "type": ["string", "null"], "maxLength": 16384 },
+    "request_id": { "type": ["string", "null"], "maxLength": 16384 },
+    "agent_id": { "type": ["string", "null"], "maxLength": 16384 },
+    "task_id": { "type": ["string", "null"], "maxLength": 16384 },
+    "model_instance_id": { "type": ["string", "null"], "maxLength": 16384 },
+    "device_id": { "type": ["string", "null"], "maxLength": 16384 },
     "producer": {
       "type": "object",
       "required": ["name", "version", "node_id"],
       "properties": {
-        "name": { "type": "string" },
-        "version": { "type": "string" },
-        "node_id": { "type": "string" },
+        "name": { "type": "string", "maxLength": 16384 },
+        "version": { "type": "string", "maxLength": 16384 },
+        "node_id": { "type": "string", "maxLength": 16384 },
         "instance_id": {
           "type": ["string", "null"],
           "minLength": 1,
+          "maxLength": 16384,
           "description": "Producer process instance; event_id is <instance_id>-<sequence>. null means not stated."
         },
         "role": {
           "type": ["string", "null"],
+          "maxLength": 16384,
           "description": "Known values: inference, runtime, fixture, system. Unknown values are kept. null means not stated."
         },
         "synthetic": {
@@ -56,10 +58,12 @@
         "stream": {
           "type": ["string", "null"],
           "minLength": 1,
+          "maxLength": 16384,
           "description": "Sequence stream within producer.instance_id. Absent or null is the default stream. sequence is contiguous from 0 per (instance_id, stream); a named stream's event_id is <instance_id>-s<sequence> (the 's' prefix is the 'samples' stream form). The producer decides membership; consumers never infer it from event_type."
         }
       },
-      "additionalProperties": true
+      "propertyNames": { "maxLength": 16384 },
+      "additionalProperties": { "$ref": "#/$defs/attributeDepth1" }
     },
     "sampling": {
       "type": "object",
@@ -67,7 +71,8 @@
         "level": { "enum": ["off", "metrics", "standard", "deep"] },
         "sampled": { "type": "boolean" }
       },
-      "additionalProperties": true
+      "propertyNames": { "maxLength": 16384 },
+      "additionalProperties": { "$ref": "#/$defs/attributeDepth1" }
     },
     "attributes": {
       "type": "object",
@@ -188,5 +193,6 @@
       ]
     }
   },
-  "additionalProperties": true
+  "propertyNames": { "maxLength": 16384 },
+  "additionalProperties": { "$ref": "#/$defs/attributeDepth1" }
 }
