@@ -504,6 +504,10 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 omittedLayerIds.delete(id);
             }
         }
+        if (omittedLayerIds.size === 0) {
+            // Nothing that was remembered is left out any more: a count from here on is exact again.
+            omittedLayerOverflow = false;
+        }
         for (const [id, owner] of layerOwner) {
             if (owner === gone) {
                 layerOwner.delete(id);
@@ -1238,15 +1242,24 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         // All or nothing, for a count past MAX_STRUCTURE_LAYERS and for one that does not fit in what is left of
         // the scene: the first k planes of a model would read as a k-layer model. Either way the planes are counted.
         if (m.totalLayers > MAX_STRUCTURE_LAYERS || m.totalLayers > maxLayers - layers.size) {
-            // Its reported planes that were left out are among these planes: each is counted once.
+            // Its reported planes that were left out are among these planes: each is counted once. Timing that
+            // carries the model instance ID alone is the model's by its owner (its id is the stream's, not the name's).
             let counted = 0;
             for (const o of omittedLayerIds.values()) {
-                if (o.stream === m.stream && o.model !== null && (o.modelInstanceId ?? o.model) === (m.modelInstanceId ?? m.name) && o.layer < m.totalLayers) {
+                const named = o.stream === m.stream && o.model !== null && (o.modelInstanceId ?? o.model) === (m.modelInstanceId ?? m.name);
+                if ((o.owner === m || named) && o.layer < m.totalLayers) {
                     counted += 1;
                 }
             }
             omittedStructureLayers += m.totalLayers - counted;
             return;
+        }
+        // Its planes are drawn: those of its reported planes that were left out under another id (timing that
+        // carries the model instance ID alone) are among them and are no longer counted.
+        for (const [oldId, o] of [...omittedLayerIds]) {
+            if (o.owner === m && o.layer < m.totalLayers) {
+                omittedLayerIds.delete(oldId);
+            }
         }
         for (let index = 0; index < m.totalLayers; index += 1) {
             const id = tupleKey("layer", m.stream, m.modelInstanceId ?? m.name, String(index));

@@ -237,6 +237,124 @@ describe("3D Inference left-out totals stay true after an unload, a reload and p
         expect(summaryOf(model)).toContain("; 2 of 10 layer plane(s) drawn. Some entities are left out");
     });
 
+    it("timing that carries the model instance ID alone is counted once too, and not at all once the structure planes are drawn", () => {
+        const xray = { name: "sonder-xray", version: "0.2.0", node_id: "node-a", instance_id: "xr-1", role: "system" } as const;
+        const drawn = (seq: number, index: number) =>
+            ev(seq, "backend.layer.timing", { model_instance_id: "mdl-a", attributes: { model: "a", layer_index: index, duration_ms: 1 } });
+        // No attributes.model: the plane's id is the stream's, and the model is told by the instance ID alone.
+        const idOnly = (seq: number, index: number) =>
+            ev(seq, "backend.layer.timing", { model_instance_id: "mdl-m", attributes: { layer_index: index, duration_ms: 1 } });
+        const mapped = (seq: number) =>
+            ev(seq, "xray.model.mapped", { producer: xray, attributes: { model: "file-1", model_file: "file-1.gguf", mapping: 1, si_model: "m" } });
+        const events = [
+            ev(1, "model.load.completed", { model_instance_id: "mdl-a", attributes: { model: "a" } }),
+            drawn(2, 0),
+            drawn(3, 1),
+            ev(4, "model.load.completed", { model_instance_id: "mdl-m", attributes: { model: "m", total_layers: 8 } }),
+            mapped(5),
+            idOnly(6, 0),
+            idOnly(7, 1),
+            idOnly(8, 2),
+        ];
+        const model = derivePipeline(events, { maxLayers: 2 });
+        expect(model.layers.map((l) => l.model)).toEqual(["a", "a"]);
+        // The model has 8 planes, 3 of them reported: 8 are left out, not 8 + 3.
+        expect(model.omittedLayers).toBe(8);
+        expect(model.omittedLayersAtLeast).toBeUndefined();
+        expect(summaryOf(model)).toContain("; 2 of 10 layer plane(s) drawn. Some entities are left out");
+
+        // The other model goes and the structure planes fit: the planes that were left out are among them.
+        const fits = derivePipeline(
+            [
+                ev(1, "model.load.completed", { model_instance_id: "mdl-a", attributes: { model: "a" } }),
+                drawn(2, 0),
+                drawn(3, 1),
+                ev(4, "model.load.completed", { model_instance_id: "mdl-m", attributes: { model: "m", total_layers: 2 } }),
+                mapped(5),
+                idOnly(6, 0),
+                idOnly(7, 1),
+                ev(8, "model.unload", { model_instance_id: "mdl-a", attributes: { model: "a" } }),
+            ],
+            { maxLayers: 2 },
+        );
+        expect(fits.layers.map((l) => [l.model, l.layer, l.structure])).toEqual([
+            ["m", 0, true],
+            ["m", 1, true],
+        ]);
+        expect(fits.omittedLayers).toBeUndefined();
+        expect(summaryOf(fits)).not.toContain(" of ");
+    });
+
+    it("a plane that was left out and is drawn later is no longer counted", () => {
+        const other = (seq: number, index: number) =>
+            ev(seq, "backend.layer.timing", { model_instance_id: "mdl-a", attributes: { model: "a", layer_index: index, duration_ms: 1 } });
+        const events = [
+            ev(1, "model.load.completed", { model_instance_id: "mdl-a", attributes: { model: "a" } }),
+            other(2, 0),
+            load(3),
+            layer(4, 0),
+            layer(5, 1),
+        ];
+        const full = derivePipeline(events, { maxLayers: 1 });
+        expect(full.layers.map((l) => [l.model, l.layer])).toEqual([["a", 0]]);
+        expect(full.omittedLayers).toBe(2);
+
+        const later = derivePipeline([...events, ev(6, "model.unload", { model_instance_id: "mdl-a", attributes: { model: "a" } }), layer(7, 0)], { maxLayers: 1 });
+        expect(later.layers.map((l) => [l.model, l.layer])).toEqual([["m", 0]]);
+        expect(later.omittedLayers).toBe(1);
+        expect(summaryOf(later)).toContain("; 1 of 2 layer plane(s) drawn. Some entities are left out");
+    });
+
+    it("left-out planes told by the name alone are not counted again once the model instance ID is known", () => {
+        const other = (seq: number, index: number) =>
+            ev(seq, "backend.layer.timing", { model_instance_id: "mdl-a", attributes: { model: "a", layer_index: index, duration_ms: 1 } });
+        const nameOnly = (seq: number, index: number) => ev(seq, "backend.layer.timing", { attributes: { model: "m", layer_index: index, duration_ms: 1 } });
+        const events = [
+            ev(1, "model.load.completed", { model_instance_id: "mdl-a", attributes: { model: "a" } }),
+            other(2, 0),
+            other(3, 1),
+            // The load gives no model instance ID: the model's planes are keyed by its name.
+            ev(4, "model.load.completed", { attributes: { model: "m" } }),
+            nameOnly(5, 0),
+            nameOnly(6, 1),
+        ];
+        const byName = derivePipeline(events, { maxLayers: 2 });
+        expect(byName.models.find((m) => m.name === "m")?.modelInstanceId).toBeNull();
+        expect(byName.omittedLayers).toBe(2);
+
+        // The same two planes, now with the ID: still two left out, under one id each.
+        const byId = derivePipeline([...events, layer(7, 0), layer(8, 1)], { maxLayers: 2 });
+        expect(byId.models.find((m) => m.name === "m")?.modelInstanceId).toBe("mdl-m");
+        expect(byId.layers.map((l) => l.model)).toEqual(["a", "a"]);
+        expect(byId.omittedLayers).toBe(2);
+        expect(summaryOf(byId)).toContain("; 2 of 4 layer plane(s) drawn. Some entities are left out");
+    });
+
+    it("after the id cap was passed and the model is unloaded, a small model's count is exact again", () => {
+        const events: ObservatoryEvent[] = [load(1)];
+        for (let i = 0; i < MAX_OMITTED_ID_TRACK + 3; i += 1) {
+            events.push(layer(i + 2, i));
+        }
+        const over = derivePipeline(events, { maxLayers: 2 });
+        expect(over.omittedLayers).toBe(MAX_OMITTED_ID_TRACK);
+        expect(over.omittedLayersAtLeast).toBe(true);
+
+        const seq = events.length + 1;
+        const small = (s: number, index: number) =>
+            ev(s, "backend.layer.timing", { model_instance_id: "mdl-n", attributes: { model: "n", layer_index: index, duration_ms: 1 } });
+        const after = derivePipeline(
+            [...events, unload(seq), ev(seq + 1, "model.load.completed", { model_instance_id: "mdl-n", attributes: { model: "n" } }), small(seq + 2, 0), small(seq + 3, 1), small(seq + 4, 2), small(seq + 5, 3)],
+            { maxLayers: 2 },
+        );
+        expect(after.layers.map((l) => [l.model, l.layer])).toEqual([
+            ["n", 0],
+            ["n", 1],
+        ]);
+        expect(after.omittedLayers).toBe(2);
+        expect(after.omittedLayersAtLeast).toBeUndefined();
+        expect(summaryOf(after)).toContain("; 2 of 4 layer plane(s) drawn. Some entities are left out");
+    });
+
     it("past the id cap a repeat is not counted and the total is worded as a lower bound", () => {
         const distinct = MAX_OMITTED_ID_TRACK + 104;
         expect(distinct).toBe(4200);
