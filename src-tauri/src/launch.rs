@@ -51,6 +51,8 @@ pub struct RawConnect {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RawLaunchArgs {
     pub connect: Vec<RawConnect>,
+    /// Number of `--connect` / `--endpoint` flags encountered with a missing or empty value.
+    pub dropped_connect_flags: usize,
     pub session: Option<String>,
     /// Token not bound to a `--connect` URL.
     pub capability: Option<String>,
@@ -124,6 +126,9 @@ where
                 | "--open"
         );
         if !known {
+            // Any intervening flag or positional argument breaks adjacency to the
+            // preceding `--connect`, so a later `--token-file` cannot misbind to it.
+            bindable = None;
             // Tauri dev / OS launchers may inject their own args; ignore quietly
             // unless it looks like one of ours.
             if flag.starts_with("--") {
@@ -139,6 +144,10 @@ where
             },
         };
         let Some(value) = value.filter(|v| !v.is_empty()) else {
+            bindable = None;
+            if matches!(flag.as_str(), "--connect" | "--endpoint") {
+                out.dropped_connect_flags += 1;
+            }
             out.warnings.push(format!("{flag} requires a value"));
             continue;
         };
@@ -211,10 +220,12 @@ pub fn validate(raw: &RawLaunchArgs) -> LaunchArgs {
     let mut warnings = raw.warnings.clone();
     let mut connect_all = Vec::new();
     let mut connect_tokens = Vec::new();
+    let mut rejected_connects = raw.dropped_connect_flags;
     for (i, entry) in raw.connect.iter().enumerate() {
         let url = match validate_connect_url(&entry.url) {
             Ok(url) => url,
             Err(e) => {
+                rejected_connects += 1;
                 warnings.push(format!("--connect #{} rejected: {e}", i + 1));
                 continue;
             }
@@ -255,21 +266,35 @@ pub fn validate(raw: &RawLaunchArgs) -> LaunchArgs {
         }
         ok.then(|| c.to_string())
     });
-    // Only a file-sourced capability may authenticate a connection.
+    // Only a file-sourced capability may authenticate a connection, and only when
+    // a single `--connect`/`--endpoint` was given, passed validation as http(s),
+    // and did not already have a bound token.
     if let Some(token) = capability.as_deref().filter(|_| !raw.capability_from_argv) {
-        let http: Vec<usize> = (0..connect_all.len()).filter(|&i| !is_ws(&connect_all[i])).collect();
-        match http.as_slice() {
-            [only] => {
-                if connect_tokens[*only].is_none() {
-                    connect_tokens[*only] = Some(token.to_string());
+        if !connect_all.is_empty() {
+            let http: Vec<usize> = (0..connect_all.len()).filter(|&i| !is_ws(&connect_all[i])).collect();
+            if rejected_connects > 0 {
+                warnings.push(
+                    "a token without a preceding --connect is not applied when another --connect argument was \
+                     empty or rejected; put --token-file right after the --connect it belongs to"
+                        .into(),
+                );
+            } else if raw.connect.len() == 1 {
+                if http.as_slice() == [0] && raw.connect[0].token.is_none() && connect_tokens[0].is_none() {
+                    connect_tokens[0] = Some(token.to_string());
                 }
+            } else if http.len() > 1 {
+                warnings.push(
+                    "a token without a preceding --connect is not applied when several http(s) URLs are given; \
+                     put --token-file right after the --connect it belongs to"
+                        .into(),
+                );
+            } else if !http.is_empty() {
+                warnings.push(
+                    "a token without a preceding --connect is not applied when multiple --connect URLs are given; \
+                     put --token-file right after the --connect it belongs to"
+                        .into(),
+                );
             }
-            [] => {}
-            _ => warnings.push(
-                "a token without a preceding --connect is not applied when several http(s) URLs are given; \
-                 put --token-file right after the --connect it belongs to"
-                    .into(),
-            ),
         }
     }
     LaunchArgs {
@@ -589,6 +614,131 @@ mod tests {
         let v = validate(&parse(["--connect", "http://127.0.0.1:1", "--token-file", &empty]));
         assert_eq!(v.connect_tokens, vec![None]);
         assert!(v.warnings.iter().any(|w| w.contains("token for --connect #1 rejected")));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn empty_or_intervening_flags_do_not_misbind_token_file() {
+        let dir = temp_dir("m09-02-stale-bindable");
+        let tok_b = token_file(&dir, "b.tok", b"secret-producer-b");
+
+        for (label, args) in [
+            (
+                "empty connect value",
+                vec!["--connect", "https://producer-a.example", "--connect", "", "--token-file", &tok_b],
+            ),
+            (
+                "empty inline connect",
+                vec!["--connect", "https://producer-a.example", "--connect=", "--token-file", &tok_b],
+            ),
+            (
+                "missing connect value",
+                vec!["--connect", "https://producer-a.example", "--connect", "--token-file", &tok_b],
+            ),
+            (
+                "leading empty connect before valid connect",
+                vec!["--connect", "", "--token-file", &tok_b, "--connect", "https://producer-a.example"],
+            ),
+        ] {
+            let raw = parse(args);
+            assert_eq!(raw.connect[0].token, None, "{label}: raw token misbound");
+            let v = validate(&raw);
+            assert_eq!(v.connect_all, vec!["https://producer-a.example/"], "{label}");
+            assert_eq!(v.connect_tokens, vec![None], "{label}: validated token misbound");
+            assert!(v.warnings.iter().all(|w| !w.contains("secret-producer-b")), "{label}: {:?}", v.warnings);
+        }
+
+        for (label, args) in [
+            (
+                "empty session between connect and token",
+                vec![
+                    "--connect",
+                    "https://producer-a.example",
+                    "--session",
+                    "",
+                    "--token-file",
+                    &tok_b,
+                    "--connect",
+                    "https://producer-b.example",
+                ],
+            ),
+            (
+                "unknown flag between connect and token",
+                vec![
+                    "--connect",
+                    "https://producer-a.example",
+                    "--unknown-flag",
+                    "--token-file",
+                    &tok_b,
+                    "--connect",
+                    "https://producer-b.example",
+                ],
+            ),
+            (
+                "positional arg between connect and token",
+                vec![
+                    "--connect",
+                    "https://producer-a.example",
+                    "positional",
+                    "--token-file",
+                    &tok_b,
+                    "--connect",
+                    "https://producer-b.example",
+                ],
+            ),
+        ] {
+            let raw = parse(args);
+            assert_eq!(raw.connect[0].token, None, "{label}: raw token misbound to producer-a");
+            let v = validate(&raw);
+            assert_eq!(v.connect_tokens, vec![None, None], "{label}: validated token misbound");
+            assert!(v.warnings.iter().all(|w| !w.contains("secret-producer-b")), "{label}: {:?}", v.warnings);
+        }
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn unbound_token_not_applied_when_another_connect_rejected_or_multiple_given() {
+        let dir = temp_dir("m09-02-rejected-connect");
+        let tok_b = token_file(&dir, "b.tok", b"secret-producer-b");
+        let bad_tok = token_file(&dir, "bad.tok", b"invalid token");
+
+        let v_rejected = validate(&parse([
+            "--token-file",
+            &tok_b,
+            "--connect",
+            "https://producer-a.example",
+            "--connect",
+            "http://10.0.0.2:11437",
+        ]));
+        assert_eq!(v_rejected.connect_all, vec!["https://producer-a.example/"]);
+        assert_eq!(v_rejected.connect_tokens, vec![None]);
+        assert!(v_rejected.warnings.iter().any(|w| w.contains("not applied")), "{:?}", v_rejected.warnings);
+        assert!(v_rejected.warnings.iter().all(|w| !w.contains("secret-producer-b")), "{:?}", v_rejected.warnings);
+
+        let v_mixed = validate(&parse([
+            "--token-file",
+            &tok_b,
+            "--connect",
+            "ws://127.0.0.1:8765",
+            "--connect",
+            "https://producer-a.example",
+        ]));
+        assert_eq!(v_mixed.connect_tokens, vec![None, None]);
+        assert!(v_mixed.warnings.iter().any(|w| w.contains("not applied")), "{:?}", v_mixed.warnings);
+
+        let v_bad_bound = validate(&parse([
+            "--connect",
+            "https://producer-a.example",
+            "--token-file",
+            &bad_tok,
+            "--session",
+            "s1",
+            "--token-file",
+            &tok_b,
+        ]));
+        assert_eq!(v_bad_bound.connect_tokens, vec![None]);
+
         std::fs::remove_dir_all(dir).ok();
     }
 }
