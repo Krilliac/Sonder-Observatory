@@ -250,6 +250,11 @@ export function isAutoConnectAllowedUrl(url: string): boolean {
  * loopback host. Returns the refusal message, or null when the URL is acceptable.
  */
 export function endpointPolicyViolation(parsed: URL): string | null {
+    const isHttp = parsed.protocol === "http:" || parsed.protocol === "https:";
+    const isWs = parsed.protocol === "ws:" || parsed.protocol === "wss:";
+    if (!isHttp && !isWs) {
+        return "must use ws://, wss://, http:// or https://";
+    }
     if (parsed.username !== "" || parsed.password !== "") {
         return "credentials in the URL are not allowed; pass a bearer token separately";
     }

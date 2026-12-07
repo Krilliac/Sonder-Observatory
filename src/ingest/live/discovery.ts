@@ -340,13 +340,22 @@ export function selectStream(
             problems.push(`${transport} stream URL ${JSON.stringify(stream.url)} is not valid`);
             continue;
         }
-        if (transport === "websocket" && (resolved.protocol === "http:" || resolved.protocol === "https:")) {
+        const hasExplicitScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(stream.url.trim());
+        if (transport === "websocket" && !hasExplicitScheme && (resolved.protocol === "http:" || resolved.protocol === "https:")) {
             // A relative WebSocket path resolves against the http(s) discovery URL.
             resolved.protocol = resolved.protocol === "https:" ? "wss:" : "ws:";
         }
         const violation = endpointPolicyViolation(resolved);
         if (violation !== null) {
             problems.push(`${transport} stream refused: ${violation}`);
+            continue;
+        }
+        const isHttp = resolved.protocol === "http:" || resolved.protocol === "https:";
+        const isWs = resolved.protocol === "ws:" || resolved.protocol === "wss:";
+        if (transport === "websocket" ? !isWs : !isHttp) {
+            problems.push(
+                `${transport} stream refused: ${transport} needs ${transport === "websocket" ? "a ws(s)://" : "an http(s)://"} URL`,
+            );
             continue;
         }
         if (options.hasToken && resolved.origin !== origin) {
