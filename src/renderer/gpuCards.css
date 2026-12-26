@@ -160,9 +160,22 @@
     vertical-align: top;
 }
 
+.gpu-warnings th {
+    white-space: nowrap;
+    overflow-wrap: normal;
+}
+
 .gpu-warning-code {
     font-family: var(--font-family-mono);
     white-space: nowrap;
+}
+
+.gpu-warning-span,
+.gpu-warnings td:nth-child(5),
+.gpu-warnings td:nth-child(6) {
+    white-space: nowrap;
+    overflow-wrap: normal;
+    font-variant-numeric: tabular-nums;
 }
 
 .gpu-card-header > div { min-width: 0; }

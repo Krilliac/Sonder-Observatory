@@ -593,8 +593,10 @@ export class LiveIngestClient {
                 }
                 if (notice.kind === "dropped") {
                     this.statusValue.serverDropped = (this.statusValue.serverDropped ?? 0) + notice.count;
+                    this.drainBufferedSync();
                 } else {
                     this.statusValue.resumeGaps = (this.statusValue.resumeGaps ?? 0) + 1;
+                    this.drainBufferedSync();
                 }
                 this.emit();
             },
@@ -642,12 +644,19 @@ export class LiveIngestClient {
         }
         if (terminal) {
             this.stopped = true;
+            this.drainBufferedSync();
             this.update({ state: "failed", lastError: reason, retryInMs: null });
             return;
         }
         if (this.options.reconnect === false) {
             this.stopped = true;
-            this.update({ state: failed ? "failed" : "closed", lastError: failed ? reason : null });
+            const prevError = this.statusValue.lastError;
+            this.drainBufferedSync();
+            const preservedError =
+                this.retryBatch !== null || this.statusValue.lastError !== prevError
+                    ? this.statusValue.lastError
+                    : null;
+            this.update({ state: failed ? "failed" : "closed", lastError: failed ? reason : preservedError });
             return;
         }
         if (!this.gotDataSinceOpen) {
@@ -656,9 +665,11 @@ export class LiveIngestClient {
         const maxRetries = this.options.maxRetries ?? Number.POSITIVE_INFINITY;
         if (this.failures > maxRetries) {
             this.stopped = true;
+            this.drainBufferedSync();
             this.update({ state: "failed", lastError: reason, retryInMs: null });
             return;
         }
+        this.drainBufferedSync();
         const delay = Math.max(this.serverRetryMs ?? 0, this.backoff.next());
         this.update({ state: "reconnecting", lastError: reason, retryInMs: delay });
         this.retryTimer = setTimeout(() => {
@@ -1029,6 +1040,99 @@ export class LiveIngestClient {
 
     private hasPendingWork(): boolean {
         return this.buffer.size > 0 || this.pendingRejected.length > 0 || this.retryBatch !== null;
+    }
+
+    /**
+     * Best-effort synchronous drain used immediately before disconnect and
+     * resume-gap status transitions so observers do not see lagging counts
+     * for already-received pre-transition events. Defers cleanly if an async
+     * flush is already in flight or the sink returns a Promise.
+     */
+    private drainBufferedSync(): void {
+        if (this.flushing || this.retryBatch !== null || (!this.hasPendingWork())) {
+            return;
+        }
+        if (this.flushTimer !== null) {
+            clearTimeout(this.flushTimer);
+            this.flushTimer = null;
+        }
+        const sinkStale = this.isSinkGenerationStale();
+        if (this.pendingRejected.length > 0) {
+            const rejected = this.pendingRejected;
+            this.pendingRejected = [];
+            if (!sinkStale) {
+                try {
+                    this.options.sink.addRejected?.(rejected);
+                } catch (error) {
+                    this.statusValue.lastError = `sink error: ${(error as Error).message}`;
+                }
+            }
+        }
+        while (this.buffer.size > 0) {
+            const batch = this.buffer.drain(this.batchSize);
+            if (batch.length === 0) {
+                break;
+            }
+            if (sinkStale) {
+                this.sinkFailures = 0;
+                continue;
+            }
+            try {
+                const result = this.options.sink.append(batch);
+                if (result !== undefined && typeof (result as PromiseLike<void>).then === "function") {
+                    const p = Promise.resolve(result).then(
+                        () => {
+                            this.statusValue.appended += batch.length;
+                            this.statusValue.batches += 1;
+                            this.sinkFailures = 0;
+                        },
+                        (error: unknown) => {
+                            const message = error instanceof Error ? error.message : String(error);
+                            this.sinkFailures += 1;
+                            if (this.sinkFailures > MAX_SINK_RETRIES) {
+                                this.sinkFailures = 0;
+                                this.sinkDropped += batch.length;
+                                this.statusValue.lastError = `sink error: ${message} (discarded ${batch.length} events after ${MAX_SINK_RETRIES} retries)`;
+                            } else {
+                                this.retryBatch = batch;
+                                this.statusValue.lastError = `sink error: ${message}`;
+                            }
+                        },
+                    ).finally(() => {
+                        this.flushing = null;
+                        this.statusValue.buffered = this.buffer.size;
+                        this.statusValue.dropped = this.buffer.dropped + this.sinkDropped;
+                        if (this.hasPendingWork()) {
+                            this.scheduleFlush();
+                        }
+                        this.emit();
+                    });
+                    this.flushing = p;
+                    break;
+                }
+                this.statusValue.appended += batch.length;
+                this.statusValue.batches += 1;
+                this.sinkFailures = 0;
+            } catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                this.sinkFailures += 1;
+                if (this.sinkFailures > MAX_SINK_RETRIES) {
+                    this.sinkFailures = 0;
+                    this.sinkDropped += batch.length;
+                    this.statusValue.lastError = `sink error: ${message} (discarded ${batch.length} events after ${MAX_SINK_RETRIES} retries)`;
+                } else {
+                    this.retryBatch = batch;
+                    this.statusValue.lastError = `sink error: ${message}`;
+                    this.scheduleFlush();
+                }
+                break;
+            }
+        }
+        this.statusValue.buffered = this.buffer.size;
+        this.statusValue.dropped = this.buffer.dropped + this.sinkDropped;
+        if (this.isAtOrBelowLowWater() || this.buffer.size === 0) {
+            this.releaseWaiters();
+        }
     }
 
     private flushOnce(): Promise<void> {

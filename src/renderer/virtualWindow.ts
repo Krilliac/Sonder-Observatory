@@ -45,27 +45,43 @@ export interface RowWindow {
     scaled: boolean;
 }
 
+function finiteNonNeg(value: number): number {
+    return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function finiteNonNegInt(value: number): number {
+    return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
+
 export function computeWindow(input: WindowInput): RowWindow {
-    const rowH = Math.max(1, input.rowHeight);
-    const rows = Math.max(0, Math.floor(input.rowCount));
-    const vh = Math.max(0, input.viewportHeight);
-    const overscan = Math.max(0, Math.floor(input.overscan ?? 8));
-    const maxH = Math.max(vh + rowH, input.maxScrollHeight ?? MAX_SCROLL_HEIGHT);
+    const rowH = Number.isFinite(input.rowHeight) ? Math.max(1, input.rowHeight) : 1;
+    const rows = finiteNonNegInt(input.rowCount);
+    const vh = finiteNonNeg(input.viewportHeight);
+    const rawOverscan = input.overscan ?? 8;
+    const overscan = Number.isFinite(rawOverscan) ? Math.max(0, Math.floor(rawOverscan)) : 0;
+    const rawMaxH = input.maxScrollHeight ?? MAX_SCROLL_HEIGHT;
+    const minMaxH = Number.isFinite(vh + rowH) ? vh + rowH : MAX_SCROLL_HEIGHT;
+    const maxH = Number.isFinite(rawMaxH) ? Math.max(minMaxH, rawMaxH) : Math.max(minMaxH, MAX_SCROLL_HEIGHT);
+    const rawScrollTop = finiteNonNeg(input.scrollTop);
     const natural = rows * rowH;
     if (rows === 0) {
         return { start: 0, end: 0, padTop: 0, padBottom: 0, totalHeight: 0, scaled: false };
     }
+    if (!Number.isFinite(natural)) {
+        const end = Math.min(rows, Math.ceil(vh / rowH) + 1 + overscan);
+        return { start: 0, end, padTop: 0, padBottom: Math.max(0, maxH - end * rowH), totalHeight: maxH, scaled: true };
+    }
     const visibleRows = Math.ceil(vh / rowH) + 1;
     if (natural <= maxH) {
-        const top = Math.min(Math.max(0, input.scrollTop), Math.max(0, natural - vh));
+        const top = Math.min(rawScrollTop, Math.max(0, natural - vh));
         const first = Math.floor(top / rowH);
         const start = Math.max(0, first - overscan);
         const end = Math.min(rows, first + visibleRows + overscan);
         return { start, end, padTop: start * rowH, padBottom: (rows - end) * rowH, totalHeight: natural, scaled: false };
     }
     // Compressed: map scrollTop in [0, maxH - vh] onto virtual offsets in [0, natural - vh].
-    const scrollRange = maxH - vh;
-    const top = Math.min(Math.max(0, input.scrollTop), scrollRange);
+    const scrollRange = Math.max(1, maxH - vh);
+    const top = Math.min(rawScrollTop, scrollRange);
     const virtualTop = (top / scrollRange) * (natural - vh);
     const first = Math.min(rows - 1, Math.floor(virtualTop / rowH));
     const start = Math.max(0, first - overscan);
@@ -82,18 +98,27 @@ export function computeWindow(input: WindowInput): RowWindow {
  * viewport (clamped to the scroll range). Inverse of computeWindow.
  */
 export function scrollTopForRow(row: number, input: Omit<WindowInput, "scrollTop">, align: "start" | "center" = "start"): number {
-    const rowH = Math.max(1, input.rowHeight);
-    const rows = Math.max(0, Math.floor(input.rowCount));
-    const vh = Math.max(0, input.viewportHeight);
-    const maxH = Math.max(vh + rowH, input.maxScrollHeight ?? MAX_SCROLL_HEIGHT);
+    const rowH = Number.isFinite(input.rowHeight) ? Math.max(1, input.rowHeight) : 1;
+    const rows = finiteNonNegInt(input.rowCount);
+    const vh = finiteNonNeg(input.viewportHeight);
+    const rawMaxH = input.maxScrollHeight ?? MAX_SCROLL_HEIGHT;
+    const minMaxH = Number.isFinite(vh + rowH) ? vh + rowH : MAX_SCROLL_HEIGHT;
+    const maxH = Number.isFinite(rawMaxH) ? Math.max(minMaxH, rawMaxH) : Math.max(minMaxH, MAX_SCROLL_HEIGHT);
+    if (rows === 0) {
+        return 0;
+    }
     const natural = rows * rowH;
-    const rowTop = Math.min(Math.max(0, row), Math.max(0, rows - 1)) * rowH;
+    if (!Number.isFinite(natural)) {
+        return 0;
+    }
+    const safeRow = finiteNonNeg(row);
+    const rowTop = Math.min(safeRow, Math.max(0, rows - 1)) * rowH;
     const wanted = align === "center" ? rowTop - (vh - rowH) / 2 : rowTop;
     const virtualTop = Math.min(Math.max(0, wanted), Math.max(0, natural - vh));
     if (natural <= maxH) {
         return virtualTop;
     }
-    return (virtualTop / (natural - vh)) * (maxH - vh);
+    return (virtualTop / Math.max(1, natural - vh)) * Math.max(1, maxH - vh);
 }
 
 export interface RowFilter {
@@ -195,6 +220,11 @@ export class FilteredRows {
     /** Position in the events array of filtered row `row`. */
     positionOf(row: number): number {
         return this.index.positionOf(row);
+    }
+
+    /** Single-pass bounded traversal of visible filtered rows in ascending row order. */
+    forEachWindow(startRow: number, endRow: number, visit: (position: number, row: number) => void): void {
+        this.index.forEachWindow(startRow, endRow, visit);
     }
 
     /** Number of filtered rows whose event position is < `visibleCount`. */

@@ -11,7 +11,7 @@ import {
 import type { RejectedLine } from "../recording/ndjson";
 import { isSyntheticProducer, type RecordingManifest } from "../recording/sobs";
 import { deriveRequestLifecycles, type RequestLifecycle } from "./lifecycle";
-import { markOrdered, notifyPrefixExtended } from "./lookup";
+import { markOrdered, notifyPrefixExtended, notifySessionReset } from "./lookup";
 import { createIdentityKeys, tupleKey } from "../query/identity";
 import { compareEvents, type SequenceGap } from "./order";
 
@@ -546,6 +546,23 @@ export class SessionStore {
         this.evictedUpTo = new Map();
         this.syntheticKnown = false;
         this.capturePolicyKnown = "unspecified";
+        notifySessionReset();
+    }
+
+    /**
+     * Highest sequence number per currently retained stream key.
+     * Rebuilds lazily from retained items if retention eviction invalidated the
+     * incremental map, so cardinality stays bounded by currently retained streams.
+     */
+    retainedSequenceHighs(): Map<string, number> {
+        if (this.gapsDirty) {
+            this.rebuildStreamsFromItems();
+        }
+        const highs = new Map<string, number>();
+        for (const [key, s] of this.streams) {
+            highs.set(key, s.max);
+        }
+        return highs;
     }
 
     /** Per-stream sequence gaps among retained events (all events for files). */

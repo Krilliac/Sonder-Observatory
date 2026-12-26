@@ -7,9 +7,25 @@
 import type { ObservatoryEvent } from "../protocol/events";
 import { classifyEvent, eventSearchText, type EventClass } from "../query/classify";
 import { EventFilterIndex } from "../query/eventFilterIndex";
+import { onSessionReset } from "../replay/lookup";
 import { snapshotBacking } from "../replay/session";
 
 const sharedExportFilterIndex = new EventFilterIndex();
+
+onSessionReset(() => {
+    sharedExportFilterIndex.clear();
+});
+
+/** Releases any backing array or snapshot retained by the shared export filter index. */
+export function clearExportFilterCache(): void {
+    sharedExportFilterIndex.clear();
+}
+
+/** @internal True while the shared export filter index retains a strong reference to a backing array or snapshot. */
+export function hasExportFilterCache(): boolean {
+    const idx = sharedExportFilterIndex as unknown as { data: unknown; events: unknown; followed: unknown };
+    return idx.data !== null || idx.events !== null || idx.followed !== null;
+}
 
 export interface ExportRange {
     /** Event class, or "all" (default). */
@@ -41,11 +57,13 @@ export function isFullRange(range: ExportRange = {}): boolean {
  */
 export function filterEvents(events: readonly ObservatoryEvent[], range: ExportRange = {}): readonly ObservatoryEvent[] {
     if (isFullRange(range)) {
+        sharedExportFilterIndex.clear();
         return events;
     }
     if (snapshotBacking(events) !== null) {
         return sharedExportFilterIndex.filterEventsForExport(events, range);
     }
+    sharedExportFilterIndex.clear();
     const cls = range.cls ?? "all";
     const text = (range.text ?? "").trim().toLowerCase();
     const from = finiteBound(range.fromNs) ?? -Infinity;

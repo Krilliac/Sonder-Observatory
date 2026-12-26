@@ -178,7 +178,13 @@ export class LiveController {
         this.hooks = hooks;
         this.manager = new LiveConnectionManager(store, {
             onAppend: () => this.hooks.onAppend(),
+            coalesceFrames: true,
         });
+    }
+
+    /** Flushes any queued live coalescer events synchronously before cursor/export/state reads. */
+    flushBeforeRead(): void {
+        this.manager.flushBeforeRead?.();
     }
 
     get connections(): readonly ProducerConnection[] {
@@ -353,10 +359,12 @@ export class LiveController {
      */
     /** Re-binds active live producer sinks after a live-preserving store reset. */
     rebindLiveGeneration(): void {
+        this.manager.flushBeforeRead?.();
         this.manager.rebindLiveGeneration?.();
     }
 
     afterLiveStopped(load: () => void, abandoned?: () => void): void {
+        this.manager.flushBeforeRead?.();
         this.closed.clear();
         this.inputs.clear();
         liveNodesByStore.set(this.store, []);

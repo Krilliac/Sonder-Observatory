@@ -230,11 +230,10 @@ export class EventTable {
         this.bottomSpacer.style.height = `${w.padBottom}px`;
         const next = new Map<number, { tr: HTMLTableRowElement; event: ObservatoryEvent; stamp: string }>();
         const rows: HTMLTableRowElement[] = [];
-        for (let r = w.start; r < w.end; r += 1) {
-            const pos = this.rows.positionOf(r);
+        this.rows.forEachWindow(w.start, w.end, (pos, r) => {
             const e = s.events[pos];
             if (!e) {
-                continue;
+                return;
             }
             const cls = TRACKS[index.cls[pos]!] ?? "other";
             const selected = e.event_id === s.selectedId;
@@ -255,7 +254,7 @@ export class EventTable {
             }
             next.set(pos, { tr, event: e, stamp });
             rows.push(tr);
-        }
+        });
         this.painted = next;
         // Reorder only when the sequence of row elements changed; kept rows are not detached.
         const current = this.body.children;

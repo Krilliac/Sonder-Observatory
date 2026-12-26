@@ -82,6 +82,25 @@ test.describe("timeline", () => {
         await expect(inspectorEventId(page)).toHaveText(last);
     });
 
+    test("Next match jumps strictly after the cursor using the active Events filter and reports exhaustion", async ({ page }) => {
+        await showView(page, "Events");
+        await page.locator("#filter-class").selectOption("error");
+        await scrubTo(page, 0);
+        await page.locator("#next-match-btn").click();
+        await expect(page.locator("#inspector .big")).toBeVisible();
+        const firstId = (await inspectorEventId(page).textContent())!.trim();
+        await expect(page.locator("#inspector .big")).toHaveText(/\.failed|\.error|retry\.scheduled|recovery\.action|guard\./);
+        await page.locator("#scrubber").evaluate((el) => {
+            (el as HTMLInputElement).value = "1000";
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        const atEndCount = await visibleCount(page);
+        await page.locator("#next-match-btn").click();
+        await expect(page.locator("#warnings")).toContainText("No later matching event.");
+        expect(await visibleCount(page)).toBe(atEndCount);
+        expect(firstId.length).toBeGreaterThan(0);
+    });
+
     test("legend and text alternative describe the timeline", async ({ page }) => {
         const legend = page.locator("#timeline-legend");
         await expect(legend).toBeVisible();

@@ -40,8 +40,11 @@ export {
 export {
     connectCoalescedLiveSession,
     connectLiveSession,
+    createCoalescedLiveSink,
     type CoalescedLiveSessionHandle,
     type CoalescedLiveSessionOptions,
+    type CoalescedLiveSinkHandle,
+    type CoalescedLiveSinkOptions,
     type LiveSessionOptions,
 } from "./session";
 export {
@@ -54,6 +57,7 @@ export {
     DIRTY_OVERVIEW_CARDS,
     DIRTY_SEQ_GAP_CHROME,
     DIRTY_XRAY_3D,
+    PartialCommitError,
     classifyLiveEvent,
     type AdaptiveLiveFrameCoalescerOptions,
     type FrameCommitResult,

@@ -12,7 +12,7 @@ import type {
     NodeGpuMetrics,
 } from "../query/gpuMemory";
 import { h, svg } from "./dom";
-import { fmtBytes, fmtPct } from "./format";
+import { fmtBytes, fmtMs, fmtPct } from "./format";
 import "./gpuCards.css";
 
 export interface GpuChartPoint {
@@ -259,18 +259,46 @@ function seen(wallTime: string): string {
     return wallTime || "unknown";
 }
 
+/**
+ * Formats the monotonic span (`lastSeenNs - firstSeenNs`) for a GPU warning
+ * when both endpoints are finite, ordered, and from the same monotonic domain.
+ * Returns null for single-occurrence warnings without a span, and "unknown"
+ * when repeated warnings have non-finite or reversed endpoints.
+ */
+export function formatGpuWarningSpan(
+    warning: Pick<GpuWarning, "count" | "firstSeenNs" | "lastSeenNs">,
+): string | null {
+    const first = warning.firstSeenNs;
+    const last = warning.lastSeenNs;
+    if (!Number.isFinite(first) || !Number.isFinite(last) || last < first) {
+        return warning.count > 1 ? "unknown" : null;
+    }
+    const spanNs = last - first;
+    if (!Number.isFinite(spanNs)) {
+        return warning.count > 1 ? "unknown" : null;
+    }
+    if (warning.count <= 1 && spanNs === 0) {
+        return null;
+    }
+    return fmtMs(spanNs / 1e6);
+}
+
 function warningTable(warnings: readonly GpuWarning[]): HTMLElement {
     const table = h("table", { class: "gpu-warnings" });
     table.append(
         h("caption", { class: "sr-only", text: "GPU backend warnings" }),
-        h("thead", {}, h("tr", {}, ...["Code", "Explanation", "First seen", "Last seen", "Count"].map((text) => h("th", { scope: "col", text })))),
-        h("tbody", {}, ...warnings.map((warning) => h("tr", {},
-            h("td", { class: "gpu-warning-code", text: warning.code }),
-            h("td", { text: gpuWarningExplanation(warning) }),
-            h("td", { text: seen(warning.firstSeenWallTime) }),
-            h("td", { text: seen(warning.lastSeenWallTime) }),
-            h("td", { text: String(warning.count) }),
-        ))),
+        h("thead", {}, h("tr", {}, ...["Code", "Explanation", "First seen", "Last seen", "Span", "Count"].map((text) => h("th", { scope: "col", text })))),
+        h("tbody", {}, ...warnings.map((warning) => {
+            const span = formatGpuWarningSpan(warning);
+            return h("tr", {},
+                h("td", { class: "gpu-warning-code", text: warning.code }),
+                h("td", { text: gpuWarningExplanation(warning) }),
+                h("td", { text: seen(warning.firstSeenWallTime) }),
+                h("td", { text: seen(warning.lastSeenWallTime) }),
+                h("td", { class: "mono gpu-warning-span", text: span ?? "—" }),
+                h("td", { text: String(warning.count) }),
+            );
+        })),
     );
     return h("div", { class: "gpu-warning-scroll", role: "region", "aria-label": "Backend warnings in retained telemetry", tabindex: "0" }, table);
 }

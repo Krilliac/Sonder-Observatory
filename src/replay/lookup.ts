@@ -65,6 +65,20 @@ export function isPureExtension(change: HistoryChange): boolean {
 type HistoryListener = (previous: Events, next: Events, change: HistoryChange) => void;
 const historyListeners: HistoryListener[] = [];
 
+const resetListeners: (() => void)[] = [];
+
+/** Registers a listener invoked whenever a `SessionStore` resets its backing history. */
+export function onSessionReset(listener: () => void): void {
+    resetListeners.push(listener);
+}
+
+/** Notifies registered reset listeners so module-level caches release previous store references. */
+export function notifySessionReset(): void {
+    for (const listener of resetListeners) {
+        listener();
+    }
+}
+
 /**
  * Called on every store history change. The name is historical: it used to
  * fire only when `next` started with every event of `previous`; listeners now

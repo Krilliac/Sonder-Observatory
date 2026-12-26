@@ -225,6 +225,12 @@ export function buildAppLayout(deps: AppLayoutDeps): HTMLElement {
                                 h("select", { id: "speed-select" }, ...SPEEDS.map((s) => h("option", { value: s, selected: s === 1, text: `${s}×` }))),
                                 h("button", { id: "prev-error-btn", type: "button", text: "Previous error" }),
                                 h("button", { id: "next-error-btn", type: "button", text: "Next error" }),
+                                h("button", {
+                                    id: "next-match-btn",
+                                    type: "button",
+                                    text: "Next match",
+                                    title: "Jump to the next event after the cursor matching the active Events class and text filter",
+                                }),
                                 h("label", { class: "check" }, h("input", { id: "follow-check", type: "checkbox", checked: true }), " Follow latest"),
                             ),
                             h(

@@ -42,6 +42,8 @@ import {
     type ProducerNode,
 } from "./health";
 import { NO_CREDENTIALS, NO_REDIRECTS, describeHttpFailure, isRedirect, type FetchLike } from "./transports";
+import { createCoalescedLiveSink, type CoalescedLiveSinkHandle } from "./session";
+import type { AdaptiveLiveFrameCoalescerOptions } from "./frameCoalescer";
 
 export type { FetchLike } from "./transports";
 
@@ -120,6 +122,14 @@ export interface LiveConnectionManagerOptions {
     discoveryBackoff?: BackoffOptions;
     /** Passed to each LiveIngestClient (idle watchdog; 0 disables). Mainly for tests. */
     idleTimeoutMs?: number;
+    /** Route multi-producer arrivals through one shared `AdaptiveLiveFrameCoalescer` per live session. */
+    coalesceFrames?: boolean;
+    /** Optional animation-frame scheduler overrides when `coalesceFrames` is enabled. */
+    requestFrame?: AdaptiveLiveFrameCoalescerOptions["requestFrame"];
+    cancelFrame?: AdaptiveLiveFrameCoalescerOptions["cancelFrame"];
+    onCritical?: AdaptiveLiveFrameCoalescerOptions["onCritical"];
+    maxBatch?: number;
+    maxPendingBytes?: number;
 }
 
 /** Well-known local producers (contract section 6 default ports). */
@@ -574,11 +584,54 @@ export class LiveConnectionManager {
     private readonly entries = new Map<string, Entry>();
     private readonly pendingRemovals = new Set<Promise<void>>();
     private readonly listeners = new Set<(connections: readonly ProducerConnection[]) => void>();
+    private coalescedSink: CoalescedLiveSinkHandle | null = null;
     private counter = 0;
 
     constructor(store: SessionStore, options: LiveConnectionManagerOptions = {}) {
         this.store = store;
         this.options = options;
+    }
+
+    /** Active frame coalescer when `coalesceFrames` is enabled, or null in direct-append mode. */
+    get frameCoalescer(): CoalescedLiveSinkHandle["coalescer"] | null {
+        return this.coalescedSink?.coalescer ?? null;
+    }
+
+    /** Flushes any queued coalesced live events synchronously into `store`. */
+    flushBeforeRead(): void {
+        this.coalescedSink?.flushBeforeRead();
+    }
+
+    private ensureCoalescedSink(): CoalescedLiveSinkHandle | null {
+        if (!this.options.coalesceFrames) {
+            return null;
+        }
+        if (this.coalescedSink !== null) {
+            if (this.coalescedSink.coalescer.generation !== this.store.generation) {
+                this.coalescedSink.resetGeneration(this.store.generation);
+            }
+            return this.coalescedSink;
+        }
+        const handle = createCoalescedLiveSink(this.store, {
+            generation: () => this.store.generation,
+            onAppend: (store) => this.options.onAppend?.(store),
+            requestFrame: this.options.requestFrame,
+            cancelFrame: this.options.cancelFrame,
+            onCritical: this.options.onCritical,
+            maxBatch: this.options.maxBatch,
+            maxPendingBytes: this.options.maxPendingBytes,
+        });
+        this.coalescedSink = handle;
+        return handle;
+    }
+
+    private closeCoalescedSink(): void {
+        if (this.coalescedSink === null) {
+            return;
+        }
+        const sink = this.coalescedSink;
+        this.coalescedSink = null;
+        sink.close();
     }
 
     private isOwnedActive(entry: Entry): boolean {
@@ -596,6 +649,7 @@ export class LiveConnectionManager {
             return;
         }
         const gen = this.store.generation;
+        this.coalescedSink?.resetGeneration(gen);
         for (const entry of this.entries.values()) {
             if (this.isOwnedActive(entry)) {
                 entry.storeGeneration = gen;
@@ -717,14 +771,21 @@ export class LiveConnectionManager {
             try {
                 if (client) {
                     await client.stop();
+                    this.flushBeforeRead();
                     // The status listener was detached before stop(), so take the post-flush status from the client.
                     entry.connection.status = client.status;
                 } else {
                     entry.connection.status = { ...entry.connection.status, state: "closed", retryInMs: null };
                 }
             } finally {
-                this.updateSourceLabel();
-                this.notify();
+                try {
+                    if (this.entries.size === 0) {
+                        this.closeCoalescedSink();
+                    }
+                } finally {
+                    this.updateSourceLabel();
+                    this.notify();
+                }
             }
             return snapshot(entry);
         })();
@@ -744,6 +805,7 @@ export class LiveConnectionManager {
         while (this.pendingRemovals.size > 0) {
             await Promise.all([...this.pendingRemovals]);
         }
+        this.closeCoalescedSink();
         const rejected = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
         if (rejected) {
             throw rejected.reason;
@@ -877,6 +939,7 @@ export class LiveConnectionManager {
         // does a non-live store give way to the live session and bind its generation.
         this.ensureLiveStore(streamUrl);
         entry.storeGeneration = this.store.generation;
+        const coalesced = this.ensureCoalescedSink();
 
         const client = new LiveIngestClient({
             url: streamUrl,
@@ -892,14 +955,22 @@ export class LiveConnectionManager {
                     if (this.store.source !== "live" || this.store.generation !== entry.storeGeneration) {
                         return;
                     }
-                    this.store.append(events);
                     if (this.isOwnedActive(entry)) {
                         this.observeIdentity(entry, events);
                     }
+                    if (coalesced !== null) {
+                        coalesced.enqueueEvents(events, entry.storeGeneration);
+                        return;
+                    }
+                    this.store.append(events);
                     this.options.onAppend?.(this.store);
                 },
                 addRejected: (lines) => {
                     if (this.store.source !== "live" || this.store.generation !== entry.storeGeneration) {
+                        return;
+                    }
+                    if (coalesced !== null) {
+                        coalesced.addRejected(lines, entry.storeGeneration);
                         return;
                     }
                     this.store.addRejected(lines);
@@ -908,7 +979,7 @@ export class LiveConnectionManager {
         });
         entry.client = client;
         let prevState: string = "idle";
-        entry.unsubscribe = client.subscribe((status) => {
+        const handleStatus = (status: import("./client").LiveIngestStatus): void => {
             if (this.isOwnedActive(entry)) {
                 if (status.state === "failed" || status.state === "closed") {
                     this.stopHealthPoll(entry, true);
@@ -933,7 +1004,12 @@ export class LiveConnectionManager {
                 entry.connection.status = status;
                 this.notify();
             }
-        });
+        };
+        entry.unsubscribe = client.subscribe(
+            coalesced !== null
+                ? coalesced.wrapOnStatus(handleStatus, () => entry.storeGeneration ?? this.store.generation)
+                : handleStatus,
+        );
         if (!this.isOwnedActive(entry)) {
             entry.unsubscribe?.();
             entry.unsubscribe = null;

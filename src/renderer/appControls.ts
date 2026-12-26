@@ -24,6 +24,7 @@ export interface AppControlHandlers {
     togglePlay(): void;
     setSpeed(speed: number): void;
     jumpToError(dir: 1 | -1): void;
+    jumpToNextMatch(): void;
     setFollowFromCheck(checked: boolean): void;
     scrubTo(value: number): void;
     toggleDock(): void;
@@ -98,6 +99,7 @@ export function bindAppControls(handlers: AppControlHandlers): void {
     });
     byId<HTMLButtonElement>("next-error-btn").addEventListener("click", () => handlers.jumpToError(1));
     byId<HTMLButtonElement>("prev-error-btn").addEventListener("click", () => handlers.jumpToError(-1));
+    byId<HTMLButtonElement>("next-match-btn").addEventListener("click", () => handlers.jumpToNextMatch());
     byId<HTMLInputElement>("follow-check").addEventListener("change", (ev) => {
         handlers.setFollowFromCheck((ev.target as HTMLInputElement).checked);
     });

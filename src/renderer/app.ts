@@ -2,7 +2,7 @@ import fixtureText from "../../fixtures/synthetic-session.ndjson?raw";
 import { renderInspector, selectRequestLifecycleForEvent } from "../inspector/inspector";
 import type { ProducerEndpointInput } from "../ingest/live/manager";
 import type { ObservatoryEvent } from "../protocol/events";
-import { isErrorEvent, type EventClass } from "../query/classify";
+import { classifyEvent, eventSearchText, isErrorEvent, type EventClass } from "../query/classify";
 import { executionRouteAt } from "../query/executionRouteIndex";
 import type { Metrics } from "../query/metrics";
 import { metricsAt } from "../query/metricsIndex";
@@ -213,6 +213,8 @@ export class ObservatoryApp {
                 this.highlighted = new Set(ids);
             },
             selectEventById: (id) => {
+                this.live.flushBeforeRead();
+                this.syncCursor();
                 const event = eventById(this.store.events, id);
                 if (event) {
                     this.setFollow(false);
@@ -336,6 +338,7 @@ export class ObservatoryApp {
 
     /** Number of live events ingested since the last whole-session `.sobs` save (0 for non-live sources). */
     unsavedLiveCount(): number {
+        this.live.flushBeforeRead();
         return unsavedLiveEvents(
             { source: this.store.source, ingested: this.store.events.length + this.store.droppedByRetention },
             this.saveMark,
@@ -357,7 +360,11 @@ export class ObservatoryApp {
             loadFixture: () => this.loadFixture(),
             saveRecording: () => this.saveRecording(),
             closeSession: () => this.closeSession(),
-            openExport: () => this.exportDialog?.open(formatViewRangeText(this.cursor, this.filterClass, this.filterText)),
+            openExport: () => {
+                this.live.flushBeforeRead();
+                this.syncCursor();
+                this.exportDialog?.open(formatViewRangeText(this.cursor, this.filterClass, this.filterText));
+            },
             openShortcuts: () => this.shortcuts?.open(),
             cancelLoad: () => this.loader.cancel(),
             togglePlay: () => this.togglePlay(),
@@ -365,7 +372,10 @@ export class ObservatoryApp {
                 this.speed = speed;
             },
             jumpToError: (dir) => this.jumpToError(dir),
+            jumpToNextMatch: () => this.jumpToNextMatch(),
             setFollowFromCheck: (checked) => {
+                this.live.flushBeforeRead();
+                this.syncCursor();
                 this.setFollow(checked);
                 if (this.follow) {
                     this.cursor.seek(this.cursor.durationNs);
@@ -373,6 +383,8 @@ export class ObservatoryApp {
                 this.render();
             },
             scrubTo: (v) => {
+                this.live.flushBeforeRead();
+                this.syncCursor();
                 this.setFollow(v >= 1000);
                 this.cursor.seek((v / 1000) * this.cursor.durationNs);
                 this.render();
@@ -392,6 +404,8 @@ export class ObservatoryApp {
             isShortcutsEnabled: () => Boolean(this.shortcuts?.enabled),
             stepEvent: (delta) => this.stepEvent(delta),
             followLatest: () => {
+                this.live.flushBeforeRead();
+                this.syncCursor();
                 this.setFollow(true);
                 this.cursor.seek(this.cursor.durationNs);
                 this.render();
@@ -561,6 +575,8 @@ export class ObservatoryApp {
      * arrives while it runs still counts as unsaved.
      */
     private async exportAs(choice: ExportChoice): Promise<boolean> {
+        this.live.flushBeforeRead();
+        this.syncCursor();
         const ingested = this.store.events.length + this.store.droppedByRetention;
         const { notice, saved } = await executeConfirmedExport(choice, this.store.events, () => buildViewRange(this.cursor, this.filterClass, this.filterText));
         if (saved && choice.format === "sobs" && choice.scope === "session") {
@@ -659,6 +675,9 @@ export class ObservatoryApp {
     }
 
     private togglePlay(): void {
+        if (this.playing) {
+            this.live.flushBeforeRead();
+        }
         this.playing = !this.playing;
         if (this.playing) {
             this.follow = false;
@@ -690,6 +709,7 @@ export class ObservatoryApp {
     }
 
     private select(event: ObservatoryEvent | undefined): void {
+        this.live.flushBeforeRead();
         this.selectedId = event?.event_id ?? null;
         this.navNotice = null;
         this.render();
@@ -697,6 +717,7 @@ export class ObservatoryApp {
 
     /** Selects `event` and moves the replay cursor to it. */
     private seekTo(event: ObservatoryEvent): void {
+        this.live.flushBeforeRead();
         this.setFollow(false);
         this.cursor.seek(this.cursor.relativeTime(event));
         this.select(event);
@@ -704,6 +725,7 @@ export class ObservatoryApp {
 
     /** J/K and timeline arrows: next/previous event in the (filtered) table order. */
     private stepEvent(delta: 1 | -1): void {
+        this.live.flushBeforeRead();
         this.syncCursor();
         this.renderTable();
         const next = this.eventTable?.step(this.selectedId, delta);
@@ -713,6 +735,7 @@ export class ObservatoryApp {
     }
 
     private jumpToError(dir: 1 | -1): void {
+        this.live.flushBeforeRead();
         this.syncCursor();
         const events = this.cursor.events;
         const selectedIndex = this.selectedId ? eventPosition(getEventIndex(events), this.selectedId) : -1;
@@ -721,6 +744,26 @@ export class ObservatoryApp {
             this.seekTo(events[index]!);
         } else {
             this.navNotice = dir === 1 ? "No later error event." : "No earlier error event.";
+            this.render();
+        }
+    }
+
+    /** Jumps to the first event strictly after the replay cursor matching the active Events filter. */
+    private jumpToNextMatch(): void {
+        this.live.flushBeforeRead();
+        this.syncCursor();
+        const cls = this.filterClass;
+        const text = this.filterText;
+        const match = this.cursor.nextMatching(
+            (e) => (cls === "all" || classifyEvent(e) === cls) && (text === "" || eventSearchText(e).includes(text)),
+        );
+        if (match) {
+            this.seekTo(match);
+        } else {
+            this.navNotice =
+                cls === "all" && text === ""
+                    ? "No later event after cursor."
+                    : "No later matching event.";
             this.render();
         }
     }
@@ -737,19 +780,25 @@ export class ObservatoryApp {
     }
 
     private onTimelineKey(ev: KeyboardEvent): void {
-        const events = this.cursor.events;
         if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
             ev.preventDefault();
             this.stepEvent(ev.key === "ArrowRight" ? 1 : -1);
-        } else if (ev.key === "Home" && events.length > 0) {
-            ev.preventDefault();
-            this.seekTo(events[0]!);
-        } else if (ev.key === "End" && events.length > 0) {
-            ev.preventDefault();
-            this.selectedId = events[events.length - 1]!.event_id;
-            this.setFollow(true);
-            this.cursor.seek(this.cursor.durationNs);
-            this.render();
+            return;
+        }
+        if (ev.key === "Home" || ev.key === "End") {
+            this.live.flushBeforeRead();
+            this.syncCursor();
+            const events = this.cursor.events;
+            if (ev.key === "Home" && events.length > 0) {
+                ev.preventDefault();
+                this.seekTo(events[0]!);
+            } else if (ev.key === "End" && events.length > 0) {
+                ev.preventDefault();
+                this.selectedId = events[events.length - 1]!.event_id;
+                this.setFollow(true);
+                this.cursor.seek(this.cursor.durationNs);
+                this.render();
+            }
         }
     }
 
