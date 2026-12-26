@@ -8,7 +8,11 @@
  * 2. Optional per-token Bifocal / CPLM pointer attribution scalars
  *    (`cplm_copy_gate` in `[0, 1]`, `cplm_novel_lex_alpha` in `[0, 1]`,
  *    and `cplm_support_tilt` in `[-2, 2]` — pure finite float scalars,
- *    zero raw text or token IDs).
+ *    zero raw text or token IDs),
+ * 3. Optional CPLM sidecar & speculative pointer-tree telemetry
+ *    (`cplm_lex_format` allowlisted enum, `cplm_lex_resident_bytes`,
+ *    `cplm_lex_dense_bytes`, `cplm_dirichlet_lam_bi` in `[0, 1]`,
+ *    `cplm_spec_tau` in `[1.0, 64.0]`, and `cplm_spec_alpha` in `[0, 1]`).
  *
  * Every untrusted object read uses `Object.hasOwn` and null-prototype maps so
  * prototype keys (`__proto__`, `constructor`, `prototype`) and non-finite /
@@ -20,11 +24,24 @@ export const MAX_COPY_GATE_OVERSHOOT = 1 + 1e-6;
 export const MAX_NOVEL_LEX_ALPHA_OVERSHOOT = 1 + 1e-6;
 export const MAX_SUPPORT_TILT_ABS = 2;
 export const MAX_SUPPORT_TILT_OVERSHOOT = MAX_SUPPORT_TILT_ABS + 1e-6;
+export const MIN_CPLM_SPEC_TAU = 1.0;
+export const MAX_CPLM_SPEC_TAU = 64.0;
 export const MAX_COALESCED_AGENTS = 4_096;
 export const MAX_SHARED_PREFIX_TOKENS = 16_777_216;
 export const MAX_KV_BYTES_SAVED = Number.MAX_SAFE_INTEGER;
 export const MAX_KV_TILE_QUANT_LENGTH = 32;
 const MAX_TRACKED_MODELS_PER_STREAM = 64;
+
+export type CplmLexFormat = "csr_v1" | "csr_u32" | "dense_v1";
+
+const CPLM_LEX_FORMATS: Readonly<Record<string, CplmLexFormat>> = Object.assign(
+    Object.create(null) as Record<string, CplmLexFormat>,
+    {
+        csr_v1: "csr_v1",
+        csr_u32: "csr_u32",
+        dense_v1: "dense_v1",
+    },
+);
 
 export type KvTileQuant =
     | "KVarN-Q8_0"
@@ -202,6 +219,156 @@ export function eventCplmTelemetry(event: Pick<ObservatoryEvent, "event_type" | 
         return null;
     }
     return { copyGate, novelLexAlpha, supportTilt };
+}
+
+/** Validates `cplm_lex_format` against the strict closed allowlist (`"csr_v1" | "csr_u32" | "dense_v1"`). */
+export function readCplmLexFormat(value: unknown): CplmLexFormat | null {
+    if (typeof value !== "string") {
+        return null;
+    }
+    const trimmed = value.trim();
+    return Object.hasOwn(CPLM_LEX_FORMATS, trimmed) ? CPLM_LEX_FORMATS[trimmed]! : null;
+}
+
+/** Validates `cplm_dirichlet_lam_bi` as a finite float strictly in `[0, 1]`, normalizing `-0` to `0`. */
+export function readDirichletLamBi(value: unknown): number | null {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+        return null;
+    }
+    return value === 0 ? 0 : value;
+}
+
+/** Validates `cplm_spec_tau` as a finite float in `[1.0, 64.0]` (committed tokens per verify forward). */
+export function readSpecTau(value: unknown): number | null {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < MIN_CPLM_SPEC_TAU || value > MAX_CPLM_SPEC_TAU) {
+        return null;
+    }
+    return value;
+}
+
+/** Validates `cplm_spec_alpha` as a finite float strictly in `[0, 1]`, normalizing `-0` to `0`. */
+export function readSpecAlpha(value: unknown): number | null {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+        return null;
+    }
+    return value === 0 ? 0 : value;
+}
+
+/** Computes `dense / resident` when both are finite positive safe integers and `dense >= resident`. */
+export function cplmLexCompressionRatio(residentBytes: number | null, denseBytes: number | null): number | null {
+    if (
+        !Number.isSafeInteger(residentBytes) ||
+        !Number.isSafeInteger(denseBytes) ||
+        residentBytes! <= 0 ||
+        denseBytes! <= 0 ||
+        denseBytes! < residentBytes!
+    ) {
+        return null;
+    }
+    return denseBytes! / residentBytes!;
+}
+
+/** True for token, decode, CPLM, sidecar, session, model-load, and request-completed events. */
+export function isCplmExtendedEventType(eventType: string): boolean {
+    return (
+        eventType === "inference.token.generated" ||
+        eventType === "inference.sampling.candidates" ||
+        eventType.startsWith("inference.decode.") ||
+        eventType.startsWith("cplm.") ||
+        eventType === "session.created" ||
+        eventType === "session.started" ||
+        eventType === "request.completed" ||
+        eventType === "model.load.completed" ||
+        eventType.includes("sidecar")
+    );
+}
+
+/** Validated optional CPLM sidecar / lexical RAM / speculative pointer-tree telemetry. */
+export interface CplmExtendedTelemetry {
+    lexFormat: CplmLexFormat | null;
+    lexResidentBytes: number | null;
+    lexDenseBytes: number | null;
+    lexCompressionRatio: number | null;
+    dirichletLamBi: number | null;
+    specTau: number | null;
+    specAlpha: number | null;
+}
+
+function pickCplmField(
+    primary: Record<string, unknown>,
+    subA: Record<string, unknown> | null,
+    subB: Record<string, unknown> | null,
+    key: string,
+): unknown {
+    if (Object.hasOwn(primary, key)) {
+        return primary[key];
+    }
+    if (subA !== null && Object.hasOwn(subA, key)) {
+        return subA[key];
+    }
+    if (subB !== null && Object.hasOwn(subB, key)) {
+        return subB[key];
+    }
+    return undefined;
+}
+
+/**
+ * Extracts bounded CPLM lexical RAM & speculative pointer-tree fields from an
+ * event's `attributes` (flat or nested under `cplm` / `cplm_sidecar`, checked per
+ * field in order flat -> `cplm` -> `cplm_sidecar` with fail-closed own-property lookup).
+ * Returns `null` when no valid field is present.
+ */
+export function readCplmExtendedTelemetry(attributes: unknown): CplmExtendedTelemetry | null {
+    if (!isPlainRecord(attributes)) {
+        return null;
+    }
+    const rawA = ownProp(attributes, "cplm");
+    const rawB = ownProp(attributes, "cplm_sidecar");
+    const subA = isPlainRecord(rawA) ? rawA : null;
+    const subB = isPlainRecord(rawB) ? rawB : null;
+
+    const lexFormat = readCplmLexFormat(pickCplmField(attributes, subA, subB, "cplm_lex_format"));
+    const lexResidentBytes = boundedNonNegInt(
+        pickCplmField(attributes, subA, subB, "cplm_lex_resident_bytes"),
+        Number.MAX_SAFE_INTEGER,
+    );
+    const lexDenseBytes = boundedNonNegInt(
+        pickCplmField(attributes, subA, subB, "cplm_lex_dense_bytes"),
+        Number.MAX_SAFE_INTEGER,
+    );
+    const dirichletLamBi = readDirichletLamBi(pickCplmField(attributes, subA, subB, "cplm_dirichlet_lam_bi"));
+    const specTau = readSpecTau(pickCplmField(attributes, subA, subB, "cplm_spec_tau"));
+    const specAlpha = readSpecAlpha(pickCplmField(attributes, subA, subB, "cplm_spec_alpha"));
+
+    if (
+        lexFormat === null &&
+        lexResidentBytes === null &&
+        lexDenseBytes === null &&
+        dirichletLamBi === null &&
+        specTau === null &&
+        specAlpha === null
+    ) {
+        return null;
+    }
+    return {
+        lexFormat,
+        lexResidentBytes,
+        lexDenseBytes,
+        lexCompressionRatio: cplmLexCompressionRatio(lexResidentBytes, lexDenseBytes),
+        dirichletLamBi,
+        specTau,
+        specAlpha,
+    };
+}
+
+/** Reads optional CPLM extended telemetry from a token, decode, sidecar, session, or request-completed event, or null. */
+export function eventCplmExtendedTelemetry(
+    event: Pick<ObservatoryEvent, "event_type" | "attributes">,
+): CplmExtendedTelemetry | null {
+    if (!isCplmExtendedEventType(event.event_type)) {
+        return null;
+    }
+    return readCplmExtendedTelemetry(event.attributes);
 }
 
 /** Validates `kv_tile_quant` against the bounded closed allowlist (`<= 32` chars, prototype-safe). */
@@ -989,4 +1156,49 @@ export function formatSupportTiltText(tilt: number): string {
     }
     const towardSeenOdds = Math.exp(-clamped);
     return `CPLM support tilt ${clamped.toFixed(3)} log-odds (${towardSeenOdds.toFixed(2)}× toward seen tokens)`;
+}
+
+/** Concise badge text for `cplm_lex_format` and resident-vs-dense RAM savings. */
+export function formatCplmLexFormatText(ext: Pick<CplmExtendedTelemetry, "lexFormat" | "lexResidentBytes" | "lexDenseBytes" | "lexCompressionRatio">): string {
+    const parts: string[] = [];
+    if (ext.lexFormat !== null) {
+        parts.push(ext.lexFormat);
+    }
+    if (ext.lexResidentBytes !== null && ext.lexCompressionRatio !== null && ext.lexDenseBytes !== null) {
+        parts.push(`${fmtCompactBytes(ext.lexResidentBytes)} (${ext.lexCompressionRatio.toFixed(1)}x vs ${fmtCompactBytes(ext.lexDenseBytes)})`);
+    } else if (ext.lexResidentBytes !== null) {
+        parts.push(fmtCompactBytes(ext.lexResidentBytes));
+    } else if (ext.lexDenseBytes !== null) {
+        parts.push(`dense ${fmtCompactBytes(ext.lexDenseBytes)}`);
+    }
+    return parts.join(" · ");
+}
+
+/** Plain-language readout for `cplm_dirichlet_lam_bi` (`lam_bi in [0, 1]`). */
+export function formatDirichletLamBiText(lamBi: number): string {
+    if (!Number.isFinite(lamBi)) {
+        return "";
+    }
+    const clamped = Math.min(1, Math.max(0, lamBi));
+    const biPct = (clamped * 100).toFixed(1);
+    const uniPct = ((1 - clamped) * 100).toFixed(1);
+    return `${biPct}% bi / ${uniPct}% uni`;
+}
+
+/** Plain-language readout for `cplm_spec_tau` (`tau in [1.0, 64.0]`). */
+export function formatSpecTauText(tau: number): string {
+    if (!Number.isFinite(tau)) {
+        return "";
+    }
+    const clamped = Math.min(MAX_CPLM_SPEC_TAU, Math.max(MIN_CPLM_SPEC_TAU, tau));
+    return `${clamped.toFixed(2)} tok/fwd`;
+}
+
+/** Plain-language readout for `cplm_spec_alpha` (`alpha in [0, 1]`). */
+export function formatSpecAlphaText(alpha: number): string {
+    if (!Number.isFinite(alpha)) {
+        return "";
+    }
+    const clamped = Math.min(1, Math.max(0, alpha));
+    return `${(clamped * 100).toFixed(1)}% accepted`;
 }

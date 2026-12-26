@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { ObservatoryEvent } from "../src/protocol/events";
 import { estimateEventBytes } from "../src/protocol/size";
 import { isOrdered, isPureExtension, onPrefixExtended, type HistoryChange } from "../src/replay/lookup";
-import { SessionStore } from "../src/replay/session";
+import { SessionStore, snapshotBacking } from "../src/replay/session";
 import { buildHistoryFresh, updateHistory, type HistoryState } from "../src/xray3d/history";
 import { makeEvent } from "./helpers";
 
@@ -350,5 +350,95 @@ describe("SessionStore append-only snapshot view (no O(N) clone on pure append)"
         } finally {
             active = false;
         }
+    });
+
+    it("uses singleton Proxy handlers preserving ECMA-262 invariants, prototype inheritance, and bounded sequenceKey cache", () => {
+        const store = new SessionStore({ maxLiveEvents: 100 });
+        store.reset("live", "cow-proxy-invariants");
+        const e0 = ev("p0-0", 0, 1000);
+        const e1 = ev("p0-1", 1, 2000);
+        store.append([e0, e1]);
+        const s1 = store.events;
+
+        const e2 = ev("p0-2", 3, 3000); // intentional gap at seq 2
+        store.append([e2]);
+        const s2 = store.events;
+
+        // Singleton method identities prove zero per-detach closure creation.
+        expect(s1.slice).toBe(s2.slice);
+        expect(s1[Symbol.iterator]).toBe(s2[Symbol.iterator]);
+
+        // ECMA-262 §10.5.5 own descriptors, ownKeys, and internal snapshotBacking.
+        expect(Array.isArray(s1)).toBe(true);
+        expect(Object.getOwnPropertyDescriptor(s1, "length")).toEqual({
+            value: 2,
+            writable: true,
+            enumerable: false,
+            configurable: false,
+        });
+        expect(Object.getOwnPropertyDescriptor(s1, "0")).toEqual({
+            value: e0,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+        });
+        expect(Object.getOwnPropertyDescriptor(s1, "2")).toBeUndefined();
+        expect(Reflect.ownKeys(s1)).toEqual(["0", "1", "length"]);
+        expect(snapshotBacking(s1)).toMatchObject({ len: 2 });
+        expect(snapshotBacking(s2)).toMatchObject({ len: 3 });
+        expect(snapshotBacking([e0, e1])).toBeNull();
+
+        // Exact Proxy identity: Object.setPrototypeOf([ownEv], snap) and new Proxy(snap, {}) MUST NOT expose snap's box.
+        const ownEv = ev("own-ev", 9, 9000);
+        const ownArr = [ownEv];
+        Object.setPrototypeOf(ownArr, s1);
+        expect(snapshotBacking(ownArr)).toBeNull();
+        expect(ownArr.slice()).toEqual([ownEv]);
+        expect(s1.slice.call(ownArr)).toEqual([ownEv]);
+        expect([...ownArr]).toEqual([ownEv]);
+        expect(Array.from(s1[Symbol.iterator].call(ownArr))).toEqual([ownEv]);
+        expect(snapshotBacking(new Proxy(s1, {}))).toBeNull();
+
+        // Prototype inheritance through Object.create(snap) still resolves the target's SnapshotBox.
+        const child = Object.create(s1) as ObservatoryEvent[];
+        expect(child.length).toBe(2);
+        expect(child[0]).toBe(e0);
+        expect(child[1]).toBe(e1);
+        expect(child[2]).toBeUndefined();
+        expect("1" in child).toBe(true);
+        expect("2" in child).toBe(false);
+        expect([...child]).toEqual([e0, e1]);
+        expect(Array.prototype.slice.call(child, 0, 2)).toEqual([e0, e1]);
+
+        // Persisted sequenceKey tracks gaps accurately across appends and oversized stream names.
+        expect(store.gaps).toHaveLength(1);
+        expect(store.gaps[0]).toMatchObject({ from: 2, to: 2 });
+        const longStream = "s".repeat(20_000);
+        store.append([
+            ev("big-0", 0, 4000, "p-big", {
+                producer: { name: "p-big", version: "0.2.0", node_id: "n-big", instance_id: "i-big", role: "system", synthetic: true, stream: longStream },
+            }),
+            ev("big-2", 2, 5000, "p-big", {
+                producer: { name: "p-big", version: "0.2.0", node_id: "n-big", instance_id: "i-big", role: "system", synthetic: true, stream: longStream },
+            }),
+        ]);
+        expect(store.gaps).toHaveLength(2);
+        expect(store.gaps[1]).toMatchObject({ from: 1, to: 1 });
+        // Back to original stream still works cleanly after oversized stream miss.
+        store.append([ev("p0-3", 5, 6000)]);
+        expect(store.gaps).toHaveLength(3);
+
+        // Throwing getter during append clears scratch and releases inAppend lock for later appends.
+        const boom = ev("boom-ev", 10, 10_000);
+        Object.defineProperty(boom.attributes, "bad", {
+            enumerable: true,
+            get() {
+                throw new Error("boom getter");
+            },
+        });
+        expect(() => store.append([e0, ev("ok-before-boom", 4, 3500), boom])).toThrow("boom getter");
+        const afterBoom = ev("after-boom", 6, 7000);
+        store.append([afterBoom]);
+        expect(store.events.some((e) => e.event_id === "after-boom")).toBe(true);
     });
 });

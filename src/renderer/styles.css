@@ -1559,7 +1559,8 @@ table.events tr.cls-error td:nth-child(3) {
     word-break: break-all;
 }
 
-[data-testid="token-copy-gate"] {
+[data-testid="token-copy-gate"],
+[data-testid="cplm-sidecar-telemetry"] {
     container-type: inline-size;
 }
 
@@ -1625,6 +1626,38 @@ table.events tr.cls-error td:nth-child(3) {
 
 .cplm-meter-lex .cplm-meter-fill {
     background: var(--semantic-activation);
+}
+
+.cplm-meter-ram .cplm-meter-fill {
+    background: var(--semantic-healthy);
+}
+
+.cplm-meter-dirichlet .cplm-meter-fill {
+    background: var(--semantic-attention);
+}
+
+.cplm-meter-spec-tau .cplm-meter-fill {
+    background: var(--color-primary);
+}
+
+.cplm-meter-spec-alpha .cplm-meter-fill {
+    background: var(--semantic-healthy);
+}
+
+.cplm-ram-badge {
+    display: inline-flex;
+    align-items: center;
+    align-self: flex-start;
+    max-width: 100%;
+    padding: 2px var(--space-2);
+    border-radius: var(--radius-sm);
+    border: 1px solid color-mix(in srgb, var(--semantic-healthy) 42%, var(--color-border));
+    background: color-mix(in srgb, var(--semantic-healthy) 14%, var(--color-surface));
+    color: var(--color-text);
+    font-size: var(--font-size-xs);
+    font-weight: var(--font-weight-bold);
+    line-height: 1.35;
+    overflow-wrap: anywhere;
 }
 
 .cplm-meter-bipolar .cplm-meter-fill {

@@ -263,4 +263,156 @@ test.describe("event table + inspector", () => {
         await rows.nth(2).click();
         await expect(page.locator("#inspector [data-testid=token-copy-gate]")).toHaveCount(0);
     });
+
+    test("inspector renders CPLM csr_v1 resident-RAM savings, Dirichlet lambda_bi, and speculative tau/alpha meters", async ({ page }, testInfo) => {
+        const base = {
+            schema: "sonder.observatory.event/1",
+            session_id: "sess-cplm-csr-e2e",
+            run_id: "run-cplm-csr-e2e",
+            request_id: "req-cplm-csr-e2e",
+            agent_id: null,
+            task_id: null,
+            model_instance_id: "mdl-cplm-csr",
+            device_id: "gpu:0",
+            producer: {
+                name: "sonder-inference",
+                version: "0.3.0",
+                node_id: "node1",
+                instance_id: "si-cplm-csr-e2e",
+                role: "inference",
+                synthetic: true,
+            },
+            sampling: { level: "standard", sampled: true },
+        };
+        const events = [
+            {
+                ...base,
+                event_id: "csr-e2e-0",
+                sequence: 0,
+                event_type: "session.created",
+                wall_time: "2026-12-26T00:00:00.000Z",
+                mono_ns: 1_000_000,
+                request_id: null,
+                attributes: { model: "orrery-cplm-csr-e2e", backend: "llamacpp", text_capture: "off" },
+            },
+            {
+                ...base,
+                event_id: "csr-e2e-1",
+                sequence: 1,
+                event_type: "inference.decode.step",
+                wall_time: "2026-12-26T00:00:00.010Z",
+                mono_ns: 2_000_000,
+                attributes: {
+                    step: 42,
+                    cplm_sidecar: {
+                        cplm_lex_format: "csr_v1",
+                        cplm_lex_resident_bytes: 6_060_769,
+                        cplm_lex_dense_bytes: 107_437_097,
+                        cplm_dirichlet_lam_bi: 0.742,
+                        cplm_spec_tau: 2.82,
+                        cplm_spec_alpha: 0.86,
+                    },
+                },
+            },
+            {
+                ...base,
+                event_id: "csr-e2e-2",
+                sequence: 2,
+                event_type: "inference.token.generated",
+                wall_time: "2026-12-26T00:00:00.020Z",
+                mono_ns: 3_000_000,
+                attributes: {
+                    index: 0,
+                    unit: "token",
+                    count: 1,
+                    probability: 0.88,
+                    cplm_copy_gate: 0.68,
+                    cplm_novel_lex_alpha: 0.35,
+                    cplm_support_tilt: 0.625,
+                    cplm_lex_format: "csr_v1",
+                    cplm_lex_resident_bytes: 6_060_769,
+                    cplm_lex_dense_bytes: 107_437_097,
+                    cplm_dirichlet_lam_bi: 0.742,
+                    cplm_spec_tau: 2.82,
+                    cplm_spec_alpha: 0.86,
+                },
+            },
+            {
+                ...base,
+                event_id: "csr-e2e-3",
+                sequence: 3,
+                event_type: "inference.decode.step",
+                wall_time: "2026-12-26T00:00:00.030Z",
+                mono_ns: 4_000_000,
+                attributes: { step: 43 },
+            },
+        ];
+        const ndjson = events.map((e) => JSON.stringify(e)).join("\n") + "\n";
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await page.locator("#file-input").setInputFiles({
+            name: "cplm-csr-inspector.ndjson",
+            mimeType: "application/x-ndjson",
+            buffer: Buffer.from(ndjson, "utf8"),
+        });
+        await expect(page.locator("#cursor-label")).toContainText("4/4 events");
+        await showView(page, "Events");
+
+        const rows = page.locator("#table-wrap [data-testid=event-row]");
+        await expect(rows).toHaveCount(4);
+
+        // Nested `cplm_sidecar` decode event:
+        await rows.nth(1).click();
+        const sidecar = page.locator("#inspector [data-testid=cplm-sidecar-telemetry]");
+        await expect(sidecar).toBeVisible();
+        await expect(sidecar.locator("[data-testid=cplm-lex-ram-badge]")).toHaveText("csr_v1 · 5.78 MiB (17.7x vs 102.46 MiB)");
+        await expect(sidecar.locator("[data-testid=cplm-dirichlet-lam-bi-row]")).toContainText("0.742");
+        await expect(sidecar.locator("[data-testid=cplm-dirichlet-lam-bi-row]")).toContainText("74.2% bi / 25.8% uni");
+        await expect(sidecar.locator("[data-testid=cplm-spec-tau-row]")).toContainText("2.82 tok/fwd");
+        await expect(sidecar.locator("[data-testid=cplm-spec-alpha-row]")).toContainText("0.860");
+        await expect(sidecar.locator("[data-testid=cplm-spec-alpha-row]")).toContainText("86.0% accepted");
+        const meters = sidecar.locator("[role=meter]");
+        await expect(meters).toHaveCount(4);
+        await expect(meters.nth(0)).toHaveAttribute("aria-label", "CPLM lexical RAM saved percentage");
+        await expect(meters.nth(1)).toHaveAttribute("aria-valuenow", "74.2");
+        await expect(meters.nth(2)).toHaveAttribute("aria-valuenow", "2.82");
+        await expect(meters.nth(3)).toHaveAttribute("aria-valuenow", "86.0");
+
+        // Zero horizontal overflow at 1440x900 (2-col) and 1024x720 (1-col @container):
+        for (const vp of [
+            { width: 1440, height: 900, expectSingleCol: false },
+            { width: 1024, height: 720, expectSingleCol: true },
+        ]) {
+            await page.setViewportSize({ width: vp.width, height: vp.height });
+            const layout = await page.evaluate(() => {
+                const sec = document.querySelector("#inspector [data-testid=cplm-sidecar-telemetry]") as HTMLElement | null;
+                const dl = sec?.querySelector("dl") as HTMLElement | null;
+                if (!sec || !dl) return { ok: false, reason: "missing", secWidth: -1, colCount: -1 };
+                const cols = getComputedStyle(dl).gridTemplateColumns.trim().split(/\s+/).length;
+                return {
+                    ok: dl.scrollWidth <= dl.clientWidth + 1 && sec.scrollWidth <= sec.clientWidth + 1,
+                    secWidth: sec.clientWidth,
+                    colCount: cols,
+                };
+            });
+            expect(layout, `sidecar overflow at ${vp.width}x${vp.height}`).toMatchObject({ ok: true });
+            if (vp.expectSingleCol) {
+                expect(layout.secWidth).toBeLessThanOrEqual(300);
+                expect(layout.colCount).toBe(1);
+            } else {
+                expect(layout.colCount).toBe(2);
+            }
+        }
+
+        // Combined token event with both copy-gate attribution and CSR/speculative telemetry at 1440x900:
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await rows.nth(2).click();
+        await expect(page.locator("#inspector [data-testid=token-copy-gate]")).toBeVisible();
+        await expect(sidecar).toBeVisible();
+        await sidecar.scrollIntoViewIfNeeded();
+        await shot(page, testInfo, "inspector-cplm-csr-spec");
+
+        // Plain decode event omits section cleanly:
+        await rows.nth(3).click();
+        await expect(page.locator("#inspector [data-testid=cplm-sidecar-telemetry]")).toHaveCount(0);
+    });
 });

@@ -576,6 +576,29 @@ interface RawEntry {
     hasFaults: boolean;
 }
 
+let scratchSum = new Float64Array(64);
+let scratchReported = new Int32Array(64);
+let scratchCount = new Float64Array(64);
+let scratchKnown = new Int32Array(64);
+let scratchUnknown = new Int32Array(64);
+let scratchSome = new Uint8Array(64);
+
+function ensureRowScratch(slots: number): void {
+    if (slots <= scratchSum.length) {
+        return;
+    }
+    let cap = scratchSum.length * 2;
+    while (cap < slots) {
+        cap *= 2;
+    }
+    scratchSum = new Float64Array(cap);
+    scratchReported = new Int32Array(cap);
+    scratchCount = new Float64Array(cap);
+    scratchKnown = new Int32Array(cap);
+    scratchUnknown = new Int32Array(cap);
+    scratchSome = new Uint8Array(cap);
+}
+
 /** Builds one `HistoryRow` directly from `kept[start .. end - 1]` using the exact same left-to-right math as `mergeSamples`. */
 function computeRowFromRange(kept: readonly RawEntry[], start: number, end: number, slots: number, traced: boolean, eventCount: number): HistoryRow {
     const width = end - start;
@@ -586,9 +609,10 @@ function computeRowFromRange(kept: readonly RawEntry[], start: number, end: numb
         const unknownCounts = new Array<number>(slots);
         const marks = new Array<FaultMark>(slots);
         const isPaired = traced && r.paired && r.faultsEventIndex < eventCount;
+        const rShares = r.shares;
         const rDeltas = isPaired ? r.deltas : null;
         for (let slot = 0; slot < slots; slot += 1) {
-            const share = r.shares[slot];
+            const share = rShares[slot];
             shares[slot] = share !== undefined && share !== null ? share + 0 : null;
             if (!traced) {
                 faults[slot] = null;
@@ -622,50 +646,26 @@ function computeRowFromRange(kept: readonly RawEntry[], start: number, end: numb
             marks,
         };
     }
-    const shares = new Array<number | null>(slots);
-    const faults = new Array<number | null>(slots);
-    const unknownCounts = new Array<number>(slots);
-    const marks = new Array<FaultMark>(slots);
-    for (let slot = 0; slot < slots; slot += 1) {
-        let sum = 0;
-        let reported = 0;
-        let count = 0;
-        let known = 0;
-        let some = false;
-        let unknown = 0;
-        let rowTraced = false;
-        for (let i = start; i < end; i += 1) {
-            const r = kept[i]!;
-            const share = r.shares[slot];
-            if (share !== undefined && share !== null) {
-                sum += share;
-                reported += 1;
-            }
-            if (!traced) {
-                unknown += 1;
-                continue;
-            }
-            rowTraced = true;
-            const isPaired = r.paired && r.faultsEventIndex < eventCount;
-            const delta = isPaired && r.deltas !== null ? r.deltas[slot] : null;
-            if (delta === undefined || delta === null) {
-                unknown += 1;
-            } else {
-                count += delta;
-                known += 1;
-                some = some || delta > 0;
-            }
-        }
-        shares[slot] = reported > 0 ? sum / reported : null;
-        faults[slot] = known > 0 ? count : null;
-        unknownCounts[slot] = rowTraced ? unknown : 0;
-        marks[slot] = !rowTraced ? "untraced" : some ? "faults" : unknown > 0 ? "unknown" : "none";
-    }
+    ensureRowScratch(slots);
+    const sum = scratchSum;
+    const reported = scratchReported;
+    const count = scratchCount;
+    const known = scratchKnown;
+    const unknown = scratchUnknown;
+    const some = scratchSome;
+    sum.fill(0, 0, slots);
+    reported.fill(0, 0, slots);
+    count.fill(0, 0, slots);
+    known.fill(0, 0, slots);
+    unknown.fill(0, 0, slots);
+    some.fill(0, 0, slots);
     let newestNs = -Infinity;
     let oldestNs = Infinity;
     const eventIds = new Array<string>(width);
     const faultEventIds: string[] = [];
-    for (let i = end - 1, outIdx = 0; i >= start; i -= 1, outIdx += 1) {
+    // Single left-to-right pass over `kept[start .. end - 1]`: preserves exact IEEE-754
+    // addition order per slot while reading each `RawEntry` and pairing check only once.
+    for (let i = start; i < end; i += 1) {
         const r = kept[i]!;
         const ns = r.event.mono_ns;
         if (ns > newestNs) {
@@ -674,10 +674,56 @@ function computeRowFromRange(kept: readonly RawEntry[], start: number, end: numb
         if (ns < oldestNs) {
             oldestNs = ns;
         }
-        eventIds[outIdx] = r.event.event_id;
-        if (traced && r.paired && r.faultsEventIndex < eventCount && r.faultsEvent !== null) {
+        eventIds[end - 1 - i] = r.event.event_id;
+        const rShares = r.shares;
+        const isPaired = traced && r.paired && r.faultsEventIndex < eventCount;
+        if (isPaired && r.faultsEvent !== null) {
             faultEventIds.push(r.faultsEvent.event_id);
         }
+        const rDeltas = isPaired ? r.deltas : null;
+        if (!traced) {
+            for (let slot = 0; slot < slots; slot += 1) {
+                const share = rShares[slot];
+                if (share !== undefined && share !== null) {
+                    sum[slot] = sum[slot]! + share;
+                    reported[slot] = reported[slot]! + 1;
+                }
+            }
+        } else {
+            for (let slot = 0; slot < slots; slot += 1) {
+                const share = rShares[slot];
+                if (share !== undefined && share !== null) {
+                    sum[slot] = sum[slot]! + share;
+                    reported[slot] = reported[slot]! + 1;
+                }
+                const delta = rDeltas !== null ? rDeltas[slot] : null;
+                if (delta === undefined || delta === null) {
+                    unknown[slot] = unknown[slot]! + 1;
+                } else {
+                    count[slot] = count[slot]! + delta;
+                    known[slot] = known[slot]! + 1;
+                    if (delta > 0) {
+                        some[slot] = 1;
+                    }
+                }
+            }
+        }
+    }
+    if (faultEventIds.length > 1) {
+        faultEventIds.reverse();
+    }
+    const shares = new Array<number | null>(slots);
+    const faults = new Array<number | null>(slots);
+    const unknownCounts = new Array<number>(slots);
+    const marks = new Array<FaultMark>(slots);
+    for (let slot = 0; slot < slots; slot += 1) {
+        const rep = reported[slot]!;
+        shares[slot] = rep > 0 ? sum[slot]! / rep : null;
+        const kn = known[slot]!;
+        faults[slot] = kn > 0 ? count[slot]! : null;
+        const unk = unknown[slot]!;
+        unknownCounts[slot] = traced ? unk : 0;
+        marks[slot] = !traced ? "untraced" : some[slot] === 1 ? "faults" : unk > 0 ? "unknown" : "none";
     }
     return {
         from: start,
@@ -706,25 +752,6 @@ function buildEventsFromKept(kept: readonly RawEntry[], keptLen: number, traced:
     return byId;
 }
 
-const lazyEventCaches = new WeakMap<ModelHistory, Map<string, ObservatoryEvent>>();
-const lazyEventLoaders = new WeakMap<ModelHistory, () => Map<string, ObservatoryEvent>>();
-
-function sharedHistoryEventsGetter(this: ModelHistory): Map<string, ObservatoryEvent> {
-    let map = lazyEventCaches.get(this);
-    if (map === undefined) {
-        const loader = lazyEventLoaders.get(this);
-        map = loader !== undefined ? loader() : new Map<string, ObservatoryEvent>();
-        lazyEventCaches.set(this, map);
-    }
-    return map;
-}
-
-const SHARED_EVENTS_DESCRIPTOR: PropertyDescriptor = {
-    get: sharedHistoryEventsGetter,
-    enumerable: true,
-    configurable: true,
-};
-
 function makeLazyModelHistory(
     key: string,
     slots: number,
@@ -737,7 +764,8 @@ function makeLazyModelHistory(
     rows: HistoryRow[],
     computeEvents: () => Map<string, ObservatoryEvent>,
 ): ModelHistory {
-    const obj = {
+    let cachedEvents: Map<string, ObservatoryEvent> | undefined;
+    return {
         key,
         slots,
         layerBucket,
@@ -747,10 +775,13 @@ function makeLazyModelHistory(
         faultedSamples,
         skipped,
         rows,
-    } as ModelHistory;
-    lazyEventLoaders.set(obj, computeEvents);
-    Object.defineProperty(obj, "events", SHARED_EVENTS_DESCRIPTOR);
-    return obj;
+        get events(): Map<string, ObservatoryEvent> {
+            if (cachedEvents === undefined) {
+                cachedEvents = computeEvents();
+            }
+            return cachedEvents;
+        },
+    };
 }
 
 /**

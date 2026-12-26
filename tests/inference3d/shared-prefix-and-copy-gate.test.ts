@@ -23,23 +23,36 @@ import { SCHEMA_ID, type ObservatoryEvent } from "../../src/protocol/events";
 import { validateEvent } from "../../src/protocol/validate";
 import {
     MAX_COALESCED_AGENTS,
+    MAX_CPLM_SPEC_TAU,
     MAX_SHARED_PREFIX_TOKENS,
     MAX_SUPPORT_TILT_ABS,
+    MIN_CPLM_SPEC_TAU,
     SharedPrefixStreamState,
     activeEventSharedPrefix,
+    cplmLexCompressionRatio,
     eventCopyGate,
+    eventCplmExtendedTelemetry,
     eventCplmTelemetry,
     eventNovelLexAlpha,
     eventSupportTilt,
     fmtCompactBytes,
     formatCopyGateText,
+    formatCplmLexFormatText,
+    formatDirichletLamBiText,
     formatNovelLexAlphaText,
     formatSharedPrefixReadout,
+    formatSpecAlphaText,
+    formatSpecTauText,
     formatSupportTiltText,
     readCopyGate,
+    readCplmExtendedTelemetry,
+    readCplmLexFormat,
+    readDirichletLamBi,
     readKvTileQuant,
     readNovelLexAlpha,
     readSharedPrefixReport,
+    readSpecAlpha,
+    readSpecTau,
     readSupportTilt,
 } from "../../src/query/sharedPrefix";
 
@@ -689,5 +702,226 @@ describe("Optional cplm_copy_gate token attribution & privacy invariants", () =>
             }) as unknown as FakeNode[]),
         );
         expect(absentRoot.byTestId("token-copy-gate")).toBeUndefined();
+    });
+
+    it("validates and renders CPLM CSR resident-RAM, Dirichlet lambda_bi, and speculative tau/alpha telemetry", () => {
+        // cplm_lex_format strict allowlist:
+        expect(readCplmLexFormat("csr_v1")).toBe("csr_v1");
+        expect(readCplmLexFormat("csr_u32")).toBe("csr_u32");
+        expect(readCplmLexFormat("dense_v1")).toBe("dense_v1");
+        expect(readCplmLexFormat("  csr_v1  ")).toBe("csr_v1");
+        for (const bad of [
+            "csr_v2",
+            "CSR_V1",
+            "dense_v2",
+            "__proto__",
+            "constructor",
+            "prototype",
+            "toString",
+            "<script>alert(1)</script>",
+            "",
+            "   ",
+            42,
+            null,
+            undefined,
+            {},
+        ]) {
+            expect(readCplmLexFormat(bad), String(bad)).toBeNull();
+        }
+
+        // cplm_dirichlet_lam_bi strict [0, 1]:
+        expect(Object.is(readDirichletLamBi(-0), 0)).toBe(true);
+        expect(readDirichletLamBi(0)).toBe(0);
+        expect(readDirichletLamBi(0.742)).toBe(0.742);
+        expect(readDirichletLamBi(1)).toBe(1);
+        for (const bad of [-0.1, -1e-7, 1.000001, 1.01, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, "0.742", true, null, undefined]) {
+            expect(readDirichletLamBi(bad), String(bad)).toBeNull();
+        }
+
+        // cplm_spec_tau strict [1.0, 64.0]:
+        expect(readSpecTau(MIN_CPLM_SPEC_TAU)).toBe(1.0);
+        expect(readSpecTau(2.82)).toBe(2.82);
+        expect(readSpecTau(MAX_CPLM_SPEC_TAU)).toBe(64.0);
+        for (const bad of [0.9999, 0, -1, 64.01, 100, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, "2.82", null, undefined]) {
+            expect(readSpecTau(bad), String(bad)).toBeNull();
+        }
+
+        // cplm_spec_alpha strict [0, 1]:
+        expect(Object.is(readSpecAlpha(-0), 0)).toBe(true);
+        expect(readSpecAlpha(0)).toBe(0);
+        expect(readSpecAlpha(0.86)).toBe(0.86);
+        expect(readSpecAlpha(1)).toBe(1);
+        for (const bad of [-0.1, -1e-7, 1.000001, 1.01, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, "0.86", false, null, undefined]) {
+            expect(readSpecAlpha(bad), String(bad)).toBeNull();
+        }
+
+        // Compression ratio edge cases:
+        expect(cplmLexCompressionRatio(6_060_769, 107_437_097)).toBeCloseTo(17.7266, 3);
+        expect(cplmLexCompressionRatio(0, 1024)).toBeNull();
+        expect(cplmLexCompressionRatio(1024, 0)).toBeNull();
+        expect(cplmLexCompressionRatio(2048, 1024)).toBeNull();
+        expect(cplmLexCompressionRatio(null, 1024)).toBeNull();
+        expect(cplmLexCompressionRatio(1.5, 1024)).toBeNull();
+        expect(cplmLexCompressionRatio(1024, Number.MAX_SAFE_INTEGER + 1)).toBeNull();
+        expect(cplmLexCompressionRatio(Number.NaN, 1024)).toBeNull();
+
+        // Format helpers (including non-finite direct-call guards):
+        expect(formatDirichletLamBiText(0.742)).toBe("74.2% bi / 25.8% uni");
+        expect(formatDirichletLamBiText(Number.NaN)).toBe("");
+        expect(formatSpecTauText(2.82)).toBe("2.82 tok/fwd");
+        expect(formatSpecTauText(Number.POSITIVE_INFINITY)).toBe("");
+        expect(formatSpecAlphaText(0.86)).toBe("86.0% accepted");
+        expect(formatSpecAlphaText(Number.NEGATIVE_INFINITY)).toBe("");
+        expect(
+            formatCplmLexFormatText({
+                lexFormat: "csr_v1",
+                lexResidentBytes: 6_060_769,
+                lexDenseBytes: 107_437_097,
+                lexCompressionRatio: 107_437_097 / 6_060_769,
+            }),
+        ).toBe("csr_v1 · 5.78 MiB (17.7x vs 102.46 MiB)");
+
+        // Event-type gating & prototype-pollution resistance:
+        expect(eventCplmExtendedTelemetry(ev(0, "kv.usage", { cplm_lex_format: "csr_v1", cplm_dirichlet_lam_bi: 0.5 }))).toBeNull();
+        const protoOnly = Object.create({
+            cplm_lex_format: "csr_v1",
+            cplm_lex_resident_bytes: 5_000_000,
+            cplm_lex_dense_bytes: 90_000_000,
+            cplm_dirichlet_lam_bi: 0.7,
+            cplm_spec_tau: 3.1,
+            cplm_spec_alpha: 0.85,
+        }) as Record<string, unknown>;
+        expect(readCplmExtendedTelemetry(protoOnly)).toBeNull();
+        expect(eventCplmExtendedTelemetry(ev(1, "inference.decode.step", protoOnly))).toBeNull();
+
+        // Flat invalid value must NOT silently fall back to nested valid value (fail-closed).
+        const shadowEv = ev(2, "inference.decode.step", {
+            cplm_dirichlet_lam_bi: 1.01,
+            cplm_lex_format: "csr_v99",
+            cplm_sidecar: {
+                cplm_dirichlet_lam_bi: 0.742,
+                cplm_lex_format: "csr_v1",
+                cplm_spec_tau: 2.82,
+            },
+        });
+        expect(eventCplmExtendedTelemetry(shadowEv)).toEqual({
+            lexFormat: null,
+            lexResidentBytes: null,
+            lexDenseBytes: null,
+            lexCompressionRatio: null,
+            dirichletLamBi: null,
+            specTau: 2.82,
+            specAlpha: null,
+        });
+
+        // Full emission nested under `cplm_sidecar` on `inference.decode.step`:
+        const residentBytes = 6_060_769;
+        const denseBytes = 107_437_097;
+        const decodeEv = ev(3, "inference.decode.step", {
+            cplm_sidecar: {
+                cplm_lex_format: "csr_v1",
+                cplm_lex_resident_bytes: residentBytes,
+                cplm_lex_dense_bytes: denseBytes,
+                cplm_dirichlet_lam_bi: 0.742,
+                cplm_spec_tau: 2.82,
+                cplm_spec_alpha: 0.86,
+            },
+        });
+        const root = new FakeElement("div");
+        root.replaceChildren(
+            ...(renderInspector(decodeEv, [decodeEv], {
+                relativeTime: () => "+3ms",
+                onSelect: () => undefined,
+                onClose: () => undefined,
+            }) as unknown as FakeNode[]),
+        );
+        const sec = root.byTestId("cplm-sidecar-telemetry")!;
+        expect(sec).toBeDefined();
+        expect(root.byTestId("token-copy-gate")).toBeUndefined();
+        expect(sec.byTestId("cplm-lex-ram-badge")?.textContent).toBe("csr_v1 · 5.78 MiB (17.7x vs 102.46 MiB)");
+        expect(sec.byTestId("cplm-dirichlet-lam-bi-row")?.textContent).toContain("0.742");
+        expect(sec.byTestId("cplm-dirichlet-lam-bi-row")?.textContent).toContain("74.2% bi / 25.8% uni");
+        expect(sec.byTestId("cplm-spec-tau-row")?.textContent).toContain("2.82 tok/fwd");
+        expect(sec.byTestId("cplm-spec-alpha-row")?.textContent).toContain("0.860");
+        expect(sec.byTestId("cplm-spec-alpha-row")?.textContent).toContain("86.0% accepted");
+        const meters = sec.findAll((el) => el.getAttribute("role") === "meter");
+        expect(meters).toHaveLength(4);
+        expect(meters[0]!.getAttribute("aria-label")).toBe("CPLM lexical RAM saved percentage");
+        expect(meters[1]!.getAttribute("aria-valuenow")).toBe("74.2");
+        expect(meters[2]!.getAttribute("aria-valuenow")).toBe("2.82");
+        expect(meters[3]!.getAttribute("aria-valuenow")).toBe("86.0");
+
+        // Flat emission on `cplm.sidecar.loaded` with `csr_u32` and invalid overflow bytes ignored:
+        const partialEv = ev(4, "cplm.sidecar.loaded", {
+            cplm_lex_format: "csr_u32",
+            cplm_lex_resident_bytes: Number.MAX_SAFE_INTEGER + 1,
+            cplm_lex_dense_bytes: -50,
+            cplm_spec_tau: Number.POSITIVE_INFINITY,
+            cplm_spec_alpha: -0.1,
+            cplm_dirichlet_lam_bi: 0.5,
+        });
+        const partialRoot = new FakeElement("div");
+        partialRoot.replaceChildren(
+            ...(renderInspector(partialEv, [partialEv], {
+                relativeTime: () => "+4ms",
+                onSelect: () => undefined,
+                onClose: () => undefined,
+            }) as unknown as FakeNode[]),
+        );
+        const partialSec = partialRoot.byTestId("cplm-sidecar-telemetry")!;
+        expect(partialSec.byTestId("cplm-lex-ram-badge")?.textContent).toBe("csr_u32");
+        expect(partialSec.byTestId("cplm-dirichlet-lam-bi-row")?.textContent).toContain("50.0% bi / 50.0% uni");
+        expect(partialSec.byTestId("cplm-spec-tau-row")).toBeUndefined();
+        expect(partialSec.byTestId("cplm-spec-alpha-row")).toBeUndefined();
+
+        // Completely absent when no extended fields exist:
+        const plainEv = ev(5, "inference.decode.step", { step: 1 });
+        const plainRoot = new FakeElement("div");
+        plainRoot.replaceChildren(
+            ...(renderInspector(plainEv, [plainEv], {
+                relativeTime: () => "+5ms",
+                onSelect: () => undefined,
+                onClose: () => undefined,
+            }) as unknown as FakeNode[]),
+        );
+        expect(plainRoot.byTestId("cplm-sidecar-telemetry")).toBeUndefined();
+
+        // Token event nested under `cplm`:
+        const nestedCplm = ev(6, "inference.token.generated", {
+            index: 0,
+            unit: "token",
+            count: 1,
+            cplm: {
+                cplm_lex_format: "dense_v1",
+                cplm_dirichlet_lam_bi: 0.25,
+            },
+        });
+        expect(eventCplmExtendedTelemetry(nestedCplm)).toEqual({
+            lexFormat: "dense_v1",
+            lexResidentBytes: null,
+            lexDenseBytes: null,
+            lexCompressionRatio: null,
+            dirichletLamBi: 0.25,
+            specTau: null,
+            specAlpha: null,
+        });
+
+        // Empty `cplm: {}` must NOT hide valid fields under `cplm_sidecar` (per-field fallback).
+        const emptyCplmWithSidecar = ev(7, "inference.decode.step", {
+            cplm: {},
+            cplm_sidecar: {
+                cplm_lex_format: "csr_v1",
+                cplm_spec_tau: 3.5,
+            },
+        });
+        expect(eventCplmExtendedTelemetry(emptyCplmWithSidecar)).toEqual({
+            lexFormat: "csr_v1",
+            lexResidentBytes: null,
+            lexDenseBytes: null,
+            lexCompressionRatio: null,
+            dirichletLamBi: null,
+            specTau: 3.5,
+            specAlpha: null,
+        });
     });
 });

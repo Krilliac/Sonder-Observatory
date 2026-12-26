@@ -3,12 +3,19 @@ import { classifyEvent } from "../query/classify";
 import { producerInstance, samplerSettings } from "../query/attributes";
 import type { RequestSpan } from "../query/metrics";
 import {
+    MAX_CPLM_SPEC_TAU,
     MAX_SUPPORT_TILT_ABS,
+    MIN_CPLM_SPEC_TAU,
     activeEventSharedPrefix,
+    eventCplmExtendedTelemetry,
     eventCplmTelemetry,
     fmtCompactBytes,
     formatCopyGateText,
+    formatCplmLexFormatText,
+    formatDirichletLamBiText,
     formatNovelLexAlphaText,
+    formatSpecAlphaText,
+    formatSpecTauText,
     formatSupportTiltText,
 } from "../query/sharedPrefix";
 import { isSyntheticProducer } from "../recording/sobs";
@@ -269,6 +276,112 @@ export function renderInspector(
               )
             : null;
 
+    const cplmExt = eventCplmExtendedTelemetry(event);
+    const cplmRangeMeter = (
+        value: number,
+        min: number,
+        max: number,
+        label: string,
+        modifier = "",
+        decimals = 1,
+    ): HTMLElement => {
+        const clamped = Math.min(max, Math.max(min, value));
+        const pct = max > min ? ((clamped - min) / (max - min)) * 100 : 0;
+        return h(
+            "div",
+            {
+                class: `cplm-meter${modifier ? ` ${modifier}` : ""}`,
+                role: "meter",
+                "aria-label": label,
+                "aria-valuemin": String(min),
+                "aria-valuemax": String(max),
+                "aria-valuenow": clamped.toFixed(decimals),
+            },
+            h("span", { class: "cplm-meter-fill", style: `width: ${Math.min(100, Math.max(0, pct)).toFixed(2)}%` }),
+        );
+    };
+    const cplmExtItems: Node[] = [];
+    if (cplmExt) {
+        const lexSummary = formatCplmLexFormatText(cplmExt);
+        if (lexSummary.length > 0) {
+            const hasRatio =
+                cplmExt.lexCompressionRatio !== null &&
+                cplmExt.lexResidentBytes !== null &&
+                cplmExt.lexDenseBytes !== null;
+            const savedPct = hasRatio
+                ? Math.min(100, Math.max(0, (1 - cplmExt.lexResidentBytes! / cplmExt.lexDenseBytes!) * 100))
+                : null;
+            cplmExtItems.push(
+                h("dt", { "data-testid": "cplm-lex-format-label", text: "cplm_lex_format" }),
+                h(
+                    "dd",
+                    { class: "cplm-dd", "data-testid": "cplm-lex-format-row" },
+                    h("span", { class: "mono cplm-ram-badge", "data-testid": "cplm-lex-ram-badge", text: lexSummary }),
+                    ...(savedPct !== null
+                        ? [
+                              cplmMeter(savedPct, "CPLM lexical RAM saved percentage", "cplm-meter-ram"),
+                              h("span", { class: "cplm-detail muted", text: `${savedPct.toFixed(1)}% resident RAM saved` }),
+                          ]
+                        : []),
+                ),
+            );
+        }
+        if (cplmExt.dirichletLamBi !== null) {
+            const pct = cplmExt.dirichletLamBi * 100;
+            cplmExtItems.push(
+                h("dt", { "data-testid": "cplm-dirichlet-lam-bi-label", text: "cplm_dirichlet_lam_bi" }),
+                h(
+                    "dd",
+                    { class: "cplm-dd", "data-testid": "cplm-dirichlet-lam-bi-row" },
+                    h("span", { class: "mono cplm-val", text: cplmExt.dirichletLamBi.toFixed(3) }),
+                    cplmMeter(pct, "CPLM Dirichlet bigram weight percentage", "cplm-meter-dirichlet"),
+                    h("span", { class: "cplm-detail muted", text: formatDirichletLamBiText(cplmExt.dirichletLamBi) }),
+                ),
+            );
+        }
+        if (cplmExt.specTau !== null) {
+            cplmExtItems.push(
+                h("dt", { "data-testid": "cplm-spec-tau-label", text: "cplm_spec_tau" }),
+                h(
+                    "dd",
+                    { class: "cplm-dd", "data-testid": "cplm-spec-tau-row" },
+                    h("span", { class: "mono cplm-val", text: formatSpecTauText(cplmExt.specTau) }),
+                    cplmRangeMeter(
+                        cplmExt.specTau,
+                        MIN_CPLM_SPEC_TAU,
+                        MAX_CPLM_SPEC_TAU,
+                        "CPLM speculative committed tokens per verify forward",
+                        "cplm-meter-spec-tau",
+                        2,
+                    ),
+                    h("span", { class: "cplm-detail muted", text: "committed tokens / verify forward (1.00–64.00)" }),
+                ),
+            );
+        }
+        if (cplmExt.specAlpha !== null) {
+            const pct = cplmExt.specAlpha * 100;
+            cplmExtItems.push(
+                h("dt", { "data-testid": "cplm-spec-alpha-label", text: "cplm_spec_alpha" }),
+                h(
+                    "dd",
+                    { class: "cplm-dd", "data-testid": "cplm-spec-alpha-row" },
+                    h("span", { class: "mono cplm-val", text: cplmExt.specAlpha.toFixed(3) }),
+                    cplmMeter(pct, "CPLM speculative draft acceptance rate percentage", "cplm-meter-spec-alpha"),
+                    h("span", { class: "cplm-detail muted", text: formatSpecAlphaText(cplmExt.specAlpha) }),
+                ),
+            );
+        }
+    }
+    const cplmSidecarSection =
+        cplmExtItems.length > 0
+            ? h(
+                  "section",
+                  { "data-testid": "cplm-sidecar-telemetry", "aria-label": "CPLM sidecar and speculative telemetry" },
+                  h("h3", { text: "CPLM sidecar & speculative telemetry" }),
+                  h("dl", { class: "kv cplm-attribution-kv" }, ...cplmExtItems),
+              )
+            : null;
+
     const groups = relatedGroups(event, events);
     const related =
         groups.length > 0
@@ -319,6 +432,7 @@ export function renderInspector(
         ...(reuseSection ? [reuseSection] : []),
         ...(sharedPrefixSection ? [sharedPrefixSection] : []),
         ...(copyGateSection ? [copyGateSection] : []),
+        ...(cplmSidecarSection ? [cplmSidecarSection] : []),
         ...(samplerSection ? [samplerSection] : []),
         ...(related ? [related] : []),
         h("h3", { text: "attributes (as received)" }),

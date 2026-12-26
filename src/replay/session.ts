@@ -93,10 +93,13 @@ function capturePolicyOf(events: readonly ObservatoryEvent[]): string {
     return policies.size > 0 ? [...policies].join(",") : "unspecified";
 }
 
+const MAX_SEQUENCE_KEY_UNITS = 16_384;
+
 /**
- * `sequenceStreamKey` for a run of events, reusing the key while consecutive
- * events come from the same counter (a batch is nearly always one producer),
- * so tracking a batch does not build a key string per event. One per pass.
+ * `sequenceStreamKey` cached across consecutive events from the same counter
+ * (a live stream is nearly always one or a few producers), bounded to
+ * `MAX_SEQUENCE_KEY_UNITS` summed UTF-16 code units so oversized producer
+ * strings are never pinned.
  */
 function createSequenceKeys(): (e: ObservatoryEvent) => string {
     const keys = createIdentityKeys();
@@ -110,9 +113,17 @@ function createSequenceKeys(): (e: ObservatoryEvent) => string {
             return base;
         }
         if (lastKey === "" || base !== lastBase || named !== lastNamed) {
-            lastBase = base;
-            lastNamed = named;
-            lastKey = tupleKey("stream-seq", base, named);
+            const key = tupleKey("stream-seq", base, named);
+            if (base.length + named.length + key.length <= MAX_SEQUENCE_KEY_UNITS) {
+                lastBase = base;
+                lastNamed = named;
+                lastKey = key;
+            } else {
+                lastBase = "";
+                lastNamed = "";
+                lastKey = "";
+            }
+            return key;
         }
         return lastKey;
     };
@@ -142,6 +153,7 @@ function upperBound(events: readonly ObservatoryEvent[], e: ObservatoryEvent): n
 interface SnapshotBox {
     backing: ObservatoryEvent[];
     len: number;
+    proxy: ObservatoryEvent[] | null;
 }
 
 /** Parses a canonical ES array index (`"0"`, `"1"`, ..., `2^32 - 2`) without allocating. */
@@ -185,8 +197,138 @@ function normalizeSliceIndex(raw: number | undefined, len: number, fallback: num
     return Math.min(n, len);
 }
 
-/** Read-only registry mapping each `SessionStore` snapshot Proxy to its pinned `SnapshotBox`. */
-const snapshotBoxes = new WeakMap<object, SnapshotBox>();
+/**
+ * Module-private symbol storing a snapshot Proxy's pinned `SnapshotBox` directly
+ * on its empty `[]` target. Never exported and omitted by `ownKeys` /
+ * `getOwnPropertyDescriptor`, keeping `target` free of WeakMap/Ephemeron GC overhead.
+ */
+const SNAPSHOT_BOX_SYM = Symbol("snapshotBox");
+
+type SnapshotTarget = ObservatoryEvent[] & { [SNAPSHOT_BOX_SYM]?: SnapshotBox };
+
+function getSnapshotBox(value: unknown): SnapshotBox | undefined {
+    return typeof value === "object" && value !== null
+        ? (value as SnapshotTarget)[SNAPSHOT_BOX_SYM]
+        : undefined;
+}
+
+function snapshotSlice(this: unknown, start?: number, end?: number): ObservatoryEvent[] {
+    const box = getSnapshotBox(this);
+    if (box === undefined) {
+        return Array.prototype.slice.call(this, start, end) as ObservatoryEvent[];
+    }
+    const len = box.len;
+    const s = normalizeSliceIndex(start, len, 0);
+    const e = normalizeSliceIndex(end, len, len);
+    return s >= e ? [] : box.backing.slice(s, e);
+}
+
+function snapshotIterator(this: unknown): IterableIterator<ObservatoryEvent> {
+    const box = getSnapshotBox(this);
+    if (box === undefined) {
+        return Array.prototype[Symbol.iterator].call(this) as IterableIterator<ObservatoryEvent>;
+    }
+    const backing = box.backing;
+    const len = box.len;
+    let i = 0;
+    const iter: IterableIterator<ObservatoryEvent> = {
+        next(): IteratorResult<ObservatoryEvent> {
+            if (i < len) {
+                const value = backing[i]!;
+                i += 1;
+                return { value, done: false };
+            }
+            return { value: undefined, done: true };
+        },
+        [Symbol.iterator](): IterableIterator<ObservatoryEvent> {
+            return iter;
+        },
+    };
+    return iter;
+}
+
+const SNAPSHOT_PROXY_HANDLER: ProxyHandler<SnapshotTarget> = {
+    get(target, prop, receiver) {
+        if (prop === SNAPSHOT_BOX_SYM) {
+            // Exact Proxy identity only: rejects Object.create(snap),
+            // Object.setPrototypeOf([ev], snap), and new Proxy(snap, {}).
+            const box = target[SNAPSHOT_BOX_SYM];
+            return box !== undefined && receiver === box.proxy ? box : undefined;
+        }
+        const box = target[SNAPSHOT_BOX_SYM]!;
+        if (prop === "length") {
+            return box.len;
+        }
+        if (prop === Symbol.iterator) {
+            return snapshotIterator;
+        }
+        if (prop === "slice") {
+            return snapshotSlice;
+        }
+        if (typeof prop === "string") {
+            const idx = parseArrayIndex(prop);
+            if (idx >= 0) {
+                return idx < box.len ? box.backing[idx] : undefined;
+            }
+        }
+        return Reflect.get(target, prop, receiver);
+    },
+    has(target, prop) {
+        if (prop === SNAPSHOT_BOX_SYM) {
+            return false;
+        }
+        if (typeof prop === "string") {
+            const idx = parseArrayIndex(prop);
+            if (idx >= 0) {
+                return idx < target[SNAPSHOT_BOX_SYM]!.len;
+            }
+        }
+        return Reflect.has(target, prop);
+    },
+    getOwnPropertyDescriptor(target, prop) {
+        if (prop === SNAPSHOT_BOX_SYM) {
+            return undefined;
+        }
+        if (prop === "length") {
+            return { value: target[SNAPSHOT_BOX_SYM]!.len, writable: true, enumerable: false, configurable: false };
+        }
+        if (typeof prop === "string") {
+            const idx = parseArrayIndex(prop);
+            if (idx >= 0) {
+                const box = target[SNAPSHOT_BOX_SYM]!;
+                if (idx >= box.len) {
+                    return undefined;
+                }
+                return { value: box.backing[idx], writable: true, enumerable: true, configurable: true };
+            }
+        }
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+    },
+    ownKeys(target) {
+        const len = target[SNAPSHOT_BOX_SYM]!.len;
+        const keys = new Array<string>(len + 1);
+        for (let i = 0; i < len; i += 1) {
+            keys[i] = String(i);
+        }
+        keys[len] = "length";
+        return keys;
+    },
+    set() {
+        return false;
+    },
+    deleteProperty() {
+        return false;
+    },
+    defineProperty() {
+        return false;
+    },
+    setPrototypeOf() {
+        return false;
+    },
+    preventExtensions() {
+        return false;
+    },
+};
 
 /**
  * @internal
@@ -195,7 +337,7 @@ const snapshotBoxes = new WeakMap<object, SnapshotBox>();
  * Returns `null` for non-snapshot arrays.
  */
 export function snapshotBacking(events: readonly ObservatoryEvent[]): { backing: readonly ObservatoryEvent[]; len: number } | null {
-    const box = snapshotBoxes.get(events);
+    const box = getSnapshotBox(events);
     if (box === undefined) {
         return null;
     }
@@ -212,6 +354,10 @@ export function snapshotBacking(events: readonly ObservatoryEvent[]): { backing:
  * while `set`/`defineProperty` traps still reject mutation), and allows virtual numeric
  * indices `[0 .. len - 1]` to be exposed without ever contradicting a real array's length.
  * All mutating traps return `false` (throwing `TypeError` in strict mode).
+ * Uses module-level `SNAPSHOT_PROXY_HANDLER`, shared `snapshotSlice`/`snapshotIterator`
+ * functions, and a private configurable `SNAPSHOT_BOX_SYM` slot (hidden from `ownKeys` and
+ * `getOwnPropertyDescriptor`) so detaching a snapshot allocates zero closures and zero
+ * WeakMap entries.
  *
  * Retention note: snapshots share the store's append-only `backing` array across pure
  * in-order appends until a tail merge, retention drop, or `reset()`. In live mode,
@@ -220,106 +366,10 @@ export function snapshotBacking(events: readonly ObservatoryEvent[]): { backing:
  * array until the snapshot itself is dropped.
  */
 function createSnapshotProxy(box: SnapshotBox): ObservatoryEvent[] {
-    const ref: { proxy: ObservatoryEvent[] | null } = { proxy: null };
-    const sliceFn = function slice(this: unknown, start?: number, end?: number): ObservatoryEvent[] {
-        if (this !== ref.proxy) {
-            return Array.prototype.slice.call(this, start, end) as ObservatoryEvent[];
-        }
-        const len = box.len;
-        const s = normalizeSliceIndex(start, len, 0);
-        const e = normalizeSliceIndex(end, len, len);
-        return s >= e ? [] : box.backing.slice(s, e);
-    };
-    const iterFn = function iterator(): IterableIterator<ObservatoryEvent> {
-        const backing = box.backing;
-        const len = box.len;
-        let i = 0;
-        const iter: IterableIterator<ObservatoryEvent> = {
-            next(): IteratorResult<ObservatoryEvent> {
-                if (i < len) {
-                    const value = backing[i]!;
-                    i += 1;
-                    return { value, done: false };
-                }
-                return { value: undefined, done: true };
-            },
-            [Symbol.iterator](): IterableIterator<ObservatoryEvent> {
-                return iter;
-            },
-        };
-        return iter;
-    };
-    const handler: ProxyHandler<ObservatoryEvent[]> = {
-        get(target, prop, receiver) {
-            if (prop === "length") {
-                return box.len;
-            }
-            if (prop === Symbol.iterator) {
-                return iterFn;
-            }
-            if (prop === "slice") {
-                return sliceFn;
-            }
-            if (typeof prop === "string") {
-                const idx = parseArrayIndex(prop);
-                if (idx >= 0) {
-                    return idx < box.len ? box.backing[idx] : undefined;
-                }
-            }
-            return Reflect.get(target, prop, receiver);
-        },
-        has(target, prop) {
-            if (typeof prop === "string") {
-                const idx = parseArrayIndex(prop);
-                if (idx >= 0) {
-                    return idx < box.len;
-                }
-            }
-            return Reflect.has(target, prop);
-        },
-        getOwnPropertyDescriptor(target, prop) {
-            if (prop === "length") {
-                return { value: box.len, writable: true, enumerable: false, configurable: false };
-            }
-            if (typeof prop === "string") {
-                const idx = parseArrayIndex(prop);
-                if (idx >= 0) {
-                    if (idx >= box.len) {
-                        return undefined;
-                    }
-                    return { value: box.backing[idx], writable: true, enumerable: true, configurable: true };
-                }
-            }
-            return Reflect.getOwnPropertyDescriptor(target, prop);
-        },
-        ownKeys() {
-            const len = box.len;
-            const keys = new Array<string>(len + 1);
-            for (let i = 0; i < len; i += 1) {
-                keys[i] = String(i);
-            }
-            keys[len] = "length";
-            return keys;
-        },
-        set() {
-            return false;
-        },
-        deleteProperty() {
-            return false;
-        },
-        defineProperty() {
-            return false;
-        },
-        setPrototypeOf() {
-            return false;
-        },
-        preventExtensions() {
-            return false;
-        },
-    };
-    const proxy = new Proxy([] as ObservatoryEvent[], handler);
-    ref.proxy = proxy;
-    snapshotBoxes.set(proxy, box);
+    const target: SnapshotTarget = [];
+    target[SNAPSHOT_BOX_SYM] = box;
+    const proxy = new Proxy(target, SNAPSHOT_PROXY_HANDLER);
+    box.proxy = proxy;
     return proxy;
 }
 
@@ -382,6 +432,10 @@ export class SessionStore {
     private retainedBytesCount = 0;
     private seen = new Set<string>();
     private streams = new Map<string, StreamSequences>();
+    private sequenceKey = createSequenceKeys();
+    private scratchFresh: ObservatoryEvent[] = [];
+    private scratchSizes: number[] = [];
+    private inAppend = false;
     private gapsCache: SequenceGap[] | null = [];
     /** True when `streams` must be rebuilt lazily in O(N log N) on the next `gaps` read. */
     private gapsDirty = false;
@@ -401,7 +455,7 @@ export class SessionStore {
         this.maxLiveBytes = Math.max(1, Math.floor(options.maxLiveBytes ?? DEFAULT_MAX_LIVE_BYTES));
         this.maxRecordingEvents = Math.max(1, Math.floor(options.maxRecordingEvents ?? MAX_RECORDING_EVENTS));
         this.maxRecordingBytes = Math.max(1, Math.floor(options.maxRecordingBytes ?? MAX_RECORDING_HEAP_BYTES));
-        this.currentBox = { backing: this.items, len: 0 };
+        this.currentBox = { backing: this.items, len: 0, proxy: null };
         this.current = createSnapshotProxy(this.currentBox);
         markOrdered(this.current);
     }
@@ -473,7 +527,7 @@ export class SessionStore {
         this.items = [];
         this.shared = false;
         this.backingShared = false;
-        this.currentBox = { backing: this.items, len: 0 };
+        this.currentBox = { backing: this.items, len: 0, proxy: null };
         this.current = createSnapshotProxy(this.currentBox);
         this.changes += 1;
         this.resets += 1;
@@ -484,6 +538,9 @@ export class SessionStore {
         this.droppedByRetention = 0;
         this.seen = new Set();
         this.streams = new Map();
+        this.sequenceKey = createSequenceKeys();
+        this.scratchFresh.length = 0;
+        this.scratchSizes.length = 0;
         this.gapsCache = [];
         this.gapsDirty = false;
         this.evictedUpTo = new Map();
@@ -524,195 +581,216 @@ export class SessionStore {
     }
 
     append(events: readonly ObservatoryEvent[]): void {
-        let fresh: ObservatoryEvent[] = [];
-        let freshSizes: number[] = [];
-        let freshBytes = 0;
-        const enforceRecordingBudget = this.source === "file" || this.source === "fixture";
-        // Stream keys are only needed once retention has evicted something.
-        const watermarkKeys = this.evictedUpTo.size > 0 ? createIdentityKeys() : null;
-        // A loop, not push(...events): spreading overflows the call stack for
-        // very large recordings (~120k+ items in Chromium).
-        for (const e of events) {
-            if (this.seen.has(e.event_id)) {
-                this.duplicates += 1;
-                continue;
-            }
-            if (watermarkKeys !== null) {
-                const mark = this.evictedUpTo.get(watermarkKeys.stream(e));
-                if (mark !== undefined && compareEvents(e, mark as ObservatoryEvent) <= 0) {
-                    // At or before what retention already dropped from this
-                    // producer: keeping it would reopen history that was
-                    // already dropped from the view.
-                    this.droppedByRetention += 1;
-                    continue;
-                }
-            }
-            const size = estimateEventBytes(e);
-            if (enforceRecordingBudget) {
-                const countNow = this.items.length + fresh.length;
-                const bytesNow = this.retainedBytesCount + freshBytes;
-                if (countNow >= this.maxRecordingEvents) {
-                    this.truncatedRecording ??= describeRecordingTruncation(
-                        "event-limit",
-                        this.maxRecordingEvents,
-                        countNow,
-                        bytesNow,
-                    );
-                    break;
-                }
-                if (bytesNow + size > this.maxRecordingBytes) {
-                    this.truncatedRecording ??= describeRecordingTruncation(
-                        "heap-budget",
-                        this.maxRecordingBytes,
-                        countNow,
-                        bytesNow,
-                    );
-                    break;
-                }
-            }
-            this.seen.add(e.event_id);
-            fresh.push(e);
-            freshSizes.push(size);
-            freshBytes += size;
-        }
-        if (fresh.length === 0) {
-            return;
-        }
-        let freshOrdered = true;
-        for (let k = 1; k < fresh.length; k += 1) {
-            if (compareEvents(fresh[k - 1]!, fresh[k]!) > 0) {
-                freshOrdered = false;
-                break;
-            }
-        }
-        if (!freshOrdered) {
-            const order = Array.from({ length: fresh.length }, (_, idx) => idx);
-            order.sort((a, b) => compareEvents(fresh[a]!, fresh[b]!));
-            const sortedEvents: ObservatoryEvent[] = new Array<ObservatoryEvent>(fresh.length);
-            const sortedSizes: number[] = new Array<number>(fresh.length);
-            for (let k = 0; k < order.length; k += 1) {
-                const idx = order[k]!;
-                sortedEvents[k] = fresh[idx]!;
-                sortedSizes[k] = freshSizes[idx]!;
-            }
-            fresh = sortedEvents;
-            freshSizes = sortedSizes;
-        }
-        let freshPolicy = false;
-        for (const e of fresh) {
-            if (this.syntheticKnown === false && isSyntheticProducer(e.producer)) {
-                this.syntheticKnown = true;
-            }
-            freshPolicy ||= declaresCapturePolicy(e);
-        }
         const previous = this.items;
         const previousLength = previous.length;
-        const last = previous[previousLength - 1];
-        // First position the batch touches: everything before it stays as it is.
-        const at = last === undefined || compareEvents(last, fresh[0]!) <= 0 ? previousLength : upperBound(previous, fresh[0]!);
-        const totalBytes = this.retainedBytesCount + freshBytes;
+        const useScratch = previousLength > 0 && !this.inAppend;
+        if (useScratch) {
+            this.inAppend = true;
+        }
+        let fresh: ObservatoryEvent[] = useScratch ? this.scratchFresh : [];
+        let freshSizes: number[] = useScratch ? this.scratchSizes : [];
+        let freshBytes = 0;
+        let freshPolicy = false;
         let drop: number;
-        let next: ObservatoryEvent[];
-        let sizes = this.eventSizes;
-        if (previousLength === 0) {
-            // The batch is the history: adopt its arrays (the store built them).
-            next = fresh;
-            sizes = freshSizes;
-            drop = this.retentionDrop(sizes, totalBytes);
-        } else if (at === previousLength) {
-            // Pure in-order append: `[...this.eventSizes, ...freshSizes]` is already
-            // in replay order, so check retention BEFORE mutating `previous`.
-            drop = this.retentionDropFor(this.eventSizes, freshSizes, totalBytes);
-            if (drop > 0 && this.backingShared) {
-                // In-order append that also triggers a retention drop while a snapshot
-                // shares `previous`: fork a fresh backing array before evicting.
-                next = previous.concat(fresh);
-                for (let k = 0; k < freshSizes.length; k += 1) {
-                    sizes.push(freshSizes[k]!);
+        let at: number;
+        try {
+            if (useScratch) {
+                fresh.length = 0;
+                freshSizes.length = 0;
+            }
+            const enforceRecordingBudget = this.source === "file" || this.source === "fixture";
+            // Stream keys are only needed once retention has evicted something.
+            const watermarkKeys = this.evictedUpTo.size > 0 ? createIdentityKeys() : null;
+            // A loop, not push(...events): spreading overflows the call stack for
+            // very large recordings (~120k+ items in Chromium).
+            for (let idx = 0; idx < events.length; idx += 1) {
+                const e = events[idx]!;
+                if (this.seen.has(e.event_id)) {
+                    this.duplicates += 1;
+                    continue;
                 }
-            } else {
-                // Either drop === 0 (push past any pinned snapshot's frozen `len` in
-                // O(|fresh|) time with 0 copies), or backing is unshared so evicting
-                // from `previous` cannot disturb any snapshot.
-                next = previous;
-                for (let k = 0; k < fresh.length; k += 1) {
-                    next.push(fresh[k]!);
-                    sizes.push(freshSizes[k]!);
+                if (watermarkKeys !== null) {
+                    const mark = this.evictedUpTo.get(watermarkKeys.stream(e));
+                    if (mark !== undefined && compareEvents(e, mark as ObservatoryEvent) <= 0) {
+                        // At or before what retention already dropped from this
+                        // producer: keeping it would reopen history that was
+                        // already dropped from the view.
+                        this.droppedByRetention += 1;
+                        continue;
+                    }
+                }
+                const size = estimateEventBytes(e);
+                if (enforceRecordingBudget) {
+                    const countNow = previousLength + fresh.length;
+                    const bytesNow = this.retainedBytesCount + freshBytes;
+                    if (countNow >= this.maxRecordingEvents) {
+                        this.truncatedRecording ??= describeRecordingTruncation(
+                            "event-limit",
+                            this.maxRecordingEvents,
+                            countNow,
+                            bytesNow,
+                        );
+                        break;
+                    }
+                    if (bytesNow + size > this.maxRecordingBytes) {
+                        this.truncatedRecording ??= describeRecordingTruncation(
+                            "heap-budget",
+                            this.maxRecordingBytes,
+                            countNow,
+                            bytesNow,
+                        );
+                        break;
+                    }
+                }
+                this.seen.add(e.event_id);
+                fresh.push(e);
+                freshSizes.push(size);
+                freshBytes += size;
+                if (this.syntheticKnown === false && isSyntheticProducer(e.producer)) {
+                    this.syntheticKnown = true;
+                }
+                if (!freshPolicy && declaresCapturePolicy(e)) {
+                    freshPolicy = true;
                 }
             }
-        } else {
-            // Out-of-order merge (`at < previousLength`): merge into replay order FIRST
-            // (forking `backing` when shared), then compute `retentionDrop` against the
-            // merged replay-ordered `sizes` array so byte eviction matches replay order.
-            const tail = this.backingShared ? previous.slice(at) : previous.splice(at);
-            const tailSizes = sizes.splice(at);
-            next = this.backingShared ? previous.slice(0, at) : previous;
-            let i = 0;
-            let j = 0;
-            while (i < tail.length && j < fresh.length) {
-                if (compareEvents(tail[i]!, fresh[j]!) <= 0) {
+            const freshCount = fresh.length;
+            if (freshCount === 0) {
+                return;
+            }
+            let freshOrdered = true;
+            for (let k = 1; k < freshCount; k += 1) {
+                if (compareEvents(fresh[k - 1]!, fresh[k]!) > 0) {
+                    freshOrdered = false;
+                    break;
+                }
+            }
+            if (!freshOrdered) {
+                const order = Array.from({ length: freshCount }, (_, idx) => idx);
+                order.sort((a, b) => compareEvents(fresh[a]!, fresh[b]!));
+                const sortedEvents: ObservatoryEvent[] = new Array<ObservatoryEvent>(freshCount);
+                const sortedSizes: number[] = new Array<number>(freshCount);
+                for (let k = 0; k < order.length; k += 1) {
+                    const idx = order[k]!;
+                    sortedEvents[k] = fresh[idx]!;
+                    sortedSizes[k] = freshSizes[idx]!;
+                }
+                fresh = sortedEvents;
+                freshSizes = sortedSizes;
+            }
+            const last = previous[previousLength - 1];
+            // First position the batch touches: everything before it stays as it is.
+            at = last === undefined || compareEvents(last, fresh[0]!) <= 0 ? previousLength : upperBound(previous, fresh[0]!);
+            const totalBytes = this.retainedBytesCount + freshBytes;
+            let next: ObservatoryEvent[];
+            let sizes = this.eventSizes;
+            if (previousLength === 0) {
+                // The batch is the history: adopt its arrays (the store built them).
+                next = fresh;
+                sizes = freshSizes;
+                drop = this.retentionDrop(sizes, totalBytes);
+            } else if (at === previousLength) {
+                // Pure in-order append: `[...this.eventSizes, ...freshSizes]` is already
+                // in replay order, so check retention BEFORE mutating `previous`.
+                drop = this.retentionDropFor(this.eventSizes, freshSizes, totalBytes);
+                if (drop > 0 && this.backingShared) {
+                    // In-order append that also triggers a retention drop while a snapshot
+                    // shares `previous`: fork a fresh backing array before evicting.
+                    next = previous.concat(fresh);
+                    for (let k = 0; k < freshCount; k += 1) {
+                        sizes.push(freshSizes[k]!);
+                    }
+                } else {
+                    // Either drop === 0 (push past any pinned snapshot's frozen `len` in
+                    // O(|fresh|) time with 0 copies), or backing is unshared so evicting
+                    // from `previous` cannot disturb any snapshot.
+                    next = previous;
+                    for (let k = 0; k < freshCount; k += 1) {
+                        next.push(fresh[k]!);
+                        sizes.push(freshSizes[k]!);
+                    }
+                }
+            } else {
+                // Out-of-order merge (`at < previousLength`): merge into replay order FIRST
+                // (forking `backing` when shared), then compute `retentionDrop` against the
+                // merged replay-ordered `sizes` array so byte eviction matches replay order.
+                const tail = this.backingShared ? previous.slice(at) : previous.splice(at);
+                const tailSizes = sizes.splice(at);
+                next = this.backingShared ? previous.slice(0, at) : previous;
+                let i = 0;
+                let j = 0;
+                while (i < tail.length && j < freshCount) {
+                    if (compareEvents(tail[i]!, fresh[j]!) <= 0) {
+                        next.push(tail[i]!);
+                        sizes.push(tailSizes[i]!);
+                        i += 1;
+                    } else {
+                        next.push(fresh[j]!);
+                        sizes.push(freshSizes[j]!);
+                        j += 1;
+                    }
+                }
+                while (i < tail.length) {
                     next.push(tail[i]!);
                     sizes.push(tailSizes[i]!);
                     i += 1;
-                } else {
+                }
+                while (j < freshCount) {
                     next.push(fresh[j]!);
                     sizes.push(freshSizes[j]!);
                     j += 1;
                 }
+                drop = this.retentionDrop(sizes, totalBytes);
             }
-            while (i < tail.length) {
-                next.push(tail[i]!);
-                sizes.push(tailSizes[i]!);
-                i += 1;
-            }
-            while (j < fresh.length) {
-                next.push(fresh[j]!);
-                sizes.push(freshSizes[j]!);
-                j += 1;
-            }
-            drop = this.retentionDrop(sizes, totalBytes);
-        }
-        const backingCopied = next !== previous;
-        if (backingCopied) {
-            // Backing array replaced; mark ordered and count real O(N) copies.
-            markOrdered(next);
-            if (previousLength > 0) {
-                this.copies += 1;
-            }
-        }
-        // `next` is the store's backing array from here on.
-        this.items = next;
-        this.eventSizes = sizes;
-        if (backingCopied) {
-            this.backingShared = false;
-        }
-        this.changes += 1;
-        if (drop > 0) {
-            this.retainedBytesCount = this.evict(next, sizes, totalBytes, drop);
-            // Live sequence history must follow the retained window, including
-            // streams whose last event was evicted. Defer the rebuild to `get gaps()`
-            // in O(N log N) sorted order instead of replaying trackSequence in mono_ns order.
-            this.markGapsDirty();
-            // What was evicted may have been the only synthetic or policy event.
-            if (this.syntheticKnown === true) {
-                this.syntheticKnown = null;
-            }
-            this.capturePolicyKnown = null;
-        } else {
-            this.retainedBytesCount = totalBytes;
-            if (!this.gapsDirty) {
-                const sequenceKey = createSequenceKeys();
-                for (const e of fresh) {
-                    this.trackSequence(e, sequenceKey(e));
-                    if (this.gapsDirty) {
-                        break;
-                    }
+            const backingCopied = next !== previous;
+            if (backingCopied) {
+                // Backing array replaced; mark ordered and count real O(N) copies.
+                markOrdered(next);
+                if (previousLength > 0) {
+                    this.copies += 1;
                 }
             }
-            if (freshPolicy) {
+            // `next` is the store's backing array from here on.
+            this.items = next;
+            this.eventSizes = sizes;
+            if (backingCopied) {
+                this.backingShared = false;
+            }
+            this.changes += 1;
+            if (drop > 0) {
+                this.retainedBytesCount = this.evict(next, sizes, totalBytes, drop);
+                // Live sequence history must follow the retained window, including
+                // streams whose last event was evicted. Defer the rebuild to `get gaps()`
+                // in O(N log N) sorted order instead of replaying trackSequence in mono_ns order.
+                this.markGapsDirty();
+                // What was evicted may have been the only synthetic or policy event.
+                if (this.syntheticKnown === true) {
+                    this.syntheticKnown = null;
+                }
                 this.capturePolicyKnown = null;
+            } else {
+                this.retainedBytesCount = totalBytes;
+                if (!this.gapsDirty) {
+                    const sequenceKey = this.sequenceKey;
+                    for (let k = 0; k < freshCount; k += 1) {
+                        const e = fresh[k]!;
+                        this.trackSequence(e, sequenceKey(e));
+                        if (this.gapsDirty) {
+                            break;
+                        }
+                    }
+                }
+                if (freshPolicy) {
+                    this.capturePolicyKnown = null;
+                }
+            }
+        } finally {
+            if (useScratch) {
+                this.scratchFresh.length = 0;
+                this.scratchSizes.length = 0;
+                this.inAppend = false;
             }
         }
+        const next = this.items;
         // Publish the snapshot identity matching `store.events` consistently from
         // the very first append (no raw-array-to-Proxy identity discontinuity):
         // - When `current` is pinned (`shared === true`), detach a new O(1) Proxy view.
@@ -722,7 +800,7 @@ export class SessionStore {
         let notifyNext: ObservatoryEvent[];
         if (this.shared) {
             notifyPrev = this.current;
-            const nextBox: SnapshotBox = { backing: next, len: next.length };
+            const nextBox: SnapshotBox = { backing: next, len: next.length, proxy: null };
             const nextSnap = createSnapshotProxy(nextBox);
             markOrdered(nextSnap);
             this.current = nextSnap;
@@ -902,6 +980,7 @@ export class SessionStore {
 
     private markGapsDirty(): void {
         this.streams = new Map();
+        this.sequenceKey = createSequenceKeys();
         this.gapsCache = null;
         this.gapsDirty = true;
     }
@@ -910,6 +989,7 @@ export class SessionStore {
     private rebuildStreamsFromItems(): void {
         const byStream = new Map<string, number[]>();
         const sequenceKey = createSequenceKeys();
+        this.sequenceKey = sequenceKey;
         for (let i = 0; i < this.items.length; i += 1) {
             const e = this.items[i]!;
             const key = sequenceKey(e);
