@@ -84,6 +84,7 @@ export function buildTokenRidgeRow(
         requestEntityId,
         probability: token.probability,
         probabilityBasis: token.probabilityBasis,
+        ...(token.cplmCopyGate !== undefined ? { cplmCopyGate: token.cplmCopyGate } : {}),
         capturePolicy,
     };
 }

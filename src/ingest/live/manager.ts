@@ -684,18 +684,25 @@ export class LiveConnectionManager {
         const client = entry.client;
         entry.client = null;
         this.entries.delete(id);
-        if (client) {
-            await client.stop();
-            // The status listener was detached before stop(), so take the post-flush status from the client.
-            entry.connection.status = client.status;
+        try {
+            if (client) {
+                await client.stop();
+                // The status listener was detached before stop(), so take the post-flush status from the client.
+                entry.connection.status = client.status;
+            }
+        } finally {
+            this.updateSourceLabel();
+            this.notify();
         }
-        this.updateSourceLabel();
-        this.notify();
         return snapshot(entry);
     }
 
     async disconnectAll(): Promise<void> {
-        await Promise.all([...this.entries.keys()].map((id) => this.remove(id)));
+        const results = await Promise.allSettled([...this.entries.keys()].map((id) => this.remove(id)));
+        const rejected = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+        if (rejected) {
+            throw rejected.reason;
+        }
     }
 
     list(): ProducerConnection[] {

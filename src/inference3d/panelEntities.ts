@@ -5,6 +5,7 @@
 import { matchFocus, type Focus, type FocusModel } from "../focus/focus";
 import { instanceMark, LINKED_MARK, MODEL_KIND, modelRowLink, modelRowState, STRUCTURE_MEASURES, STRUCTURE_STATE, type FocusLinkState, type FocusTarget } from "../focus/words";
 import type { ObservatoryEvent } from "../protocol/events";
+import { formatSharedPrefixReadout } from "../query/sharedPrefix";
 import { h } from "../renderer/dom";
 import { layerOfModel, layerRunNumbers, MAX_CHUNKS, streamLabel } from "./derive";
 import { requestLabel, requestLabelsAt } from "./labels";
@@ -23,6 +24,8 @@ export interface EntityRow {
     measures: string;
     /** The measures with every request id in full, when `measures` shortens one; shown as the cell's and the selection's title. */
     title?: string;
+    /** Concise shared-prefix KV decode coalescing badge text when active on a KV pool; omitted otherwise. */
+    sharedPrefixBadge?: string;
     evidence: string[];
 }
 
@@ -132,8 +135,10 @@ export function buildEntityRows(
     }
     for (const k of model.kvPools) {
         const frac = k.totalBlocks ? ` of ${k.totalBlocks}` : "";
+        const sharedBadge = k.sharedPrefix ? formatSharedPrefixReadout(k.sharedPrefix) : undefined;
+        const sharedClause = sharedBadge ? ` · ${sharedBadge}` : "";
         const measuresWith = (full: boolean) =>
-            `${k.usedBlocks}${frac} blocks in use${k.occupancy !== null ? ` · occupancy ${(k.occupancy * 100).toFixed(0)}%` : ""} · ${k.reusedTokens} reused tokens${physicalReadout(k.physical, model.nowNs, full, k.omittedPhysical)}${k.logicalEvictions !== null ? ` · ${k.logicalEvictions} logical evictions` : ""}`;
+            `${k.usedBlocks}${frac} blocks in use${k.occupancy !== null ? ` · occupancy ${(k.occupancy * 100).toFixed(0)}%` : ""} · ${k.reusedTokens} reused tokens${physicalReadout(k.physical, model.nowNs, full, k.omittedPhysical)}${k.logicalEvictions !== null ? ` · ${k.logicalEvictions} logical evictions` : ""}${sharedClause}`;
         const shortText = measuresWith(false);
         const fullText = measuresWith(true);
         add({
@@ -144,6 +149,7 @@ export function buildEntityRows(
             state: k.level ?? "no pressure report",
             measures: shortText,
             ...(fullText !== shortText ? { title: fullText } : {}),
+            ...(sharedBadge ? { sharedPrefixBadge: sharedBadge } : {}),
             evidence: k.evidence,
         });
     }
@@ -170,12 +176,16 @@ export function buildEntityRows(
     for (const tok of selectableTokens) {
         const probState = tok.probability !== null ? `p ${tok.probability.toFixed(3)}` : "no probability";
         const basisLabel = fmtProbabilityBasis(tok.probabilityBasis);
+        const copyGateState =
+            tok.cplmCopyGate !== undefined
+                ? `copy gate ${tok.cplmCopyGate.toFixed(3)} (${(tok.cplmCopyGate * 100).toFixed(1)}% pointer)`
+                : null;
         add({
             id: tok.id,
             kind: "token",
             label: `#${tok.index ?? "?"}`,
             where: requestLabel(tok.requestEntityId, requestLabels),
-            state: basisLabel ? `${probState} · ${basisLabel}` : probState,
+            state: [probState, basisLabel, copyGateState].filter(Boolean).join(" · "),
             measures: tok.alternatives ? `${tok.alternatives.length} alternatives` : "no alternatives",
             evidence: tok.candidatesEventId ? [tok.eventId, tok.candidatesEventId] : [tok.eventId],
         });
@@ -288,12 +298,16 @@ export function buildRidgeEntityRows(rows: readonly TokenRidgeRow[], requestLabe
         // The token panel's format for a token row's state.
         const probState = row.probability !== null ? `p ${row.probability.toFixed(3)}` : "no probability";
         const basisLabel = fmtProbabilityBasis(row.probabilityBasis);
+        const copyGateState =
+            row.cplmCopyGate !== undefined
+                ? `copy gate ${row.cplmCopyGate.toFixed(3)} (${(row.cplmCopyGate * 100).toFixed(1)}% pointer)`
+                : null;
         out.set(id, {
             id,
             kind: "token",
             label: `#${row.index ?? "?"}`,
             where: requestLabel(row.requestEntityId, requestLabels),
-            state: basisLabel ? `${probState} · ${basisLabel}` : probState,
+            state: [probState, basisLabel, copyGateState].filter(Boolean).join(" · "),
             measures: `${row.probabilities.length} alternatives: ${ridgeRowDetail(row)}`,
             evidence: row.eventId === row.candidatesEventId ? [row.eventId] : [row.eventId, row.candidatesEventId],
         });
@@ -529,6 +543,9 @@ export function renderSelectionPanel(
     const evidence = [...row.evidence].reverse().slice(0, 12);
     container.replaceChildren(
         h("p", row.title ? { title: row.title } : {}, h("strong", { text: `Selected ${row.kind} ${row.label}` }), ` · ${row.where} · ${row.state} · ${row.measures}`),
+        ...(row.sharedPrefixBadge
+            ? [h("p", { class: "small" }, h("span", { class: "tag", "data-testid": "kv-shared-prefix-badge", text: row.sharedPrefixBadge }))]
+            : []),
         // What the pick means for the link (words.ts): it belongs to the selection, not to the readout line above the scene.
         ...(note === "" ? [] : [h("p", { class: "small i3d-selection-note", text: note })]),
         h(

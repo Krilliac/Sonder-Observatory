@@ -2,6 +2,7 @@ import type { ObservatoryEvent } from "../protocol/events";
 import { classifyEvent } from "../query/classify";
 import { producerInstance, samplerSettings } from "../query/attributes";
 import type { RequestSpan } from "../query/metrics";
+import { activeEventSharedPrefix, eventCopyGate, fmtCompactBytes, formatCopyGateText } from "../query/sharedPrefix";
 import { isSyntheticProducer } from "../recording/sobs";
 import { h } from "../renderer/dom";
 import { requestReuseRows } from "../renderer/reuseCards";
@@ -115,6 +116,54 @@ export function renderInspector(
               )
             : null;
 
+    const sharedPrefix = activeEventSharedPrefix(event);
+    const sharedPrefixRows: [string, string][] = [];
+    if (sharedPrefix) {
+        if (sharedPrefix.coalescedAgents > 0) {
+            sharedPrefixRows.push(["coalesced_agents", String(sharedPrefix.coalescedAgents)]);
+        }
+        if (sharedPrefix.sharedPrefixTokens !== null) {
+            sharedPrefixRows.push(["shared_prefix_tokens", String(sharedPrefix.sharedPrefixTokens)]);
+        }
+        if (sharedPrefix.kvBytesSaved > 0) {
+            sharedPrefixRows.push(["kv_bytes_saved", `${fmtCompactBytes(sharedPrefix.kvBytesSaved)} (${sharedPrefix.kvBytesSaved} B)`]);
+        }
+        if (sharedPrefix.coalescedSteps > 0) {
+            sharedPrefixRows.push(["coalesced_steps", String(sharedPrefix.coalescedSteps)]);
+        }
+        if (sharedPrefix.kvTokenReadsSaved > 0) {
+            sharedPrefixRows.push(["kv_token_reads_saved", String(sharedPrefix.kvTokenReadsSaved)]);
+        }
+        if (sharedPrefix.kvTileQuant !== null) {
+            sharedPrefixRows.push(["kv_tile_quant", sharedPrefix.kvTileQuant]);
+        }
+    }
+    const sharedPrefixSection =
+        sharedPrefixRows.length > 0
+            ? h(
+                  "section",
+                  { "data-testid": "shared-prefix-coalescing" },
+                  h("h3", { text: "shared-prefix KV coalescing" }),
+                  h("dl", { class: "kv" }, ...sharedPrefixRows.flatMap(([k, v]) => [h("dt", { text: k }), h("dd", { class: "mono", text: v })])),
+              )
+            : null;
+
+    const copyGate = eventCopyGate(event);
+    const copyGateSection =
+        copyGate !== null
+            ? h(
+                  "section",
+                  { "data-testid": "token-copy-gate" },
+                  h("h3", { text: "token copy-gate attribution" }),
+                  h(
+                      "dl",
+                      { class: "kv" },
+                      h("dt", { text: "cplm_copy_gate" }),
+                      h("dd", { class: "mono", text: `${copyGate.toFixed(3)} (${formatCopyGateText(copyGate)})` }),
+                  ),
+              )
+            : null;
+
     const groups = relatedGroups(event, events);
     const related =
         groups.length > 0
@@ -163,6 +212,8 @@ export function renderInspector(
         jump,
         envelope,
         ...(reuseSection ? [reuseSection] : []),
+        ...(sharedPrefixSection ? [sharedPrefixSection] : []),
+        ...(copyGateSection ? [copyGateSection] : []),
         ...(samplerSection ? [samplerSection] : []),
         ...(related ? [related] : []),
         h("h3", { text: "attributes (as received)" }),

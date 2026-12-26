@@ -81,6 +81,22 @@ batched snapshot older by `observed_ms` than the direct one held does not replac
 `kv.pool.configured` clears it, and `model.unload` drops it. Without the event the row is unchanged.
 Tests: `tests/inference3d/kv-sequence-owner.test.ts`, `e2e/inference3d.spec.ts`.
 
+### Shared-prefix KV coalescing & token `cplm_copy_gate` attribution
+
+- **Shared-prefix KV coalescing (`src/query/sharedPrefix.ts`).** When a producer reports active shared-prefix
+  Multi-Agent GQA decode coalescing (`coalesced_agents > 0` or `kv_bytes_saved > 0`, plus optional
+  `shared_prefix_tokens`, `coalesced_steps`, `kv_token_reads_saved`, and closed-enum `kv_tile_quant` such as
+  `KVarN-Q8_0`), `derivePipeline` attaches `KvPool.sharedPrefix`, appends a concise
+  `shared-prefix coalescing: …` clause to the KV pool row and selection badge, renders a producer summary pill
+  in Capabilities, and adds a `shared-prefix KV coalescing` section in the Inspector. When absent or zero,
+  nothing is added and single-request traces stay byte-identical.
+- **Token copy-gate (`cplm_copy_gate`).** When `inference.token.generated` or `inference.sampling.candidates`
+  carries a finite `cplm_copy_gate` in `[0, 1]` (safe when `text_capture` is `off`), the Token probabilities
+  panel renders a `copy gate` bar and pointer-vs-trunk percentage line (`CPLM copy gate …% pointer copy · …%
+  trunk vocab`), the token entity state includes `copy gate …`, and the Inspector adds a
+  `token copy-gate attribution` section. Omitted completely when absent.
+  Tests: `tests/inference3d/shared-prefix-and-copy-gate.test.ts`.
+
 ## Availability ("Capabilities")
 
 Each producer stream gets a row with one chip per concept panel (Stage

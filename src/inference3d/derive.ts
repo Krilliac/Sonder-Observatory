@@ -12,6 +12,7 @@
  */
 import type { ObservatoryEvent } from "../protocol/events";
 import { outputTokenCount, producerInstance } from "../query/attributes";
+import { eventCopyGate, isSharedPrefixEventType, SharedPrefixStreamState } from "../query/sharedPrefix";
 import { streamKey } from "../replay/order";
 import { scopedRequestKey, scopedSessionKey, streamNameAndNode, tupleKey } from "../query/identity";
 import { createLoadedModels, createMemoryLinks, inferenceLinks, type LoadedModel } from "../focus/focus";
@@ -354,6 +355,15 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     const stageEvents = new Map<StageId, { count: number; recent: number; evidence: string[] }>();
     const kv = new Map<string, KvPool>();
     const physStates = new Map<string, PhysicalPoolState>();
+    const sharedPrefixStates = new Map<string, SharedPrefixStreamState>();
+    const sharedPrefixStateFor = (stream: string): SharedPrefixStreamState => {
+        let state = sharedPrefixStates.get(stream);
+        if (!state) {
+            state = new SharedPrefixStreamState();
+            sharedPrefixStates.set(stream, state);
+        }
+        return state;
+    };
     const maxFinished = Math.max(0, Math.floor(options.maxFinished ?? MAX_FINISHED));
     const maxActive = Math.max(0, Math.floor(options.maxActive ?? MAX_ACTIVE_REQUESTS));
     const maxLayers = Math.max(0, Math.floor(options.maxLayers ?? MAX_REPORTED_LAYERS));
@@ -636,6 +646,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             } else if (t === "kv.reused") {
                 pool.reusedTokens += int(e.attributes.tokens) ?? 0;
             } else if (t === "kv.pool.configured") {
+                sharedPrefixStateFor(stream).resetModelById(e.attributes);
                 // Sonder Inference physical KV: one event per context created (model load).
                 const phys = physFor(physStateFor(physStates, stream), e);
                 phys.nCtx = int(e.attributes.n_ctx) ?? phys.nCtx;
@@ -686,6 +697,14 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 pool.totalBlocks = int(e.attributes.total_blocks) ?? pool.totalBlocks;
             }
             pushEvidence(pool.evidence, e.event_id);
+        }
+        if (isSharedPrefixEventType(t)) {
+            const activeCoalesce = sharedPrefixStateFor(stream).note(e);
+            if (!t.startsWith("kv.") && activeCoalesce) {
+                f.kvEvents += 1;
+                const pool = kvFor(kv, stream, e);
+                pushEvidence(pool.evidence, e.event_id);
+            }
         }
 
         // ----- layers and operators (reserved event families, proposed shapes)
@@ -820,6 +839,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         // ----- physical KV of an unloaded model (model.unload carries `model`, not `model_id`)
         if (t === "model.unload") {
             const unloaded = str(e.attributes.model);
+            sharedPrefixStates.get(stream)?.unloadModelByName(unloaded);
             const state = physStates.get(stream);
             if (state && unloaded !== null) {
                 for (const [k, p] of state.byId) {
@@ -1005,6 +1025,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 f.textEvents += 1;
             }
             const probability = prob(e.attributes.probability);
+            const copyGate = eventCopyGate(e);
             chunks.push({
                 id: `chunk:${e.event_id}`,
                 eventId: e.event_id,
@@ -1016,6 +1037,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 unit,
                 tokens: n,
                 probability,
+                ...(copyGate !== null ? { cplmCopyGate: copyGate } : {}),
                 text: allowed ? rawText : null,
                 textWithheld: rawText !== null && !allowed,
                 ns: e.mono_ns,
@@ -1031,10 +1053,15 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             if (outputIndex !== null && (outputFacts.newestOutputIndex === null || outputIndex > outputFacts.newestOutputIndex)) {
                 outputFacts.newestOutputIndex = outputIndex;
             }
-            if (probability !== null) {
-                f.probabilityEvents += 1;
-                if (req) {
-                    req.probabilityEvents += 1;
+            if (copyGate !== null) {
+                f.copyGateEvents += 1;
+            }
+            if (probability !== null || copyGate !== null) {
+                if (probability !== null) {
+                    f.probabilityEvents += 1;
+                    if (req) {
+                        req.probabilityEvents += 1;
+                    }
                 }
                 const token = tokenFor(e, reqKey, req?.entity.id ?? null);
                 token.eventId = e.event_id;
@@ -1043,7 +1070,12 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 if (tokenId !== null) {
                     token.tokenId = tokenId;
                 }
-                token.probability = probability;
+                if (probability !== null) {
+                    token.probability = probability;
+                }
+                if (copyGate !== null) {
+                    token.cplmCopyGate = copyGate;
+                }
                 const basis = readProbabilityBasis(e.attributes.probability_basis);
                 if (basis !== null) {
                     token.probabilityBasis = basis;
@@ -1076,6 +1108,11 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 const basis = readProbabilityBasis(e.attributes.probability_basis);
                 if (basis !== null) {
                     token.probabilityBasis = basis;
+                }
+                const candCopyGate = eventCopyGate(e);
+                if (candCopyGate !== null && token.cplmCopyGate === undefined) {
+                    f.copyGateEvents += 1;
+                    token.cplmCopyGate = candCopyGate;
                 }
                 ridgeAdd(ridgeKeyOf(e, stream, reqKey), rid ?? "", e, token, policy ?? null);
             }
@@ -1392,6 +1429,13 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             if (state.omitted > 0) {
                 pool.omittedPhysical = state.omitted;
             }
+        }
+    }
+    for (const [stream, spState] of sharedPrefixStates) {
+        const summary = spState.summary();
+        const pool = summary ? kv.get(stream) : undefined;
+        if (summary && pool) {
+            pool.sharedPrefix = summary;
         }
     }
 

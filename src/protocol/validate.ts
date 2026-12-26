@@ -111,6 +111,15 @@ function findValueLimitIssue(
         }
         return null;
     }
+    if (typeof value === "number") {
+        if (!Number.isFinite(value)) {
+            return {
+                path: buildLimitPath(root, segments),
+                message: "number must be finite",
+            };
+        }
+        return null;
+    }
     if (value === null || typeof value !== "object") {
         return null;
     }
@@ -142,6 +151,16 @@ function findValueLimitIssue(
                         path: buildLimitPath(root, segments),
                         message: `string exceeds maximum length of ${MAX_ATTRIBUTE_STRING_LENGTH} characters`,
                         code: "limit",
+                    };
+                    segments.pop();
+                    return issue;
+                }
+            } else if (typeof elem === "number") {
+                if (!Number.isFinite(elem)) {
+                    segments.push(i);
+                    const issue: ValidationIssue = {
+                        path: buildLimitPath(root, segments),
+                        message: "number must be finite",
                     };
                     segments.pop();
                     return issue;
@@ -184,6 +203,16 @@ function findValueLimitIssue(
                     path: buildLimitPath(root, segments),
                     message: `string exceeds maximum length of ${MAX_ATTRIBUTE_STRING_LENGTH} characters`,
                     code: "limit",
+                };
+                segments.pop();
+                return issue;
+            }
+        } else if (typeof prop === "number") {
+            if (!Number.isFinite(prop)) {
+                segments.push(key);
+                const issue: ValidationIssue = {
+                    path: buildLimitPath(root, segments),
+                    message: "number must be finite",
                 };
                 segments.pop();
                 return issue;
@@ -234,6 +263,16 @@ function findUnknownPropsLimitIssue(
                     path: buildLimitPath(root, segments),
                     message: `string exceeds maximum length of ${MAX_ATTRIBUTE_STRING_LENGTH} characters`,
                     code: "limit",
+                };
+                segments.pop();
+                return issue;
+            }
+        } else if (typeof prop === "number") {
+            if (!Number.isFinite(prop)) {
+                segments.push(key);
+                const issue: ValidationIssue = {
+                    path: buildLimitPath(root, segments),
+                    message: "number must be finite",
                 };
                 segments.pop();
                 return issue;

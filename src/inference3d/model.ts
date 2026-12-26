@@ -8,6 +8,8 @@
  * sends the reserved `backend.layer.*` / `backend.operator.*` events; token
  * probabilities only when it sends them. Nothing is estimated or invented.
  */
+import type { KvSharedPrefixStats, KvTileQuant } from "../query/sharedPrefix";
+export type { KvSharedPrefixStats, KvTileQuant };
 
 /** Pipeline stages along the depth axis, in order. `layers` appears only with layer telemetry. */
 export type StageId = "route" | "queue" | "prefill" | "layers" | "decode" | "output";
@@ -110,6 +112,8 @@ export interface ChunkEntity {
     /** Tokens in this event when `unit` is token (never for chunks). */
     tokens: number | null;
     probability: number | null;
+    /** Optional Bifocal / CPLM pointer copy-gate scalar in [0, 1] when reported; omitted when absent. */
+    cplmCopyGate?: number;
     /** Text only when the event carries it and the session's capture policy allows it. */
     text: string | null;
     textWithheld: boolean;
@@ -139,6 +143,8 @@ export interface KvPool {
     omittedPhysical?: number;
     /** Logical kv.evicted total (total_evictions), null until reported. */
     logicalEvictions: number | null;
+    /** Shared-prefix Multi-Agent GQA KV decode coalescing summary when active; omitted when absent. */
+    sharedPrefix?: KvSharedPrefixStats;
     evidence: string[];
 }
 
@@ -275,6 +281,8 @@ export interface TokenCandidates {
     probability: number | null;
     /** Distribution basis when reported (`post_sampling` or `pre_sampling`); null for older producers. */
     probabilityBasis: ProbabilityBasis | null;
+    /** Optional Bifocal / CPLM pointer copy-gate scalar in [0, 1] when reported; omitted when absent. */
+    cplmCopyGate?: number;
     text: string | null;
     alternatives: Alternative[] | null;
     ns: number;
@@ -329,6 +337,8 @@ export interface TokenRidgeRow {
     probability: number | null;
     /** Distribution basis when reported. */
     probabilityBasis: ProbabilityBasis | null;
+    /** Optional Bifocal / CPLM pointer copy-gate scalar in [0, 1] when reported; omitted when absent. */
+    cplmCopyGate?: number;
     /** The session's declared text capture policy when the candidates event arrived; null when none was declared. */
     capturePolicy: string | null;
 }

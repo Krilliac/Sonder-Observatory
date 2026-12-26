@@ -3,6 +3,7 @@
  * label DOM renderers for the 3D Inference tab.
  */
 import { instanceMark, LINKED_MARK, RUN_LEGEND, STRUCTURE_LEGEND, STRUCTURE_SHORT, structureClause } from "../focus/words";
+import { formatCopyGateText, formatSharedPrefixReadout } from "../query/sharedPrefix";
 import { hasLinkedRuns, layerRunNumbers } from "./derive";
 import { h } from "../renderer/dom";
 import type { PanelAvailability, PipelineModel, ProbabilityBasis, ProducerCapabilities } from "./model";
@@ -120,6 +121,7 @@ export function renderCapabilities(container: HTMLElement, model: PipelineModel)
             .map((x) => `${x!.capabilities.join(", ") || "none"} (${x!.source})`)
             .join("; ");
         const reasons = c.panels.filter((p) => p.status !== "available");
+        const sharedPrefix = model.kvPools.find((k) => k.stream === c.stream)?.sharedPrefix;
         return h(
             "div",
             { class: "i3d-caps-row", "data-producer": `${c.producer}@${c.nodeId}` },
@@ -129,6 +131,9 @@ export function renderCapabilities(container: HTMLElement, model: PipelineModel)
                 h("strong", { text: `${c.producer} @ ${c.nodeId}` }),
                 c.synthetic ? h("span", { class: "tag tag-synthetic", text: "synthetic" }) : null,
                 h("span", { class: "muted small", text: ` ${backend}${caps ? ` · capabilities: ${caps}` : ""} · level ${c.level ?? "unknown"}` }),
+                sharedPrefix
+                    ? h("span", { class: "tag", "data-testid": "shared-prefix-badge", text: formatSharedPrefixReadout(sharedPrefix) })
+                    : null,
             ),
             h("ul", { class: "i3d-chips", "aria-label": `Panels for ${c.producer} at ${c.nodeId}` }, ...c.panels.map(chip)),
             reasons.length > 0
@@ -393,6 +398,12 @@ export function renderProbabilities(container: HTMLElement, model: PipelineModel
                               ? `log-probability ${Math.log(latest.probability).toFixed(3)} (derived: ln p)`
                               : "log-probability -inf (derived: ln p)",
                   })
+                : null,
+            latest.cplmCopyGate !== undefined
+                ? h("ul", { class: "i3d-prob-list", "aria-label": "CPLM copy gate" }, bar("copy gate", latest.cplmCopyGate, "prob-copy-gate"))
+                : null,
+            latest.cplmCopyGate !== undefined
+                ? h("p", { class: "muted small", "data-testid": "prob-copy-gate-detail", text: formatCopyGateText(latest.cplmCopyGate) })
                 : null,
             h("h4", { text: "Top alternatives" }),
             alternatives

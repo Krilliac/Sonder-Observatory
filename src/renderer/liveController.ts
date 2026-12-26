@@ -150,6 +150,8 @@ export interface LiveControllerHooks {
     onEditFill(input: { url: string; transport: TransportPreference }, focus: "url" | "token"): void;
     onRender(): void;
     onQueueRender(): void;
+    /** Optional sink for async producer teardown/connect errors so faulted transports never reject unhandled. */
+    onTeardownError?(message: string, error: unknown): void;
 }
 
 export class LiveController {
@@ -168,6 +170,8 @@ export class LiveController {
     private connectEpoch = 0;
     /** Card model per connection id with a version that moves only when the model's content does (R-12). */
     private readonly cardVersions = new Map<string, { model: ProducerCardModel; version: number }>();
+    /** Most recent async teardown/connect rejection message, surfaced cleanly instead of throwing unhandled. */
+    private teardownError: string | null = null;
 
     constructor(store: SessionStore, hooks: LiveControllerHooks) {
         this.store = store;
@@ -183,6 +187,18 @@ export class LiveController {
 
     get closedCount(): number {
         return this.closed.size;
+    }
+
+    get lastTeardownError(): string | null {
+        return this.teardownError;
+    }
+
+    private recordTeardownError(action: string, error: unknown): string {
+        const detail = error instanceof Error ? error.message : String(error);
+        const message = `${action} failed: ${detail}`;
+        this.teardownError = message;
+        this.hooks.onTeardownError?.(message, error);
+        return message;
     }
 
     hasAny(): boolean {
@@ -215,19 +231,33 @@ export class LiveController {
             ...(input.label ? { label: input.label } : {}),
             ...(input.sameOriginOnly ? { sameOriginOnly: true } : {}),
         };
-        void this.manager.add(input).then((connection) => {
-            const live = new Set(this.manager.list().map((c) => c.id));
-            for (const id of this.inputs.keys()) {
-                if (!live.has(id) && !this.closed.has(id)) {
-                    this.inputs.delete(id);
-                }
-            }
-            // Removed while it connected (a disconnect-all, or Remove): nothing will ever delete this entry later.
-            if (live.has(connection.id)) {
-                this.inputs.set(connection.id, remembered);
-            }
+        let adding: Promise<ProducerConnection>;
+        try {
+            adding = Promise.resolve(this.manager.add(input));
+        } catch (error: unknown) {
+            this.recordTeardownError("addProducer", error);
             this.hooks.onQueueRender();
-        });
+            this.hooks.onRender();
+            return;
+        }
+        void adding
+            .then((connection) => {
+                const live = new Set(this.manager.list().map((c) => c.id));
+                for (const id of this.inputs.keys()) {
+                    if (!live.has(id) && !this.closed.has(id)) {
+                        this.inputs.delete(id);
+                    }
+                }
+                // Removed while it connected (a disconnect-all, or Remove): nothing will ever delete this entry later.
+                if (live.has(connection.id)) {
+                    this.inputs.set(connection.id, remembered);
+                }
+                this.hooks.onQueueRender();
+            })
+            .catch((error: unknown) => {
+                this.recordTeardownError("addProducer", error);
+                this.hooks.onQueueRender();
+            });
         this.hooks.onRender();
     }
 
@@ -242,11 +272,30 @@ export class LiveController {
         if (connection) {
             this.closed.set(id, { ...connection, status: { ...connection.status, state: "closed", retryInMs: null } });
         }
-        const final = await this.manager.remove(id);
-        if (final) {
-            this.closed.set(id, { ...final, status: { ...final.status, state: "closed", retryInMs: null } });
+        try {
+            const final = await this.manager.remove(id);
+            if (final) {
+                this.closed.set(id, { ...final, status: { ...final.status, state: "closed", retryInMs: null } });
+            }
+        } catch (error: unknown) {
+            const message = this.recordTeardownError(`disconnectProducer(${id})`, error);
+            const existing = this.closed.get(id) ?? connection;
+            if (existing) {
+                this.closed.set(id, {
+                    ...existing,
+                    status: {
+                        ...existing.status,
+                        state: "closed",
+                        retryInMs: null,
+                        lastError: existing.status.lastError ?? message,
+                    },
+                });
+            }
+        } finally {
+            this.activeConnections = this.activeConnections.filter((c) => c.id !== id);
+            this.syncStoreNodes();
+            this.hooks.onRender();
         }
-        this.hooks.onRender();
     }
 
     reconnectProducer(id: string): void {
@@ -284,15 +333,23 @@ export class LiveController {
             this.hooks.onRender();
             return;
         }
-        await this.manager.remove(id);
-        this.hooks.onRender();
+        try {
+            await this.manager.remove(id);
+        } catch (error: unknown) {
+            this.recordTeardownError(`removeProducer(${id})`, error);
+        } finally {
+            this.activeConnections = this.activeConnections.filter((c) => c.id !== id);
+            this.syncStoreNodes();
+            this.hooks.onRender();
+        }
     }
 
     /**
      * Runs `load` once every live stream has stopped and flushed (so none appends into the new source).
      * If a producer is added while the streams are stopping, that later Connect wins: `load` is not run
      * (it would replace a store the new producer is appending to) and `abandoned` runs instead.
-     * A failing disconnect does not leave the caller hanging: it settles like a successful one.
+     * A failing disconnect does not leave the caller hanging: it logs/records the error via `.catch(...)`
+     * and settles like a successful one.
      */
     afterLiveStopped(load: () => void, abandoned?: () => void): void {
         this.closed.clear();
@@ -311,7 +368,16 @@ export class LiveController {
             }
             load();
         };
-        void this.manager.disconnectAll().then(settle, settle);
+        let stopping: Promise<void>;
+        try {
+            stopping = Promise.resolve(this.manager.disconnectAll()).catch((error: unknown) => {
+                this.recordTeardownError("disconnectAll", error);
+            });
+        } catch (error: unknown) {
+            this.recordTeardownError("disconnectAll", error);
+            stopping = Promise.resolve();
+        }
+        void stopping.then(settle);
     }
 
     confirmPendingQueryConnects(): void {

@@ -1,0 +1,547 @@
+/**
+ * Fast, deterministic unit tests for Wave-7 Task 2A, 2B, and 2C:
+ * - Bounded, prototype-pollution-safe validation of shared-prefix Multi-Agent GQA
+ *   KV decode coalescing stats and optional `cplm_copy_gate` token attribution
+ *   (`NaN`, `±Infinity`, negatives, non-integers, overflows, oversized/invalid
+ *   `kv_tile_quant`, inherited prototype keys).
+ * - Multi-agent shared-prefix KV savings aggregation (per-`model_id` gauges,
+ *   multi-model summation, `kv.pool.configured` reload reset, `model.unload` drop,
+ *   per-batch/decode delta accumulation with `MAX_SAFE_INTEGER` clamping,
+ *   gauge+delta deduplication, `KVarN-Q8_0` tile mode surfacing, and zero-overhead
+ *   absence parity on single-request traces).
+ * - `cplm_copy_gate` token inspection (privacy invariant under `text_capture: "off"`,
+ *   3D Inference Token probabilities bar + attribution text, entity/ridge state,
+ *   and docked Inspector section).
+ */
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { derivePipeline } from "../../src/inference3d/derive";
+import { buildEntityRows, buildRidgeEntityRows, renderSelectionPanel } from "../../src/inference3d/panelEntities";
+import { renderCapabilities, renderProbabilities } from "../../src/inference3d/panelViews";
+import { chooseTokenRidge } from "../../src/inference3d/tokenRidge";
+import { renderInspector } from "../../src/inspector/inspector";
+import { SCHEMA_ID, type ObservatoryEvent } from "../../src/protocol/events";
+import { validateEvent } from "../../src/protocol/validate";
+import {
+    MAX_COALESCED_AGENTS,
+    MAX_SHARED_PREFIX_TOKENS,
+    SharedPrefixStreamState,
+    activeEventSharedPrefix,
+    eventCopyGate,
+    fmtCompactBytes,
+    formatCopyGateText,
+    formatSharedPrefixReadout,
+    readCopyGate,
+    readKvTileQuant,
+    readSharedPrefixReport,
+} from "../../src/query/sharedPrefix";
+
+const INSTANCE = "tel-wave7-1";
+
+function ev(
+    seq: number,
+    type: string,
+    attributes: Record<string, unknown> = {},
+    opts: { requestId?: string | null; level?: "off" | "metrics" | "standard" | "deep"; modelInstanceId?: string | null } = {},
+): ObservatoryEvent {
+    return {
+        schema: SCHEMA_ID,
+        event_id: `${INSTANCE}-${seq}`,
+        sequence: seq,
+        event_type: type,
+        wall_time: new Date(Date.UTC(2026, 11, 25, 18, 0, 0) + seq * 10).toISOString(),
+        mono_ns: 10_000_000_000 + seq * 1_000_000,
+        session_id: "sess-wave7",
+        run_id: "run-wave7",
+        request_id: opts.requestId ?? null,
+        agent_id: null,
+        task_id: null,
+        model_instance_id: opts.modelInstanceId ?? "mdl-1",
+        device_id: "gpu:0",
+        producer: {
+            name: "sonder-inference",
+            version: "0.3.0",
+            node_id: "node1",
+            instance_id: INSTANCE,
+            role: "inference",
+            synthetic: false,
+        },
+        sampling: { level: opts.level ?? "standard", sampled: true },
+        attributes,
+    };
+}
+
+class FakeNode {
+    parentNode: FakeElement | null = null;
+    private text = "";
+
+    get textContent(): string {
+        return this.text;
+    }
+
+    set textContent(value: string) {
+        this.text = value;
+    }
+}
+
+class FakeText extends FakeNode {
+    constructor(data: string) {
+        super();
+        this.textContent = data;
+    }
+}
+
+class FakeElement extends FakeNode {
+    readonly tagName: string;
+    readonly childNodes: FakeNode[] = [];
+    readonly attrs = new Map<string, string>();
+
+    constructor(tagName: string) {
+        super();
+        this.tagName = tagName.toUpperCase();
+    }
+
+    override get textContent(): string {
+        if (this.childNodes.length === 0) {
+            return super.textContent;
+        }
+        return this.childNodes.map((c) => c.textContent).join("");
+    }
+
+    override set textContent(value: string) {
+        this.childNodes.length = 0;
+        super.textContent = value;
+    }
+
+    setAttribute(name: string, value: string): void {
+        this.attrs.set(name, String(value));
+    }
+
+    getAttribute(name: string): string | null {
+        return this.attrs.get(name) ?? null;
+    }
+
+    addEventListener(): void {}
+
+    append(...items: (FakeNode | string)[]): void {
+        for (const item of items) {
+            const node = typeof item === "string" ? new FakeText(item) : item;
+            node.parentNode = this;
+            this.childNodes.push(node);
+        }
+    }
+
+    replaceChildren(...items: (FakeNode | string)[]): void {
+        this.childNodes.length = 0;
+        this.append(...items);
+    }
+
+    findAll(pred: (el: FakeElement) => boolean): FakeElement[] {
+        const out: FakeElement[] = [];
+        for (const child of this.childNodes) {
+            if (child instanceof FakeElement) {
+                if (pred(child)) {
+                    out.push(child);
+                }
+                out.push(...child.findAll(pred));
+            }
+        }
+        return out;
+    }
+
+    byTestId(id: string): FakeElement | undefined {
+        return this.findAll((el) => el.getAttribute("data-testid") === id)[0];
+    }
+}
+
+describe("Bounded validation: NaN, Infinity, negatives, overflows, and prototype pollution", () => {
+    it("validateEvent rejects NaN and ±Infinity in attributes, nested arrays, and unknown properties", () => {
+        for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+            const attrRes = validateEvent(ev(0, "kv.usage", { kv_bytes_saved: bad }));
+            expect(attrRes.ok).toBe(false);
+            if (!attrRes.ok) {
+                expect(attrRes.issues.map((i) => i.message).join(" ")).toContain("number must be finite");
+            }
+
+            const nestedRes = validateEvent(ev(1, "inference.token.generated", { meta: [0.5, bad] }));
+            expect(nestedRes.ok).toBe(false);
+
+            const unknownTop = validateEvent({ ...ev(2, "kv.usage", {}), extra_metric: bad });
+            expect(unknownTop.ok).toBe(false);
+        }
+        expect(validateEvent(ev(3, "inference.token.generated", { cplm_copy_gate: 0.625 })).ok).toBe(true);
+    });
+
+    it("readCopyGate and eventCopyGate clamp tiny FP32 overshoot, normalize -0, and reject out-of-range / non-finite inputs", () => {
+        expect(Object.is(readCopyGate(-0), 0)).toBe(true);
+        expect(readCopyGate(0)).toBe(0);
+        expect(readCopyGate(0.725)).toBe(0.725);
+        expect(readCopyGate(1)).toBe(1);
+        expect(readCopyGate(1 + 5e-7)).toBe(1);
+
+        for (const invalid of [-1e-7, -1, 1.0001, 2, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, "0.5", true, null, undefined, {}]) {
+            expect(readCopyGate(invalid), String(invalid)).toBeNull();
+        }
+
+        // Ignored on unrelated event types and inherited prototype keys:
+        expect(eventCopyGate(ev(0, "kv.usage", { cplm_copy_gate: 0.5 }))).toBeNull();
+        const protoPoisoned = Object.create({ cplm_copy_gate: 0.8 }) as Record<string, unknown>;
+        expect(eventCopyGate(ev(1, "inference.token.generated", protoPoisoned))).toBeNull();
+    });
+
+    it("readKvTileQuant enforces the closed allowlist, normalizes KVarN-Q8_0, and blocks prototype keys & oversized strings", () => {
+        expect(readKvTileQuant("KVarN-Q8_0")).toBe("KVarN-Q8_0");
+        expect(readKvTileQuant("  kvarn_q8_0 ")).toBe("KVarN-Q8_0");
+        expect(readKvTileQuant("kvarn-q4_0")).toBe("KVarN-Q4_0");
+        expect(readKvTileQuant("q8_0")).toBe("Q8_0");
+        expect(readKvTileQuant("fp16")).toBe("FP16");
+
+        for (const bad of ["", "   ", "KVarN-Q8_0-" + "x".repeat(30), "Q2_UNKNOWN", "__proto__", "constructor", "prototype", "toString", 8, null]) {
+            expect(readKvTileQuant(bad), String(bad)).toBeNull();
+        }
+    });
+
+    it("readSharedPrefixReport enforces upper bounds and ignores non-integers, negatives, and inherited prototype properties", () => {
+        expect(
+            readSharedPrefixReport({
+                coalesced_agents: MAX_COALESCED_AGENTS,
+                shared_prefix_tokens: MAX_SHARED_PREFIX_TOKENS,
+                kv_bytes_saved: Number.MAX_SAFE_INTEGER,
+                coalesced_steps: 12,
+                kv_token_reads_saved: 36_864,
+                kv_tile_quant: "KVarN-Q8_0",
+            }),
+        ).toEqual({
+            coalescedAgents: MAX_COALESCED_AGENTS,
+            sharedPrefixTokens: MAX_SHARED_PREFIX_TOKENS,
+            kvBytesSaved: Number.MAX_SAFE_INTEGER,
+            coalescedSteps: 12,
+            kvTokenReadsSaved: 36_864,
+            kvTileQuant: "KVarN-Q8_0",
+        });
+
+        // Out-of-bounds, negative, fractional, and non-finite fields all drop to null:
+        expect(
+            readSharedPrefixReport({
+                coalesced_agents: MAX_COALESCED_AGENTS + 1,
+                shared_prefix_tokens: MAX_SHARED_PREFIX_TOKENS + 1,
+                kv_bytes_saved: Number.MAX_SAFE_INTEGER + 1,
+                coalesced_steps: -1,
+                kv_token_reads_saved: 3.5,
+                kv_tile_quant: "constructor",
+            }),
+        ).toBeNull();
+
+        expect(
+            readSharedPrefixReport({
+                coalesced_agents: Number.NaN,
+                shared_prefix_tokens: Number.POSITIVE_INFINITY,
+                kv_bytes_saved: -1024,
+            }),
+        ).toBeNull();
+
+        // Inherited properties on prototype chain are never read:
+        const inherited = Object.create({
+            coalesced_agents: 4,
+            shared_prefix_tokens: 1024,
+            kv_bytes_saved: 524_288,
+            kv_tile_quant: "KVarN-Q8_0",
+        }) as Record<string, unknown>;
+        expect(readSharedPrefixReport(inherited)).toBeNull();
+        expect(activeEventSharedPrefix(ev(0, "kv.usage", inherited))).toBeNull();
+    });
+});
+
+describe("Shared-Prefix Multi-Agent GQA KV Coalescing aggregation & UI surfacing", () => {
+    const savedDocument = globalThis.document;
+
+    beforeEach(() => {
+        (globalThis as unknown as { document: unknown }).document = {
+            createElement: (tag: string) => new FakeElement(tag),
+            createTextNode: (text: string) => new FakeText(text),
+            activeElement: null,
+        };
+    });
+
+    afterEach(() => {
+        (globalThis as unknown as { document: unknown }).document = savedDocument;
+    });
+
+    it("aggregates multi-agent gauges across models, tracks peaks, resets on reload/unload, and clamps delta sums", () => {
+        const state = new SharedPrefixStreamState();
+        // Model 1 gauge rises to 6 agents, then settles to 4 agents:
+        state.note(
+            ev(0, "kv.usage", {
+                model_id: 1,
+                model: "qwen3-coder",
+                coalesced_agents: 6,
+                shared_prefix_tokens: 2048,
+                kv_bytes_saved: 6 * 1024 * 1024,
+                coalesced_steps: 20,
+                kv_token_reads_saved: 204_800,
+                kv_tile_quant: "KVarN-Q8_0",
+            }),
+        );
+        state.note(
+            ev(1, "kv.usage", {
+                model_id: 1,
+                model: "qwen3-coder",
+                coalesced_agents: 4,
+                shared_prefix_tokens: 2048,
+                kv_bytes_saved: 12 * 1024 * 1024,
+                coalesced_steps: 40,
+                kv_token_reads_saved: 409_600,
+            }),
+        );
+        // Model 2 adds its own gauge:
+        state.note(
+            ev(2, "kv.usage", {
+                model_id: 2,
+                model: "deepseek-r1",
+                coalesced_agents: 2,
+                shared_prefix_tokens: 1024,
+                kv_bytes_saved: 2 * 1024 * 1024,
+                coalesced_steps: 10,
+            }),
+        );
+        expect(state.summary()).toEqual({
+            coalescedAgents: 6,
+            peakCoalescedAgents: 8,
+            sharedPrefixTokens: 2048,
+            kvBytesSaved: 14 * 1024 * 1024,
+            coalescedSteps: 50,
+            kvTokenReadsSaved: 409_600,
+            kvTileQuant: "KVarN-Q8_0",
+        });
+
+        // Reloading qwen3-coder under model_id 3 clears model_id 1's stale gauge:
+        state.resetModelById({ model_id: 3, model: "qwen3-coder" });
+        expect(state.summary()?.kvBytesSaved).toBe(2 * 1024 * 1024);
+
+        // Unloading deepseek-r1 clears model_id 2's gauge -> summary becomes null:
+        state.unloadModelByName("deepseek-r1");
+        expect(state.summary()).toBeNull();
+
+        // Delta overflow clamp at Number.MAX_SAFE_INTEGER:
+        state.note(ev(3, "inference.decode.completed", { fused_decode_agents: 4, kv_bytes_saved: Number.MAX_SAFE_INTEGER - 10 }));
+        state.note(ev(4, "inference.decode.completed", { fused_decode_agents: 4, kv_bytes_saved: 100 }));
+        expect(state.summary()?.kvBytesSaved).toBe(Number.MAX_SAFE_INTEGER);
+    });
+
+    it("surfaces Shared-Prefix Coalescing in KV pool rows, Selection badge, Capabilities pill, and Inspector; stays absent when zero", () => {
+        const coalescedEvents: ObservatoryEvent[] = [
+            ev(0, "session.created", { model: "qwen3-coder", backend: "llamacpp", text_capture: "off" }),
+            ev(1, "kv.pool.configured", { scope: "physical", model_id: 1, model: "qwen3-coder", n_ctx: 8192, type_k: "q8_0", type_v: "q8_0" }),
+            ev(2, "request.started", { kind: "generate", prompt_tokens: 2048 }, { requestId: "req-a1" }),
+            ev(3, "request.started", { kind: "generate", prompt_tokens: 2048 }, { requestId: "req-a2" }),
+            ev(
+                4,
+                "inference.decode.completed",
+                {
+                    shared_prefix_decode: {
+                        fused_decode_agents: 4,
+                        shared_prefix_tokens: 2048,
+                        kv_bytes_saved: 8 * 1024 * 1024,
+                        fused_decode_steps: 32,
+                        kv_token_reads_saved: 196_608,
+                        kv_tile_quant: "KVarN-Q8_0",
+                    },
+                },
+                { requestId: "req-a1" },
+            ),
+            ev(
+                5,
+                "kv.usage",
+                {
+                    model_id: 1,
+                    model: "qwen3-coder",
+                    cells_used: 2304,
+                    cells_total: 8192,
+                    bytes_used: 18_874_368,
+                    bytes_total: 67_108_864,
+                    occupancy: 0.28125,
+                    coalesced_agents: 4,
+                    shared_prefix_tokens: 2048,
+                    kv_bytes_saved: 12 * 1024 * 1024,
+                    coalesced_steps: 48,
+                    kv_token_reads_saved: 294_912,
+                    kv_tile_quant: "KVarN-Q8_0",
+                },
+            ),
+        ];
+
+        const model = derivePipeline(coalescedEvents);
+        expect(model.kvPools).toHaveLength(1);
+        const pool = model.kvPools[0]!;
+        expect(pool.sharedPrefix).toEqual({
+            coalescedAgents: 4,
+            peakCoalescedAgents: 4,
+            sharedPrefixTokens: 2048,
+            // Gauge (12 MiB) and earlier step delta (8 MiB) deduplicate via Math.max, never double-counting to 20 MiB:
+            kvBytesSaved: 12 * 1024 * 1024,
+            coalescedSteps: 48,
+            kvTokenReadsSaved: 294_912,
+            kvTileQuant: "KVarN-Q8_0",
+        });
+
+        const expectedReadout = "shared-prefix coalescing: 4 agents · 2048 prefix tokens · 12.00 MiB KV saved · 48 steps · KVarN-Q8_0";
+        expect(formatSharedPrefixReadout(pool.sharedPrefix!)).toBe(expectedReadout);
+        expect(fmtCompactBytes(12 * 1024 * 1024)).toBe("12.00 MiB");
+
+        const rows = buildEntityRows(model, coalescedEvents, () => "0s");
+        const kvRow = rows.get(pool.id)!;
+        expect(kvRow.measures).toContain(expectedReadout);
+        expect(kvRow.sharedPrefixBadge).toBe(expectedReadout);
+
+        const selEl = new FakeElement("div");
+        renderSelectionPanel(selEl as unknown as HTMLElement, pool.id, rows, new Map(coalescedEvents.map((e) => [e.event_id, e])), () => undefined);
+        expect(selEl.byTestId("kv-shared-prefix-badge")?.textContent).toBe(expectedReadout);
+
+        const capsEl = new FakeElement("div");
+        renderCapabilities(capsEl as unknown as HTMLElement, model);
+        expect(capsEl.byTestId("shared-prefix-badge")?.textContent).toBe(expectedReadout);
+
+        const inspRoot = new FakeElement("div");
+        inspRoot.replaceChildren(
+            ...(renderInspector(coalescedEvents[5], coalescedEvents, {
+                relativeTime: () => "+5ms",
+                onSelect: () => undefined,
+                onClose: () => undefined,
+            }) as unknown as FakeNode[]),
+        );
+        const inspSection = inspRoot.byTestId("shared-prefix-coalescing");
+        expect(inspSection).toBeDefined();
+        expect(inspSection!.textContent).toContain("KVarN-Q8_0");
+        expect(inspSection!.textContent).toContain("12.00 MiB");
+
+        // Single-request trace with 0 coalesced agents and 0 bytes saved keeps sharedPrefix completely absent:
+        const singleEvents = [
+            ev(0, "session.created", { model: "qwen3-coder", backend: "llamacpp", text_capture: "off" }),
+            ev(1, "kv.usage", { model_id: 1, cells_used: 512, cells_total: 8192, coalesced_agents: 0, kv_bytes_saved: 0 }),
+        ];
+        const singleModel = derivePipeline(singleEvents);
+        expect("sharedPrefix" in singleModel.kvPools[0]!).toBe(false);
+        const singleCaps = new FakeElement("div");
+        renderCapabilities(singleCaps as unknown as HTMLElement, singleModel);
+        expect(singleCaps.byTestId("shared-prefix-badge")).toBeUndefined();
+    });
+});
+
+describe("Optional cplm_copy_gate token attribution & privacy invariants", () => {
+    const savedDocument = globalThis.document;
+
+    beforeEach(() => {
+        (globalThis as unknown as { document: unknown }).document = {
+            createElement: (tag: string) => new FakeElement(tag),
+            createTextNode: (text: string) => new FakeText(text),
+            activeElement: null,
+        };
+    });
+
+    afterEach(() => {
+        (globalThis as unknown as { document: unknown }).document = savedDocument;
+    });
+
+    it("surfaces cplm_copy_gate cleanly with text_capture: off without leaking raw text or token IDs, and hides when absent", () => {
+        const events: ObservatoryEvent[] = [
+            ev(0, "backend.registered", { backend: "orrery-bifocal", capabilities: ["streaming", "logprobs"] }),
+            ev(1, "session.created", { model: "bifocal-cplm-0.8b", backend: "orrery-bifocal", text_capture: "off" }),
+            ev(2, "request.started", { kind: "generate", sampler: "backend" }, { requestId: "req-cplm-1" }),
+            ev(3, "inference.decode.started", { ttft_ms: 4.2 }, { requestId: "req-cplm-1" }),
+            ev(
+                4,
+                "inference.token.generated",
+                {
+                    index: 0,
+                    unit: "token",
+                    count: 1,
+                    bytes: 6,
+                    probability: 0.812,
+                    probability_basis: "post_sampling",
+                    cplm_copy_gate: 0.725,
+                    // Untrusted text sent while text_capture is "off" MUST be withheld:
+                    text: "SECRET_PROMPT_SUBSTRING",
+                },
+                { requestId: "req-cplm-1" },
+            ),
+            ev(
+                5,
+                "inference.sampling.candidates",
+                {
+                    index: 0,
+                    probability_basis: "post_sampling",
+                    candidates: [
+                        { probability: 0.812, text: "SECRET_PROMPT_SUBSTRING" },
+                        { probability: 0.125, text: "OTHER_SECRET" },
+                    ],
+                },
+                { requestId: "req-cplm-1" },
+            ),
+        ];
+
+        const model = derivePipeline(events);
+        expect(model.chunks[0]!.text).toBeNull();
+        expect(model.chunks[0]!.textWithheld).toBe(true);
+        expect(model.chunks[0]!.cplmCopyGate).toBe(0.725);
+        expect(model.tokens[0]!.text).toBeNull();
+        expect(model.tokens[0]!.tokenId).toBeNull();
+        expect(model.tokens[0]!.cplmCopyGate).toBe(0.725);
+        expect(model.tokenRidge[0]!.cplmCopyGate).toBe(0.725);
+
+        const probEl = new FakeElement("div");
+        renderProbabilities(probEl as unknown as HTMLElement, model, () => undefined);
+        expect(probEl.textContent).not.toContain("SECRET_PROMPT_SUBSTRING");
+        expect(probEl.textContent).not.toContain("OTHER_SECRET");
+        expect(probEl.byTestId("prob-copy-gate")?.textContent).toContain("0.725");
+        expect(probEl.byTestId("prob-copy-gate-detail")?.textContent).toBe(
+            "CPLM copy gate 72.5% pointer copy · 27.5% trunk vocab",
+        );
+        expect(formatCopyGateText(0.725)).toBe("CPLM copy gate 72.5% pointer copy · 27.5% trunk vocab");
+
+        const entityRows = buildEntityRows(model, events, () => "0s");
+        const tokRow = [...entityRows.values()].find((r) => r.kind === "token")!;
+        expect(tokRow.state).toBe("p 0.812 · post-sampling · copy gate 0.725 (72.5% pointer)");
+        expect(tokRow.measures).toBe("2 alternatives");
+
+        const ridgeChoice = chooseTokenRidge(model, null);
+        const ridgeRows = buildRidgeEntityRows(ridgeChoice.rows, new Map([[model.requests[0]!.id, "req-cplm-1"]]));
+        const ridgeTok = [...ridgeRows.values()][0]!;
+        expect(ridgeTok.state).toContain("copy gate 0.725 (72.5% pointer)");
+
+        const inspRoot = new FakeElement("div");
+        inspRoot.replaceChildren(
+            ...(renderInspector(events[4], events, {
+                relativeTime: () => "+4ms",
+                onSelect: () => undefined,
+                onClose: () => undefined,
+            }) as unknown as FakeNode[]),
+        );
+        const gateSection = inspRoot.byTestId("token-copy-gate");
+        expect(gateSection).toBeDefined();
+        expect(gateSection!.textContent).toContain("0.725");
+        expect(gateSection!.textContent).toContain("72.5% pointer copy · 27.5% trunk vocab");
+
+        // Also supports copy-gate-only token streams where full probability is omitted:
+        const gateOnlyModel = derivePipeline([
+            ev(0, "session.created", { model: "bifocal-cplm-0.8b", text_capture: "off" }),
+            ev(1, "request.started", { kind: "generate" }, { requestId: "req-gate-only" }),
+            ev(2, "inference.token.generated", { index: 0, unit: "token", count: 1, cplm_copy_gate: 0.9 }, { requestId: "req-gate-only" }),
+        ]);
+        const probsPanel = gateOnlyModel.capabilities[0]!.panels.find((p) => p.panel === "probabilities")!;
+        expect(probsPanel.status).toBe("available");
+        expect(probsPanel.reason).toContain("`cplm_copy_gate`");
+
+        // And completely omitted when cplm_copy_gate is absent:
+        const plainEvents = [
+            ev(0, "session.created", { model: "qwen3", text_capture: "off" }),
+            ev(1, "request.started", { kind: "generate" }, { requestId: "req-plain" }),
+            ev(2, "inference.token.generated", { index: 0, unit: "token", count: 1, probability: 0.5 }, { requestId: "req-plain" }),
+        ];
+        const plainModel = derivePipeline(plainEvents);
+        expect("cplmCopyGate" in plainModel.tokens[0]!).toBe(false);
+        expect("cplmCopyGate" in plainModel.chunks[0]!).toBe(false);
+        const plainProbEl = new FakeElement("div");
+        renderProbabilities(plainProbEl as unknown as HTMLElement, plainModel, () => undefined);
+        expect(plainProbEl.byTestId("prob-copy-gate")).toBeUndefined();
+        expect(plainProbEl.byTestId("prob-copy-gate-detail")).toBeUndefined();
+    });
+});

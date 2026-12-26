@@ -131,7 +131,11 @@ export class LiveConnection {
             return;
         }
         this.socket = null;
-        socket.close(1000, "client disconnect");
+        try {
+            socket.close(1000, "client disconnect");
+        } catch {
+            // Faulted or already-closing WebSocket implementations may throw on close().
+        }
         this.setState("disconnected", "client disconnect");
     }
 

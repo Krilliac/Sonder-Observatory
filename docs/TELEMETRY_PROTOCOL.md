@@ -88,7 +88,14 @@ what one event is:
   backend reports (`llamaserver`), which also adds `probability_basis`
   (`"post_sampling"` or `"pre_sampling"`). `token_id` is sent only when the
   request's text capture policy is `on` or `full`: a token id maps one to one
-  to output text, so it follows the same policy as the text.
+  to output text, so it follows the same policy as the text. Bifocal / CPLM
+  pointer-head producers may also attach optional `cplm_copy_gate` (`number` in
+  `[0, 1]`): the per-token pointer-copy gate weight $g_t$ (`1` = pure pointer
+  copy, `0` = pure trunk vocabulary). Because `cplm_copy_gate` is a pure float
+  scalar with no text or token ID, it is safe to emit when `text_capture` is
+  `off`; Observatory validates finiteness and `[0, 1]` bounds (rejecting `NaN`,
+  `±Infinity`, negatives and values above `1 + 1e-6`) and renders the copy-gate
+  attribution bar only when present.
 - `"chunk"` (or any other non-`token` unit): a piece of backend-streamed text
   whose token count is unknown. Hidden reasoning ("thinking") tokens produce no
   chunk at all, so the number of chunk events says nothing about how many
@@ -184,7 +191,37 @@ advertising `logprobs` (`llamaserver`; see Sonder-Inference
 
 | Event | Level | Attributes (envelope carries `request_id`, `model_instance_id`, `device_id`) |
 | --- | --- | --- |
-| `inference.sampling.candidates` | standard | per sampled token with a reported probability and at least one alternative, bounded per request (`token_probability_top_k` default 5, max 10; `token_candidates_stride` default 1; `token_candidates_max_events` default 256 per request): `index` int (same as the `inference.token.generated` `index`), `sampled_token_id` int (only when the request's text capture policy is `on` or `full`), optional `probability_basis` str (`post_sampling` / `pre_sampling`, matching `inference.token.generated.probability_basis`), `candidates` arr of `{token_id int (only with text capture `on` or `full`), probability num, text str (only with text capture; omitted when the producer cannot detokenize the candidate)}`, most probable first. Without text capture the event carries probabilities only, so it does not say which candidate was sampled. After `token_candidates_max_events` events (0 means no limit) the request sends no more candidates events, while its token events continue. Older producers that omit `probability_basis` remain supported. |
+| `inference.sampling.candidates` | standard | per sampled token with a reported probability and at least one alternative, bounded per request (`token_probability_top_k` default 5, max 10; `token_candidates_stride` default 1; `token_candidates_max_events` default 256 per request): `index` int (same as the `inference.token.generated` `index`), `sampled_token_id` int (only when the request's text capture policy is `on` or `full`), optional `probability_basis` str (`post_sampling` / `pre_sampling`, matching `inference.token.generated.probability_basis`), optional `cplm_copy_gate` num in `[0, 1]` (safe with `text_capture: "off"`), `candidates` arr of `{token_id int (only with text capture `on` or `full`), probability num, text str (only with text capture; omitted when the producer cannot detokenize the candidate)}`, most probable first. Without text capture the event carries probabilities only, so it does not say which candidate was sampled. After `token_candidates_max_events` events (0 means no limit) the request sends no more candidates events, while its token events continue. Older producers that omit `probability_basis` or `cplm_copy_gate` remain supported. |
+
+## 3D Inference: shared-prefix multi-agent GQA KV coalescing (optional)
+
+When multiple concurrent agent sequences share an identical prompt prefix and
+decode at the same position, Sonder-Inference's shared-prefix Multi-Agent GQA
+decode coalescing kernel reads the shared KV prefix once per GQA group instead
+of once per agent. Producers may attach optional bounded coalescing fields
+(either flat on `attributes` or nested under `attributes.shared_prefix` /
+`attributes.shared_prefix_decode`) on physical KV gauges (`kv.usage`,
+`kv.sequence.usage`, `kv.pool.configured` — treated as latest per-`model_id`
+gauges and reset on reload/unload) or per-step/batch events
+(`inference.decode.completed`, `scheduler.batch.completed`, `kv.reused`,
+`kv.allocated`, `request.completed` — accumulated as safe-integer deltas unless
+`cumulative: true` is set):
+
+| Field (or alias) | Type & bounds | Meaning |
+| --- | --- | --- |
+| `coalesced_agents` (`fused_decode_agents`) | int `0..4096` | Concurrent agent sequences fused in the shared-prefix decode group |
+| `shared_prefix_tokens` (`shared_prefix_len`) | int `0..16777216` | Shared prompt-prefix length in tokens read once across the group |
+| `kv_bytes_saved` | int `0..2^53-1` | KV cache DRAM/VRAM read bandwidth saved in bytes |
+| `coalesced_steps` (`fused_decode_steps`) | int `0..2^53-1` | Fused decode steps executed |
+| `kv_token_reads_saved` | int `0..2^53-1` | Redundant per-agent KV token reads eliminated |
+| `kv_tile_quant` | closed enum (`<= 32` chars) | KV tile quantization format (`KVarN-Q8_0`, `KVarN-Q4_0`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`, `IQ4_NL`, `BF16`, `F16`, `FP16`, `F32`, `FP32`) |
+
+Non-finite numbers (`NaN`, `±Infinity`), negative integers, out-of-range
+counts, and unknown `kv_tile_quant` strings are rejected or ignored safely.
+Observatory surfaces the Shared-Prefix Coalescing readout in the 3D Inference
+Capabilities row, KV pool entity/selection readout, and event Inspector only
+when `coalesced_agents > 0` or `kv_bytes_saved > 0`; single-request traces keep
+their existing output unchanged.
 
 ## 3D Inference: reserved and proposed events
 
