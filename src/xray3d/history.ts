@@ -14,7 +14,7 @@ import { sequenceStreamKey } from "../query/identity";
 import { isOrdered, isPureExtension, onPrefixExtended } from "../replay/lookup";
 import { compareEvents } from "../replay/order";
 import { snapshotBacking } from "../replay/session";
-import { isXrayEvent, xrayModelKey } from "../xray/model";
+import { isXrayEvent, xrayMapping, xrayModelKey } from "../xray/model";
 import type { Xray3dModel } from "./model";
 
 /** Rows the surface has at most: with more samples the oldest rows hold several. */
@@ -562,17 +562,22 @@ function tracingOff(value: string | null): boolean {
     return value !== null && (value === "off" || value.startsWith("unavailable"));
 }
 
-/** One ingested residency sample of a model, with its pairing metadata kept independent of `traced` and cursor. */
-interface RawEntry {
-    eventIndex: number;
+/** Minimal structural view of a residency sample shared by `buildHistory` and `updateHistory`. */
+interface RowEntry {
     event: ObservatoryEvent;
-    shares: (number | null)[];
-    bucket: number;
-    layerCount: number;
+    shares: readonly unknown[];
     paired: boolean;
     faultsEventIndex: number;
     faultsEvent: ObservatoryEvent | null;
     deltas: (number | null)[] | null;
+}
+
+/** One ingested residency sample of a model, with its pairing metadata kept independent of `traced` and cursor. */
+interface RawEntry extends RowEntry {
+    eventIndex: number;
+    shares: (number | null)[];
+    bucket: number;
+    layerCount: number;
     hasFaults: boolean;
 }
 
@@ -600,7 +605,7 @@ function ensureRowScratch(slots: number): void {
 }
 
 /** Builds one `HistoryRow` directly from `kept[start .. end - 1]` using the exact same left-to-right math as `mergeSamples`. */
-function computeRowFromRange(kept: readonly RawEntry[], start: number, end: number, slots: number, traced: boolean, eventCount: number): HistoryRow {
+function computeRowFromRange(kept: readonly RowEntry[], start: number, end: number, slots: number, traced: boolean, eventCount: number): HistoryRow {
     const width = end - start;
     if (width === 1) {
         const r = kept[start]!;
@@ -613,7 +618,7 @@ function computeRowFromRange(kept: readonly RawEntry[], start: number, end: numb
         const rDeltas = isPaired ? r.deltas : null;
         for (let slot = 0; slot < slots; slot += 1) {
             const share = rShares[slot];
-            shares[slot] = share !== undefined && share !== null ? share + 0 : null;
+            shares[slot] = typeof share === "number" ? share + 0 : null;
             if (!traced) {
                 faults[slot] = null;
                 unknownCounts[slot] = 0;
@@ -665,13 +670,14 @@ function computeRowFromRange(kept: readonly RawEntry[], start: number, end: numb
     const faultEventIds: string[] = [];
     // Single left-to-right pass over `kept[start .. end - 1]`: preserves exact IEEE-754
     // addition order per slot while reading each `RawEntry` and pairing check only once.
+    // Non-strict forward comparisons match `mergeSamples`'s strict reverse scan (including ±0 and NaN ties).
     for (let i = start; i < end; i += 1) {
         const r = kept[i]!;
         const ns = r.event.mono_ns;
-        if (ns > newestNs) {
+        if (ns >= newestNs) {
             newestNs = ns;
         }
-        if (ns < oldestNs) {
+        if (ns <= oldestNs) {
             oldestNs = ns;
         }
         eventIds[end - 1 - i] = r.event.event_id;
@@ -684,7 +690,7 @@ function computeRowFromRange(kept: readonly RawEntry[], start: number, end: numb
         if (!traced) {
             for (let slot = 0; slot < slots; slot += 1) {
                 const share = rShares[slot];
-                if (share !== undefined && share !== null) {
+                if (typeof share === "number") {
                     sum[slot] = sum[slot]! + share;
                     reported[slot] = reported[slot]! + 1;
                 }
@@ -692,7 +698,7 @@ function computeRowFromRange(kept: readonly RawEntry[], start: number, end: numb
         } else {
             for (let slot = 0; slot < slots; slot += 1) {
                 const share = rShares[slot];
-                if (share !== undefined && share !== null) {
+                if (typeof share === "number") {
                     sum[slot] = sum[slot]! + share;
                     reported[slot] = reported[slot]! + 1;
                 }
@@ -740,7 +746,7 @@ function computeRowFromRange(kept: readonly RawEntry[], start: number, end: numb
     };
 }
 
-function buildEventsFromKept(kept: readonly RawEntry[], keptLen: number, traced: boolean, eventCount: number): Map<string, ObservatoryEvent> {
+function buildEventsFromKept(kept: readonly RowEntry[], keptLen: number, traced: boolean, eventCount: number): Map<string, ObservatoryEvent> {
     const byId = new Map<string, ObservatoryEvent>();
     for (let i = 0; i < keptLen; i += 1) {
         const r = kept[i]!;
@@ -1149,24 +1155,6 @@ function recordWatermark(state: IncrementalState, events: readonly ObservatoryEv
         state.watermarkMonoNs = 0;
         state.watermarkSequence = 0;
     }
-}
-
-function boundaryMatches(state: IncrementalState, rawEvents: readonly ObservatoryEvent[], eventCount: number): boolean {
-    const wmIdx = state.watermark - 1;
-    if (wmIdx < 0 || wmIdx >= eventCount) {
-        return false;
-    }
-    const first = rawEvents[0]!;
-    if (first !== state.firstEvent || first.event_id !== state.firstEventId) {
-        return false;
-    }
-    const wm = rawEvents[wmIdx]!;
-    return (
-        wm === state.watermarkEvent &&
-        wm.event_id === state.watermarkEventId &&
-        wm.mono_ns === state.watermarkMonoNs &&
-        wm.sequence === state.watermarkSequence
-    );
 }
 
 /** Ingests `events[start .. end - 1]` into `state` for `modelKey`. */
@@ -1720,7 +1708,7 @@ export function buildHistory(events: readonly ObservatoryEvent[], model: Pick<Xr
     );
 }
 
-// ------------------------------------------------------------------ explicit O(Delta E) append-watermark API
+// ------------------------------------------------------------------ explicit O(Delta E) lazy-spine append-watermark API
 
 export interface HistoryUpdateOptions {
     /** Caller-owned session/recording identity. Any change triggers a clean full rebuild. */
@@ -1734,6 +1722,66 @@ export interface HistoryUpdateOptions {
      * every call; any mismatch cleanly triggers a full rebuild.
      */
     pureAppend?: boolean;
+}
+
+interface StreamCounter {
+    seq: number;
+    gaps: number;
+}
+
+interface FastRawEntry extends RowEntry {
+    event: ObservatoryEvent;
+    shares: readonly unknown[];
+    layerCount: number;
+    paired: boolean;
+    faultsEventIndex: number;
+    faultsEvent: ObservatoryEvent | null;
+    deltas: (number | null)[] | null;
+}
+
+interface FastLevelCache {
+    p: number;
+    q: number;
+    runs: (HistoryRow[] | undefined)[];
+    rings: ((HistoryRow | undefined)[] | undefined)[];
+}
+
+interface FastSchemaGroup {
+    slots: number;
+    bucket: number;
+    kept: FastRawEntry[];
+    faulted: number;
+    on: FastLevelCache;
+    off: FastLevelCache;
+    zeros: number[] | null;
+    scratch: Float64Array | null;
+}
+
+export interface FastHistoryInternal {
+    watermark: number;
+    firstEvent: ObservatoryEvent | null;
+    firstEventId: string;
+    watermarkEvent: ObservatoryEvent | null;
+    watermarkEventId: string;
+    watermarkMonoNs: number;
+    watermarkSequence: number;
+    lineageId: number;
+    ingested: ObservatoryEvent[] | null;
+    streams: Map<string, StreamCounter>;
+    stream: string;
+    counter: StreamCounter | null;
+    producer: ObservatoryEvent["producer"] | null;
+    schemas: Map<number, Map<number, FastSchemaGroup>>;
+    group: FastSchemaGroup;
+    raws: number;
+    pending: FastRawEntry | null;
+    totals: readonly unknown[] | null;
+    prevStream: string;
+    prevGaps: number;
+    prevBucket: number;
+    modelInstance: string | null | undefined;
+    mapping: number | null;
+    matched: boolean;
 }
 
 export interface HistoryState {
@@ -1751,7 +1799,7 @@ export interface HistoryState {
     readonly incrementalUpdates: number;
     readonly fullRebuilds: number;
     readonly cacheHits: number;
-    readonly _internal: IncrementalState;
+    readonly _internal: FastHistoryInternal;
 }
 
 export type HistoryUpdateMode = "rebuild" | "append" | "hit";
@@ -1762,89 +1810,605 @@ export interface HistoryUpdateResult {
     mode: HistoryUpdateMode;
 }
 
-function advanceForwardView(
-    state: IncrementalState,
-    numericCount: number,
-    slots: number,
-    bucket: number,
-    traced: boolean,
-    eventCount: number,
-): void {
-    if (state.viewEventCount === 0 || traced !== state.viewTraced || slots !== state.viewSlots || bucket !== state.viewBucket) {
-        rebuildView(state, numericCount, slots, bucket, traced, eventCount);
-        return;
-    }
-    const prevKeptLen = state.kept.length;
-    let dirtyFrom = prevKeptLen;
-    if (prevKeptLen > 0) {
-        const lastOld = state.kept[prevKeptLen - 1]!;
-        const nowPaired = lastOld.paired && lastOld.faultsEventIndex < eventCount;
-        if (!state.lastKeptPaired && nowPaired) {
-            dirtyFrom = prevKeptLen - 1;
-            if (traced && lastOld.hasFaults) {
-                state.faultedSamples += 1;
-            }
-            state.lastKeptPaired = true;
-        }
-    }
-    for (let i = state.viewNumericCount; i < numericCount; i += 1) {
-        const r = state.numeric[i]!;
-        if (r.shares.length === slots && r.bucket === bucket) {
-            state.kept.push(r);
-            const isPaired = r.paired && r.faultsEventIndex < eventCount;
-            if (traced && isPaired && r.hasFaults) {
-                state.faultedSamples += 1;
-            }
-            state.lastKeptPaired = isPaired;
-        }
-    }
-    state.viewEventCount = eventCount;
-    state.viewNumericCount = numericCount;
-    if (state.kept.length !== prevKeptLen || dirtyFrom < prevKeptLen) {
-        updateRows(state, state.rows, dirtyFrom, slots, traced, eventCount);
+class HistoryPin {
+    readonly group: FastSchemaGroup;
+    readonly n: number;
+    readonly traced: boolean;
+    readonly count: number;
+    readonly paired: boolean;
+
+    constructor(group: FastSchemaGroup, n: number, traced: boolean, count: number, paired: boolean) {
+        this.group = group;
+        this.n = n;
+        this.traced = traced;
+        this.count = count;
+        this.paired = paired;
     }
 }
 
-function historyFromState(
-    internal: IncrementalState,
-    model: Pick<Xray3dModel, "key" | "layerCount">,
-    newest: RawEntry | undefined,
-    slots: number,
-    bucket: number,
-    traced: boolean,
-    eventCount: number,
-): ModelHistory {
-    const keptSnapshot = internal.kept;
-    const keptLen = keptSnapshot.length;
-    const rawsCount = internal.rawEventIndices.length;
-    return makeLazyModelHistory(
-        model.key,
+interface LazyModelHistoryTarget {
+    key: string;
+    slots: number;
+    layerBucket: number;
+    layerCount: number;
+    traced: boolean;
+    samples: number;
+    faultedSamples: number;
+    skipped: number;
+    rows: HistoryRow[] | HistoryPin;
+    events: Map<string, ObservatoryEvent> | HistoryPin;
+}
+
+const EMPTY_LIST: readonly unknown[] = [];
+const EMPTY_SHARES: (number | null)[] = [];
+const RING_MASK = 511;
+
+function createLevelCache(): FastLevelCache {
+    return { p: -1, q: -1, runs: [], rings: [] };
+}
+
+function createSchemaGroup(slots: number, bucket: number): FastSchemaGroup {
+    return {
         slots,
         bucket,
-        newest !== undefined && newest.layerCount > 0 ? newest.layerCount : model.layerCount,
-        traced,
-        keptLen,
-        internal.faultedSamples,
-        rawsCount - keptLen,
-        internal.rows.slice(),
-        () => materializeStateEvents(internal, keptSnapshot, keptLen, traced, eventCount),
+        kept: [],
+        faulted: 0,
+        on: createLevelCache(),
+        off: createLevelCache(),
+        zeros: null,
+        scratch: null,
+    };
+}
+
+function createFastState(trusted: boolean): FastHistoryInternal {
+    return {
+        watermark: 0,
+        firstEvent: null,
+        firstEventId: "",
+        watermarkEvent: null,
+        watermarkEventId: "",
+        watermarkMonoNs: 0,
+        watermarkSequence: 0,
+        lineageId: 0,
+        ingested: trusted ? null : [],
+        streams: new Map(),
+        stream: "",
+        counter: null,
+        producer: null,
+        schemas: new Map(),
+        group: createSchemaGroup(0, 1),
+        raws: 0,
+        pending: null,
+        totals: null,
+        prevStream: "",
+        prevGaps: -1,
+        prevBucket: 0,
+        modelInstance: null,
+        mapping: null,
+        matched: false,
+    };
+}
+
+function hasReading(values: readonly unknown[]): boolean {
+    for (let j = 0; j < values.length; j += 1) {
+        if (Number.isFinite(values[j])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function normalizeShares(a: readonly unknown[]): (number | null)[] {
+    if (!Array.isArray(a)) {
+        return EMPTY_SHARES;
+    }
+    let out: (number | null)[] | null = null;
+    for (let i = 0; i < a.length; i += 1) {
+        const x = a[i];
+        // Both the singleton (+0) and wider (+0 seed) turn any -0 into +0.
+        if (x === null || (typeof x === "number" && x >= 0 && x <= 1)) {
+            continue;
+        }
+        if (out === null) {
+            out = a.slice() as (number | null)[];
+        }
+        out[i] = typeof x === "number" && Number.isFinite(x) ? Math.min(1, Math.max(0, x)) : null;
+    }
+    return out ?? (a as (number | null)[]);
+}
+
+function deltasFor(g: FastSchemaGroup, tick: unknown, totals: readonly unknown[], prev: readonly unknown[] | null): (number | null)[] {
+    if (tick === 0) {
+        return (g.zeros ??= new Array<number>(g.slots).fill(0));
+    }
+    const slots = g.slots;
+    const deltas = new Array<number | null>(slots);
+    let any = false;
+    for (let k = 0; k < slots; k += 1) {
+        const now = totals[k];
+        const was = prev !== null ? prev[k] : undefined;
+        const d = typeof now === "number" && Number.isFinite(now) && typeof was === "number" && Number.isFinite(was) ? now - was : -1;
+        if (d >= 0) {
+            deltas[k] = d;
+            if (d > 0) {
+                any = true;
+            }
+        } else {
+            deltas[k] = null;
+        }
+    }
+    if (any) {
+        g.faulted += 1;
+    }
+    return deltas;
+}
+
+function bindLineage(events: readonly ObservatoryEvent[]): number {
+    let id = arrayLineage.get(events);
+    if (id === undefined) {
+        id = nextLineageId;
+        nextLineageId += 1;
+        arrayLineage.set(events, id);
+    }
+    return id;
+}
+
+function fastBoundaryMatches(s: FastHistoryInternal, rawEvents: readonly ObservatoryEvent[], eventCount: number): boolean {
+    const wmIdx = s.watermark - 1;
+    if (wmIdx < 0 || wmIdx >= eventCount) {
+        return false;
+    }
+    const first = rawEvents[0]!;
+    if (first !== s.firstEvent || first.event_id !== s.firstEventId) {
+        return false;
+    }
+    const wm = rawEvents[wmIdx]!;
+    return (
+        wm === s.watermarkEvent &&
+        wm.event_id === s.watermarkEventId &&
+        wm.mono_ns === s.watermarkMonoNs &&
+        wm.sequence === s.watermarkSequence
     );
 }
 
+function fastRecordWatermark(s: FastHistoryInternal, events: readonly ObservatoryEvent[], end: number): void {
+    s.watermark = end;
+    if (end > 0) {
+        const first = events[0]!;
+        const last = events[end - 1]!;
+        s.firstEvent = first;
+        s.firstEventId = first.event_id;
+        s.watermarkEvent = last;
+        s.watermarkEventId = last.event_id;
+        s.watermarkMonoNs = last.mono_ns;
+        s.watermarkSequence = last.sequence;
+    } else {
+        s.firstEvent = null;
+        s.firstEventId = "";
+        s.watermarkEvent = null;
+        s.watermarkEventId = "";
+        s.watermarkMonoNs = 0;
+        s.watermarkSequence = 0;
+    }
+}
+
+function emitSpine(
+    n: number,
+    emit: (from: number, level: number) => void,
+    cache: FastLevelCache,
+    rows: { array: HistoryRow[] | null; pos: number },
+): void {
+    if (n <= HISTORY_ROWS) {
+        for (let i = 0; i < n; i += 1) {
+            emit(i, 0);
+        }
+        return;
+    }
+    if (n > 0x7fffffff) {
+        for (const { from, to } of historyBins(n)) {
+            emit(from, Math.log2(to - from + 1));
+        }
+        return;
+    }
+    const m = n - 1;
+    const mergeLimit = HISTORY_ROWS - 1;
+    let p = Math.max(0, 31 - Math.clz32(Math.floor(m / mergeLimit)));
+    let q: number;
+    let r: number;
+    let wide: number;
+    let w: number;
+    for (;;) {
+        w = 1 << p;
+        q = m >>> p;
+        r = m & (w - 1);
+        wide = Math.max(0, q + popCount32(r) - mergeLimit);
+        if (wide <= (q >>> 1)) {
+            break;
+        }
+        p += 1;
+    }
+    const reuse = p >= 3;
+    if (reuse && (cache.p !== p || cache.q !== q)) {
+        cache.p = p;
+        cache.q = q;
+        cache.runs = [];
+    }
+    let from = 0;
+    const cachedRun = reuse ? cache.runs[wide] : undefined;
+    if (cachedRun !== undefined) {
+        rows.array = cachedRun.slice();
+        rows.pos = q - wide;
+        from = q * w;
+    } else {
+        for (let i = 0; i < wide; i += 1, from += 2 * w) {
+            emit(from, p + 1);
+        }
+        for (let i = wide * 2; i < q; i += 1, from += w) {
+            emit(from, p);
+        }
+        if (reuse && rows.array !== null) {
+            cache.runs[wide] = rows.array.slice();
+        }
+    }
+    while (r !== 0) {
+        const bit = 31 - Math.clz32(r);
+        emit(from, bit);
+        from += 1 << bit;
+        r -= 1 << bit;
+    }
+    emit(m, 0);
+}
+
 /**
- * Incremental O(Delta E) append-watermark history builder.
+ * Walks raw entries once in strictly increasing ordinal order per slot, starting from `+0`
+ * with a single division at the end so every row is 0-ULP bit-identical to `buildHistoryFresh`.
+ */
+function foldRow(group: FastSchemaGroup, start: number, end: number, traced: boolean, count: number): HistoryRow {
+    const kept = group.kept;
+    const slots = group.slots;
+    const width = end - start;
+    if (width === 1) {
+        const r = kept[start]!;
+        r.shares = normalizeShares(r.shares);
+        return computeRowFromRange(kept, start, end, slots, traced, count);
+    }
+    const sums = (group.scratch ??= new Float64Array(slots * 4));
+    sums.fill(0);
+    const eventIds = new Array<string>(width);
+    const faultEventIds: string[] = [];
+    let newestNs = -Infinity;
+    let oldestNs = Infinity;
+    for (let i = start; i < end; i += 1) {
+        const raw = kept[i]!;
+        const ns = raw.event.mono_ns;
+        // Reference scans backwards with strict comparisons; non-strict forward matches last tie (including ±0).
+        if (ns >= newestNs) {
+            newestNs = ns;
+        }
+        if (ns <= oldestNs) {
+            oldestNs = ns;
+        }
+        eventIds[end - i - 1] = raw.event.event_id;
+        const pair = traced && raw.paired && raw.faultsEventIndex < count && raw.faultsEvent !== null;
+        if (pair) {
+            faultEventIds.push(raw.faultsEvent!.event_id);
+        }
+        const deltas = pair ? raw.deltas : null;
+        const rawShares = raw.shares;
+        for (let k = 0, j = 0; k < slots; k += 1, j += 4) {
+            const share = rawShares[k];
+            if (typeof share === "number" && Number.isFinite(share)) {
+                sums[j] = sums[j]! + (share < 0 ? 0 : share > 1 ? 1 : share);
+                sums[j + 1] = sums[j + 1]! + 1;
+            }
+            if (deltas !== null) {
+                const d = deltas[k];
+                if (d !== undefined && d !== null) {
+                    sums[j + 2] = sums[j + 2]! + d;
+                    sums[j + 3] = sums[j + 3]! + 1;
+                }
+            }
+        }
+    }
+    if (faultEventIds.length > 1) {
+        faultEventIds.reverse();
+    }
+    const shares = new Array<number | null>(slots);
+    const faults = new Array<number | null>(slots);
+    const unknown = new Array<number>(slots);
+    const marks = new Array<FaultMark>(slots);
+    for (let k = 0, j = 0; k < slots; k += 1, j += 4) {
+        const reported = sums[j + 1]!;
+        const known = sums[j + 3]!;
+        const faultSum = sums[j + 2]!;
+        shares[k] = reported > 0 ? sums[j]! / reported : null;
+        faults[k] = known > 0 ? faultSum : null;
+        unknown[k] = traced ? width - known : 0;
+        marks[k] = !traced ? "untraced" : faultSum > 0 ? "faults" : known < width ? "unknown" : "none";
+    }
+    return {
+        from: start,
+        to: end - 1,
+        width,
+        newestNs,
+        oldestNs,
+        eventIds,
+        faultEventIds,
+        shares,
+        faults,
+        unknown,
+        marks,
+    };
+}
+
+function readRows(pin: HistoryPin): HistoryRow[] {
+    const { group, n, traced, count, paired } = pin;
+    const rows: { array: HistoryRow[] | null; pos: number } = { array: null, pos: 0 };
+    const levels = traced ? group.on : group.off;
+    const finalized = !traced || paired ? n : n - 1;
+    emitSpine(
+        n,
+        (from, level) => {
+            if (rows.array === null) {
+                rows.array = new Array<HistoryRow>(Math.min(n, HISTORY_ROWS));
+            }
+            const width = level < 31 ? 1 << level : 2 ** level;
+            const end = from + width;
+            let ring = levels.rings[level];
+            if (ring === undefined) {
+                ring = [];
+                levels.rings[level] = ring;
+            }
+            const slot = (level < 31 ? from >>> level : from / width) & RING_MASK;
+            let row = ring[slot];
+            if (end > finalized || row === undefined || row.from !== from) {
+                workRowsBuilt += 1;
+                row = foldRow(group, from, end, traced, count);
+                if (end <= finalized) {
+                    ring[slot] = row;
+                }
+            }
+            rows.array[rows.pos] = row;
+            rows.pos += 1;
+        },
+        levels,
+        rows,
+    );
+    return rows.array ?? [];
+}
+
+function forceHistoryField(target: LazyModelHistoryTarget, key: PropertyKey): unknown {
+    if (key === "rows") {
+        const value = target.rows;
+        if (value instanceof HistoryPin) {
+            const materialized = readRows(value);
+            target.rows = materialized;
+            return materialized;
+        }
+        return value;
+    }
+    if (key === "events") {
+        const value = target.events;
+        if (value instanceof HistoryPin) {
+            const materialized = value.n === 0 ? new Map<string, ObservatoryEvent>() : buildEventsFromKept(value.group.kept, value.n, value.traced, value.count);
+            target.events = materialized;
+            return materialized;
+        }
+        return value;
+    }
+    return undefined;
+}
+
+const HISTORY_PROXY_HANDLER: ProxyHandler<LazyModelHistoryTarget> = {
+    get(target, key, receiver) {
+        if (key === "rows" || key === "events") {
+            return forceHistoryField(target, key);
+        }
+        return Reflect.get(target, key, receiver);
+    },
+    getOwnPropertyDescriptor(target, key) {
+        if (key === "rows" || key === "events") {
+            forceHistoryField(target, key);
+        }
+        return Reflect.getOwnPropertyDescriptor(target, key);
+    },
+    defineProperty(target, key, descriptor) {
+        if (key === "rows" || key === "events") {
+            forceHistoryField(target, key);
+        }
+        return Reflect.defineProperty(target, key, descriptor);
+    },
+    preventExtensions(target) {
+        forceHistoryField(target, "rows");
+        forceHistoryField(target, "events");
+        return Reflect.preventExtensions(target);
+    },
+};
+
+function fastIngestPair(s: FastHistoryInternal, r: ObservatoryEvent, f: ObservatoryEvent, end: number): boolean {
+    const prod = s.producer;
+    const counter = s.counter;
+    if (
+        !s.matched ||
+        s.mapping === null ||
+        typeof s.modelInstance !== "string" ||
+        !s.modelInstance ||
+        prod === null ||
+        counter === null ||
+        r.event_type !== "xray.residency.sample" ||
+        f.event_type !== "xray.faults.sample"
+    ) {
+        return false;
+    }
+    const a = r.attributes as Record<string, unknown>;
+    const b = f.attributes as Record<string, unknown>;
+    const g = s.group;
+    const rp = r.producer;
+    const fp = f.producer;
+    if (
+        a.mapping !== s.mapping ||
+        b.mapping !== s.mapping ||
+        prod.instance_id !== s.modelInstance ||
+        rp.instance_id !== s.modelInstance ||
+        fp.instance_id !== s.modelInstance ||
+        rp.name !== prod.name ||
+        fp.name !== prod.name ||
+        rp.node_id !== prod.node_id ||
+        fp.node_id !== prod.node_id ||
+        rp.stream !== prod.stream ||
+        fp.stream !== prod.stream ||
+        a.layer_bucket !== g.bucket ||
+        b.layer_bucket !== g.bucket ||
+        !Array.isArray(a.layers) ||
+        a.layers.length !== g.slots ||
+        !hasReading(a.layers)
+    ) {
+        return false;
+    }
+    if (r.sequence !== counter.seq + 1) {
+        counter.gaps += 1;
+    }
+    if (f.sequence !== r.sequence + 1) {
+        counter.gaps += 1;
+    }
+    counter.seq = f.sequence;
+    const totals = Array.isArray(b.layers_total) ? (b.layers_total as readonly unknown[]) : EMPTY_LIST;
+    const prev = s.prevStream === s.stream && s.prevGaps === counter.gaps && s.prevBucket === g.bucket ? s.totals : null;
+    const layers = a.layer_count;
+    g.kept.push({
+        event: r,
+        shares: a.layers as readonly unknown[],
+        layerCount: typeof layers === "number" && Number.isFinite(layers) && layers > 0 ? Math.trunc(layers) : 0,
+        paired: true,
+        faultsEventIndex: end - 1,
+        faultsEvent: f,
+        deltas: deltasFor(g, b.hard_faults, totals, prev),
+    });
+    s.raws += 1;
+    s.pending = null;
+    s.totals = totals;
+    s.prevStream = s.stream;
+    s.prevGaps = counter.gaps;
+    s.prevBucket = g.bucket;
+    workEventsScanned += 2;
+    return true;
+}
+
+function fastIngest(s: FastHistoryInternal, data: readonly ObservatoryEvent[], start: number, end: number, key: string): void {
+    const ingested = s.ingested;
+    for (let i = start; i < end; i += 1) {
+        const e = data[i]!;
+        if (ingested !== null) {
+            ingested.push(e);
+        }
+        workEventsScanned += 1;
+        const t = e.event_type;
+        const isRes = t === "xray.residency.sample";
+        const isSample = isRes || t === "xray.faults.sample";
+        if (!isSample && !isXrayEvent(e)) {
+            continue;
+        }
+        const stream = sequenceStreamKeyFast(e);
+        s.producer = e.producer;
+        let counter = s.counter;
+        if (stream !== s.stream || counter === null) {
+            counter = s.streams.get(stream) ?? null;
+            if (counter === null) {
+                counter = { seq: e.sequence, gaps: 0 };
+                s.streams.set(stream, counter);
+            } else if (counter.seq + 1 !== e.sequence) {
+                counter.gaps += 1;
+            }
+            s.stream = stream;
+            s.counter = counter;
+        } else if (counter.seq + 1 !== e.sequence) {
+            counter.gaps += 1;
+        }
+        counter.seq = e.sequence;
+        if (!isSample) {
+            continue;
+        }
+        const a = e.attributes as Record<string, unknown>;
+        const inst = e.producer.instance_id;
+        const mapping = xrayMapping(a);
+        if (inst == null || mapping === null || inst !== s.modelInstance || mapping !== s.mapping) {
+            s.matched = xrayModelKey(e, a) === key;
+            s.modelInstance = inst;
+            s.mapping = mapping;
+        }
+        if (!s.matched) {
+            continue;
+        }
+        const bucket = bucketOf(a.layer_bucket);
+        if (isRes) {
+            s.raws += 1;
+            const shares = a.layers;
+            if (!Array.isArray(shares) || !hasReading(shares)) {
+                s.pending = null;
+                continue;
+            }
+            const slots = shares.length;
+            if (s.group.slots !== slots || s.group.bucket !== bucket) {
+                let buckets = s.schemas.get(slots);
+                if (buckets === undefined) {
+                    buckets = new Map();
+                    s.schemas.set(slots, buckets);
+                }
+                let group = buckets.get(bucket);
+                if (group === undefined) {
+                    group = createSchemaGroup(slots, bucket);
+                    buckets.set(bucket, group);
+                }
+                s.group = group;
+            }
+            const layers = a.layer_count;
+            const entry: FastRawEntry = {
+                event: e,
+                shares: shares as readonly unknown[],
+                layerCount: typeof layers === "number" && Number.isFinite(layers) && layers > 0 ? Math.trunc(layers) : 0,
+                paired: false,
+                faultsEventIndex: -1,
+                faultsEvent: null,
+                deltas: null,
+            };
+            s.group.kept.push(entry);
+            s.pending = entry;
+        } else {
+            const totals = Array.isArray(a.layers_total) ? (a.layers_total as readonly unknown[]) : EMPTY_LIST;
+            const entry = s.pending;
+            if (entry !== null) {
+                const g = s.group;
+                const prev = s.prevStream === stream && s.prevGaps === counter.gaps && s.prevBucket === bucket && bucket === g.bucket ? s.totals : null;
+                entry.deltas = deltasFor(g, a.hard_faults, totals, prev);
+                entry.faultsEventIndex = i;
+                entry.faultsEvent = e;
+                entry.paired = true;
+                s.pending = null;
+            }
+            s.totals = totals;
+            s.prevStream = stream;
+            s.prevGaps = counter.gaps;
+            s.prevBucket = bucket;
+        }
+    }
+}
+
+/**
+ * Incremental O(Delta E * S) lazy-spine append-watermark history builder.
  *
- * When `events` is a verified pure append over `prev` (via `SessionStore` lineage or
- * caller-asserted `opts.pureAppend`), only `events[prev.watermark .. events.length - 1]`
- * are ingested and no duplicate `ingested` event array is retained or cloned.
+ * Defers row materialization (`<= HISTORY_ROWS`) and `.events` map construction until accessed,
+ * caches completed `(level, quotient, d)` main runs and per-level `mod 512` full-start-ordinal
+ * checked block rings (isolated per schema & tracing state), and guarantees 0-ULP bit-identical
+ * output with `buildHistoryFresh`.
  *
  * Cleanly triggers a full rebuild on any of:
  * - missing `prev`, session change, model key change, or decreasing `revision`
- * - array shrink / scrub-back (`events.length < prev.watermark`)
+ * - empty view, array shrink / scrub-back (`events.length < prev.watermark`)
  * - trim / eviction / first-event replacement (`events[0]` identity mismatch)
  * - reference or identity mismatch at the watermark boundary (`events[prev.watermark - 1]`)
  * - out-of-order event in the newly appended tail (relative to the watermark or within the tail)
  * - untrusted plain array with any interior mutation or missing lineage proof
+ * - stale or poisoned `_internal` state (watermark poisoned to `-1` before rethrowing on errors)
  */
 export function updateHistory(
     prev: HistoryState | null,
@@ -1853,193 +2417,97 @@ export function updateHistory(
     opts?: HistoryUpdateOptions,
 ): HistoryUpdateResult {
     const snap = snapshotBacking(events);
-    const rawEvents = snap !== null ? snap.backing : events;
-    const eventCount = snap !== null ? snap.len : events.length;
+    const data = snap !== null ? snap.backing : events;
+    const count = snap !== null ? snap.len : events.length;
     const session = opts?.session ?? null;
     const revision = opts?.revision ?? null;
-    const pureAppend = opts?.pureAppend === true;
-    const orderedInput = isOrdered(events);
-    const inputLineage = orderedInput ? arrayLineage.get(events) : undefined;
-    const trustedStream = orderedInput || pureAppend;
-
-    if (eventCount === 0) {
-        const internal = emptyState(false);
+    const key = model.key;
+    const pure = opts?.pureAppend === true;
+    const ordered = snap !== null || isOrdered(events);
+    const lineage = ordered ? arrayLineage.get(events) : undefined;
+    const wm = prev?.watermark ?? 0;
+    let s = prev?._internal;
+    let follow =
+        prev !== null &&
+        s !== undefined &&
+        wm > 0 &&
+        s.watermark === wm &&
+        prev.modelKey === key &&
+        session === prev.session &&
+        count >= wm &&
+        (revision === null || prev.revision === null || revision >= prev.revision) &&
+        fastBoundaryMatches(s, data, count);
+    if (follow && prev !== null && s !== undefined) {
+        if (lineage !== undefined && prev.lineageId !== 0) {
+            follow = lineage === prev.lineageId;
+        } else {
+            if (!pure) {
+                const ingested = s.ingested;
+                follow = ingested !== null && ingested.length === wm;
+                for (let i = 0; follow && i < wm; i += 1) {
+                    follow = ingested![i] === data[i];
+                }
+            }
+            if (follow && count > wm && prev.watermarkEvent !== null) {
+                follow = isDeltaOrdered(prev.watermarkEvent, data, wm, count);
+            }
+        }
+    }
+    const mode: HistoryUpdateMode = !follow ? "rebuild" : count === wm ? "hit" : "append";
+    if (!follow || s === undefined) {
+        s = createFastState(count === 0 || pure || ordered);
+    }
+    try {
+        if (mode !== "hit" && count > 0) {
+            if (s.ingested !== null || count !== s.watermark + 2 || !fastIngestPair(s, data[count - 2]!, data[count - 1]!, count)) {
+                fastIngest(s, data, s.watermark, count, key);
+            }
+            fastRecordWatermark(s, data, count);
+        }
+        s.lineageId = ordered && count > 0 ? (lineage ?? bindLineage(events)) : 0;
+        const g = s.group;
+        const n = g.kept.length;
+        const last = n > 0 ? g.kept[n - 1] : undefined;
+        const traced = s.totals !== null && !tracingOff(model.hardFaultTracing);
+        const pin = new HistoryPin(g, n, traced, count, last?.paired === true);
+        const target: LazyModelHistoryTarget = {
+            key,
+            slots: g.slots,
+            layerBucket: g.bucket,
+            layerCount: last !== undefined && last.layerCount > 0 ? last.layerCount : model.layerCount,
+            traced,
+            samples: n,
+            faultedSamples: traced ? g.faulted : 0,
+            skipped: s.raws - n,
+            rows: pin,
+            events: pin,
+        };
+        const history = new Proxy(target, HISTORY_PROXY_HANDLER) as unknown as ModelHistory;
         const state: HistoryState = {
-            modelKey: model.key,
+            modelKey: key,
             session,
             revision,
-            watermark: 0,
-            firstEvent: null,
-            firstEventId: "",
-            watermarkEvent: null,
-            watermarkEventId: "",
-            watermarkMonoNs: 0,
-            watermarkSequence: 0,
-            lineageId: 0,
-            incrementalUpdates: prev?.incrementalUpdates ?? 0,
-            fullRebuilds: (prev?.fullRebuilds ?? 0) + 1,
-            cacheHits: prev?.cacheHits ?? 0,
-            _internal: internal,
+            watermark: count,
+            firstEvent: s.firstEvent,
+            firstEventId: s.firstEventId,
+            watermarkEvent: s.watermarkEvent,
+            watermarkEventId: s.watermarkEventId,
+            watermarkMonoNs: s.watermarkMonoNs,
+            watermarkSequence: s.watermarkSequence,
+            lineageId: s.lineageId,
+            incrementalUpdates: (prev?.incrementalUpdates ?? 0) + (mode === "append" ? 1 : 0),
+            fullRebuilds: (prev?.fullRebuilds ?? 0) + (mode === "rebuild" ? 1 : 0),
+            cacheHits: (prev?.cacheHits ?? 0) + (mode === "hit" ? 1 : 0),
+            _internal: s,
         };
-        return {
-            state,
-            mode: "rebuild",
-            history: {
-                key: model.key,
-                slots: 0,
-                layerBucket: 1,
-                layerCount: model.layerCount,
-                traced: false,
-                samples: 0,
-                faultedSamples: 0,
-                skipped: 0,
-                rows: [],
-                events: new Map(),
-            },
-        };
-    }
-
-    let canContinue =
-        prev !== null &&
-        prev.watermark > 0 &&
-        prev._internal.watermark === prev.watermark &&
-        prev.modelKey === model.key &&
-        prev.session === session &&
-        eventCount >= prev.watermark &&
-        (revision === null || prev.revision === null || revision >= prev.revision) &&
-        boundaryMatches(prev._internal, rawEvents, eventCount);
-
-    if (canContinue && prev !== null) {
-        const lineageMismatch =
-            orderedInput &&
-            prev.lineageId !== 0 &&
-            inputLineage !== undefined &&
-            inputLineage !== prev.lineageId;
-        const lineageVerified =
-            orderedInput &&
-            inputLineage !== undefined &&
-            prev.lineageId !== 0 &&
-            inputLineage === prev.lineageId;
-        if (lineageMismatch) {
-            // Authoritative `SessionStore` lineage mismatch always forces a rebuild, even when `pureAppend` is set.
-            canContinue = false;
-        } else if (lineageVerified) {
-            // `SessionStore` proved via `isPureExtension` that `events` is an immutable pure extension.
-            canContinue = true;
-        } else if (pureAppend) {
-            if (eventCount > prev.watermark && prev.watermarkEvent !== null) {
-                canContinue = isDeltaOrdered(prev.watermarkEvent, rawEvents, prev.watermark, eventCount);
-            }
-        } else {
-            const ingested = prev._internal.ingested;
-            if (ingested === null || ingested.length !== prev.watermark) {
-                canContinue = false;
-            } else {
-                for (let i = 0; i < prev.watermark; i += 1) {
-                    if (rawEvents[i] !== ingested[i]) {
-                        canContinue = false;
-                        break;
-                    }
-                }
-                if (canContinue && eventCount > prev.watermark && prev.watermarkEvent !== null) {
-                    canContinue = isDeltaOrdered(prev.watermarkEvent, rawEvents, prev.watermark, eventCount);
-                }
-            }
-        }
-    }
-
-    let internal: IncrementalState;
-    let mode: HistoryUpdateMode;
-    let incrementalUpdates = prev?.incrementalUpdates ?? 0;
-    let fullRebuilds = prev?.fullRebuilds ?? 0;
-    let cacheHits = prev?.cacheHits ?? 0;
-    let newest: RawEntry | undefined;
-    let slots: number;
-    let bucket: number;
-    let traced: boolean;
-
-    const poisonInternal = (target: IncrementalState): void => {
-        target.watermark = -1;
-        target.firstEvent = null;
-        target.firstEventId = "";
-        target.watermarkEvent = null;
-        target.watermarkEventId = "";
-        target.lineageId = 0;
-    };
-
-    if (canContinue && prev !== null) {
-        internal = prev._internal;
-        if (eventCount === prev.watermark) {
-            mode = "hit";
-            cacheHits += 1;
-        } else {
-            try {
-                ingestRange(internal, rawEvents, model.key, prev.watermark, eventCount);
-                recordWatermark(internal, rawEvents, eventCount);
-            } catch (err) {
-                poisonInternal(internal);
-                throw err;
-            }
-            mode = "append";
-            incrementalUpdates += 1;
-        }
-    } else {
-        internal = emptyState(!trustedStream);
-        try {
-            ingestRange(internal, rawEvents, model.key, 0, eventCount);
-            recordWatermark(internal, rawEvents, eventCount);
-        } catch (err) {
-            poisonInternal(internal);
-            throw err;
-        }
-        mode = "rebuild";
-        fullRebuilds += 1;
-    }
-
-    if (orderedInput) {
-        let lid = inputLineage;
-        if (lid === undefined) {
-            lid = nextLineageId;
-            nextLineageId += 1;
-            arrayLineage.set(events, lid);
-        }
-        internal.lineageId = lid;
-    } else {
-        internal.lineageId = 0;
-    }
-
-    try {
-        const numericCount = internal.numeric.length;
-        newest = numericCount > 0 ? internal.numeric[numericCount - 1] : undefined;
-        slots = newest === undefined ? 0 : newest.shares.length;
-        bucket = newest === undefined ? 1 : newest.bucket;
-        traced = internal.firstFaultEventIndex < eventCount && !tracingOff(model.hardFaultTracing);
-        advanceForwardView(internal, numericCount, slots, bucket, traced, eventCount);
+        return { state, mode, history };
     } catch (err) {
-        poisonInternal(internal);
+        s.watermark = -1;
+        s.firstEvent = null;
+        s.firstEventId = "";
+        s.watermarkEvent = null;
+        s.watermarkEventId = "";
+        s.lineageId = 0;
         throw err;
     }
-
-    const state: HistoryState = {
-        modelKey: model.key,
-        session,
-        revision,
-        watermark: internal.watermark,
-        firstEvent: internal.firstEvent,
-        firstEventId: internal.firstEventId,
-        watermarkEvent: internal.watermarkEvent,
-        watermarkEventId: internal.watermarkEventId,
-        watermarkMonoNs: internal.watermarkMonoNs,
-        watermarkSequence: internal.watermarkSequence,
-        lineageId: internal.lineageId,
-        incrementalUpdates,
-        fullRebuilds,
-        cacheHits,
-        _internal: internal,
-    };
-    return {
-        state,
-        mode,
-        history: historyFromState(internal, model, newest, slots, bucket, traced, eventCount),
-    };
 }

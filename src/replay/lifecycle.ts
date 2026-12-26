@@ -22,6 +22,7 @@ import type { ObservatoryEvent } from "../protocol/events";
 import { createIdentityKeys, tupleKey } from "../query/identity";
 import { HistoryIndexCache, isOrdered, isPureExtension, onPrefixExtended } from "./lookup";
 import { orderEvents } from "./order";
+import { snapshotBacking } from "./session";
 
 export type RequestActivePhase = "queued" | "prefill" | "decode";
 export type RequestLifecyclePhase = RequestActivePhase | "completed" | "cancelled" | "failed";
@@ -168,9 +169,9 @@ function cloneLifecycle(r: RequestLifecycle): RequestLifecycle {
  */
 class RequestLifecycleAccumulator {
     /** All request instances in birth order. */
-    private readonly ordered: RequestLifecycle[] = [];
+    readonly ordered: RequestLifecycle[] = [];
     /** Latest instance for each canonical (stream, request_id) base key. */
-    private readonly latestByBase = new Map<string, RequestLifecycle>();
+    readonly latestByBase = new Map<string, RequestLifecycle>();
     /** Snapshot index: events already applied. */
     processed = 0;
 
@@ -185,7 +186,7 @@ class RequestLifecycleAccumulator {
         this.processed = events.length;
     }
 
-    private apply(e: ObservatoryEvent, keys: ReturnType<typeof createIdentityKeys>): void {
+    apply(e: ObservatoryEvent, keys: ReturnType<typeof createIdentityKeys>): void {
         const rid = nonEmptyStr(e.request_id);
         if (rid === null) {
             return;
@@ -330,15 +331,193 @@ class RequestLifecycleAccumulator {
     }
 }
 
-// One accumulator per store history, so each batch only scans its tail. It follows an
-// in-order append, and a batch merged at or after the point it has read up to. It cannot
-// take events back out: after a retention drop, or a batch merged before that point, the
-// next array gets a new one (evicted requests are then collected with the old one).
-// After a merged batch the arrays from before it stop sharing the accumulator
-// (HistoryIndexCache): reading one of them further would apply events that the current
-// history holds at other positions, and the current history would then miss the merged ones.
-const accumulators = new HistoryIndexCache<RequestLifecycleAccumulator>(
-    (acc, _next, change) => isPureExtension(change) || (change.dropped === 0 && acc.processed <= change.stable),
+// Persistent 32-way radix vector of private, published request record versions.
+// At most seven 5-bit digits are needed for an array index. Batch edits copy each
+// touched path once per publication stamp.
+interface VectorNode {
+    stamp: object;
+    children: unknown[];
+}
+
+function writeVersion(node: VectorNode | null, level: number, index: number, record: RequestLifecycle, stamp: object): VectorNode {
+    const out: VectorNode = node !== null && node.stamp === stamp ? node : { stamp, children: node !== null ? node.children.slice() : [] };
+    const slot = (index >>> level) & 31;
+    out.children[slot] =
+        level === 0
+            ? record
+            : writeVersion((out.children[slot] as VectorNode | undefined) ?? null, level - 5, index, record, stamp);
+    return out;
+}
+
+function versionAt(root: VectorNode, level: number, index: number): RequestLifecycle {
+    let node: VectorNode = root;
+    for (let lvl = level; lvl > 0; lvl -= 5) {
+        node = node.children[(index >>> lvl) & 31] as VectorNode;
+    }
+    return node.children[index & 31] as RequestLifecycle;
+}
+
+function parseVectorIndex(k: PropertyKey, length: number): number {
+    if (typeof k !== "string" || k === "") {
+        return -1;
+    }
+    const i = (k as unknown as number) >>> 0;
+    return i < length && String(i) === k ? i : -1;
+}
+
+/**
+ * Array-compatible view over a persistent 32-way vector snapshot.
+ * Clones each record and its transitions on first read, and detaches into a
+ * real writable array on enumeration or any mutation so caller edits never
+ * leak into the internal reducer or any earlier/later snapshot.
+ */
+function requestView(initialRoot: VectorNode | null, level: number, length: number): RequestLifecycle[] {
+    if (length === 0 || initialRoot === null) {
+        return [];
+    }
+    let root: VectorNode | null = initialRoot;
+    const target: RequestLifecycle[] = [];
+    let detached = false;
+
+    function item(i: number): RequestLifecycle {
+        if (!Object.hasOwn(target, i)) {
+            target[i] = cloneLifecycle(versionAt(root!, level, i));
+        }
+        return target[i]!;
+    }
+
+    function detach(): void {
+        if (detached) {
+            return;
+        }
+        for (let i = 0; i < length; i += 1) {
+            item(i);
+        }
+        if (target.length < length) {
+            target.length = length;
+        }
+        detached = true;
+        root = null;
+    }
+
+    const view: RequestLifecycle[] = new Proxy(target, {
+        get(t, k, receiver) {
+            if (!detached) {
+                if (k === "length") {
+                    return length;
+                }
+                const i = parseVectorIndex(k, length);
+                if (i >= 0) {
+                    return item(i);
+                }
+            }
+            return Reflect.get(t, k, receiver);
+        },
+        has(t, k) {
+            return (!detached && parseVectorIndex(k, length) >= 0) || Reflect.has(t, k);
+        },
+        getOwnPropertyDescriptor(t, k) {
+            if (!detached) {
+                if (k === "length") {
+                    return { value: length, writable: true, enumerable: false, configurable: false };
+                }
+                const i = parseVectorIndex(k, length);
+                if (i >= 0) {
+                    item(i);
+                }
+            }
+            return Reflect.getOwnPropertyDescriptor(t, k);
+        },
+        ownKeys(t) {
+            detach();
+            return Reflect.ownKeys(t);
+        },
+        set(t, k, v, receiver) {
+            if (receiver === view) {
+                detach();
+            }
+            return Reflect.set(t, k, v, receiver);
+        },
+        defineProperty(t, k, d) {
+            detach();
+            return Reflect.defineProperty(t, k, d);
+        },
+        deleteProperty(t, k) {
+            detach();
+            return Reflect.deleteProperty(t, k);
+        },
+        preventExtensions(t) {
+            detach();
+            return Reflect.preventExtensions(t);
+        },
+        setPrototypeOf(t, p) {
+            detach();
+            return Reflect.setPrototypeOf(t, p);
+        },
+    });
+    return view;
+}
+
+class LiveLifecycleIndex {
+    readonly acc = new RequestLifecycleAccumulator();
+    private readonly positions = new Map<RequestLifecycle, number>();
+    private root: VectorNode | null = null;
+    private level = 0;
+    bad = false;
+
+    extend(events: readonly ObservatoryEvent[]): RequestLifecycle[] {
+        const box = snapshotBacking(events);
+        const data = box !== null ? box.backing : events;
+        const length = box !== null ? box.len : events.length;
+        const acc = this.acc;
+        const keys = createIdentityKeys();
+        const dirty = new Set<number>();
+        try {
+            for (let i = acc.processed; i < length; i += 1) {
+                const e = data[i]!;
+                const before = acc.ordered.length;
+                // Use the actual reducer, including its generation and late-event rules.
+                acc.apply(e, keys);
+                if (acc.ordered.length !== before) {
+                    this.positions.set(acc.ordered[before]!, before);
+                    dirty.add(before);
+                } else if (typeof e.request_id === "string" && e.request_id !== "" && phaseOfRequestEvent(e) !== null) {
+                    const rec = acc.latestByBase.get(keys.request(keys.stream(e), e.request_id));
+                    if (rec !== undefined) {
+                        const pos = this.positions.get(rec);
+                        if (pos !== undefined) {
+                            dirty.add(pos);
+                        }
+                    }
+                }
+            }
+            if (dirty.size > 0) {
+                const stamp = {};
+                for (const i of dirty) {
+                    while (i >= 2 ** (this.level + 5)) {
+                        this.root = { stamp, children: [this.root] };
+                        this.level += 5;
+                    }
+                    const cur = acc.ordered[i]!;
+                    // apply() only appends/splices transitions, never edits an existing transition object.
+                    const version: RequestLifecycle = { ...cur, transitions: cur.transitions.slice() };
+                    this.root = writeVersion(this.root, this.level, i, version, stamp);
+                }
+            }
+            acc.processed = length;
+            return requestView(this.root, this.level, acc.ordered.length);
+        } catch (err) {
+            this.bad = true;
+            throw err;
+        }
+    }
+}
+
+// One persistent-vector index per store history, carried only across pure in-order
+// extensions where `processed <= previousLength`. Drops, smaller stable prefixes,
+// in-place mutations, or failed extensions decline transfer and rebuild cleanly.
+const liveIndexes = new HistoryIndexCache<LiveLifecycleIndex>(
+    (idx, _next, change) => !idx.bad && isPureExtension(change) && idx.acc.processed <= change.previousLength,
 );
 
 /** The derived lifecycles of an ordered array, for as long as the array is unchanged. */
@@ -354,9 +533,10 @@ onPrefixExtended((previous, next) => {
 /**
  * Derives isolated per-request lifecycles in replay order.
  *
- * Immutable ordered arrays from `SessionStore` / `orderEvents` share a cached
- * incremental accumulator; arbitrary caller arrays are ordered safely without
- * mutating the input.
+ * Immutable ordered arrays from `SessionStore` / `orderEvents` publish dirty records
+ * into a 32-way persistent vector (`O(Delta E + D * (64 + log_32 R))`) and clone
+ * individual records + transitions lazily on caller access; arbitrary caller arrays
+ * are ordered safely without mutating the input.
  */
 export function deriveRequestLifecycles(events: readonly ObservatoryEvent[]): RequestLifecycle[] {
     if (!isOrdered(events)) {
@@ -367,14 +547,15 @@ export function deriveRequestLifecycles(events: readonly ObservatoryEvent[]): Re
     }
     let snapshot = snapshots.get(events);
     if (snapshot === undefined) {
-        let acc = accumulators.get(events);
-        if (acc === undefined || acc.processed > events.length) {
-            // None yet, or a later array of the history took it past this one's end.
-            acc = new RequestLifecycleAccumulator();
-            accumulators.set(events, acc);
+        const box = snapshotBacking(events);
+        const eventsLength = box !== null ? box.len : events.length;
+        let idx = liveIndexes.get(events);
+        if (idx === undefined || idx.bad || idx.acc.processed > eventsLength) {
+            // None yet, failed earlier extension, or a later array took it past this one's end.
+            idx = new LiveLifecycleIndex();
+            liveIndexes.set(events, idx);
         }
-        acc.extend(events);
-        snapshot = acc.snapshot();
+        snapshot = idx.extend(events);
         snapshots.set(events, snapshot);
     }
     return snapshot;
