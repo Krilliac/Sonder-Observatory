@@ -28,6 +28,10 @@ export interface ExportSensitivity {
     secrets: boolean;
     /** True when any payload exceeded the scan depth or node budget (fail-closed). */
     unverifiedPayloads?: boolean;
+    /** True when events carry unrecognized free-form/textual attributes outside the content-free allowlist. */
+    unrecognizedText?: boolean;
+    /** Number of exported events carrying unrecognized free-form/textual attributes. */
+    unrecognizedTextEvents?: number;
     /** Declared capture policy of the source session(s); "unspecified" if absent. */
     capturePolicy: string;
     /** Number of exported tool events with an unredacted payload. */
@@ -38,6 +42,8 @@ export interface ExportSensitivity {
 
 /** `text_capture` values that mean plaintext is recorded (protocol: "full"; Sonder-Inference: "on"). */
 const FULL_TEXT_POLICIES = new Set(["full", "on", "true"]);
+/** `text_capture` values that explicitly promise content-free telemetry. */
+const CAPTURE_OFF_POLICIES = new Set(["off", "none", "false"]);
 const SESSION_DECLARATIONS = new Set(["session.started", "session.created"]);
 const TOOL_PAYLOAD_KEYS: ReadonlySet<string> = new Set([
     "args",
@@ -125,6 +131,144 @@ const SECRET_KEYS: ReadonlySet<string> = new Set([
     "capability_token",
 ]);
 
+/**
+ * Closed allowlist of content-free structural/telemetry string attribute keys
+ * across Sonder-Inference, Sonder Runtime, Sonder X-ray, and Observatory schemas
+ * (Daybreak #7: fail-closed warning for unrecognized free-form/prose string fields).
+ */
+const CONTENT_FREE_ATTRIBUTE_KEYS: ReadonlySet<string> = new Set([
+    // Session / engine / producer / lifecycle
+    "role",
+    "version",
+    "commit",
+    "platform",
+    "text_capture",
+    "capture_policy",
+    "default_generation_provider",
+    "embedding_provider",
+    "fallbacks",
+    "host",
+    "api_version",
+    "capabilities",
+    "region",
+    "environment",
+    "env",
+    "stream",
+    // Model / backend / hardware / device / X-ray
+    "backend",
+    "backend_hint",
+    "model",
+    "model_id",
+    "model_file",
+    "model_instance_id",
+    "requested_model",
+    "si_model",
+    "si_instance_id",
+    "gguf_name",
+    "architecture",
+    "family",
+    "format",
+    "quantization",
+    "parameter_size",
+    "chat_template",
+    "split_mode",
+    "offload_source",
+    "main_gpu",
+    "device",
+    "device_id",
+    "devices",
+    "kind",
+    "name",
+    "vendor",
+    "luid",
+    "probe",
+    "fit_outcome",
+    "status",
+    "engine",
+    "process_name",
+    "hard_fault_tracing",
+    // Request / route / scheduler / KV / sampling / token / orchestration
+    "surface",
+    "workload",
+    "priority",
+    "sampler",
+    "operation",
+    "provider",
+    "from_provider",
+    "to_provider",
+    "mode",
+    "band",
+    "recommended_tiers",
+    "recommended_devices",
+    "llama_arg_device",
+    "fanout_scope",
+    "outcome",
+    "stop",
+    "stop_reason",
+    "terminal_status",
+    "reason_code",
+    "error_code",
+    "code",
+    "severity",
+    "source",
+    "scope",
+    "action",
+    "budget",
+    "level",
+    "unit",
+    "probability_basis",
+    "kv_tile_quant",
+    "type_k",
+    "type_v",
+    "k_type",
+    "v_type",
+    "delivery",
+    "state",
+    "request_id",
+    "parent_request_id",
+    "run_id",
+    "session_id",
+    "agent_id",
+    "child_id",
+    "parent",
+    "delegation_id",
+    "compaction_id",
+    "task_id",
+    "task_hash",
+    "args_hash",
+    "tool",
+    "tool_call_id",
+    "target",
+    "op_type",
+    "operator",
+    "layer",
+    "ctx",
+    "tensor",
+    "tensors",
+    "group",
+    "type",
+    "dedicated_bytes",
+    "shared_bytes",
+    "shared_baseline_bytes",
+    "spill_threshold_bytes",
+    "ignored_bytes",
+]);
+
+const ADDITIVE_STRUCTURAL_KEYS: ReadonlySet<string> = new Set([
+    "region",
+    "reason",
+    "env",
+    "environment",
+    "cluster",
+    "zone",
+    "arch",
+    "os",
+    "host",
+]);
+
+const MAX_STRUCTURAL_STRING_LENGTH = 256;
+const SHORT_STRUCTURAL_TOKEN = /^[A-Za-z0-9_.:/-]{1,32}$/;
+
 const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
     /\bBearer\s+(?!\[redacted\])[A-Za-z0-9._~+/=-]{8,}/i,
     /\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}\b/,
@@ -184,10 +328,51 @@ function isNonCountToolCalls(value: unknown): boolean {
     return true;
 }
 
-function inspectEventSensitivity(e: ObservatoryEvent): {
+/** True when `normalizedKey` is an allowlisted structural/diagnostic string attribute on event `e`. */
+function isAllowedAttributeStringKey(e: ObservatoryEvent, normalizedKey: string): boolean {
+    if (CONTENT_FREE_ATTRIBUTE_KEYS.has(normalizedKey)) {
+        return true;
+    }
+    const t = e.event_type;
+    if (normalizedKey === "description") {
+        return t === "backend.registered";
+    }
+    if (normalizedKey === "message") {
+        return t === "backend.warning" || t.endsWith(".failed") || t.endsWith(".error");
+    }
+    if (normalizedKey === "error") {
+        return t === "backend.warning" || t.endsWith(".failed") || t.endsWith(".error") || t === "error.raised";
+    }
+    if (normalizedKey === "reason") {
+        return (
+            t.startsWith("route.") ||
+            t.startsWith("retry.") ||
+            t.startsWith("kv.") ||
+            t.startsWith("scheduler.") ||
+            t === "telemetry.dropped" ||
+            t.endsWith(".ended") ||
+            t.endsWith(".cancelled") ||
+            t.endsWith(".failed")
+        );
+    }
+    if (normalizedKey === "note") {
+        return t === "session.started" && e.producer?.synthetic === true;
+    }
+    return false;
+}
+
+function isSafeStructuralStringValue(value: string): boolean {
+    return value.length <= MAX_STRUCTURAL_STRING_LENGTH && !/[\r\n]/.test(value);
+}
+
+function inspectEventSensitivity(
+    e: ObservatoryEvent,
+    strictCaptureOff: boolean,
+): {
     text: boolean;
     toolPayload: boolean;
     secret: boolean;
+    unrecognizedText: boolean;
     truncated: boolean;
 } {
     const isToolEvent = e.event_type.startsWith("tool.");
@@ -197,7 +382,10 @@ function inspectEventSensitivity(e: ObservatoryEvent): {
     let text = false;
     let toolPayload = false;
     let secret = false;
+    let unrecognizedText = false;
     let truncated = false;
+
+    const allFlagged = (): boolean => text && toolPayload && secret && unrecognizedText;
 
     const scanString = (value: unknown): void => {
         if (!secret && typeof value === "string" && containsSecretValue(value)) {
@@ -205,32 +393,68 @@ function inspectEventSensitivity(e: ObservatoryEvent): {
         }
     };
 
-    const checkEntry = (rawKey: string, v: unknown, depth: number, inAttributes: boolean): void => {
+    const checkStringUnderKey = (k: string, str: string, inAttributesTree: boolean): void => {
+        if (isRedacted(str)) {
+            return;
+        }
+        if (inAttributesTree) {
+            if (!isAllowedAttributeStringKey(e, k) || !isSafeStructuralStringValue(str)) {
+                unrecognizedText = true;
+            }
+            return;
+        }
+        // Additive envelope properties on root, producer, or sampling:
+        if (ADDITIVE_STRUCTURAL_KEYS.has(k) && isSafeStructuralStringValue(str)) {
+            return;
+        }
+        if (strictCaptureOff || !SHORT_STRUCTURAL_TOKEN.test(str)) {
+            unrecognizedText = true;
+        }
+    };
+
+    const checkEntry = (
+        rawKey: string,
+        v: unknown,
+        depth: number,
+        inAttributesRoot: boolean,
+        inAttributesTree: boolean,
+    ): void => {
         const k = normalizeKey(rawKey);
         if (!secret && SECRET_KEYS.has(k) && !isRedacted(v)) {
             secret = true;
         }
-        if (!text) {
-            const exemptMessages = inAttributes && depth === 0 && k === "messages" && isInferenceChatMessageCount(e);
-            if (!exemptMessages && (TEXT_KEYS.has(k) || (depth === 0 && isTextFieldEvent && k === "text")) && !isRedacted(v)) {
-                text = true;
-            }
+        let flaggedKnownTextOrTool = false;
+        const exemptMessages = inAttributesRoot && depth === 0 && k === "messages" && isInferenceChatMessageCount(e);
+        if (!exemptMessages && (TEXT_KEYS.has(k) || (depth === 0 && isTextFieldEvent && k === "text")) && !isRedacted(v)) {
+            text = true;
+            flaggedKnownTextOrTool = true;
         }
-        if (!toolPayload) {
-            if ((isToolEvent && TOOL_PAYLOAD_KEYS.has(k) && !isRedacted(v)) || (k === "tool_calls" && isNonCountToolCalls(v))) {
-                toolPayload = true;
-            }
+        if ((isToolEvent && TOOL_PAYLOAD_KEYS.has(k) && !isRedacted(v)) || (k === "tool_calls" && isNonCountToolCalls(v))) {
+            toolPayload = true;
+            flaggedKnownTextOrTool = true;
         }
-        visit(v, depth + 1, false);
+        if (!unrecognizedText && !flaggedKnownTextOrTool && typeof v === "string") {
+            checkStringUnderKey(k, v, inAttributesTree);
+        }
+        visit(v, depth + 1, false, inAttributesTree, flaggedKnownTextOrTool ? null : k);
     };
 
-    const visit = (value: unknown, depth: number, inAttributes: boolean): void => {
-        if (text && toolPayload && secret) {
+    const visit = (
+        value: unknown,
+        depth: number,
+        inAttributesRoot: boolean,
+        inAttributesTree: boolean,
+        enclosingKey: string | null,
+    ): void => {
+        if (allFlagged()) {
             return;
         }
         if (typeof value === "string") {
             if (!secret && containsSecretValue(value)) {
                 secret = true;
+            }
+            if (!unrecognizedText && enclosingKey !== null) {
+                checkStringUnderKey(enclosingKey, value, inAttributesTree);
             }
             return;
         }
@@ -249,8 +473,8 @@ function inspectEventSensitivity(e: ObservatoryEvent): {
 
         if (Array.isArray(value)) {
             for (let i = 0; i < value.length; i += 1) {
-                visit(value[i], depth + 1, false);
-                if (text && toolPayload && secret) {
+                visit(value[i], depth + 1, false, inAttributesTree, enclosingKey);
+                if (allFlagged()) {
                     return;
                 }
             }
@@ -258,15 +482,15 @@ function inspectEventSensitivity(e: ObservatoryEvent): {
         }
 
         for (const [rawKey, v] of Object.entries(value as Record<string, unknown>)) {
-            checkEntry(rawKey, v, depth, inAttributes);
-            if (text && toolPayload && secret) {
+            checkEntry(rawKey, v, depth, inAttributesRoot, inAttributesTree);
+            if (allFlagged()) {
                 return;
             }
         }
     };
 
     const visitAdditive = (obj: Record<string, unknown>, knownKeys: ReadonlySet<string>): void => {
-        if ((text && toolPayload && secret) || seen.has(obj)) {
+        if (allFlagged() || seen.has(obj)) {
             return;
         }
         seen.add(obj);
@@ -274,8 +498,8 @@ function inspectEventSensitivity(e: ObservatoryEvent): {
             if (knownKeys.has(rawKey)) {
                 continue;
             }
-            checkEntry(rawKey, v, 0, false);
-            if (text && toolPayload && secret) {
+            checkEntry(rawKey, v, 0, false, false);
+            if (allFlagged()) {
                 return;
             }
         }
@@ -298,7 +522,7 @@ function inspectEventSensitivity(e: ObservatoryEvent): {
         scanString(e.producer.stream);
     }
 
-    visit(e.attributes, 0, true);
+    visit(e.attributes, 0, true, true, null);
     visitAdditive(e as Record<string, unknown>, KNOWN_EVENT_KEYS);
     if (e.producer && typeof e.producer === "object") {
         visitAdditive(e.producer as Record<string, unknown>, KNOWN_PRODUCER_KEYS);
@@ -306,7 +530,7 @@ function inspectEventSensitivity(e: ObservatoryEvent): {
     if (e.sampling && typeof e.sampling === "object") {
         visitAdditive(e.sampling as Record<string, unknown>, KNOWN_SAMPLING_KEYS);
     }
-    return { text, toolPayload, secret, truncated };
+    return { text, toolPayload, secret, unrecognizedText, truncated };
 }
 
 /**
@@ -324,6 +548,8 @@ export function declaredCapturePolicy(events: readonly ObservatoryEvent[]): stri
             policies.add(tc);
         } else if (tc === true) {
             policies.add("full");
+        } else if (tc === false) {
+            policies.add("off");
         } else if (typeof e.attributes.capture_policy === "string" && e.attributes.capture_policy.trim() !== "") {
             policies.add(e.attributes.capture_policy);
         }
@@ -333,18 +559,22 @@ export function declaredCapturePolicy(events: readonly ObservatoryEvent[]): stri
 
 /**
  * Checks whether exporting `range` of `events` would carry full text, tool
- * payloads, or embedded secrets. The capture policy is session-wide, so it is
- * read from all `events` even when the range excludes the session-start event.
+ * payloads, unrecognized textual attributes, or embedded secrets. The capture
+ * policy is session-wide, so it is read from all `events` even when the range
+ * excludes the session-start event.
  */
 export function assessExportSensitivity(events: readonly ObservatoryEvent[], range: ExportRange = {}): ExportSensitivity {
     const capturePolicy = declaredCapturePolicy(events);
+    const policyParts = capturePolicy.split(",").map((p) => p.trim().toLowerCase());
+    const strictCaptureOff = policyParts.some((p) => CAPTURE_OFF_POLICIES.has(p));
     const selected = filterEvents(events, range);
-    let fullText = capturePolicy.split(",").some((p) => FULL_TEXT_POLICIES.has(p.trim().toLowerCase()));
+    let fullText = policyParts.some((p) => FULL_TEXT_POLICIES.has(p));
     let toolPayloadEvents = 0;
     let secretEvents = 0;
+    let unrecognizedTextEvents = 0;
     let unverifiedPayloads = false;
     for (const e of selected) {
-        const hit = inspectEventSensitivity(e);
+        const hit = inspectEventSensitivity(e, strictCaptureOff);
         if (!fullText && hit.text) {
             fullText = true;
         }
@@ -354,17 +584,22 @@ export function assessExportSensitivity(events: readonly ObservatoryEvent[], ran
         if (hit.secret) {
             secretEvents += 1;
         }
+        if (hit.unrecognizedText) {
+            unrecognizedTextEvents += 1;
+        }
         if (hit.truncated) {
             unverifiedPayloads = true;
         }
     }
     const toolPayloads = toolPayloadEvents > 0;
     const secrets = secretEvents > 0;
+    const unrecognizedText = unrecognizedTextEvents > 0;
     return {
-        sensitive: fullText || toolPayloads || secrets || unverifiedPayloads,
+        sensitive: fullText || toolPayloads || secrets || unrecognizedText || unverifiedPayloads,
         fullText,
         toolPayloads,
         secrets,
+        ...(unrecognizedText ? { unrecognizedText: true, unrecognizedTextEvents } : {}),
         ...(unverifiedPayloads ? { unverifiedPayloads: true } : {}),
         capturePolicy,
         toolPayloadEvents,
@@ -403,6 +638,15 @@ export function sensitiveExportWarning(a: ExportSensitivity): SensitiveExportWar
     if (a.secrets) {
         items.push(`${a.secretEvents} event${a.secretEvents === 1 ? "" : "s"} appear to contain credentials, tokens, or secret keys.`);
     }
+    if (a.unrecognizedText) {
+        const count = a.unrecognizedTextEvents ?? 1;
+        items.push(
+            a.capturePolicy !== "unspecified" &&
+                !a.capturePolicy.split(",").some((policy) => FULL_TEXT_POLICIES.has(policy.trim().toLowerCase()))
+                ? `The session declares text capture "${safePolicy}", but ${count} event${count === 1 ? "" : "s"} carry unrecognized text attributes that may contain private prose.`
+                : `${count} event${count === 1 ? "" : "s"} carry unrecognized text attributes outside the content-free telemetry allowlist.`,
+        );
+    }
     if (a.unverifiedPayloads) {
         items.push("Some event payloads exceeded the sensitivity scan depth or node budget and could not be verified clean.");
     }
@@ -413,7 +657,7 @@ export function sensitiveExportWarning(a: ExportSensitivity): SensitiveExportWar
 /** Thrown by exportSession() for a sensitive export without `acknowledgeSensitive`. Nothing was written. */
 export class SensitiveExportError extends Error {
     constructor(readonly assessment: ExportSensitivity) {
-        super("Export refused: the session contains sensitive data (full text, tool payloads, or secrets); confirm the warning first");
+        super("Export refused: the session contains sensitive data (full text, tool payloads, unrecognized text attributes, or secrets); confirm the warning first");
         this.name = "SensitiveExportError";
     }
 }

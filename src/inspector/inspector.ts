@@ -122,11 +122,26 @@ export function renderInspector(
         if (sharedPrefix.coalescedAgents > 0) {
             sharedPrefixRows.push(["coalesced_agents", String(sharedPrefix.coalescedAgents)]);
         }
+        if (sharedPrefix.cumulativeCoalescedAgentSteps !== undefined && sharedPrefix.cumulativeCoalescedAgentSteps > 0) {
+            sharedPrefixRows.push(["cumulative_coalesced_agent_steps", String(sharedPrefix.cumulativeCoalescedAgentSteps)]);
+        }
         if (sharedPrefix.sharedPrefixTokens !== null) {
             sharedPrefixRows.push(["shared_prefix_tokens", String(sharedPrefix.sharedPrefixTokens)]);
         }
         if (sharedPrefix.kvBytesSaved > 0) {
             sharedPrefixRows.push(["kv_bytes_saved", `${fmtCompactBytes(sharedPrefix.kvBytesSaved)} (${sharedPrefix.kvBytesSaved} B)`]);
+        }
+        if (sharedPrefix.executedSavedKvBytes !== undefined && sharedPrefix.executedSavedKvBytes > 0) {
+            sharedPrefixRows.push([
+                "executed_saved_kv_bytes",
+                `${fmtCompactBytes(sharedPrefix.executedSavedKvBytes)} (${sharedPrefix.executedSavedKvBytes} B)`,
+            ]);
+        }
+        if (sharedPrefix.plannedSavedKvBytes !== undefined && sharedPrefix.plannedSavedKvBytes > 0) {
+            sharedPrefixRows.push([
+                "planned_saved_kv_bytes",
+                `${fmtCompactBytes(sharedPrefix.plannedSavedKvBytes)} (${sharedPrefix.plannedSavedKvBytes} B)`,
+            ]);
         }
         if (sharedPrefix.coalescedSteps > 0) {
             sharedPrefixRows.push(["coalesced_steps", String(sharedPrefix.coalescedSteps)]);

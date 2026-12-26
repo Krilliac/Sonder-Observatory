@@ -305,7 +305,8 @@ describe("Shared-Prefix Multi-Agent GQA KV Coalescing aggregation & UI surfacing
         );
         expect(state.summary()).toEqual({
             coalescedAgents: 6,
-            peakCoalescedAgents: 8,
+            // Simultaneous combined peak: Model 1 peaked at 6, settled to 4, then Model 2 added 2 (4 + 2 = 6):
+            peakCoalescedAgents: 6,
             sharedPrefixTokens: 2048,
             kvBytesSaved: 14 * 1024 * 1024,
             coalescedSteps: 50,
@@ -375,6 +376,7 @@ describe("Shared-Prefix Multi-Agent GQA KV Coalescing aggregation & UI surfacing
         expect(pool.sharedPrefix).toEqual({
             coalescedAgents: 4,
             peakCoalescedAgents: 4,
+            cumulativeCoalescedAgentSteps: 4,
             sharedPrefixTokens: 2048,
             // Gauge (12 MiB) and earlier step delta (8 MiB) deduplicate via Math.max, never double-counting to 20 MiB:
             kvBytesSaved: 12 * 1024 * 1024,
@@ -383,7 +385,8 @@ describe("Shared-Prefix Multi-Agent GQA KV Coalescing aggregation & UI surfacing
             kvTileQuant: "KVarN-Q8_0",
         });
 
-        const expectedReadout = "shared-prefix coalescing: 4 agents · 2048 prefix tokens · 12.00 MiB KV saved · 48 steps · KVarN-Q8_0";
+        const expectedReadout =
+            "shared-prefix coalescing: 4 agents · 2048 prefix tokens · 12.00 MiB KV saved · 48 steps · 4 agent-steps · KVarN-Q8_0";
         expect(formatSharedPrefixReadout(pool.sharedPrefix!)).toBe(expectedReadout);
         expect(fmtCompactBytes(12 * 1024 * 1024)).toBe("12.00 MiB");
 

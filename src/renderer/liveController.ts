@@ -351,11 +351,16 @@ export class LiveController {
      * A failing disconnect does not leave the caller hanging: it logs/records the error via `.catch(...)`
      * and settles like a successful one.
      */
+    /** Re-binds active live producer sinks after a live-preserving store reset. */
+    rebindLiveGeneration(): void {
+        this.manager.rebindLiveGeneration?.();
+    }
+
     afterLiveStopped(load: () => void, abandoned?: () => void): void {
         this.closed.clear();
         this.inputs.clear();
         liveNodesByStore.set(this.store, []);
-        if (this.manager.list().length === 0) {
+        if (this.manager.list().length === 0 && !(this.manager.hasPendingShutdowns?.() ?? false)) {
             load();
             return;
         }

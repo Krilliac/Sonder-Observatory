@@ -13,8 +13,7 @@
 import type { ObservatoryEvent } from "../protocol/events";
 import { outputTokenCount, producerInstance } from "../query/attributes";
 import { eventCopyGate, isSharedPrefixEventType, SharedPrefixStreamState } from "../query/sharedPrefix";
-import { streamKey } from "../replay/order";
-import { scopedRequestKey, scopedSessionKey, streamNameAndNode, tupleKey } from "../query/identity";
+import { createIdentityKeys, scopedSessionKey, streamNameAndNode, tupleKey } from "../query/identity";
 import { createLoadedModels, createMemoryLinks, inferenceLinks, type LoadedModel } from "../focus/focus";
 import { captureAllowsText, emptyFacts, higherLevel, isRuntime, producerCapabilities, type StreamFacts } from "./capabilities";
 import {
@@ -343,6 +342,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     const nowNs = options.nowNs ?? last?.mono_ns ?? null;
     const windowStart = nowNs === null ? 0 : nowNs - RATE_WINDOW_MS * 1e6;
 
+    const identityKeys = createIdentityKeys();
     const facts = new Map<string, StreamFacts>();
     /** All request entities by canonical entity id (including distinct generations of a reused request_id). */
     const requests = new Map<string, RequestWork>();
@@ -380,8 +380,24 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     const omittedOperatorIds = new Set<string>();
     /** True once a left-out operator could not be remembered (MAX_OMITTED_ID_TRACK): the count is a lower bound from then on. */
     let omittedOperatorOverflow = false;
-    const chunks: ChunkEntity[] = [];
-    const tokens: TokenCandidates[] = [];
+    const chunkRing = new Array<ChunkEntity | undefined>(MAX_CHUNKS);
+    let chunkHead = 0;
+    let chunkCount = 0;
+    const pushChunk = (chunk: ChunkEntity): void => {
+        if (chunkCount < MAX_CHUNKS) {
+            chunkRing[(chunkHead + chunkCount) % MAX_CHUNKS] = chunk;
+            chunkCount += 1;
+        } else {
+            chunkRing[chunkHead] = chunk;
+            chunkHead = (chunkHead + 1) % MAX_CHUNKS;
+        }
+    };
+
+    const TOKEN_RING_CAP = MAX_TOKENS * 2 + 1;
+    const tokenRing = new Array<TokenCandidates | undefined>(TOKEN_RING_CAP);
+    const tokenKeyRing = new Array<string | undefined>(TOKEN_RING_CAP);
+    let tokenHead = 0;
+    let tokenCount = 0;
     let synthetic = false;
     /** Token candidates by request and generated-token index, so a token event and its candidates event meet. */
     const tokenByKey = new Map<string, TokenCandidates>();
@@ -409,14 +425,21 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 ns: e.mono_ns,
             };
             tokenByKey.set(key, token);
-            tokens.push(token);
-            if (tokens.length > MAX_TOKENS * 2) {
-                for (const old of tokens.splice(0, tokens.length - MAX_TOKENS)) {
-                    for (const [k, v] of tokenByKey) {
-                        if (v === old) {
-                            tokenByKey.delete(k);
-                        }
+            const writeIdx = (tokenHead + tokenCount) % TOKEN_RING_CAP;
+            tokenRing[writeIdx] = token;
+            tokenKeyRing[writeIdx] = key;
+            tokenCount += 1;
+            if (tokenCount > MAX_TOKENS * 2) {
+                while (tokenCount > MAX_TOKENS) {
+                    const oldKey = tokenKeyRing[tokenHead]!;
+                    const oldTok = tokenRing[tokenHead]!;
+                    tokenKeyRing[tokenHead] = undefined;
+                    tokenRing[tokenHead] = undefined;
+                    if (tokenByKey.get(oldKey) === oldTok) {
+                        tokenByKey.delete(oldKey);
                     }
+                    tokenHead = (tokenHead + 1) % TOKEN_RING_CAP;
+                    tokenCount -= 1;
                 }
             }
         }
@@ -553,7 +576,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             break;
         }
         const t = e.event_type;
-        const stream = streamKey(e);
+        const stream = identityKeys.stream(e);
         const f = factsFor(e, stream);
         synthetic ||= f.synthetic;
         f.level = higherLevel(f.level, e.sampling?.level);
@@ -565,13 +588,13 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         }
         const policy = str(e.attributes.text_capture);
         if (policy && (t === "session.created" || t === "session.started" || t === "engine.started")) {
-            streamPolicy.set(scopedSessionKey(stream, e.session_id), policy);
+            streamPolicy.set(identityKeys.session(stream, e.session_id), policy);
             f.textCapture = f.textCapture && f.textCapture !== policy ? `${f.textCapture},${policy}` : policy;
         }
         if (t === "session.created") {
             const m = str(e.attributes.model);
             if (m) {
-                sessionModel.set(scopedSessionKey(stream, e.session_id), m);
+                sessionModel.set(identityKeys.session(stream, e.session_id), m);
             }
             const b = str(e.attributes.backend);
             if (b) {
@@ -646,7 +669,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             } else if (t === "kv.reused") {
                 pool.reusedTokens += int(e.attributes.tokens) ?? 0;
             } else if (t === "kv.pool.configured") {
-                sharedPrefixStateFor(stream).resetModelById(e.attributes);
+                sharedPrefixStateFor(stream).configureModel(e.attributes);
                 // Sonder Inference physical KV: one event per context created (model load).
                 const phys = physFor(physStateFor(physStates, stream), e);
                 phys.nCtx = int(e.attributes.n_ctx) ?? phys.nCtx;
@@ -866,7 +889,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         const relevant = rid !== null && (staged !== null || t.startsWith("request.") || t.startsWith("kv.") || t.startsWith("scheduler."));
         let requestKey: string | null = null;
         if (relevant) {
-            const baseKey = scopedRequestKey(stream, rid);
+            const baseKey = identityKeys.request(stream, rid);
             const latest = latestRequestByBase.get(baseKey);
             let activeKey = latest ? latest.id : baseKey;
             let w = requests.get(activeKey);
@@ -1013,20 +1036,24 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             } else {
                 f.tokenUnitEvents += 1;
             }
-            const reqKey = rid ? (latestRequestByBase.get(scopedRequestKey(stream, rid!))?.id ?? scopedRequestKey(stream, rid!)) : null;
-            const req = reqKey ? requests.get(reqKey) : undefined;
+            const reqKey = rid
+                ? (requestKey ??
+                  latestRequestByBase.get(identityKeys.request(stream, rid))?.id ??
+                  identityKeys.request(stream, rid))
+                : null;
+            const req = rid ? (rw ?? (reqKey ? requests.get(reqKey) : undefined)) : undefined;
             if (req) {
                 req.entity.outputEvents += 1;
             }
             const rawText = typeof e.attributes.text === "string" ? e.attributes.text : null;
-            const policy = streamPolicy.get(scopedSessionKey(stream, e.session_id)) ?? f.textCapture;
+            const policy = streamPolicy.get(identityKeys.session(stream, e.session_id)) ?? f.textCapture;
             const allowed = rawText !== null && captureAllowsText(policy);
             if (allowed) {
                 f.textEvents += 1;
             }
             const probability = prob(e.attributes.probability);
             const copyGate = eventCopyGate(e);
-            chunks.push({
+            pushChunk({
                 id: `chunk:${e.event_id}`,
                 eventId: e.event_id,
                 requestEntityId: req ? req.entity.id : null,
@@ -1042,9 +1069,6 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 textWithheld: rawText !== null && !allowed,
                 ns: e.mono_ns,
             });
-            if (chunks.length > MAX_CHUNKS * 2) {
-                chunks.splice(0, chunks.length - MAX_CHUNKS);
-            }
             // Ridge facts of the event's group: one more output event since its newest candidates event (arrival
             // order only, no index comparison), and, within a request, the highest index the output has reached.
             const outputFacts = ridgeFactsFor(ridgeKeyOf(e, stream, reqKey));
@@ -1084,18 +1108,23 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 token.ns = e.mono_ns;
             }
         } else if (t === "inference.sampling.candidates") {
-            const policy = streamPolicy.get(scopedSessionKey(stream, e.session_id)) ?? f.textCapture;
+            const policy = streamPolicy.get(identityKeys.session(stream, e.session_id)) ?? f.textCapture;
             const alternatives = readAlternatives(e.attributes.candidates, captureAllowsText(policy));
             // Ridge facts count every candidates event of the group, readable or not (the lookup has no side effect).
-            const candidatesReqKey = rid ? (latestRequestByBase.get(scopedRequestKey(stream, rid!))?.id ?? scopedRequestKey(stream, rid!)) : null;
-            const candidatesFacts = ridgeFactsFor(ridgeKeyOf(e, stream, candidatesReqKey));
+            const candidatesReqKey = rid
+                ? (requestKey ??
+                  latestRequestByBase.get(identityKeys.request(stream, rid))?.id ??
+                  identityKeys.request(stream, rid))
+                : null;
+            const ridgeKey = ridgeKeyOf(e, stream, candidatesReqKey);
+            const candidatesFacts = ridgeFactsFor(ridgeKey);
             candidatesFacts.events += 1;
             candidatesFacts.outputEventsAfter = 0;
             if (alternatives !== null) {
                 candidatesFacts.readable += 1;
                 f.alternativeEvents += 1;
-                const reqKey = rid ? (latestRequestByBase.get(scopedRequestKey(stream, rid!))?.id ?? scopedRequestKey(stream, rid!)) : null;
-                const req = reqKey ? requests.get(reqKey) : undefined;
+                const reqKey = candidatesReqKey;
+                const req = rid ? (rw ?? (reqKey ? requests.get(reqKey) : undefined)) : undefined;
                 if (req) {
                     req.alternativeEvents += 1;
                 }
@@ -1114,7 +1143,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                     f.copyGateEvents += 1;
                     token.cplmCopyGate = candCopyGate;
                 }
-                ridgeAdd(ridgeKeyOf(e, stream, reqKey), rid ?? "", e, token, policy ?? null);
+                ridgeAdd(ridgeKey, rid ?? "", e, token, policy ?? null);
             }
         }
     }
@@ -1204,10 +1233,20 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     const omittedActive = allActive.length - keepActive.size;
     const omittedFinished = allFinished.length - keepFinished.size;
     const requestList = allRequests.filter((r) => keepActive.has(r) || keepFinished.has(r));
-    for (const c of chunks) {
+    const chunks: ChunkEntity[] = new Array(chunkCount);
+    for (let i = 0; i < chunkCount; i += 1) {
+        const c = chunkRing[(chunkHead + i) % MAX_CHUNKS]!;
         if (c.requestEntityId) {
             c.laneKey = requests.get(c.requestEntityId)?.entity.laneKey ?? null;
         }
+        chunks[i] = c;
+    }
+
+    const keptTokenCount = Math.min(tokenCount, MAX_TOKENS);
+    const tokenStartOffset = tokenCount - keptTokenCount;
+    const tokens: TokenCandidates[] = new Array(keptTokenCount);
+    for (let i = 0; i < keptTokenCount; i += 1) {
+        tokens[i] = tokenRing[(tokenHead + tokenStartOffset + i) % TOKEN_RING_CAP]!;
     }
 
     // ----- Runtime turn -> Inference request (parent_request_id = Runtime request_id)
@@ -1462,13 +1501,13 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         ...(omittedOperators > 0 ? { omittedOperators } : {}),
         ...(omittedOperators > 0 && omittedOperatorOverflow ? { omittedOperatorsAtLeast: true } : {}),
         ...(omittedLanes > 0 ? { omittedLanes } : {}),
-        chunks: chunks.slice(-MAX_CHUNKS),
+        chunks,
         kvPools: [...kv.values()].sort((a, b) => a.nodeId.localeCompare(b.nodeId) || a.stream.localeCompare(b.stream)),
         layers: [...layers.values()].sort(layerOrder),
         operators: [...operators.values()].sort(
             (a, b) => a.stream.localeCompare(b.stream) || (a.layer ?? -1) - (b.layer ?? -1) || a.operator.localeCompare(b.operator),
         ),
-        tokens: tokens.slice(-MAX_TOKENS),
+        tokens,
         tokenRidge,
         tokenRidgeKey: defaultSource ? defaultKey : null,
         tokenRidgeSources,

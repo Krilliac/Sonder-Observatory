@@ -374,6 +374,8 @@ interface Entry {
     client: LiveIngestClient | null;
     unsubscribe: (() => void) | null;
     removed: boolean;
+    /** Originating `SessionStore.generation` bound when this producer's live stream opened. */
+    storeGeneration?: number;
     /** Normalized bearer token this connection was created with. */
     token: string | undefined;
     /** Rate limit state for identity-triggered re-polls. */
@@ -570,12 +572,36 @@ export class LiveConnectionManager {
     private readonly store: SessionStore;
     private readonly options: LiveConnectionManagerOptions;
     private readonly entries = new Map<string, Entry>();
+    private readonly pendingRemovals = new Set<Promise<void>>();
     private readonly listeners = new Set<(connections: readonly ProducerConnection[]) => void>();
     private counter = 0;
 
     constructor(store: SessionStore, options: LiveConnectionManagerOptions = {}) {
         this.store = store;
         this.options = options;
+    }
+
+    private isOwnedActive(entry: Entry): boolean {
+        return !entry.removed && this.entries.get(entry.connection.id) === entry;
+    }
+
+    /** True while any removed producer is still flushing and shutting down its client. */
+    hasPendingShutdowns(): boolean {
+        return this.pendingRemovals.size > 0;
+    }
+
+    /** Re-binds active, non-removed live producers to the store's current generation (e.g. `resetKeepLive`). */
+    rebindLiveGeneration(): void {
+        if (this.store.source !== "live") {
+            return;
+        }
+        const gen = this.store.generation;
+        for (const entry of this.entries.values()) {
+            if (this.isOwnedActive(entry)) {
+                entry.storeGeneration = gen;
+                entry.client?.rebindSinkGeneration();
+            }
+        }
     }
 
     /**
@@ -652,6 +678,9 @@ export class LiveConnectionManager {
         const connectPromise = (async () => {
             try {
                 await Promise.all(removals);
+                if (!this.isOwnedActive(entry)) {
+                    return;
+                }
                 await this.connect(entry, input, token);
             } catch (error) {
                 this.fail(entry, `unexpected error: ${(error as Error)?.message ?? String(error)}`);
@@ -684,21 +713,37 @@ export class LiveConnectionManager {
         const client = entry.client;
         entry.client = null;
         this.entries.delete(id);
-        try {
-            if (client) {
-                await client.stop();
-                // The status listener was detached before stop(), so take the post-flush status from the client.
-                entry.connection.status = client.status;
+        const shutdown = (async () => {
+            try {
+                if (client) {
+                    await client.stop();
+                    // The status listener was detached before stop(), so take the post-flush status from the client.
+                    entry.connection.status = client.status;
+                } else {
+                    entry.connection.status = { ...entry.connection.status, state: "closed", retryInMs: null };
+                }
+            } finally {
+                this.updateSourceLabel();
+                this.notify();
             }
-        } finally {
-            this.updateSourceLabel();
-            this.notify();
-        }
-        return snapshot(entry);
+            return snapshot(entry);
+        })();
+        const settled = shutdown.then(
+            () => undefined,
+            () => undefined,
+        );
+        this.pendingRemovals.add(settled);
+        void settled.finally(() => {
+            this.pendingRemovals.delete(settled);
+        });
+        return shutdown;
     }
 
     async disconnectAll(): Promise<void> {
         const results = await Promise.allSettled([...this.entries.keys()].map((id) => this.remove(id)));
+        while (this.pendingRemovals.size > 0) {
+            await Promise.all([...this.pendingRemovals]);
+        }
         const rejected = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
         if (rejected) {
             throw rejected.reason;
@@ -721,6 +766,9 @@ export class LiveConnectionManager {
     // --- internals ------------------------------------------------------------
 
     private async connect(entry: Entry, input: ProducerEndpointInput, token: string | undefined): Promise<void> {
+        if (!this.isOwnedActive(entry)) {
+            return;
+        }
         const problem = token !== undefined ? tokenProblem(token) : null;
         if (problem !== null) {
             this.fail(entry, problem);
@@ -750,7 +798,7 @@ export class LiveConnectionManager {
             if (retry.abort === abort) {
                 retry.abort = null;
             }
-            if (entry.removed) {
+            if (!this.isOwnedActive(entry)) {
                 return;
             }
             if (!fetched.ok || !fetched.discovery) {
@@ -770,7 +818,7 @@ export class LiveConnectionManager {
                     this.notify();
                     retry.timer = setTimeout(() => {
                         retry.timer = null;
-                        if (!entry.removed) {
+                        if (this.isOwnedActive(entry)) {
                             void this.connect(entry, input, token).catch((error) => {
                                 this.fail(entry, `unexpected error: ${(error as Error)?.message ?? String(error)}`);
                             });
@@ -806,6 +854,9 @@ export class LiveConnectionManager {
             streamUrl = selected.url;
             transport = selected.transport;
         }
+        if (!this.isOwnedActive(entry)) {
+            return;
+        }
         entry.connection.streamUrl = streamUrl;
         // Same checks the client applies in start(), made here so that a
         // refused stream fails before the store is touched.
@@ -818,6 +869,14 @@ export class LiveConnectionManager {
             this.fail(entry, TOKEN_REFUSED_WS);
             return;
         }
+        if (!this.isOwnedActive(entry)) {
+            return;
+        }
+
+        // Only now, with the stream validated and entry still owned & active,
+        // does a non-live store give way to the live session and bind its generation.
+        this.ensureLiveStore(streamUrl);
+        entry.storeGeneration = this.store.generation;
 
         const client = new LiveIngestClient({
             url: streamUrl,
@@ -830,17 +889,27 @@ export class LiveConnectionManager {
             webSocketFactory: this.options.webSocketFactory,
             sink: {
                 append: (events) => {
+                    if (this.store.source !== "live" || this.store.generation !== entry.storeGeneration) {
+                        return;
+                    }
                     this.store.append(events);
-                    this.observeIdentity(entry, events);
+                    if (this.isOwnedActive(entry)) {
+                        this.observeIdentity(entry, events);
+                    }
                     this.options.onAppend?.(this.store);
                 },
-                addRejected: (lines) => this.store.addRejected(lines),
+                addRejected: (lines) => {
+                    if (this.store.source !== "live" || this.store.generation !== entry.storeGeneration) {
+                        return;
+                    }
+                    this.store.addRejected(lines);
+                },
             },
         });
         entry.client = client;
         let prevState: string = "idle";
         entry.unsubscribe = client.subscribe((status) => {
-            if (!entry.removed) {
+            if (this.isOwnedActive(entry)) {
                 if (status.state === "failed" || status.state === "closed") {
                     this.stopHealthPoll(entry, true);
                     entry.nodeRefresh = undefined;
@@ -865,10 +934,12 @@ export class LiveConnectionManager {
                 this.notify();
             }
         });
-        // Only now, with the stream about to open, does a non-live store (a
-        // loaded recording or fixture) give way to the live session: a failed
-        // or refused add() leaves whatever the viewer had loaded untouched.
-        this.ensureLiveStore(streamUrl);
+        if (!this.isOwnedActive(entry)) {
+            entry.unsubscribe?.();
+            entry.unsubscribe = null;
+            entry.client = null;
+            return;
+        }
         this.updateSourceLabel();
         client.start();
     }
@@ -946,6 +1017,20 @@ export class LiveConnectionManager {
                     void this.refreshNode(entry);
                 }
             }
+            if (poll.expiryTimer) {
+                clearTimeout(poll.expiryTimer);
+            }
+            poll.expiryTimer = setTimeout(() => {
+                poll.expiryTimer = null;
+                if (!this.isOwnedActive(entry) || entry.healthPoll !== poll) {
+                    return;
+                }
+                if (entry.connection.healthFresh === true) {
+                    entry.connection.healthFresh = false;
+                    this.notify();
+                }
+            }, healthSnapshotMaxAgeMs(this.options.discoveryTimeoutMs));
+            (poll.expiryTimer as { unref?: () => void }).unref?.();
             if (repoll) {
                 void this.pollHealth(entry);
                 return;
@@ -956,14 +1041,6 @@ export class LiveConnectionManager {
                     return; // older server: no scheduler block, so no re-polling
                 }
             }
-            if (poll.expiryTimer) {
-                clearTimeout(poll.expiryTimer);
-            }
-            poll.expiryTimer = setTimeout(() => {
-                entry.connection.healthFresh = false;
-                this.notify();
-            }, healthSnapshotMaxAgeMs(this.options.discoveryTimeoutMs));
-            (poll.expiryTimer as { unref?: () => void }).unref?.();
         } else {
             if (!healthMismatch) {
                 poll.failures += 1;

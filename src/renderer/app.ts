@@ -606,6 +606,7 @@ export class ObservatoryApp {
                 },
                 resetKeepLive: () => {
                     this.resetToStart("live", this.store.sourceLabel);
+                    this.live.rebindLiveGeneration();
                     this.notices = ["Close session: the earlier live events were discarded because a producer was connected meanwhile."];
                     this.render();
                 },

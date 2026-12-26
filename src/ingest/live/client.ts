@@ -39,6 +39,13 @@ import {
 export interface LiveIngestSink {
     append(events: readonly ObservatoryEvent[]): void | Promise<void>;
     addRejected?(lines: readonly RejectedLine[]): void;
+    /** Optional session generation counter (e.g. `SessionStore.generation`) used to drop stale post-reset flushes. */
+    readonly generation?: number;
+}
+
+function readSinkGeneration(sink: LiveIngestSink): number | null {
+    const gen = sink.generation;
+    return typeof gen === "number" && Number.isFinite(gen) ? gen : null;
 }
 
 export type LiveState = "idle" | "connecting" | "open" | "reconnecting" | "closed" | "failed";
@@ -322,9 +329,11 @@ export class LiveIngestClient {
     private readonly measuresBytes: boolean;
     private gotDataSinceOpen = false;
     private generation = 0;
+    private boundSinkGeneration: number | null;
 
     constructor(options: LiveIngestOptions) {
         this.options = options;
+        this.boundSinkGeneration = readSinkGeneration(options.sink);
         const capacity = options.bufferCapacity ?? 20_000;
         const maxBytes = options.bufferMaxBytes ?? DEFAULT_BUFFER_MAX_BYTES;
         this.measuresBytes = Number.isFinite(maxBytes);
@@ -402,10 +411,24 @@ export class LiveIngestClient {
             this.kind = endpoint.kind;
         }
         this.stopped = false;
+        this.boundSinkGeneration = readSinkGeneration(this.options.sink);
         // An explicit start is a new retry run; automatic reconnects stay in connect().
         this.failures = 0;
         this.backoff.reset();
         this.connect();
+    }
+
+    /** Re-binds sink generation tracking after an intentional live-preserving store reset. */
+    rebindSinkGeneration(): void {
+        this.boundSinkGeneration = readSinkGeneration(this.options.sink);
+    }
+
+    private isSinkGenerationStale(): boolean {
+        if (this.boundSinkGeneration === null) {
+            return false;
+        }
+        const current = readSinkGeneration(this.options.sink);
+        return current !== null && current !== this.boundSinkGeneration;
     }
 
     /** Closes the connection and stops reconnecting. Buffered events are flushed. */
@@ -1015,7 +1038,8 @@ export class LiveIngestClient {
         const run = async () => {
             const rejected = this.pendingRejected;
             this.pendingRejected = [];
-            if (rejected.length > 0) {
+            const sinkStale = this.isSinkGenerationStale();
+            if (rejected.length > 0 && !sinkStale) {
                 try {
                     this.options.sink.addRejected?.(rejected);
                 } catch (error) {
@@ -1025,7 +1049,7 @@ export class LiveIngestClient {
             // A batch the sink refused goes first, so order is kept and nothing new is drained past it.
             const batch = this.retryBatch ?? this.buffer.drain(this.batchSize);
             this.retryBatch = null;
-            if (batch.length > 0) {
+            if (batch.length > 0 && !this.isSinkGenerationStale()) {
                 try {
                     await this.options.sink.append(batch);
                     this.statusValue.appended += batch.length;
@@ -1044,6 +1068,8 @@ export class LiveIngestClient {
                         this.statusValue.lastError = `sink error: ${message}`;
                     }
                 }
+            } else if (batch.length > 0) {
+                this.sinkFailures = 0;
             }
             this.statusValue.buffered = this.buffer.size;
             this.statusValue.dropped = this.buffer.dropped + this.sinkDropped;

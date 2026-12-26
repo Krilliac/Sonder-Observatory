@@ -1,8 +1,10 @@
 /**
  * Bounded, privacy-safe parsers, state aggregation, and readouts for:
- * 1. Wave-6/7 Shared-Prefix Multi-Agent GQA KV-Read Decode Coalescing telemetry
- *    (`shared_prefix_tokens`, `coalesced_agents`, `kv_bytes_saved`,
- *    `coalesced_steps`, `kv_token_reads_saved`, `kv_tile_quant` incl. `KVarN-Q8_0`),
+ * 1. Wave-6/7/8B Shared-Prefix Multi-Agent GQA KV-Read Decode Coalescing telemetry
+ *    (`active_coalesced_agents` / `coalesced_agents`, `shared_prefix_tokens`,
+ *    `kv_bytes_saved`, `planned_saved_kv_bytes`, `executed_saved_kv_bytes`,
+ *    `coalesced_steps`, `cumulative_coalesced_agent_steps` / `fused_decode_agents`,
+ *    `kv_token_reads_saved`, `kv_tile_quant` incl. `KVarN-Q8_0`),
  * 2. Optional per-token Bifocal / CPLM pointer copy-gate attribution
  *    (`cplm_copy_gate` in `[0, 1]`, pure float scalar — zero raw text or token IDs).
  *
@@ -88,6 +90,14 @@ function clampedSafeAdd(a: number, b: number): number {
     return a + b;
 }
 
+function numericModelId(id: string): number | null {
+    if (id === "" || id === "-") {
+        return null;
+    }
+    const n = Number(id);
+    return Number.isFinite(n) ? n : null;
+}
+
 /**
  * Validates optional per-token `cplm_copy_gate` (`g_t in [0, 1]`).
  * Allows tiny FP32 rounding overshoot up to `1 + 1e-6` (clamped to `1`),
@@ -130,23 +140,30 @@ export function readKvTileQuant(value: unknown): KvTileQuant | null {
 
 /** Validated per-event shared-prefix KV decode coalescing fields. */
 export interface SharedPrefixEventReport {
+    /** Instantaneous concurrent coalesced agents (`active_coalesced_agents` / `coalesced_agents`). */
     coalescedAgents: number | null;
     sharedPrefixTokens: number | null;
     kvBytesSaved: number | null;
     coalescedSteps: number | null;
     kvTokenReadsSaved: number | null;
     kvTileQuant: KvTileQuant | null;
+    /** Cumulative agent-step participations (`cumulative_coalesced_agent_steps` / SI `fused_decode_agents`). */
+    cumulativeCoalescedAgentSteps?: number;
+    /** Planned shared-prefix KV byte savings (`planned_saved_kv_bytes`). */
+    plannedSavedKvBytes?: number;
+    /** Actually executed fused-kernel KV byte savings (`executed_saved_kv_bytes`). */
+    executedSavedKvBytes?: number;
 }
 
 /** Aggregated shared-prefix KV decode coalescing summary for one producer KV pool. */
 export interface KvSharedPrefixStats {
-    /** Latest non-zero coalesced agent count (or 0 if only byte savings were reported). */
+    /** Latest instantaneous active coalesced agent count (0 when only cumulative/byte metrics were reported). */
     coalescedAgents: number;
-    /** Peak coalesced agent count observed across coalesced decode steps/gauges. */
+    /** Peak simultaneous combined active coalesced agent count observed across loaded models. */
     peakCoalescedAgents: number;
     /** Latest shared prefix length in tokens (null when not reported). */
     sharedPrefixTokens: number | null;
-    /** Cumulative KV bandwidth bytes saved by single-read shared-prefix GQA coalescing. */
+    /** Cumulative executed/reported KV bandwidth bytes saved (0 when only planned estimates were reported). */
     kvBytesSaved: number;
     /** Cumulative fused decode steps (0 when not reported). */
     coalescedSteps: number;
@@ -154,6 +171,12 @@ export interface KvSharedPrefixStats {
     kvTokenReadsSaved: number;
     /** Bounded tile quantization mode (e.g. `KVarN-Q8_0`), null when not reported. */
     kvTileQuant: KvTileQuant | null;
+    /** Cumulative agent-step participations (`cumulative_coalesced_agent_steps` / `fused_decode_agents`), omitted when not reported. */
+    cumulativeCoalescedAgentSteps?: number;
+    /** Planned shared-prefix KV byte savings (`planned_saved_kv_bytes`), omitted when not reported. */
+    plannedSavedKvBytes?: number;
+    /** Actually executed fused-attention KV byte savings (`executed_saved_kv_bytes`), omitted when not reported. */
+    executedSavedKvBytes?: number;
 }
 
 /** True for `kv.*`, `inference.decode.*`, `scheduler.batch.*`, and `request.completed` events. */
@@ -192,6 +215,9 @@ function pickField(primary: Record<string, unknown>, nested: Record<string, unkn
 /**
  * Extracts and bounds shared-prefix KV decode coalescing attributes from an
  * event's `attributes` (flat or nested under `shared_prefix` / `shared_prefix_decode`).
+ * Distinguishes instantaneous `active_coalesced_agents` / `coalesced_agents` from
+ * cumulative `cumulative_coalesced_agent_steps` / `fused_decode_agents`, and
+ * `planned_saved_kv_bytes` from `executed_saved_kv_bytes`.
  * Returns `null` when no valid shared-prefix field is present.
  */
 export function readSharedPrefixReport(attributes: unknown): SharedPrefixEventReport | null {
@@ -203,8 +229,12 @@ export function readSharedPrefixReport(attributes: unknown): SharedPrefixEventRe
     const nested = isPlainRecord(subA) ? subA : isPlainRecord(subB) ? subB : null;
 
     const coalescedAgents = boundedNonNegInt(
-        pickField(attributes, nested, "coalesced_agents", "fused_decode_agents"),
+        pickField(attributes, nested, "active_coalesced_agents", "coalesced_agents"),
         MAX_COALESCED_AGENTS,
+    );
+    const cumulativeCoalescedAgentSteps = boundedNonNegInt(
+        pickField(attributes, nested, "cumulative_coalesced_agent_steps", "fused_decode_agents"),
+        Number.MAX_SAFE_INTEGER,
     );
     const sharedPrefixTokens = boundedNonNegInt(
         pickField(attributes, nested, "shared_prefix_tokens", "shared_prefix_len"),
@@ -212,6 +242,14 @@ export function readSharedPrefixReport(attributes: unknown): SharedPrefixEventRe
     );
     const kvBytesSaved = boundedNonNegInt(
         pickField(attributes, nested, "kv_bytes_saved"),
+        MAX_KV_BYTES_SAVED,
+    );
+    const plannedSavedKvBytes = boundedNonNegInt(
+        pickField(attributes, nested, "planned_saved_kv_bytes", "planned_kv_bytes_saved"),
+        MAX_KV_BYTES_SAVED,
+    );
+    const executedSavedKvBytes = boundedNonNegInt(
+        pickField(attributes, nested, "executed_saved_kv_bytes", "executed_kv_bytes_saved"),
         MAX_KV_BYTES_SAVED,
     );
     const coalescedSteps = boundedNonNegInt(
@@ -226,8 +264,11 @@ export function readSharedPrefixReport(attributes: unknown): SharedPrefixEventRe
 
     if (
         coalescedAgents === null &&
+        cumulativeCoalescedAgentSteps === null &&
         sharedPrefixTokens === null &&
         kvBytesSaved === null &&
+        plannedSavedKvBytes === null &&
+        executedSavedKvBytes === null &&
         coalescedSteps === null &&
         kvTokenReadsSaved === null &&
         kvTileQuant === null
@@ -241,10 +282,13 @@ export function readSharedPrefixReport(attributes: unknown): SharedPrefixEventRe
         coalescedSteps,
         kvTokenReadsSaved,
         kvTileQuant,
+        ...(cumulativeCoalescedAgentSteps !== null ? { cumulativeCoalescedAgentSteps } : {}),
+        ...(plannedSavedKvBytes !== null ? { plannedSavedKvBytes } : {}),
+        ...(executedSavedKvBytes !== null ? { executedSavedKvBytes } : {}),
     };
 }
 
-/** Reads active (`coalesced_agents > 0` or `kv_bytes_saved > 0`) shared-prefix stats from a single event, or null. */
+/** Reads active shared-prefix stats from a single event, or null when all activity counters are zero/absent. */
 export function activeEventSharedPrefix(event: Pick<ObservatoryEvent, "event_type" | "attributes">): KvSharedPrefixStats | null {
     if (!isSharedPrefixEventType(event.event_type)) {
         return null;
@@ -254,225 +298,525 @@ export function activeEventSharedPrefix(event: Pick<ObservatoryEvent, "event_typ
         return null;
     }
     const agents = r.coalescedAgents ?? 0;
-    const bytes = r.kvBytesSaved ?? 0;
-    if (agents <= 0 && bytes <= 0) {
+    const executedBytes = r.executedSavedKvBytes;
+    const plannedBytes = r.plannedSavedKvBytes;
+    const agentSteps = r.cumulativeCoalescedAgentSteps;
+    const effectiveBytes = r.kvBytesSaved ?? executedBytes ?? 0;
+    if (agents <= 0 && effectiveBytes <= 0 && (plannedBytes ?? 0) <= 0 && (agentSteps ?? 0) <= 0) {
         return null;
     }
     return {
         coalescedAgents: agents,
         peakCoalescedAgents: agents,
         sharedPrefixTokens: r.sharedPrefixTokens,
-        kvBytesSaved: bytes,
+        kvBytesSaved: effectiveBytes,
         coalescedSteps: r.coalescedSteps ?? 0,
         kvTokenReadsSaved: r.kvTokenReadsSaved ?? 0,
         kvTileQuant: r.kvTileQuant,
+        ...(agentSteps !== undefined ? { cumulativeCoalescedAgentSteps: agentSteps } : {}),
+        ...(plannedBytes !== undefined ? { plannedSavedKvBytes: plannedBytes } : {}),
+        ...(executedBytes !== undefined ? { executedSavedKvBytes: executedBytes } : {}),
     };
 }
 
-interface ModelGaugeEntry {
+interface ScopedModelBucket {
     model: string | null;
-    coalescedAgents: number;
-    peakCoalescedAgents: number;
-    sharedPrefixTokens: number | null;
-    kvBytesSaved: number;
-    coalescedSteps: number;
-    kvTokenReadsSaved: number;
-    kvTileQuant: KvTileQuant | null;
+    activeAgents: number;
+    ownPeakAgents: number;
+
+    gaugeBytes: number;
+    gaugeSteps: number;
+    gaugeReads: number;
+    gaugeAgentSteps: number | null;
+    gaugePlannedBytes: number | null;
+    gaugeExecutedBytes: number | null;
+    gaugePrefixTokens: number | null;
+    gaugeTileQuant: KvTileQuant | null;
+
+    deltaBytes: number;
+    deltaSteps: number;
+    deltaReads: number;
+    deltaAgentSteps: number | null;
+    deltaPlannedBytes: number | null;
+    deltaExecutedBytes: number | null;
+    deltaPrefixTokens: number | null;
+    deltaTileQuant: KvTileQuant | null;
+}
+
+function emptyBucket(model: string | null): ScopedModelBucket {
+    return {
+        model,
+        activeAgents: 0,
+        ownPeakAgents: 0,
+        gaugeBytes: 0,
+        gaugeSteps: 0,
+        gaugeReads: 0,
+        gaugeAgentSteps: null,
+        gaugePlannedBytes: null,
+        gaugeExecutedBytes: null,
+        gaugePrefixTokens: null,
+        gaugeTileQuant: null,
+        deltaBytes: 0,
+        deltaSteps: 0,
+        deltaReads: 0,
+        deltaAgentSteps: null,
+        deltaPlannedBytes: null,
+        deltaExecutedBytes: null,
+        deltaPrefixTokens: null,
+        deltaTileQuant: null,
+    };
+}
+
+function mergeBuckets(into: ScopedModelBucket, from: ScopedModelBucket): void {
+    into.model = into.model ?? from.model;
+    into.gaugeBytes = Math.max(into.gaugeBytes, from.gaugeBytes);
+    into.gaugeSteps = Math.max(into.gaugeSteps, from.gaugeSteps);
+    into.gaugeReads = Math.max(into.gaugeReads, from.gaugeReads);
+    if (from.gaugeAgentSteps !== null) {
+        into.gaugeAgentSteps = Math.max(into.gaugeAgentSteps ?? 0, from.gaugeAgentSteps);
+    }
+    if (from.gaugePlannedBytes !== null) {
+        into.gaugePlannedBytes = Math.max(into.gaugePlannedBytes ?? 0, from.gaugePlannedBytes);
+    }
+    if (from.gaugeExecutedBytes !== null) {
+        into.gaugeExecutedBytes = Math.max(into.gaugeExecutedBytes ?? 0, from.gaugeExecutedBytes);
+    }
+    into.gaugePrefixTokens = from.gaugePrefixTokens ?? into.gaugePrefixTokens;
+    into.gaugeTileQuant = from.gaugeTileQuant ?? into.gaugeTileQuant;
+
+    into.deltaBytes = clampedSafeAdd(into.deltaBytes, from.deltaBytes);
+    into.deltaSteps = clampedSafeAdd(into.deltaSteps, from.deltaSteps);
+    into.deltaReads = clampedSafeAdd(into.deltaReads, from.deltaReads);
+    if (from.deltaAgentSteps !== null) {
+        into.deltaAgentSteps = clampedSafeAdd(into.deltaAgentSteps ?? 0, from.deltaAgentSteps);
+    }
+    if (from.deltaPlannedBytes !== null) {
+        into.deltaPlannedBytes = clampedSafeAdd(into.deltaPlannedBytes ?? 0, from.deltaPlannedBytes);
+    }
+    if (from.deltaExecutedBytes !== null) {
+        into.deltaExecutedBytes = clampedSafeAdd(into.deltaExecutedBytes ?? 0, from.deltaExecutedBytes);
+    }
+    into.deltaPrefixTokens = from.deltaPrefixTokens ?? into.deltaPrefixTokens;
+    into.deltaTileQuant = from.deltaTileQuant ?? into.deltaTileQuant;
+    into.ownPeakAgents = Math.max(into.ownPeakAgents, from.ownPeakAgents);
 }
 
 /**
  * Bounded per-stream aggregator for shared-prefix KV decode coalescing telemetry.
- * - Gauge events (`kv.usage`, `kv.sequence.usage`, or `attributes.cumulative === true`)
- *   replace the latest gauge for their `model_id` (and reset on `kv.pool.configured` / `model.unload`).
- * - Transition / step / batch events (`inference.decode.*`, `scheduler.batch.*`,
- *   `kv.reused`, `kv.allocated`, `kv.shared_prefix`, `kv.coalesced`, `request.completed`)
- *   accumulate byte/step/read deltas safely up to `Number.MAX_SAFE_INTEGER`.
- * - Final bytes/steps/reads take `Math.max(gaugeSum, deltaSum)` so streams emitting
- *   both per-batch events and periodic cumulative gauges never double-count.
+ * - Maintains a shared `model_id <-> model` identity registry from `kv.pool.configured`
+ *   and model-bearing events (rejecting stale lower numeric `model_id` stragglers) so
+ *   `model_id`-only `kv.usage` events associate with `model` and drop cleanly on `model.unload`.
+ * - Reconciles cumulative gauges vs incremental deltas **per model** first, then sums across models.
+ * - Tracks `peakCoalescedAgents` as the peak of simultaneous combined active concurrency
+ *   observed across loaded models as events arrive.
  */
 export class SharedPrefixStreamState {
-    private readonly gauges = new Map<string, ModelGaugeEntry>();
-    private deltaBytesSaved = 0;
-    private deltaSteps = 0;
-    private deltaTokenReadsSaved = 0;
-    private latestDeltaAgents = 0;
-    private peakDeltaAgents = 0;
-    private latestDeltaPrefixTokens: number | null = null;
-    private latestDeltaTileQuant: KvTileQuant | null = null;
+    private readonly modelById = new Map<string, string>();
+    private readonly highestIdByModel = new Map<string, number>();
+    private readonly models = new Map<string, ScopedModelBucket>();
+    private unscoped: ScopedModelBucket = emptyBucket(null);
+    private combinedActiveAgents = 0;
+    private peakCombinedAgents = 0;
 
-    private modelKey(attributes: Record<string, unknown>): string {
+    private modelIdOf(attributes: Record<string, unknown>): string | null {
         const raw = ownProp(attributes, "model_id");
         if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0) {
             return String(raw);
         }
-        if (typeof raw === "string" && raw.length > 0 && raw.length <= 64) {
+        if (typeof raw === "string" && raw.length > 0 && raw.length <= 64 && raw !== "-") {
             return raw;
         }
-        return "-";
+        return null;
     }
 
-    private modelName(attributes: Record<string, unknown>): string | null {
+    private modelNameOf(attributes: Record<string, unknown>): string | null {
         const m = ownProp(attributes, "model");
         return typeof m === "string" && m.length > 0 && m.length <= 256 ? m : null;
     }
 
-    resetModelById(attributes: unknown): void {
-        if (!isPlainRecord(attributes)) {
-            return;
-        }
-        this.gauges.delete(this.modelKey(attributes));
-        const name = this.modelName(attributes);
-        if (name !== null) {
-            for (const [k, entry] of this.gauges) {
-                if (entry.model === name) {
-                    this.gauges.delete(k);
-                }
+    private bindModelId(id: string, name: string): void {
+        if (!this.modelById.has(id) && this.modelById.size >= MAX_TRACKED_MODELS_PER_STREAM) {
+            const oldest = this.modelById.keys().next().value;
+            if (oldest !== undefined) {
+                this.modelById.delete(oldest);
             }
         }
+        this.modelById.set(id, name);
+    }
+
+    private bindHighestNumericId(name: string, numId: number): void {
+        if (!this.highestIdByModel.has(name) && this.highestIdByModel.size >= MAX_TRACKED_MODELS_PER_STREAM) {
+            const oldest = this.highestIdByModel.keys().next().value;
+            if (oldest !== undefined) {
+                this.highestIdByModel.delete(oldest);
+            }
+        }
+        this.highestIdByModel.set(name, numId);
+    }
+
+    private removeBucket(key: string): void {
+        const existing = this.models.get(key);
+        if (!existing) {
+            return;
+        }
+        this.combinedActiveAgents = Math.max(0, this.combinedActiveAgents - existing.activeAgents);
+        this.models.delete(key);
+        this.clampPeakToRemaining();
+    }
+
+    private clampPeakToRemaining(): void {
+        if (this.models.size === 0) {
+            this.peakCombinedAgents = this.unscoped.ownPeakAgents;
+            return;
+        }
+        let maxPossibleRemaining = 0;
+        for (const b of this.models.values()) {
+            maxPossibleRemaining = clampedSafeAdd(maxPossibleRemaining, b.ownPeakAgents);
+        }
+        maxPossibleRemaining = Math.max(maxPossibleRemaining, this.unscoped.ownPeakAgents);
+        this.peakCombinedAgents = Math.max(
+            this.combinedActiveAgents,
+            Math.min(this.peakCombinedAgents, maxPossibleRemaining),
+        );
+    }
+
+    private updateActiveConcurrency(bucket: ScopedModelBucket, isScoped: boolean, nextAgents: number): void {
+        if (isScoped) {
+            const prev = bucket.activeAgents;
+            bucket.activeAgents = nextAgents;
+            if (nextAgents > bucket.ownPeakAgents) {
+                bucket.ownPeakAgents = nextAgents;
+            }
+            this.combinedActiveAgents = Math.max(0, this.combinedActiveAgents + (nextAgents - prev));
+        } else {
+            bucket.activeAgents = nextAgents;
+            if (nextAgents > bucket.ownPeakAgents) {
+                bucket.ownPeakAgents = nextAgents;
+            }
+        }
+        const observed = this.combinedActiveAgents > 0 ? this.combinedActiveAgents : this.unscoped.activeAgents;
+        if (observed > this.peakCombinedAgents) {
+            this.peakCombinedAgents = observed;
+        }
+    }
+
+    private getOrCreateScopedBucket(bucketKey: string, modelName: string | null): ScopedModelBucket {
+        let bucket = this.models.get(bucketKey);
+        if (!bucket) {
+            if (this.models.size >= MAX_TRACKED_MODELS_PER_STREAM) {
+                const oldest = this.models.keys().next().value;
+                if (oldest !== undefined) {
+                    this.removeBucket(oldest);
+                }
+            }
+            bucket = emptyBucket(modelName);
+            this.models.set(bucketKey, bucket);
+        } else if (modelName !== null) {
+            bucket.model = modelName;
+        }
+        return bucket;
+    }
+
+    /**
+     * Resolves `(model_id, model)` identity, rejects stale lower numeric `model_id` stragglers,
+     * and optionally resets the resolved model's state (`isReset = true` on `kv.pool.configured`).
+     * Returns `null` when rejected as a stale straggler.
+     */
+    private resolveIdentity(
+        attributes: Record<string, unknown>,
+        isReset: boolean,
+    ): { bucketKey: string | null; modelName: string | null } | null {
+        const id = this.modelIdOf(attributes);
+        const explicitName = this.modelNameOf(attributes);
+        const knownName = explicitName ?? (id !== null ? (this.modelById.get(id) ?? null) : null);
+        const numId = id !== null ? numericModelId(id) : null;
+
+        if (knownName !== null && numId !== null) {
+            const highest = this.highestIdByModel.get(knownName);
+            if (highest !== undefined && highest > numId) {
+                // Stale straggler from an older load of the same model name: reject before modifying state.
+                return null;
+            }
+            if (highest === undefined || numId > highest) {
+                for (const [k, mappedName] of [...this.modelById]) {
+                    if (mappedName === knownName && (numericModelId(k) ?? Infinity) < numId) {
+                        // Keep the old id -> model mapping so late model_id-only stragglers still
+                        // resolve to knownName and hit the stale highest > numId rejection above.
+                        this.removeBucket(`id:${k}`);
+                    }
+                }
+                this.bindHighestNumericId(knownName, numId);
+            }
+        }
+
+        if (id !== null && knownName !== null) {
+            this.bindModelId(id, knownName);
+            const idBucketKey = `id:${id}`;
+            const nameBucketKey = `name:${knownName}`;
+            if (isReset) {
+                this.removeBucket(idBucketKey);
+                this.removeBucket(nameBucketKey);
+            } else {
+                const orphanIdBucket = this.models.get(idBucketKey);
+                if (orphanIdBucket) {
+                    const target = this.getOrCreateScopedBucket(nameBucketKey, knownName);
+                    const carryAgents = Math.max(target.activeAgents, orphanIdBucket.activeAgents);
+                    // Merge before removing idBucketKey so clampPeakToRemaining sees the carried ownPeakAgents.
+                    mergeBuckets(target, orphanIdBucket);
+                    this.removeBucket(idBucketKey);
+                    this.updateActiveConcurrency(target, true, carryAgents);
+                }
+            }
+            return { bucketKey: nameBucketKey, modelName: knownName };
+        }
+
+        if (knownName !== null) {
+            const nameBucketKey = `name:${knownName}`;
+            if (isReset) {
+                this.removeBucket(nameBucketKey);
+            }
+            return { bucketKey: nameBucketKey, modelName: knownName };
+        }
+
+        if (id !== null) {
+            const idBucketKey = `id:${id}`;
+            if (isReset) {
+                this.removeBucket(idBucketKey);
+            }
+            return { bucketKey: idBucketKey, modelName: null };
+        }
+
+        if (isReset) {
+            this.unscoped = emptyBucket(null);
+            this.clampPeakToRemaining();
+        }
+        return { bucketKey: null, modelName: null };
+    }
+
+    /** Registers/resets a model pool configuration (`kv.pool.configured`), returning false if stale. */
+    configureModel(attributes: unknown): boolean {
+        if (!isPlainRecord(attributes)) {
+            return false;
+        }
+        return this.resolveIdentity(attributes, true) !== null;
+    }
+
+    resetModelById(attributes: unknown): void {
+        this.configureModel(attributes);
     }
 
     unloadModelByName(modelName: string | null): void {
         if (!modelName) {
             return;
         }
-        for (const [k, entry] of this.gauges) {
-            if (entry.model === modelName) {
-                this.gauges.delete(k);
+        this.highestIdByModel.delete(modelName);
+        for (const [id, mapped] of [...this.modelById]) {
+            if (mapped === modelName) {
+                this.modelById.delete(id);
+                this.removeBucket(`id:${id}`);
+            }
+        }
+        this.removeBucket(`name:${modelName}`);
+        for (const [k, b] of [...this.models]) {
+            if (b.model === modelName) {
+                this.removeBucket(k);
             }
         }
     }
 
-    /** Ingests one event; returns true when active coalescing (`coalesced_agents > 0 || kv_bytes_saved > 0`) was observed. */
+    /** Ingests one event; returns true when active shared-prefix telemetry was observed. */
     note(event: ObservatoryEvent): boolean {
         const t = event.event_type;
         if (!isSharedPrefixEventType(t) || !isPlainRecord(event.attributes)) {
+            return false;
+        }
+        const isConfigReset = t === "kv.pool.configured";
+        const resolved = this.resolveIdentity(event.attributes, isConfigReset);
+        if (resolved === null) {
             return false;
         }
         const report = readSharedPrefixReport(event.attributes);
         if (!report) {
             return false;
         }
+
         const isGauge =
             t === "kv.usage" ||
             t === "kv.sequence.usage" ||
-            t === "kv.pool.configured" ||
+            isConfigReset ||
             ownProp(event.attributes, "cumulative") === true;
 
+        const isScoped = resolved.bucketKey !== null;
+        const bucket = isScoped
+            ? this.getOrCreateScopedBucket(resolved.bucketKey!, resolved.modelName)
+            : this.unscoped;
+
         if (isGauge) {
-            const key = this.modelKey(event.attributes);
-            let entry = this.gauges.get(key);
-            if (!entry) {
-                if (this.gauges.size >= MAX_TRACKED_MODELS_PER_STREAM) {
-                    const oldest = this.gauges.keys().next().value;
-                    if (oldest !== undefined) {
-                        this.gauges.delete(oldest);
-                    }
-                }
-                entry = {
-                    model: this.modelName(event.attributes),
-                    coalescedAgents: 0,
-                    peakCoalescedAgents: 0,
-                    sharedPrefixTokens: null,
-                    kvBytesSaved: 0,
-                    coalescedSteps: 0,
-                    kvTokenReadsSaved: 0,
-                    kvTileQuant: null,
-                };
-                this.gauges.set(key, entry);
-            } else {
-                entry.model = this.modelName(event.attributes) ?? entry.model;
-            }
             if (report.coalescedAgents !== null) {
-                entry.coalescedAgents = report.coalescedAgents;
-                if (report.coalescedAgents > entry.peakCoalescedAgents) {
-                    entry.peakCoalescedAgents = report.coalescedAgents;
-                }
+                this.updateActiveConcurrency(bucket, isScoped, report.coalescedAgents);
             }
             if (report.sharedPrefixTokens !== null) {
-                entry.sharedPrefixTokens = report.sharedPrefixTokens;
+                bucket.gaugePrefixTokens = report.sharedPrefixTokens;
             }
             if (report.kvBytesSaved !== null) {
-                entry.kvBytesSaved = report.kvBytesSaved;
+                bucket.gaugeBytes = report.kvBytesSaved;
+            }
+            if (report.plannedSavedKvBytes !== undefined) {
+                bucket.gaugePlannedBytes = report.plannedSavedKvBytes;
+            }
+            if (report.executedSavedKvBytes !== undefined) {
+                bucket.gaugeExecutedBytes = report.executedSavedKvBytes;
             }
             if (report.coalescedSteps !== null) {
-                entry.coalescedSteps = report.coalescedSteps;
+                bucket.gaugeSteps = report.coalescedSteps;
+            }
+            if (report.cumulativeCoalescedAgentSteps !== undefined) {
+                bucket.gaugeAgentSteps = report.cumulativeCoalescedAgentSteps;
             }
             if (report.kvTokenReadsSaved !== null) {
-                entry.kvTokenReadsSaved = report.kvTokenReadsSaved;
+                bucket.gaugeReads = report.kvTokenReadsSaved;
             }
             if (report.kvTileQuant !== null) {
-                entry.kvTileQuant = report.kvTileQuant;
+                bucket.gaugeTileQuant = report.kvTileQuant;
             }
         } else {
             if (report.coalescedAgents !== null && report.coalescedAgents > 0) {
-                this.latestDeltaAgents = report.coalescedAgents;
-                if (report.coalescedAgents > this.peakDeltaAgents) {
-                    this.peakDeltaAgents = report.coalescedAgents;
-                }
+                this.updateActiveConcurrency(bucket, isScoped, report.coalescedAgents);
             }
             if (report.sharedPrefixTokens !== null) {
-                this.latestDeltaPrefixTokens = report.sharedPrefixTokens;
+                bucket.deltaPrefixTokens = report.sharedPrefixTokens;
             }
             if (report.kvBytesSaved !== null) {
-                this.deltaBytesSaved = clampedSafeAdd(this.deltaBytesSaved, report.kvBytesSaved);
+                bucket.deltaBytes = clampedSafeAdd(bucket.deltaBytes, report.kvBytesSaved);
+            }
+            if (report.plannedSavedKvBytes !== undefined) {
+                bucket.deltaPlannedBytes = clampedSafeAdd(bucket.deltaPlannedBytes ?? 0, report.plannedSavedKvBytes);
+            }
+            if (report.executedSavedKvBytes !== undefined) {
+                bucket.deltaExecutedBytes = clampedSafeAdd(bucket.deltaExecutedBytes ?? 0, report.executedSavedKvBytes);
             }
             if (report.coalescedSteps !== null) {
-                this.deltaSteps = clampedSafeAdd(this.deltaSteps, report.coalescedSteps);
+                bucket.deltaSteps = clampedSafeAdd(bucket.deltaSteps, report.coalescedSteps);
+            }
+            if (report.cumulativeCoalescedAgentSteps !== undefined) {
+                bucket.deltaAgentSteps = clampedSafeAdd(bucket.deltaAgentSteps ?? 0, report.cumulativeCoalescedAgentSteps);
             }
             if (report.kvTokenReadsSaved !== null) {
-                this.deltaTokenReadsSaved = clampedSafeAdd(this.deltaTokenReadsSaved, report.kvTokenReadsSaved);
+                bucket.deltaReads = clampedSafeAdd(bucket.deltaReads, report.kvTokenReadsSaved);
             }
             if (report.kvTileQuant !== null) {
-                this.latestDeltaTileQuant = report.kvTileQuant;
+                bucket.deltaTileQuant = report.kvTileQuant;
             }
         }
-        return (report.coalescedAgents ?? 0) > 0 || (report.kvBytesSaved ?? 0) > 0;
+
+        return (
+            (report.coalescedAgents ?? 0) > 0 ||
+            (report.kvBytesSaved ?? 0) > 0 ||
+            (report.plannedSavedKvBytes ?? 0) > 0 ||
+            (report.executedSavedKvBytes ?? 0) > 0 ||
+            (report.cumulativeCoalescedAgentSteps ?? 0) > 0
+        );
     }
 
-    /** Produces the bounded summary, or `null` when neither `coalescedAgents > 0` nor `kvBytesSaved > 0`. */
-    summary(): KvSharedPrefixStats | null {
-        let gaugeAgents = 0;
-        let gaugePeakAgents = 0;
-        let gaugeBytes = 0;
-        let gaugeSteps = 0;
-        let gaugeReads = 0;
-        let gaugePrefixTokens: number | null = null;
-        let gaugeTileQuant: KvTileQuant | null = null;
+    private reconcileBucket(b: ScopedModelBucket) {
+        const legacyBytes = Math.max(b.gaugeBytes, b.deltaBytes);
+        const plannedBytes =
+            b.gaugePlannedBytes !== null || b.deltaPlannedBytes !== null
+                ? Math.max(b.gaugePlannedBytes ?? 0, b.deltaPlannedBytes ?? 0)
+                : null;
+        const executedBytes =
+            b.gaugeExecutedBytes !== null || b.deltaExecutedBytes !== null
+                ? Math.max(b.gaugeExecutedBytes ?? 0, b.deltaExecutedBytes ?? 0)
+                : null;
+        const effectiveBytes = legacyBytes > 0 ? legacyBytes : (executedBytes ?? 0);
+        const steps = Math.max(b.gaugeSteps, b.deltaSteps);
+        const reads = Math.max(b.gaugeReads, b.deltaReads);
+        const agentSteps =
+            b.gaugeAgentSteps !== null || b.deltaAgentSteps !== null
+                ? Math.max(b.gaugeAgentSteps ?? 0, b.deltaAgentSteps ?? 0)
+                : null;
+        const prefixTokens = b.gaugePrefixTokens ?? b.deltaPrefixTokens;
+        const tileQuant = b.gaugeTileQuant ?? b.deltaTileQuant;
+        return { effectiveBytes, plannedBytes, executedBytes, steps, reads, agentSteps, prefixTokens, tileQuant };
+    }
 
-        for (const g of this.gauges.values()) {
-            gaugeAgents = clampedSafeAdd(gaugeAgents, g.coalescedAgents);
-            gaugePeakAgents = clampedSafeAdd(gaugePeakAgents, g.peakCoalescedAgents);
-            gaugeBytes = clampedSafeAdd(gaugeBytes, g.kvBytesSaved);
-            gaugeSteps = clampedSafeAdd(gaugeSteps, g.coalescedSteps);
-            gaugeReads = clampedSafeAdd(gaugeReads, g.kvTokenReadsSaved);
-            if (g.sharedPrefixTokens !== null) {
-                gaugePrefixTokens = gaugePrefixTokens === null ? g.sharedPrefixTokens : Math.max(gaugePrefixTokens, g.sharedPrefixTokens);
+    /** Produces the bounded summary, or `null` when no active shared-prefix metric is above zero. */
+    summary(): KvSharedPrefixStats | null {
+        let scopedBytes = 0;
+        let scopedSteps = 0;
+        let scopedReads = 0;
+        let scopedPlanned: number | null = null;
+        let scopedExecuted: number | null = null;
+        let scopedAgentSteps: number | null = null;
+        let scopedPrefixTokens: number | null = null;
+        let scopedTileQuant: KvTileQuant | null = null;
+
+        for (const b of this.models.values()) {
+            const r = this.reconcileBucket(b);
+            scopedBytes = clampedSafeAdd(scopedBytes, r.effectiveBytes);
+            scopedSteps = clampedSafeAdd(scopedSteps, r.steps);
+            scopedReads = clampedSafeAdd(scopedReads, r.reads);
+            if (r.plannedBytes !== null) {
+                scopedPlanned = clampedSafeAdd(scopedPlanned ?? 0, r.plannedBytes);
             }
-            if (g.kvTileQuant !== null) {
-                gaugeTileQuant = g.kvTileQuant;
+            if (r.executedBytes !== null) {
+                scopedExecuted = clampedSafeAdd(scopedExecuted ?? 0, r.executedBytes);
+            }
+            if (r.agentSteps !== null) {
+                scopedAgentSteps = clampedSafeAdd(scopedAgentSteps ?? 0, r.agentSteps);
+            }
+            if (r.prefixTokens !== null) {
+                scopedPrefixTokens =
+                    scopedPrefixTokens === null ? r.prefixTokens : Math.max(scopedPrefixTokens, r.prefixTokens);
+            }
+            if (r.tileQuant !== null) {
+                scopedTileQuant = r.tileQuant;
             }
         }
 
+        const u = this.reconcileBucket(this.unscoped);
         const coalescedAgents = Math.min(
             MAX_COALESCED_AGENTS,
-            gaugeAgents > 0 ? gaugeAgents : this.latestDeltaAgents,
+            this.combinedActiveAgents > 0 ? this.combinedActiveAgents : this.unscoped.activeAgents,
         );
         const peakCoalescedAgents = Math.min(
             MAX_COALESCED_AGENTS,
-            Math.max(gaugePeakAgents, this.peakDeltaAgents, coalescedAgents),
+            Math.max(this.peakCombinedAgents, coalescedAgents),
         );
-        const kvBytesSaved = Math.max(gaugeBytes, this.deltaBytesSaved);
-        if (coalescedAgents <= 0 && kvBytesSaved <= 0) {
+        const kvBytesSaved = Math.max(scopedBytes, u.effectiveBytes);
+        const plannedSavedKvBytes =
+            scopedPlanned !== null || u.plannedBytes !== null
+                ? Math.max(scopedPlanned ?? 0, u.plannedBytes ?? 0)
+                : undefined;
+        const executedSavedKvBytes =
+            scopedExecuted !== null || u.executedBytes !== null
+                ? Math.max(scopedExecuted ?? 0, u.executedBytes ?? 0)
+                : undefined;
+        const cumulativeCoalescedAgentSteps =
+            scopedAgentSteps !== null || u.agentSteps !== null
+                ? Math.max(scopedAgentSteps ?? 0, u.agentSteps ?? 0)
+                : undefined;
+
+        if (
+            coalescedAgents <= 0 &&
+            kvBytesSaved <= 0 &&
+            (plannedSavedKvBytes ?? 0) <= 0 &&
+            (executedSavedKvBytes ?? 0) <= 0 &&
+            (cumulativeCoalescedAgentSteps ?? 0) <= 0
+        ) {
             return null;
         }
         return {
             coalescedAgents,
             peakCoalescedAgents,
-            sharedPrefixTokens: gaugePrefixTokens ?? this.latestDeltaPrefixTokens,
+            sharedPrefixTokens: scopedPrefixTokens ?? u.prefixTokens,
             kvBytesSaved,
-            coalescedSteps: Math.max(gaugeSteps, this.deltaSteps),
-            kvTokenReadsSaved: Math.max(gaugeReads, this.deltaTokenReadsSaved),
-            kvTileQuant: gaugeTileQuant ?? this.latestDeltaTileQuant,
+            coalescedSteps: Math.max(scopedSteps, u.steps),
+            kvTokenReadsSaved: Math.max(scopedReads, u.reads),
+            kvTileQuant: scopedTileQuant ?? u.tileQuant,
+            ...(cumulativeCoalescedAgentSteps !== undefined ? { cumulativeCoalescedAgentSteps } : {}),
+            ...(plannedSavedKvBytes !== undefined ? { plannedSavedKvBytes } : {}),
+            ...(executedSavedKvBytes !== undefined ? { executedSavedKvBytes } : {}),
         };
     }
 }
@@ -513,11 +857,24 @@ export function formatSharedPrefixReadout(stats: KvSharedPrefixStats): string {
     if (stats.sharedPrefixTokens !== null && stats.sharedPrefixTokens > 0) {
         parts.push(`${stats.sharedPrefixTokens} prefix ${stats.sharedPrefixTokens === 1 ? "token" : "tokens"}`);
     }
-    if (stats.kvBytesSaved > 0) {
+    const hasPlanned = stats.plannedSavedKvBytes !== undefined && stats.plannedSavedKvBytes > 0;
+    const hasExecuted = stats.executedSavedKvBytes !== undefined && stats.executedSavedKvBytes > 0;
+    if (hasExecuted && hasPlanned) {
+        parts.push(`${fmtCompactBytes(stats.executedSavedKvBytes!)} executed / ${fmtCompactBytes(stats.plannedSavedKvBytes!)} planned KV saved`);
+    } else if (hasExecuted) {
+        parts.push(`${fmtCompactBytes(stats.executedSavedKvBytes!)} KV saved`);
+    } else if (stats.kvBytesSaved > 0) {
         parts.push(`${fmtCompactBytes(stats.kvBytesSaved)} KV saved`);
+    } else if (hasPlanned) {
+        parts.push(`${fmtCompactBytes(stats.plannedSavedKvBytes!)} planned KV saved`);
     }
     if (stats.coalescedSteps > 0) {
         parts.push(`${stats.coalescedSteps} ${stats.coalescedSteps === 1 ? "step" : "steps"}`);
+    }
+    if (stats.cumulativeCoalescedAgentSteps !== undefined && stats.cumulativeCoalescedAgentSteps > 0) {
+        parts.push(
+            `${stats.cumulativeCoalescedAgentSteps} ${stats.cumulativeCoalescedAgentSteps === 1 ? "agent-step" : "agent-steps"}`,
+        );
     }
     if (stats.kvTileQuant !== null) {
         parts.push(stats.kvTileQuant);

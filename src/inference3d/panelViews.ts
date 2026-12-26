@@ -106,6 +106,10 @@ function reasonFor(model: PipelineModel, panel: PanelAvailability["panel"]): { t
 
 export function renderCapabilities(container: HTMLElement, model: PipelineModel): void {
     const producers = model.capabilities;
+    const kvByStream =
+        producers.length > 0 && model.kvPools.length > 0
+            ? new Map(model.kvPools.map((k) => [k.stream, k]))
+            : null;
     const chip = (p: PanelAvailability) =>
         h(
             "li",
@@ -121,7 +125,7 @@ export function renderCapabilities(container: HTMLElement, model: PipelineModel)
             .map((x) => `${x!.capabilities.join(", ") || "none"} (${x!.source})`)
             .join("; ");
         const reasons = c.panels.filter((p) => p.status !== "available");
-        const sharedPrefix = model.kvPools.find((k) => k.stream === c.stream)?.sharedPrefix;
+        const sharedPrefix = kvByStream?.get(c.stream)?.sharedPrefix;
         return h(
             "div",
             { class: "i3d-caps-row", "data-producer": `${c.producer}@${c.nodeId}` },

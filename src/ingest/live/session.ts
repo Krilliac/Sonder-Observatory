@@ -14,14 +14,23 @@ export interface LiveSessionOptions extends Omit<LiveIngestOptions, "sink"> {
 export function connectLiveSession(store: SessionStore, options: LiveSessionOptions): LiveIngestClient {
     const { onAppend, ...rest } = options;
     store.reset("live", options.url);
+    const generation = store.generation;
     const client = new LiveIngestClient({
         ...rest,
         sink: {
             append: (events) => {
+                if (store.source !== "live" || store.generation !== generation) {
+                    return;
+                }
                 store.append(events);
                 onAppend?.(store);
             },
-            addRejected: (lines) => store.addRejected(lines),
+            addRejected: (lines) => {
+                if (store.source !== "live" || store.generation !== generation) {
+                    return;
+                }
+                store.addRejected(lines);
+            },
         },
     });
     client.start();

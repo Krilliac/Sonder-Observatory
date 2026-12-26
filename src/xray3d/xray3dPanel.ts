@@ -366,11 +366,14 @@ export class Xray3dPanel {
     private firstVisible: ObservatoryEvent | null = null;
     private dirty = true;
     private view: Xray3dView = { present: false, models: [], gpu: [], processes: [], processOf: new Map(), events: new Map() };
-    /**
-     * The session last shown (`Xray3dInput.session`). Another number is another recording: the choice of "Show" and
+    /** The session last shown (`Xray3dInput.session`). Another number is another recording: the choice of "Show" and
      * what it remembers do not carry over to it. Null before the first update.
      */
     private session: number | null = null;
+    /** `Xray3dInput.session` currently being rendered, available inside `resolveView()` before `this.session` commits. */
+    private renderSession = 0;
+    private readonly firstEventIds = new WeakMap<ObservatoryEvent, number>();
+    private nextFirstEventId = 1;
     /** "One model": the model shown. Null in "All models" (`shown` has them) and with no model at the cursor. */
     private model: Xray3dModel | null = null;
     /** The model the user picked; kept while absent, so it comes back when the cursor returns to it. */
@@ -861,6 +864,7 @@ export class Xray3dPanel {
         this.stamp = stamp;
         this.visible = input.visible;
         this.firstVisible = first;
+        this.renderSession = input.session;
         if (another) {
             // Another recording. The choice "All models" was made for the other one: here the view starts on
             // one model, as a new tab does, and a recording with one model has no line about a second one.
@@ -869,6 +873,8 @@ export class Xray3dPanel {
             this.seenSeveral = false;
             this.filterKey = null;
             this.selected = byName(this.selected);
+            this.histCache = null;
+            this.histFor = "";
         }
         try {
             this.view = buildXray3dView(input.visible);
@@ -1221,6 +1227,19 @@ export class Xray3dPanel {
         this.emitHistoryEvidence();
     }
 
+    private firstEventIdentity(first: ObservatoryEvent | null): number {
+        if (first === null) {
+            return 0;
+        }
+        let id = this.firstEventIds.get(first);
+        if (id === undefined) {
+            id = this.nextFirstEventId;
+            this.nextFirstEventId += 1;
+            this.firstEventIds.set(first, id);
+        }
+        return id;
+    }
+
     /**
      * Decides what is drawn (`viewNow`) and why History is not, when it is not: it shows one model at a time, and
      * needs a per-layer sample of that model in view. The history is derived only while History is shown.
@@ -1231,11 +1250,13 @@ export class Xray3dPanel {
         this.hist = null;
         this.histLayout = null;
         if (this.viewChosen === "history" && disabled === null && model !== null) {
-            const key = `${this.stamp ?? ""}|${model.key}|${this.visible.length}`;
+            const firstId = this.firstEventIdentity(this.firstVisible);
+            const key = `${this.renderSession}|${firstId}|${this.stamp ?? ""}|${model.key}|${this.visible.length}`;
             if (key !== this.histFor || this.histCache === null) {
-                this.histFor = key;
                 const built = buildHistory(this.visible, model);
-                this.histCache = { history: built, layout: layoutHistory(built) };
+                const layout = layoutHistory(built);
+                this.histCache = { history: built, layout };
+                this.histFor = key;
             }
             if (this.histCache.history.rows.length === 0) {
                 disabled = "no-samples";
