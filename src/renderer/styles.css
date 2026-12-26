@@ -1560,8 +1560,16 @@ table.events tr.cls-error td:nth-child(3) {
 }
 
 [data-testid="token-copy-gate"],
-[data-testid="cplm-sidecar-telemetry"] {
+[data-testid="cplm-sidecar-telemetry"],
+[data-testid="preemption-cost-model"] {
     container-type: inline-size;
+}
+
+.producer-diag-strip {
+    margin-top: var(--space-2);
+    padding-top: var(--space-2);
+    border-top: 1px solid color-mix(in srgb, var(--color-border) 55%, transparent);
+    font-size: var(--font-size-xs);
 }
 
 .cplm-attribution-kv {

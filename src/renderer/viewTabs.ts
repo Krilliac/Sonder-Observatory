@@ -77,6 +77,10 @@ export class ViewTabsController {
         sharedPrefix: DiagnosticIndexCounters;
         analysis: DiagnosticIndexCounters;
         report: DiagnosticIndexCounters;
+        diagnostics: DiagnosticIndexCounters;
+        topology: DiagnosticIndexCounters;
+        gpuReport: DiagnosticIndexCounters;
+        xray3dScrub: DiagnosticIndexCounters;
     } | null = null;
     private diagIndexStats: DiagnosticIndexStat[] = [];
     private readonly topology: TopologyPanel;
@@ -388,17 +392,29 @@ export class ViewTabsController {
             const spBase = sharedPrefixIndexStats();
             const anBase = readRegisteredIndexStats("analysis");
             const rpBase = readRegisteredIndexStats("report");
+            const dgBase = readRegisteredIndexStats("diagnostics");
+            const tpBase = readRegisteredIndexStats("topology");
+            const gpBase = readRegisteredIndexStats("gpuReport");
+            const x3Base = readRegisteredIndexStats("xray3dScrub");
             this.diagIndexBaseline = {
                 prefillDecode: pdBase,
                 sharedPrefix: spBase,
                 analysis: anBase,
                 report: rpBase,
+                diagnostics: dgBase,
+                topology: tpBase,
+                gpuReport: gpBase,
+                xray3dScrub: x3Base,
             };
             this.diagIndexStats = [
                 sanitizeDiagnosticIndexStat("prefillDecode", deltaCounters(pdBase, pdBase)),
                 sanitizeDiagnosticIndexStat("sharedPrefix", deltaCounters(spBase, spBase)),
                 sanitizeDiagnosticIndexStat("analysis", deltaCounters(anBase, anBase)),
                 sanitizeDiagnosticIndexStat("report", deltaCounters(rpBase, rpBase)),
+                sanitizeDiagnosticIndexStat("diagnostics", deltaCounters(dgBase, dgBase)),
+                sanitizeDiagnosticIndexStat("topology", deltaCounters(tpBase, tpBase)),
+                sanitizeDiagnosticIndexStat("gpuReport", deltaCounters(gpBase, gpBase)),
+                sanitizeDiagnosticIndexStat("xray3dScrub", deltaCounters(x3Base, x3Base)),
             ];
         }
         const userChanged = this.diag.revision !== this.diagRevision;
@@ -434,17 +450,29 @@ export class ViewTabsController {
         const spNow = sharedPrefixIndexStats();
         const anNow = readRegisteredIndexStats("analysis");
         const rpNow = readRegisteredIndexStats("report");
+        const dgNow = readRegisteredIndexStats("diagnostics");
+        const tpNow = readRegisteredIndexStats("topology");
+        const gpNow = readRegisteredIndexStats("gpuReport");
+        const x3Now = readRegisteredIndexStats("xray3dScrub");
         const base = this.diagIndexBaseline ?? {
             prefillDecode: pdNow,
             sharedPrefix: spNow,
             analysis: anNow,
             report: rpNow,
+            diagnostics: dgNow,
+            topology: tpNow,
+            gpuReport: gpNow,
+            xray3dScrub: x3Now,
         };
         this.diagIndexStats = [
             sanitizeDiagnosticIndexStat("prefillDecode", deltaCounters(pdNow, base.prefillDecode)),
             sanitizeDiagnosticIndexStat("sharedPrefix", deltaCounters(spNow, base.sharedPrefix)),
             sanitizeDiagnosticIndexStat("analysis", deltaCounters(anNow, base.analysis)),
             sanitizeDiagnosticIndexStat("report", deltaCounters(rpNow, base.report)),
+            sanitizeDiagnosticIndexStat("diagnostics", deltaCounters(dgNow, base.diagnostics)),
+            sanitizeDiagnosticIndexStat("topology", deltaCounters(tpNow, base.topology)),
+            sanitizeDiagnosticIndexStat("gpuReport", deltaCounters(gpNow, base.gpuReport)),
+            sanitizeDiagnosticIndexStat("xray3dScrub", deltaCounters(x3Now, base.xray3dScrub)),
         ];
         const cursor = this.hooks.getCursor();
         const statsStamp = this.diagIndexStats

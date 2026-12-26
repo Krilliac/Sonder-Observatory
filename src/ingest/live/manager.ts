@@ -493,6 +493,7 @@ function cloneBackend(b: HealthBackend): HealthBackend {
                           ...(diag.cplm ? { cplm: { ...diag.cplm } } : {}),
                           ...(diag.batchPlanner ? { batchPlanner: { ...diag.batchPlanner } } : {}),
                           ...(diag.fusedQ4CpuMoeSwiglu ? { fusedQ4CpuMoeSwiglu: { ...diag.fusedQ4CpuMoeSwiglu } } : {}),
+                          ...(diag.swaRollback ? { swaRollback: { ...diag.swaRollback } } : {}),
                       },
                   }
                 : {}),

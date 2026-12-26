@@ -1,5 +1,6 @@
 import type { ObservatoryEvent } from "../protocol/events";
 import { createHistoryBookmarkQuery } from "../query/historyBookmark";
+import { registerIndexStatsGetter } from "../query/indexStatsRegistry";
 import { isOrdered, isPureExtension, onPrefixExtended } from "../replay/lookup";
 import { orderEvents } from "../replay/order";
 import { snapshotBacking } from "../replay/session";
@@ -1117,6 +1118,8 @@ const topologyBookmark = createHistoryBookmarkQuery<null, TopologyBookmarkIndex,
     () => new TopologyBookmarkIndex(),
 );
 export const topologyBookmarkStats = topologyBookmark.stats;
+
+registerIndexStatsGetter("topology", () => ({ ...topologyBookmarkStats }));
 
 function topologyVisible(events: readonly ObservatoryEvent[], count: number, atMonoNs: number | null): number {
     if (atMonoNs === null) return count;

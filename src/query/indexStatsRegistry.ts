@@ -5,7 +5,13 @@
  */
 import type { HistoryBookmarkStats } from "./historyBookmark";
 
-export type RegisteredIndexStatsKey = "analysis" | "report";
+export type RegisteredIndexStatsKey =
+    | "analysis"
+    | "report"
+    | "diagnostics"
+    | "topology"
+    | "gpuReport"
+    | "xray3dScrub";
 
 export type IndexStatsGetter = () => Readonly<HistoryBookmarkStats>;
 

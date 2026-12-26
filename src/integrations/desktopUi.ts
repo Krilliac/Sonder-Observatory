@@ -13,7 +13,7 @@
  */
 import type { ProducerEndpointInput } from "../ingest/live/manager";
 import * as bridge from "./desktop";
-import { launchProducers, type OpenedRecording, type RecentRecording } from "./desktop";
+import { launchProducers, type OpenedRecording, type RecentRecording, type RecordingGrant, type RecordingManifestPreview } from "./desktop";
 import { modeBadge, runtimeMode } from "./mode";
 
 export interface RecordingHost {
@@ -33,7 +33,8 @@ export interface RecordingHost {
 export type DesktopBridge = Pick<
     typeof bridge,
     "isDesktop" | "getLaunchInfo" | "openRecordingNative" | "listRecentRecordings" | "openRecentRecordingText" | "clearRecentRecordings" | "readGrantText"
->;
+> &
+    Partial<Pick<typeof bridge, "previewRecordingManifest">>;
 
 export interface RecentOption {
     value: string;
@@ -89,8 +90,36 @@ export class DesktopIntegration {
         await this.applyLaunch();
     }
 
+    private applyManifestPreview(preview: RecordingManifestPreview): void {
+        if (preview.status === "ok") {
+            const bits = [preview.sessionId, preview.eventCount !== null ? `${preview.eventCount} events` : null, preview.capturePolicy].filter(Boolean);
+            if (bits.length > 0) {
+                this.setStatus(`preview: ${bits.join(" · ")}`);
+            }
+        }
+    }
+
+    /** Reads a bounded manifest preview for a granted session folder without opening the full event stream. */
+    async previewManifest(grant: RecordingGrant): Promise<RecordingManifestPreview | null> {
+        if (!this.api.previewRecordingManifest) {
+            return null;
+        }
+        try {
+            const preview = await this.api.previewRecordingManifest(grant);
+            this.applyManifestPreview(preview);
+            return preview;
+        } catch (err) {
+            this.setStatus(`manifest preview unavailable: ${errorText(err)}`);
+            return null;
+        }
+    }
+
     /** Load a recording through the native dialog (desktop only). */
-    async openNative(): Promise<void> {
+    async openNative(folder = false): Promise<void> {
+        if (folder) {
+            await this.run(() => this.api.openRecordingNative(true, { onPreview: (p) => this.applyManifestPreview(p) }), false);
+            return;
+        }
         await this.run(() => this.api.openRecordingNative());
     }
 
@@ -146,7 +175,11 @@ export class DesktopIntegration {
                     // One source at a time: the recording wins over --connect.
                     this.setStatus([...info.warnings, "--open and --connect both given; opened the recording"].join(" · "));
                 }
-                await this.run(() => this.api.readGrantText(open), false);
+                if (open.kind === "folder") {
+                    await this.run(() => this.api.readGrantText(open, { onPreview: (p) => this.applyManifestPreview(p) }), false);
+                } else {
+                    await this.run(() => this.api.readGrantText(open), false);
+                }
             } else if (producers.length > 0) {
                 this.connectLaunchProducers(producers, info.warnings);
             }

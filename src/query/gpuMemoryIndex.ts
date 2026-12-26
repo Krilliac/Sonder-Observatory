@@ -15,6 +15,7 @@ import {
     type MultiGpuMetrics,
 } from "./gpuMemory";
 import { createHistoryBookmarkQuery, type HistoryBookmarkStats } from "./historyBookmark";
+import { registerIndexStatsGetter } from "./indexStatsRegistry";
 import { sparseEventQuery } from "./sparseEventIndex";
 
 const backendQuery = sparseEventQuery<GpuMetrics>(isGpuBackendIndexEvent, deriveGpuMemory, { backends: [] });
@@ -44,3 +45,5 @@ export function gpuReportProjectionAt(events: readonly ObservatoryEvent[], count
 export function gpuReportProjectionStats(): Readonly<HistoryBookmarkStats> {
     return { ...reportProjectionQuery.stats };
 }
+
+registerIndexStatsGetter("gpuReport", gpuReportProjectionStats);

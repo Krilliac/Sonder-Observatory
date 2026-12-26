@@ -482,9 +482,41 @@ export class LiveController {
                 levels.set(instance, declared);
             }
         }
-        const stamp = [...map.entries()].map(([k, v]) => `${k}:${v.map((b) => `${b.name}=${b.capabilities.join("+")}`).join(",")}`).join(";");
+        const stamp = [...map.entries()]
+            .map(([k, v]) => {
+                const parts = v.map((b) => {
+                    const d = b.runtime?.diagnostics;
+                    const diagKey = d
+                        ? [
+                              d.fusedQ4CpuMoeSwiglu
+                                  ? `f:${d.fusedQ4CpuMoeSwiglu.requested}/${d.fusedQ4CpuMoeSwiglu.effective}/${d.fusedQ4CpuMoeSwiglu.executed}/${d.fusedQ4CpuMoeSwiglu.fallbackReason ?? ""}`
+                                  : "",
+                              d.swaRollback ? `s:${d.swaRollback.rollbackChecks ?? ""}/${d.swaRollback.rollbackRejections ?? ""}` : "",
+                              d.batchPlanner
+                                  ? `p:${d.batchPlanner.plannedSteps ?? ""}/${d.batchPlanner.floorBoundSteps ?? ""}/${d.batchPlanner.retrySteps ?? ""}/${d.batchPlanner.abortedPlans ?? ""}`
+                                  : "",
+                              d.cplm
+                                  ? `c:${d.cplm.totalTouchedVocab ?? ""}/${d.cplm.maxTouchedVocab ?? ""}/${d.cplm.lastTouchedVocab ?? ""}/${d.cplm.lexReceiptSha256 ?? ""}`
+                                  : "",
+                          ]
+                              .filter(Boolean)
+                              .join("&")
+                        : "";
+                    return `${b.name}=${b.capabilities.join("+")}${diagKey ? `{${diagKey}}` : ""}`;
+                });
+                return `${k}:${parts.join(",")}`;
+            })
+            .join(";");
         const kvStamp = [...schedulers.entries()]
-            .map(([k, s]) => `${k}:fresh/${s.active}/${s.kv?.totalBlocks}/${s.kv?.freeBlocks}/${s.kv?.pinnedBlocks}`)
+            .map(([k, s]) => {
+                const pre = s.counters?.preemptions
+                    ? [...s.counters.preemptions.entries()]
+                          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+                          .map(([r, n]) => `${r}:${n}`)
+                          .join(",")
+                    : "";
+                return `${k}:fresh/${s.active}/${s.kv?.totalBlocks}/${s.kv?.freeBlocks}/${s.kv?.pinnedBlocks}/${pre}`;
+            })
             .join(";");
         return { map, levels, schedulers, stamp: `${stamp}|${[...levels.entries()].map(([k, v]) => `${k}=${v}`).join(";")}|${kvStamp}` };
     }

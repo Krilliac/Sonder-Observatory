@@ -415,3 +415,70 @@ export function samplerSettings(event: ObservatoryEvent): SamplerSetting[] | nul
     }
     return rows;
 }
+
+/** Validated preemption cost-model diagnostics emitted on `scheduler.preempted`. */
+export interface PreemptionCostModel {
+    recomputeCostUs: number | null;
+    spillRestoreCostUs: number | null;
+    estimatedSpillBytes: number | null;
+    /** `-1` before first calibration update, or finite microseconds `>= 0`. */
+    costModelAgeUs: number | null;
+    costModelUpdates: number | null;
+    costModelRejectedUpdates: number | null;
+}
+
+function ageUs(value: unknown): number | null {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+        return null;
+    }
+    if (value === -1) {
+        return -1;
+    }
+    return value >= 0 ? (value === 0 ? 0 : value) : null;
+}
+
+function nonNegFiniteZero(value: unknown): number | null {
+    const n = nonNegativeFinite(value);
+    return n === null ? null : n === 0 ? 0 : n;
+}
+
+/**
+ * Reads optional preemption cost-model fields emitted by Sonder-Inference
+ * (`af5724ef`) on `scheduler.preempted` events. Returns `null` when absent or
+ * on other event types.
+ */
+export function readPreemptionCost(
+    event: Pick<ObservatoryEvent, "event_type" | "attributes">,
+): PreemptionCostModel | null {
+    if (event.event_type !== "scheduler.preempted") {
+        return null;
+    }
+    const a = event.attributes;
+    if (typeof a !== "object" || a === null || Array.isArray(a)) {
+        return null;
+    }
+    const recomputeCostUs = nonNegFiniteZero(ownAttr(a, "recompute_cost_us"));
+    const spillRestoreCostUs = nonNegFiniteZero(ownAttr(a, "spill_restore_cost_us"));
+    const estimatedSpillBytes = count(ownAttr(a, "estimated_spill_bytes"));
+    const costModelAgeUs = ageUs(ownAttr(a, "cost_model_age_us"));
+    const costModelUpdates = count(ownAttr(a, "cost_model_updates"));
+    const costModelRejectedUpdates = count(ownAttr(a, "cost_model_rejected_updates"));
+    if (
+        recomputeCostUs === null &&
+        spillRestoreCostUs === null &&
+        estimatedSpillBytes === null &&
+        costModelAgeUs === null &&
+        costModelUpdates === null &&
+        costModelRejectedUpdates === null
+    ) {
+        return null;
+    }
+    return {
+        recomputeCostUs,
+        spillRestoreCostUs,
+        estimatedSpillBytes,
+        costModelAgeUs,
+        costModelUpdates,
+        costModelRejectedUpdates,
+    };
+}

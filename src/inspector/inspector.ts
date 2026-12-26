@@ -1,6 +1,6 @@
 import type { ObservatoryEvent } from "../protocol/events";
 import { classifyEvent } from "../query/classify";
-import { producerInstance, samplerSettings } from "../query/attributes";
+import { producerInstance, readPreemptionCost, samplerSettings } from "../query/attributes";
 import type { RequestSpan } from "../query/metrics";
 import {
     MAX_CPLM_SPEC_TAU,
@@ -424,6 +424,20 @@ export function renderInspector(
                 ),
             );
         }
+        if (cplmExt.touchedVocab !== undefined) {
+            cplmExtItems.push(
+                h("dt", { "data-testid": "cplm-touched-vocab-label", text: "touched_vocab" }),
+                h(
+                    "dd",
+                    { class: "cplm-dd", "data-testid": "cplm-touched-vocab-row" },
+                    h("span", {
+                        class: "mono cplm-val",
+                        "data-testid": "cplm-touched-vocab-value",
+                        text: cplmExt.touchedVocab.toLocaleString(),
+                    }),
+                ),
+            );
+        }
     }
     const cplmSidecarSection =
         cplmExtItems.length > 0
@@ -432,6 +446,71 @@ export function renderInspector(
                   { "data-testid": "cplm-sidecar-telemetry", "aria-label": "CPLM sidecar and speculative telemetry" },
                   h("h3", { text: "CPLM sidecar & speculative telemetry" }),
                   h("dl", { class: "kv cplm-attribution-kv" }, ...cplmExtItems),
+              )
+            : null;
+
+    const preemptionCost = readPreemptionCost(event);
+    const preemptionItems: Node[] = [];
+    if (preemptionCost) {
+        if (preemptionCost.recomputeCostUs !== null) {
+            preemptionItems.push(
+                h("dt", { text: "recompute_cost_us" }),
+                h("dd", { class: "mono", "data-testid": "preempt-recompute-cost", text: `${preemptionCost.recomputeCostUs} µs` }),
+            );
+        }
+        if (preemptionCost.spillRestoreCostUs !== null) {
+            preemptionItems.push(
+                h("dt", { text: "spill_restore_cost_us" }),
+                h("dd", { class: "mono", "data-testid": "preempt-spill-restore-cost", text: `${preemptionCost.spillRestoreCostUs} µs` }),
+            );
+        }
+        if (preemptionCost.estimatedSpillBytes !== null) {
+            preemptionItems.push(
+                h("dt", { text: "estimated_spill_bytes" }),
+                h("dd", {
+                    class: "mono",
+                    "data-testid": "preempt-spill-bytes",
+                    text: `${fmtCompactBytes(preemptionCost.estimatedSpillBytes)} (${preemptionCost.estimatedSpillBytes} B)`,
+                }),
+            );
+        }
+        if (preemptionCost.costModelAgeUs !== null) {
+            preemptionItems.push(
+                h("dt", { text: "cost_model_age_us" }),
+                h("dd", {
+                    class: "mono",
+                    "data-testid": "preempt-cost-model-age",
+                    text:
+                        preemptionCost.costModelAgeUs === -1
+                            ? "uncalibrated (-1 µs)"
+                            : `${preemptionCost.costModelAgeUs} µs`,
+                }),
+            );
+        }
+        if (preemptionCost.costModelUpdates !== null) {
+            preemptionItems.push(
+                h("dt", { text: "cost_model_updates" }),
+                h("dd", { class: "mono", "data-testid": "preempt-cost-model-updates", text: String(preemptionCost.costModelUpdates) }),
+            );
+        }
+        if (preemptionCost.costModelRejectedUpdates !== null) {
+            preemptionItems.push(
+                h("dt", { text: "cost_model_rejected_updates" }),
+                h("dd", {
+                    class: "mono",
+                    "data-testid": "preempt-cost-model-rejected",
+                    text: String(preemptionCost.costModelRejectedUpdates),
+                }),
+            );
+        }
+    }
+    const preemptionSection =
+        preemptionItems.length > 0
+            ? h(
+                  "section",
+                  { "data-testid": "preemption-cost-model", "aria-label": "Preemption cost model" },
+                  h("h3", { text: "Preemption cost model" }),
+                  h("dl", { class: "kv cplm-attribution-kv" }, ...preemptionItems),
               )
             : null;
 
@@ -560,6 +639,7 @@ export function renderInspector(
         ...(sharedPrefixSection ? [sharedPrefixSection] : []),
         ...(copyGateSection ? [copyGateSection] : []),
         ...(cplmSidecarSection ? [cplmSidecarSection] : []),
+        ...(preemptionSection ? [preemptionSection] : []),
         ...(samplerSection ? [samplerSection] : []),
         ...(related ? [related] : []),
         h("h3", { text: "attributes (as received)" }),

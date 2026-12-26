@@ -79,6 +79,114 @@ const CHUNK_BYTES = 16 * 1024 * 1024;
 /** Entries tried, in order, when a session folder is opened. */
 export const FOLDER_EVENT_ENTRIES = ["events.sobs", "events.ndjson", "events.jsonl", "recording.sobs"] as const;
 
+/** Manifest entries checked for bounded metadata previews (read within the existing folder grant). */
+export const MANIFEST_PREVIEW_ENTRIES = ["manifest.json"] as const;
+export const MAX_MANIFEST_PREVIEW_BYTES = 16 * 1024;
+
+export interface RecordingManifestPreview {
+    status: "ok" | "unavailable" | "oversized" | "malformed";
+    entry: string | null;
+    format: string | null;
+    sessionId: string | null;
+    eventCount: number | null;
+    createdAt: string | null;
+    capturePolicy: string | null;
+    synthetic: boolean | null;
+    error: string | null;
+}
+
+function boundedPreviewStr(value: unknown, maxLen = 128): string | null {
+    if (typeof value !== "string") {
+        return null;
+    }
+    const trimmed = value.trim();
+    if (trimmed.length === 0) {
+        return null;
+    }
+    return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
+}
+
+function nonNegSafeInt(value: unknown): number | null {
+    return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? (value === 0 ? 0 : value) : null;
+}
+
+function emptyPreview(status: RecordingManifestPreview["status"], entry: string | null, error: string | null): RecordingManifestPreview {
+    return {
+        status,
+        entry,
+        format: null,
+        sessionId: null,
+        eventCount: null,
+        createdAt: null,
+        capturePolicy: null,
+        synthetic: null,
+        error,
+    };
+}
+
+/**
+ * Reads a bounded recording manifest preview via `readRecordingEntry` using the
+ * existing folder grant (never broadens desktop access). Returns a structured
+ * unavailable/oversized/malformed preview without affecting `openEntry` streaming.
+ */
+export async function previewRecordingManifest(
+    grant: RecordingGrant,
+    entries?: readonly RecordingEntry[],
+    maxBytes = MAX_MANIFEST_PREVIEW_BYTES,
+): Promise<RecordingManifestPreview> {
+    if (grant.kind !== "folder") {
+        return emptyPreview("unavailable", null, null);
+    }
+    if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
+        return emptyPreview("oversized", null, "invalid preview byte limit");
+    }
+    let listed: readonly RecordingEntry[];
+    try {
+        listed = entries ?? (await listRecordingEntries(grant.id));
+    } catch (err) {
+        return emptyPreview("unavailable", null, err instanceof Error ? err.message : String(err));
+    }
+    const match = MANIFEST_PREVIEW_ENTRIES.map((name) => listed.find((e) => e.path === name)).find(
+        (e): e is RecordingEntry => e !== undefined,
+    );
+    if (!match) {
+        return emptyPreview("unavailable", null, null);
+    }
+    if (typeof match.size === "number" && match.size > maxBytes) {
+        return emptyPreview("oversized", match.path, `manifest exceeds ${maxBytes} bytes`);
+    }
+    let bytes: Uint8Array;
+    try {
+        bytes = await readRecordingEntry(grant.id, match.path, maxBytes);
+    } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const oversized = /limit|too large|exceed/i.test(msg);
+        return emptyPreview(oversized ? "oversized" : "unavailable", match.path, msg);
+    }
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    } catch (err) {
+        return emptyPreview("malformed", match.path, err instanceof Error ? err.message : String(err));
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        return emptyPreview("malformed", match.path, "manifest is not a JSON object");
+    }
+    const obj = parsed as Record<string, unknown>;
+    const own = (k: string): unknown => (Object.hasOwn(obj, k) ? obj[k] : undefined);
+    return {
+        status: "ok",
+        entry: match.path,
+        format: boundedPreviewStr(own("format")),
+        sessionId: boundedPreviewStr(own("session_id")),
+        eventCount: nonNegSafeInt(own("event_count")),
+        createdAt: boundedPreviewStr(own("created_at")),
+        capturePolicy: boundedPreviewStr(own("capture_policy")),
+        synthetic: typeof own("synthetic") === "boolean" ? (own("synthetic") as boolean) : null,
+        error: null,
+    };
+}
+
 export function isDesktop(): boolean {
     return isTauri();
 }
@@ -109,26 +217,37 @@ export async function listRecordingEntries(grant: string): Promise<RecordingEntr
     return invoke<RecordingEntry[]>("list_recording_entries", { grant });
 }
 
-async function readChunk(grant: string, entry: string | undefined, offset: number): Promise<Uint8Array> {
-    return new Uint8Array(await invoke<ArrayBuffer>("read_recording_entry", { grant, entry, offset, maxBytes: CHUNK_BYTES }));
+async function readChunk(
+    grant: string,
+    entry: string | undefined,
+    offset: number,
+    maxBytes = CHUNK_BYTES,
+): Promise<Uint8Array> {
+    return new Uint8Array(await invoke<ArrayBuffer>("read_recording_entry", { grant, entry, offset, maxBytes }));
 }
 
 /**
- * Reads a whole entry in 16 MiB chunks, up to `maxBytes` in total (default
- * MAX_RECORDING_BYTES; past it the read stops with an error). `entry` is
- * omitted for file grants.
+ * Reads a whole entry in chunks (up to 16 MiB per IPC read), up to `maxBytes`
+ * in total (default MAX_RECORDING_BYTES; past it the read stops with an error).
+ * Enforces `maxBytes` across IPC by requesting at most `maxBytes - total + 1`.
+ * `entry` is omitted for file grants.
  */
 export async function readRecordingEntry(grant: string, entry?: string, maxBytes = MAX_RECORDING_BYTES): Promise<Uint8Array> {
+    if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
+        throw recordingTooLarge(Math.max(0, Number.isFinite(maxBytes) ? Math.floor(maxBytes) : 0));
+    }
     const parts: Uint8Array[] = [];
     let total = 0;
-    for (let offset = 0; ; offset += CHUNK_BYTES) {
-        const buf = await readChunk(grant, entry, offset);
+    for (let offset = 0; ; ) {
+        const requestBytes = Math.min(CHUNK_BYTES, Math.max(1, maxBytes - total + 1));
+        const buf = await readChunk(grant, entry, offset, requestBytes);
         total += buf.byteLength;
         if (total > maxBytes) {
             throw recordingTooLarge(maxBytes);
         }
         parts.push(buf);
-        if (buf.byteLength < CHUNK_BYTES) {
+        offset += buf.byteLength;
+        if (buf.byteLength < requestBytes) {
             break;
         }
     }
@@ -155,15 +274,25 @@ export async function clearRecentRecordings(): Promise<void> {
     }
 }
 
+/** Options for `readGrantText` and `openRecordingNative`. */
+export interface ReadGrantOptions {
+    /** Called with a bounded manifest preview when opening a folder grant (reuses listed entries). */
+    onPreview?: (preview: RecordingManifestPreview) => void;
+}
+
 /**
  * Read a granted recording as text. File grants are read directly; for a
  * session folder the first entry in FOLDER_EVENT_ENTRIES that exists is used.
  */
-export async function readGrantText(grant: RecordingGrant): Promise<OpenedRecording> {
+export async function readGrantText(grant: RecordingGrant, options?: ReadGrantOptions): Promise<OpenedRecording> {
     if (grant.kind === "file") {
         return openEntry(grant.id, undefined, grant.name);
     }
-    const entries = new Set((await listRecordingEntries(grant.id)).map((e) => e.path));
+    const listed = await listRecordingEntries(grant.id);
+    if (options?.onPreview) {
+        options.onPreview(await previewRecordingManifest(grant, listed));
+    }
+    const entries = new Set(listed.map((e) => e.path));
     const entry = FOLDER_EVENT_ENTRIES.find((name) => entries.has(name));
     if (!entry) {
         throw new Error(`${grant.name}: no ${FOLDER_EVENT_ENTRIES.join(" / ")} in this folder`);
@@ -210,12 +339,12 @@ async function openEntry(grant: string, entry: string | undefined, label: string
  * the user cancelled or when not running in the desktop shell (callers then
  * fall back to the browser `<input type="file">`).
  */
-export async function openRecordingNative(folder = false): Promise<OpenedRecording | null> {
+export async function openRecordingNative(folder = false, options?: ReadGrantOptions): Promise<OpenedRecording | null> {
     if (!isTauri()) {
         return null;
     }
     const grant = await pickRecording(folder);
-    return grant ? readGrantText(grant) : null;
+    return grant ? readGrantText(grant, options) : null;
 }
 
 /** Re-open a recording from the recent list. */

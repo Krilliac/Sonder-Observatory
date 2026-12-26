@@ -323,6 +323,7 @@ export interface CplmExtendedTelemetry {
     specTau: number | null;
     specAlpha: number | null;
     lexReceiptSha256?: string;
+    touchedVocab?: number;
     effectiveSpecMethod?: EffectiveSpecMethod;
     proposedDraftTokens?: number;
     acceptedDraftTokens?: number;
@@ -391,6 +392,9 @@ export function readCplmExtendedTelemetry(attributes: unknown): CplmExtendedTele
         readCplmLexReceiptSha256(pickCplmField(attributes, subA, subB, "lex_receipt_sha256")) ??
         readCplmLexReceiptSha256(pickCplmField(attributes, subA, subB, "orrery_cplm_lex_receipt_sha256")) ??
         (diagCplm !== null ? readCplmLexReceiptSha256(ownProp(diagCplm, "lex_receipt_sha256")) : null);
+    const touchedVocab =
+        boundedNonNegInt(pickCplmField(attributes, subA, subB, "touched_vocab"), Number.MAX_SAFE_INTEGER) ??
+        (diagCplm !== null ? boundedNonNegInt(ownProp(diagCplm, "touched_vocab"), Number.MAX_SAFE_INTEGER) : null);
     const effectiveSpecMethod =
         readEffectiveSpecMethod(pickCplmField(attributes, subA, subB, "effective_spec_method")) ??
         (diagCplm !== null ? readEffectiveSpecMethod(ownProp(diagCplm, "effective_spec_method")) : null);
@@ -423,6 +427,7 @@ export function readCplmExtendedTelemetry(attributes: unknown): CplmExtendedTele
         specTau === null &&
         specAlpha === null &&
         lexReceiptSha256 === null &&
+        touchedVocab === null &&
         effectiveSpecMethod === null &&
         proposedDraftTokens === null &&
         acceptedDraftTokens === null
@@ -438,6 +443,7 @@ export function readCplmExtendedTelemetry(attributes: unknown): CplmExtendedTele
         specTau,
         specAlpha,
         ...(lexReceiptSha256 !== null ? { lexReceiptSha256 } : {}),
+        ...(touchedVocab !== null ? { touchedVocab } : {}),
         ...(effectiveSpecMethod !== null ? { effectiveSpecMethod } : {}),
         ...(proposedDraftTokens !== null && acceptedDraftTokens !== null
             ? { proposedDraftTokens, acceptedDraftTokens }

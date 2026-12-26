@@ -89,6 +89,8 @@ export interface ProducerCardModel {
     synthetic: boolean;
     /** Optional hardware/hybrid-GPU topology and residency summary from `/v1/sonder/node` or `/v1/sonder/health`. */
     nodeHardware: ProducerNodeSummary | null;
+    /** Optional compact backend diagnostics summary (`fused Q4`, `SWA rollback`, `planner`, `CPLM vocab`, `preemptions`). */
+    backendDiagnostics?: [string, string][];
     /** Card actions, by state. */
     actions: ("disconnect" | "reconnect" | "edit" | "remove")[];
     /**
@@ -415,6 +417,100 @@ export function producerNodeSummary(c: ProducerConnection): ProducerNodeSummary 
 }
 
 /**
+ * Builds compact `[label, value]` backend diagnostic rows from health snapshots
+ * (fused Q4 MoE, SWA rollback, batch planner, CPLM touched vocab, and scheduler
+ * preemptions). Returns `undefined` when no diagnostics are present.
+ */
+export function producerBackendDiagnostics(c: ProducerConnection): [string, string][] | undefined {
+    const health = c.health;
+    if (!health) {
+        return undefined;
+    }
+    const rows: [string, string][] = [];
+    for (const b of health.backends) {
+        const d = b.runtime?.diagnostics;
+        if (!d) {
+            continue;
+        }
+        const prefix = health.backends.length > 1 ? `${b.name} ` : "";
+        const fused = d.fusedQ4CpuMoeSwiglu;
+        if (fused) {
+            const state = fused.executed
+                ? "executed"
+                : fused.effective
+                  ? "effective (idle)"
+                  : fused.fallbackReason
+                    ? `fallback: ${fused.fallbackReason}`
+                    : fused.requested === false
+                      ? "disabled"
+                      : "not executed";
+            rows.push([`${prefix}fused Q4`, state]);
+        }
+        const swa = d.swaRollback;
+        if (swa && (swa.rollbackChecks !== null || swa.rollbackRejections !== null)) {
+            rows.push([
+                `${prefix}SWA rollback`,
+                `${swa.rollbackChecks ?? "—"} checks · ${swa.rollbackRejections ?? "—"} rejected`,
+            ]);
+        }
+        const bp = d.batchPlanner;
+        if (bp) {
+            const parts: string[] = [];
+            if (bp.floorBoundSteps !== null) {
+                parts.push(`${bp.floorBoundSteps} floor`);
+            }
+            if (bp.retrySteps !== null) {
+                parts.push(`${bp.retrySteps} retry`);
+            }
+            if (bp.abortedPlans !== null && bp.abortedPlans > 0) {
+                parts.push(`${bp.abortedPlans} aborted`);
+            }
+            if (parts.length === 0 && bp.plannedSteps !== null) {
+                parts.push(`${bp.plannedSteps} planned`);
+            }
+            if (parts.length > 0) {
+                rows.push([`${prefix}planner`, parts.join(" · ")]);
+            }
+        }
+        const cplm = d.cplm;
+        if (cplm) {
+            const parts: string[] = [];
+            if (cplm.totalTouchedVocab !== null) {
+                parts.push(`total ${cplm.totalTouchedVocab}`);
+            }
+            if (cplm.maxTouchedVocab !== null) {
+                parts.push(`max ${cplm.maxTouchedVocab}`);
+            }
+            if (cplm.lastTouchedVocab !== null) {
+                parts.push(`last ${cplm.lastTouchedVocab}`);
+            }
+            if (parts.length > 0) {
+                rows.push([`${prefix}CPLM vocab`, parts.join(" · ")]);
+            } else if (cplm.lexReceiptSha256 !== null) {
+                rows.push([`${prefix}CPLM receipt`, `${cplm.lexReceiptSha256.slice(0, 12)}…`]);
+            }
+        }
+    }
+    const preemptions = health.scheduler?.counters?.preemptions;
+    if (preemptions && preemptions.size > 0) {
+        let total = 0;
+        const reasons: string[] = [];
+        for (const [reason, count] of preemptions) {
+            if (Number.isFinite(count) && count > 0) {
+                total += count;
+                if (reasons.length < 3) {
+                    reasons.push(`${reason}=${count}`);
+                }
+            }
+        }
+        if (total > 0) {
+            rows.push(["preemptions", `${total}${reasons.length > 0 ? ` (${reasons.join(", ")})` : ""}`]);
+        }
+    }
+    return rows.length > 0 ? rows : undefined;
+}
+
+/**
  * Card model for a connection. `closed` marks a connection the user
  * disconnected (kept in the list with its final counters).
  */
@@ -429,6 +525,7 @@ export function producerCardModel(c: ProducerConnection, closed = false): Produc
               ? [c.hasToken ? "edit" : "reconnect", "remove"]
               : ["disconnect"];
     const error = s.lastError;
+    const backendDiagnostics = producerBackendDiagnostics(c);
     return {
         id: c.id,
         producer: identity?.name ?? "",
@@ -453,6 +550,7 @@ export function producerCardModel(c: ProducerConnection, closed = false): Produc
         advice: error && (state === "failed" || state === "reconnecting") ? connectionAdvice(error, c.hasToken) : null,
         synthetic: identity?.synthetic === true || c.node?.synthetic === true,
         nodeHardware: producerNodeSummary(c),
+        ...(backendDiagnostics ? { backendDiagnostics } : {}),
         actions,
     };
 }
@@ -495,6 +593,7 @@ interface CardParts {
     hwGpus: HTMLUListElement;
     hwResidency: HTMLElement;
     hwCaps: HTMLElement;
+    diagBox: HTMLElement;
     counters: HTMLElement;
     counterValues: Map<string, HTMLElement>;
     rateRow: HTMLElement;
@@ -618,6 +717,12 @@ export class ProducersPanel {
             hwResidency,
             hwCaps,
         );
+        const diagBox = h("dl", {
+            class: "counters producer-diag-strip",
+            "data-testid": "producer-backend-diag",
+            "aria-label": "Backend diagnostics",
+            hidden: true,
+        });
         const rateValue = h("dd", {
             class: "mono producer-rate",
             "data-testid": "producer-rate",
@@ -636,6 +741,7 @@ export class ProducersPanel {
             h("p", { class: "producer-meta" }, metaHead, instance, metaTail),
             url,
             hwBox,
+            diagBox,
             counters,
             error,
             advice,
@@ -658,6 +764,7 @@ export class ProducersPanel {
             hwGpus,
             hwResidency,
             hwCaps,
+            diagBox,
             counters,
             counterValues: new Map(),
             rateRow,
@@ -699,6 +806,7 @@ export class ProducersPanel {
         setText(p.url, m.url);
         setAttr(p.url, "title", m.url);
         this.patchNodeHardware(p, m.nodeHardware);
+        this.patchBackendDiagnostics(p, m.backendDiagnostics);
         for (const [name, value] of m.counters) {
             let dd = p.counterValues.get(name);
             if (!dd) {
@@ -717,6 +825,25 @@ export class ProducersPanel {
             p.actionsKey = actionsKey;
             this.renderActions(p, m);
         }
+    }
+
+    private patchBackendDiagnostics(p: CardParts, rows: readonly [string, string][] | undefined): void {
+        if (!rows || rows.length === 0) {
+            p.diagBox.hidden = true;
+            p.diagBox.replaceChildren();
+            return;
+        }
+        p.diagBox.hidden = false;
+        p.diagBox.replaceChildren(
+            ...rows.map(([label, value]) =>
+                h(
+                    "div",
+                    { class: "producer-diag-item" },
+                    h("dt", { text: label }),
+                    h("dd", { class: "mono producer-diag-value", "data-diag": label, text: value }),
+                ),
+            ),
+        );
     }
 
     private patchNodeHardware(p: CardParts, hw: ProducerNodeSummary | null): void {

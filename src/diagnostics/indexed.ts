@@ -17,6 +17,7 @@ import {
     type HistoryBookmarkIndex,
     type HistoryBookmarkStats,
 } from "../query/historyBookmark";
+import { registerIndexStatsGetter } from "../query/indexStatsRegistry";
 import { isOrdered } from "../replay/lookup";
 import { DETECTORS, compareFindings, runDiagnostics, type RunOptions } from "./index";
 import {
@@ -313,3 +314,5 @@ export function diagnosticsAt(
 export function diagnosticsIndexStats(): Readonly<HistoryBookmarkStats> {
     return { ...diagnosticsQuery.stats };
 }
+
+registerIndexStatsGetter("diagnostics", diagnosticsIndexStats);

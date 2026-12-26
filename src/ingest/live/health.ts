@@ -30,6 +30,11 @@ export interface HealthCplmDiagnostics {
     lastTouchedVocab: number | null;
 }
 
+export interface HealthSwaRollbackDiagnostics {
+    rollbackChecks: number | null;
+    rollbackRejections: number | null;
+}
+
 export interface HealthBatchPlannerDiagnostics {
     plannedSteps: number | null;
     observedSteps: number | null;
@@ -58,6 +63,7 @@ export interface HealthBackendDiagnostics {
     cplm?: HealthCplmDiagnostics;
     batchPlanner?: HealthBatchPlannerDiagnostics;
     fusedQ4CpuMoeSwiglu?: HealthFusedQ4CpuMoeDiagnostics;
+    swaRollback?: HealthSwaRollbackDiagnostics;
 }
 
 export interface HealthBackendRuntime {
@@ -186,8 +192,12 @@ function boundedText(v: unknown): string | null {
     return trimmed.length > MAX_TEXT_LEN ? trimmed.slice(0, MAX_TEXT_LEN) : trimmed;
 }
 
+function ownProp(obj: Record<string, unknown>, key: string): unknown {
+    return Object.hasOwn(obj, key) ? obj[key] : undefined;
+}
+
 function nonNegInt(v: unknown): number | null {
-    return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null;
+    return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? (v === 0 ? 0 : v) : null;
 }
 
 const SHA256_HEX_RE = /^(?:sha256:)?([0-9a-f]{64})$/i;
@@ -212,11 +222,12 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
     const diagnostics: HealthBackendDiagnostics = {};
     let hasAny = false;
 
-    if (isObject(raw.cplm)) {
-        const lexReceiptSha256 = sha256Hex(raw.cplm.lex_receipt_sha256);
-        const totalTouchedVocab = nonNegInt(raw.cplm.total_touched_vocab);
-        const maxTouchedVocab = nonNegInt(raw.cplm.max_touched_vocab);
-        const lastTouchedVocab = nonNegInt(raw.cplm.last_touched_vocab);
+    const rawCplm = ownProp(raw, "cplm");
+    if (isObject(rawCplm)) {
+        const lexReceiptSha256 = sha256Hex(ownProp(rawCplm, "lex_receipt_sha256"));
+        const totalTouchedVocab = nonNegInt(ownProp(rawCplm, "total_touched_vocab"));
+        const maxTouchedVocab = nonNegInt(ownProp(rawCplm, "max_touched_vocab"));
+        const lastTouchedVocab = nonNegInt(ownProp(rawCplm, "last_touched_vocab"));
         if (
             lexReceiptSha256 !== null ||
             totalTouchedVocab !== null ||
@@ -233,34 +244,46 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
         }
     }
 
-    if (isObject(raw.batch_planner)) {
-        const bp = raw.batch_planner;
+    const rawSwa = ownProp(raw, "swa_rollback");
+    if (isObject(rawSwa)) {
+        const rollbackChecks = nonNegInt(ownProp(rawSwa, "rollback_checks"));
+        const rollbackRejections = nonNegInt(ownProp(rawSwa, "rollback_rejections"));
+        if (rollbackChecks !== null || rollbackRejections !== null) {
+            diagnostics.swaRollback = { rollbackChecks, rollbackRejections };
+            hasAny = true;
+        }
+    }
+
+    const rawPlanner = ownProp(raw, "batch_planner");
+    if (isObject(rawPlanner)) {
+        const bp = rawPlanner;
         diagnostics.batchPlanner = {
-            plannedSteps: nonNegInt(bp.planned_steps),
-            observedSteps: nonNegInt(bp.observed_steps),
-            floorBoundSteps: nonNegInt(bp.floor_bound_steps),
-            starvationFloorSteps: nonNegInt(bp.starvation_floor_steps),
-            minChunkFloorSteps: nonNegInt(bp.min_chunk_floor_steps),
-            retrySteps: nonNegInt(bp.retry_steps),
-            abortedPlans: nonNegInt(bp.aborted_plans),
-            lastPredictedStepMs: nonNegNum(bp.last_predicted_step_ms),
-            lastObservedStepMs: nonNegNum(bp.last_observed_step_ms),
-            lastTargetItlMs: nonNegNum(bp.last_target_itl_ms),
-            lastEffectiveBudget: nonNegInt(bp.last_effective_budget),
-            lastPrefillBudget: nonNegInt(bp.last_prefill_budget),
-            lastUsedCostEstimator: optBool(bp.last_used_cost_estimator),
-            lastUsedFallbackDefault: optBool(bp.last_used_fallback_default),
+            plannedSteps: nonNegInt(ownProp(bp, "planned_steps")),
+            observedSteps: nonNegInt(ownProp(bp, "observed_steps")),
+            floorBoundSteps: nonNegInt(ownProp(bp, "floor_bound_steps")),
+            starvationFloorSteps: nonNegInt(ownProp(bp, "starvation_floor_steps")),
+            minChunkFloorSteps: nonNegInt(ownProp(bp, "min_chunk_floor_steps")),
+            retrySteps: nonNegInt(ownProp(bp, "retry_steps")),
+            abortedPlans: nonNegInt(ownProp(bp, "aborted_plans")),
+            lastPredictedStepMs: nonNegNum(ownProp(bp, "last_predicted_step_ms")),
+            lastObservedStepMs: nonNegNum(ownProp(bp, "last_observed_step_ms")),
+            lastTargetItlMs: nonNegNum(ownProp(bp, "last_target_itl_ms")),
+            lastEffectiveBudget: nonNegInt(ownProp(bp, "last_effective_budget")),
+            lastPrefillBudget: nonNegInt(ownProp(bp, "last_prefill_budget")),
+            lastUsedCostEstimator: optBool(ownProp(bp, "last_used_cost_estimator")),
+            lastUsedFallbackDefault: optBool(ownProp(bp, "last_used_fallback_default")),
         };
         hasAny = true;
     }
 
-    if (isObject(raw.fused_q4_cpu_moe_swiglu)) {
-        const fused = raw.fused_q4_cpu_moe_swiglu;
+    const rawFused = ownProp(raw, "fused_q4_cpu_moe_swiglu");
+    if (isObject(rawFused)) {
+        const fused = rawFused;
         diagnostics.fusedQ4CpuMoeSwiglu = {
-            requested: optBool(fused.requested),
-            effective: optBool(fused.effective),
-            executed: optBool(fused.executed),
-            fallbackReason: boundedText(fused.fallback_reason),
+            requested: optBool(ownProp(fused, "requested")),
+            effective: optBool(ownProp(fused, "effective")),
+            executed: optBool(ownProp(fused, "executed")),
+            fallbackReason: boundedText(ownProp(fused, "fallback_reason")),
         };
         hasAny = true;
     }

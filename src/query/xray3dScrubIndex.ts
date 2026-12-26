@@ -24,6 +24,7 @@ import {
 } from "../xray3d/model";
 import { createPlacementStamp, isPlacementEvent } from "../xray3d/placement";
 import { createHistoryBookmarkQuery } from "./historyBookmark";
+import { registerIndexStatsGetter } from "./indexStatsRegistry";
 
 export interface Xray3dScrubResult {
     readonly stamp: string;
@@ -162,6 +163,8 @@ const query = createHistoryBookmarkQuery<undefined, SparseXrayIndex, SparseXrayI
 
 export const xray3dScrubStats = query.stats;
 export const xray3dPreparationStats = preparationStats;
+
+registerIndexStatsGetter("xray3dScrub", () => ({ ...xray3dScrubStats }));
 
 function prefixOf(events: readonly ObservatoryEvent[], count: number): readonly ObservatoryEvent[] {
     return count === events.length ? events : events.slice(0, Math.max(0, count));
