@@ -76,3 +76,12 @@ export function classifyEvent(event: ObservatoryEvent): EventClass {
             return "other";
     }
 }
+
+/**
+ * Canonical text projection matched by both the Events table filter (#filter-text)
+ * and Current-view export filters: event type, event id, request id, run id,
+ * agent id, and producer name (contract section 8.6).
+ */
+export function eventSearchText(e: ObservatoryEvent): string {
+    return `${e.event_type} ${e.event_id} ${e.request_id ?? ""} ${e.run_id ?? ""} ${e.agent_id ?? ""} ${e.producer.name}`.toLowerCase();
+}

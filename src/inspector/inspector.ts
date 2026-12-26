@@ -18,6 +18,8 @@ import {
     formatSpecTauText,
     formatSupportTiltText,
 } from "../query/sharedPrefix";
+import { MAX_LIFECYCLE_TRANSITIONS, type RequestLifecycle } from "../replay/lifecycle";
+import { streamKey } from "../replay/order";
 import { isSyntheticProducer } from "../recording/sobs";
 import { h } from "../renderer/dom";
 import { requestReuseRows } from "../renderer/reuseCards";
@@ -29,6 +31,8 @@ export interface InspectorCallbacks {
     onClose(): void;
     /** The request span of an event with a request_id (whole session), if known. */
     requestSpan?(event: ObservatoryEvent): RequestSpan | undefined;
+    /** The derived per-request lifecycle of an event with a request_id (whole session), if known. */
+    requestLifecycle?(event: ObservatoryEvent): RequestLifecycle | undefined;
 }
 
 const ENVELOPE_ROWS: (keyof ObservatoryEvent)[] = [
@@ -48,6 +52,40 @@ const ENVELOPE_ROWS: (keyof ObservatoryEvent)[] = [
 
 function producerRole(event: ObservatoryEvent): string {
     return typeof event.producer.role === "string" ? event.producer.role : "not reported";
+}
+
+/**
+ * Selects the exact `RequestLifecycle` generation matching `event` (by `requestId` + `streamKey`).
+ * Prefers an exact transition `eventId` match; otherwise picks the latest generation whose
+ * `startNs <= event.mono_ns`, falling back to the earliest matching generation.
+ */
+export function selectRequestLifecycleForEvent(
+    lifecycles: readonly RequestLifecycle[],
+    event: ObservatoryEvent,
+): RequestLifecycle | undefined {
+    if (typeof event.request_id !== "string" || event.request_id === "") {
+        return undefined;
+    }
+    const key = streamKey(event);
+    const matching: RequestLifecycle[] = [];
+    for (const r of lifecycles) {
+        if (r.requestId === event.request_id && r.streamKey === key) {
+            if (r.transitions.some((t) => t.eventId === event.event_id)) {
+                return r;
+            }
+            matching.push(r);
+        }
+    }
+    if (matching.length === 0) {
+        return undefined;
+    }
+    let best = matching[0]!;
+    for (const r of matching) {
+        if (r.startNs <= event.mono_ns) {
+            best = r;
+        }
+    }
+    return best;
 }
 
 /**
@@ -423,12 +461,86 @@ export function renderInspector(
     const jump = h("button", { type: "button", class: "small", text: "Move cursor here" });
     jump.addEventListener("click", () => cb.onSelect(event));
 
+    const lifecycle = event.request_id ? cb.requestLifecycle?.(event) : undefined;
+    let lifecycleSection: HTMLElement | null = null;
+    if (lifecycle) {
+        const neededIds = new Set<string>();
+        for (const t of lifecycle.transitions) {
+            neededIds.add(t.eventId);
+        }
+        const retainedIds = new Map<string, ObservatoryEvent>();
+        if (neededIds.size > 0) {
+            for (const e of events) {
+                if (neededIds.has(e.event_id)) {
+                    retainedIds.set(e.event_id, e);
+                    if (retainedIds.size === neededIds.size) {
+                        break;
+                    }
+                }
+            }
+        }
+        const statusParts: string[] = [lifecycle.status];
+        if (lifecycle.cancelled && lifecycle.lastActivePhase !== null) {
+            statusParts.push(`from ${lifecycle.lastActivePhase}`);
+        }
+        if (lifecycle.partialStart) {
+            statusParts.push("partial start");
+        }
+        const kv = h(
+            "dl",
+            { class: "kv" },
+            h("dt", { text: "status" }),
+            h("dd", { class: "mono", "data-testid": "lifecycle-status", text: statusParts.join(" · ") }),
+            h("dt", { text: "phase" }),
+            h("dd", { class: "mono", text: lifecycle.phase }),
+            h("dt", { text: "generation" }),
+            h("dd", { class: "mono", "data-testid": "lifecycle-generation", text: String(lifecycle.generation) }),
+        );
+        if (lifecycle.lateEventsAfterTerminal > 0) {
+            kv.append(
+                h("dt", { text: "late events" }),
+                h("dd", {
+                    class: "mono",
+                    "data-testid": "lifecycle-late-events",
+                    text: `${lifecycle.lateEventsAfterTerminal} after terminal`,
+                }),
+            );
+        }
+        const cappedNote = lifecycle.transitions.length >= MAX_LIFECYCLE_TRANSITIONS ? `, max ${MAX_LIFECYCLE_TRANSITIONS}` : "";
+        const transitionsList = h(
+            "ul",
+            { class: "related", "data-testid": "lifecycle-transitions", "aria-label": "Retained request transitions" },
+            ...lifecycle.transitions.map((t) => {
+                const label = `${t.from ?? "birth"} → ${t.to} · ${t.eventType}`;
+                const target = retainedIds.get(t.eventId);
+                if (target) {
+                    const btn = h("button", { type: "button", class: "link", text: label });
+                    btn.addEventListener("click", () => cb.onSelect(target));
+                    return h("li", { "data-testid": "lifecycle-transition", "data-event-id": t.eventId }, btn);
+                }
+                return h(
+                    "li",
+                    { "data-testid": "lifecycle-transition", "data-event-id": t.eventId },
+                    h("span", { class: "muted", text: `${label} (not retained)` }),
+                );
+            }),
+        );
+        lifecycleSection = h(
+            "section",
+            { "data-testid": "request-lifecycle", "aria-label": "Request lifecycle" },
+            h("h3", { text: `Request lifecycle (retained transitions: ${lifecycle.transitions.length}${cappedNote})` }),
+            kv,
+            transitionsList,
+        );
+    }
+
     return [
         h("div", { class: "panel-head" }, h("h2", { text: "Inspector" }), close),
         h("p", { class: `provenance${synthetic ? " synthetic" : ""}`, text: provenance }),
         h("p", { class: "mono big", text: event.event_type }),
         jump,
         envelope,
+        ...(lifecycleSection ? [lifecycleSection] : []),
         ...(reuseSection ? [reuseSection] : []),
         ...(sharedPrefixSection ? [sharedPrefixSection] : []),
         ...(copyGateSection ? [copyGateSection] : []),

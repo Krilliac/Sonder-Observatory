@@ -331,6 +331,7 @@ export function placementSummary(load: Xray3dModel["placement"]): string {
         facts.push(`inconsistent load report (${issues.join(", ")})`);
     }
     if (load.tensorOverrides) facts.push("approximate layer split");
+    if (load.splitMode) facts.push(`split ${load.splitMode}`);
     if (load.offloadSource === "requested") facts.push("from the load options");
     if (load.earlierLoad) facts.push("last reported by an earlier load");
     if (load.adapterId) facts.push(`adapter ${load.adapterId}`);

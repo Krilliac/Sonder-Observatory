@@ -18,6 +18,8 @@ export interface GpuMemorySample {
     sharedBytes: number | null;
     spillThresholdBytes: number | null;
     sharedBaselineBytes: number | null;
+    /** True when `shared_baseline_bytes` was omitted and defaulted to 0 per producer contract. */
+    baselineDefaulted?: boolean;
     /** Shared baseline + spill threshold, not the dedicated VRAM capacity. */
     spillLimitBytes: number | null;
     spilled: boolean | null;
@@ -324,6 +326,7 @@ export function gpuMemorySample(event: ObservatoryEvent): GpuMemorySample | null
         sharedBytes,
         spillThresholdBytes,
         sharedBaselineBytes,
+        baselineDefaulted: a.shared_baseline_bytes === undefined,
         spillLimitBytes,
         spilled,
         fittedCtx: ctx !== null && ctx > 0 ? ctx : null,

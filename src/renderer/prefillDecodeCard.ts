@@ -24,7 +24,12 @@ export interface RecentPhaseRow {
     model: string | null;
     prefillText: string;
     decodeText: string;
+    ttftMs: number | null;
     ttftText: string;
+    queueMs: number | null;
+    queueText: string | null;
+    excessMs: number | null;
+    excessText: string | null;
     ttftClass: TtftClassification;
     badgeLabel: string;
     reloadReason: string | null;
@@ -91,6 +96,8 @@ function recentRow(r: RequestPhaseMetrics): RecentPhaseRow {
           : "—";
     const decodeText = r.decodeTokPerSec !== null ? `${fmtRate(r.decodeTokPerSec)} tok/s` : "—";
     const ttftText = fmtMs(r.ttftMs);
+    const queueText = r.queueMs !== null ? fmtMs(r.queueMs) : null;
+    const excessText = r.overheadMs !== null ? fmtMs(r.overheadMs) : null;
     const badgeLabel =
         r.ttftClass === "reload" && r.loadMs !== null
             ? `Reload (${fmtMs(r.loadMs)})`
@@ -101,7 +108,12 @@ function recentRow(r: RequestPhaseMetrics): RecentPhaseRow {
         model: r.model,
         prefillText,
         decodeText,
+        ttftMs: r.ttftMs,
         ttftText,
+        queueMs: r.queueMs,
+        queueText,
+        excessMs: r.overheadMs,
+        excessText,
         ttftClass: r.ttftClass,
         badgeLabel,
         reloadReason: r.reloadReason,
@@ -122,6 +134,9 @@ export function prefillDecodeSplitModel(pd: PrefillDecodeMetrics): PrefillDecode
     }
     if (p.latency.p50Ms !== null) {
         prefillDetails.push(`p50 ${fmtMs(p.latency.p50Ms)}`);
+    }
+    if (p.totalPromptTokens > 0) {
+        prefillDetails.push(`${p.totalPromptTokens} prompt tok`);
     }
     if (p.totalEvaluatedTokens > 0) {
         prefillDetails.push(`${p.totalEvaluatedTokens} eval tok`);
@@ -266,12 +281,25 @@ export function renderPrefillDecodeSplit(pd: PrefillDecodeMetrics): HTMLElement 
             ? h(
                   "ul",
                   { class: "pd-recent", "aria-label": "Recent prefill and decode requests" },
-                  ...model.recent.map((r) =>
-                      h(
+                  ...model.recent.map((r) => {
+                      const timingParts: string[] = [];
+                      if (r.ttftMs !== null) {
+                          timingParts.push(`TTFT ${r.ttftText}`);
+                      }
+                      if (r.queueText !== null) {
+                          timingParts.push(`queue ${r.queueText}`);
+                      }
+                      if (r.excessText !== null) {
+                          timingParts.push(`excess ${r.excessText}`);
+                      }
+                      return h(
                           "li",
                           { class: "pd-recent-row", "data-ttft-class": r.ttftClass },
                           h("span", { class: "pd-recent-id mono", text: r.nodeId }),
                           h("span", { class: "pd-recent-rates mono", text: `P ${r.prefillText} · D ${r.decodeText}` }),
+                          timingParts.length > 0
+                              ? h("span", { class: "pd-recent-ttft mono", text: timingParts.join(" · ") })
+                              : null,
                           r.ttftClass !== "unknown"
                               ? h("span", {
                                     class: `pd-pill pd-pill-${ttftClassTone(r.ttftClass)}`,
@@ -279,8 +307,8 @@ export function renderPrefillDecodeSplit(pd: PrefillDecodeMetrics): HTMLElement 
                                     text: r.badgeLabel,
                                 })
                               : null,
-                      ),
-                  ),
+                      );
+                  }),
               )
             : null;
 

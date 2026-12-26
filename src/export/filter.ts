@@ -1,25 +1,21 @@
 /**
  * Event-range selection for exports. Mirrors the renderer's event-table
- * filter (class + lower-case substring over type / id / request / agent) and
+ * filter (class + lower-case substring over type / id / request / run / agent / producer) and
  * adds an optional replay-time window, so "export what I am looking at" and
  * "export the whole session" use the same code path.
  */
 import type { ObservatoryEvent } from "../protocol/events";
-import { classifyEvent, type EventClass } from "../query/classify";
+import { classifyEvent, eventSearchText, type EventClass } from "../query/classify";
 
 export interface ExportRange {
     /** Event class, or "all" (default). */
     cls?: EventClass | "all";
-    /** Case-insensitive substring over event type, id, request id and agent id. */
+    /** Case-insensitive substring over event type, id, request id, run id, agent id and producer name. */
     text?: string;
     /** Inclusive lower bound, producer mono_ns. */
     fromNs?: number | null;
     /** Inclusive upper bound, producer mono_ns (for example the replay cursor). */
     toNs?: number | null;
-}
-
-function haystack(e: ObservatoryEvent): string {
-    return `${e.event_type} ${e.event_id} ${e.request_id ?? ""} ${e.agent_id ?? ""}`.toLowerCase();
 }
 
 function finiteBound(ns: number | null | undefined): number | null {
@@ -53,7 +49,7 @@ export function filterEvents(events: readonly ObservatoryEvent[], range: ExportR
             e.mono_ns >= from &&
             e.mono_ns <= to &&
             (cls === "all" || classifyEvent(e) === cls) &&
-            (text === "" || haystack(e).includes(text)),
+            (text === "" || eventSearchText(e).includes(text)),
     );
 }
 

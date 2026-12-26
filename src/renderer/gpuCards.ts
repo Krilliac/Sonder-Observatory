@@ -33,6 +33,9 @@ export interface GpuCardModel {
     latestDedicatedBytes: number | null;
     latestSharedBytes: number | null;
     latestSpillLimitBytes: number | null;
+    latestSpillThresholdBytes?: number | null;
+    latestSharedBaselineBytes?: number | null;
+    latestBaselineDefaulted?: boolean;
     latestWallTime: string | null;
     spilled: boolean | null;
     fittedCtx: number | null;
@@ -121,6 +124,9 @@ export function gpuCardModels(metrics: GpuMetrics): GpuCardModel[] {
                 latestDedicatedBytes: latest?.dedicatedBytes ?? null,
                 latestSharedBytes: latest?.sharedBytes ?? null,
                 latestSpillLimitBytes: latest?.spillLimitBytes ?? null,
+                latestSpillThresholdBytes: latest?.spillThresholdBytes ?? null,
+                latestSharedBaselineBytes: latest?.sharedBaselineBytes ?? null,
+                latestBaselineDefaulted: latest?.baselineDefaulted ?? false,
                 latestWallTime: latest?.wallTime ?? null,
                 spilled: latest?.spilled ?? null,
                 fittedCtx: backend.fittedCtx,
@@ -343,6 +349,22 @@ export function gpuCardText(model: GpuCardModel): { status: string; memory: stri
     return { status, memory, spillDetail };
 }
 
+function formatSpillLimitText(model: GpuCardModel): string {
+    const limit = model.latestSpillLimitBytes;
+    if (limit === null) {
+        return "";
+    }
+    const threshold = model.latestSpillThresholdBytes ?? null;
+    const baseline = model.latestSharedBaselineBytes ?? null;
+    if (threshold !== null && baseline !== null) {
+        return `Spill limit: ${fmtBytes(baseline)} + ${fmtBytes(threshold)} = ${fmtBytes(limit)} (reported baseline + threshold)`;
+    }
+    if (threshold !== null && model.latestBaselineDefaulted === true) {
+        return `Spill limit: 0 B (defaulted baseline) + ${fmtBytes(threshold)} = ${fmtBytes(limit)} (baseline omitted + threshold)`;
+    }
+    return `Spill limit: ${fmtBytes(limit)} (reported baseline + threshold)`;
+}
+
 function card(model: GpuCardModel): HTMLElement {
     const mode = model.memoryMode ?? "unknown";
     const { status, memory, spillDetail } = gpuCardText(model);
@@ -404,7 +426,7 @@ function card(model: GpuCardModel): HTMLElement {
             poolDetail ? h("div", { class: "gpu-pool-note", text: poolDetail }) : null,
             h("div", { class: "gpu-context", text: `Fitted context: ${model.fittedCtx === null ? "not reported" : model.fittedCtx.toLocaleString()}` }),
             showThreshold && model.latestSpillLimitBytes !== null
-                ? h("div", { class: "gpu-context", text: `Spill limit: ${fmtBytes(model.latestSpillLimitBytes)} (reported baseline + threshold)` })
+                ? h("div", { class: "gpu-context", "data-testid": "gpu-spill-limit", text: formatSpillLimitText(model) })
                 : null,
         ),
         plot,

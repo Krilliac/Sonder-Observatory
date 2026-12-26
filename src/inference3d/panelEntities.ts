@@ -91,7 +91,7 @@ export function buildEntityRows(
             state: fmtRate(l.ratePerSec),
             measures: [
                 `${l.events} events`,
-                l.lastDurationMs !== null ? `last ${l.lastDurationMs.toFixed(2)} ms` : "",
+                l.lastDurationMs !== null ? `last ${l.lastDurationMs.toFixed(2)} ms · ${l.totalDurationMs.toFixed(2)} ms total (timed obs)` : "",
                 l.activationRms !== null ? `activation RMS ${l.activationRms.toFixed(2)}` : "",
                 l.attentionEntropy !== null ? `attention entropy ${l.attentionEntropy.toFixed(2)}` : "",
             ]
@@ -606,6 +606,9 @@ function physicalOne(p: KvPhysical, label: boolean, nowNs: number | null, fullId
     if (p.bytesTotal !== null && p.bytesTotal > 0) {
         parts.push(`${fmtBytes(p.bytesUsed ?? 0)} of ${fmtBytes(p.bytesTotal)}`);
     }
+    if (p.bytesPerToken !== null) {
+        parts.push(`${p.bytesPerToken} bytes/token`);
+    }
     if (p.typeK !== null || p.typeV !== null) {
         parts.push(`K ${p.typeK ?? "?"} / V ${p.typeV ?? "?"}`);
     }
@@ -687,6 +690,11 @@ export function sequenceOwnerText(snap: KvSequenceSnapshot, nowNs: number | null
     }
     if (snap.delivery === "batched") {
         out.push("updates up to 10 s apart");
+    }
+    if (snap.sharedPossible === true) {
+        out.push("producer reports sequences may share KV cells");
+    } else if (snap.sharedPossible === false) {
+        out.push("producer reports sequences do not share KV cells");
     }
     if (snap.nCtx !== null && list.reduce((n, s) => n + s.cells, 0) > snap.nCtx) {
         out.push("sequences share cells, so their lengths add up to more than the pool");

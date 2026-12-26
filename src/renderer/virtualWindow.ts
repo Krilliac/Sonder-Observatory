@@ -15,7 +15,7 @@
  * the existing positions instead of refiltering the whole session.
  */
 import type { ObservatoryEvent } from "../protocol/events";
-import type { EventClass } from "../query/classify";
+import { eventSearchText, type EventClass } from "../query/classify";
 import { isPureExtension, onPrefixExtended } from "../replay/lookup";
 import { getEventIndex, TRACKS } from "./timelineModel";
 
@@ -102,13 +102,7 @@ export interface RowFilter {
     text: string;
 }
 
-/**
- * Text the event filter (#filter-text) matches: event type, event id,
- * request id, run id, agent id and producer name (contract section 8.6).
- */
-export function eventSearchText(e: ObservatoryEvent): string {
-    return `${e.event_type} ${e.event_id} ${e.request_id ?? ""} ${e.run_id ?? ""} ${e.agent_id ?? ""} ${e.producer.name}`.toLowerCase();
-}
+export { eventSearchText };
 
 /** Live FilteredRows, weakly held, so the history listener can advance each along the store's arrays. */
 const followers = new Set<WeakRef<FilteredRows>>();

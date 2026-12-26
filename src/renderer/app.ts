@@ -1,5 +1,5 @@
 import fixtureText from "../../fixtures/synthetic-session.ndjson?raw";
-import { renderInspector } from "../inspector/inspector";
+import { renderInspector, selectRequestLifecycleForEvent } from "../inspector/inspector";
 import type { ProducerEndpointInput } from "../ingest/live/manager";
 import type { ObservatoryEvent } from "../protocol/events";
 import { isErrorEvent, type EventClass } from "../query/classify";
@@ -984,6 +984,7 @@ export class ObservatoryApp {
                     const key = streamKey(e);
                     return metricsAt(this.cursor.events).requests.find((r) => r.requestId === e.request_id && r.streamKey === key);
                 },
+                requestLifecycle: (e) => selectRequestLifecycleForEvent(this.store.requestLifecycles, e),
             }),
         );
     }
