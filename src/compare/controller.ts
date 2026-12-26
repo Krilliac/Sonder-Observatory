@@ -12,7 +12,7 @@ import type { ObservatoryEvent } from "../protocol/events";
 import type { RecordingTruncation } from "../recording/limits";
 import { loadRecording, type LoadedRecording } from "../recording/sobs";
 import { isOrdered } from "../replay/lookup";
-import { compareAnalyses, type Comparison } from "./compare";
+import { compareAnalyses, compareSessionsAt, type Comparison } from "./compare";
 import { analyzeSession, analyzeSessionAt, type AlignMode, type SessionAnalysis } from "./summary";
 
 export type SideId = "a" | "b";
@@ -32,6 +32,15 @@ export interface SideView {
     truncated: RecordingTruncation | null;
     synthetic: boolean;
     error: string | null;
+    /** Effective clipped event prefix count when bounded; null for full session. */
+    prefixCount: number | null;
+}
+
+export interface ComparePrefixState {
+    mode: AlignMode;
+    aCount: number | null;
+    bCount: number | null;
+    bounded: boolean;
 }
 
 export interface LoadResult {
@@ -57,25 +66,77 @@ export const SIDE_TITLES: Record<SideId, string> = { a: "A Â· Baseline", b: "B Â
  * the first event identifies the session (a reset or a different source
  * starts with another event object), and length + last event detect growth.
  */
+const MAX_PREFIX_CACHE_ENTRIES = 4;
+
 interface CurrentCache {
     first: ObservatoryEvent;
     last: ObservatoryEvent;
     length: number;
     at: number;
-    analysis: SessionAnalysis;
+    fullAnalysis: SessionAnalysis | null;
+    prefixes: Map<number, SessionAnalysis>;
+}
+
+function lruGet(cache: Map<number, SessionAnalysis>, key: number): SessionAnalysis | undefined {
+    const hit = cache.get(key);
+    if (hit !== undefined) {
+        cache.delete(key);
+        cache.set(key, hit);
+    }
+    return hit;
+}
+
+function lruSet(cache: Map<number, SessionAnalysis>, key: number, value: SessionAnalysis): void {
+    cache.delete(key);
+    cache.set(key, value);
+    if (cache.size > MAX_PREFIX_CACHE_ENTRIES) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) {
+            cache.delete(oldest);
+        }
+    }
+}
+
+function clipPrefixCount(length: number, count: number | undefined): number | undefined {
+    if (count == null) {
+        return undefined;
+    }
+    if (Number.isNaN(count)) {
+        return 0;
+    }
+    return Math.max(0, Math.min(length, Math.floor(count)));
+}
+
+function normalizePrefixInput(count: number | undefined): number | undefined {
+    if (count == null || !Number.isFinite(count)) {
+        return undefined;
+    }
+    if (count <= 0) {
+        return 0;
+    }
+    return Math.floor(count);
 }
 
 export class CompareController {
     private sources: Record<SideId, SideSource> = { a: { kind: "empty" }, b: { kind: "current" } };
+    private prefixCounts: Record<SideId, number | undefined> = { a: undefined, b: undefined };
     private errors: Record<SideId, string | null> = { a: null, b: null };
     private recordingAnalyses = new WeakMap<object, SessionAnalysis>();
+    private recordingPrefixAnalyses = new WeakMap<object, Map<number, SessionAnalysis>>();
     private analysisIds = new WeakMap<SessionAnalysis, number>();
     private nextAnalysisId = 1;
     private current: readonly ObservatoryEvent[] = [];
     private currentLabel = "current session";
     private currentCache: CurrentCache | null = null;
     private pendingSince: number | null = null;
-    private cachedComparison: { a: SessionAnalysis; b: SessionAnalysis; mode: AlignMode; value: Comparison } | null = null;
+    private cachedComparison: {
+        a: SessionAnalysis;
+        b: SessionAnalysis;
+        mode: AlignMode;
+        aCount: number | undefined;
+        bCount: number | undefined;
+        value: Comparison;
+    } | null = null;
     private version = 0;
     private alignMode: AlignMode;
     private readonly throttleMs: number;
@@ -89,6 +150,60 @@ export class CompareController {
 
     get mode(): AlignMode {
         return this.alignMode;
+    }
+
+    /** Raw configured prefix count for a side, or undefined for full session. */
+    prefixCount(id: SideId): number | undefined {
+        return this.prefixCounts[id];
+    }
+
+    /** Effective clipped event prefix count for a side, or null when empty or full-session default. */
+    effectiveCount(id: SideId): number | null {
+        const src = this.sources[id];
+        if (src.kind === "empty") {
+            return null;
+        }
+        const len = src.kind === "current" ? this.current.length : src.events.length;
+        const clipped = clipPrefixCount(len, this.prefixCounts[id]);
+        return clipped ?? null;
+    }
+
+    /** Combined comparison alignment mode and selected A/B prefix bounds. */
+    compareState(): ComparePrefixState {
+        const aCount = this.effectiveCount("a");
+        const bCount = this.effectiveCount("b");
+        return {
+            mode: this.alignMode,
+            aCount,
+            bCount,
+            bounded: this.prefixCounts.a !== undefined || this.prefixCounts.b !== undefined,
+        };
+    }
+
+    /** Bounds comparison on one side to its first `count` events (undefined restores full session). */
+    setPrefixCount(side: SideId, count: number | undefined): void {
+        const next = normalizePrefixInput(count);
+        if (next === this.prefixCounts[side]) {
+            return;
+        }
+        this.prefixCounts[side] = next;
+        this.version += 1;
+    }
+
+    /** Sets both A and B prefix bounds together (undefined restores full session for that side). */
+    setPrefixCounts(aCount: number | undefined, bCount: number | undefined): void {
+        const nextA = normalizePrefixInput(aCount);
+        const nextB = normalizePrefixInput(bCount);
+        if (nextA === this.prefixCounts.a && nextB === this.prefixCounts.b) {
+            return;
+        }
+        this.prefixCounts = { a: nextA, b: nextB };
+        this.version += 1;
+    }
+
+    /** Clears both A and B prefix bounds back to full-session comparison. */
+    clearPrefixCounts(): void {
+        this.setPrefixCounts(undefined, undefined);
     }
 
     /** Called by the host on every render with the viewer's current session. */
@@ -138,6 +253,7 @@ export class CompareController {
         truncated: RecordingTruncation | null = null,
     ): void {
         this.sources[side] = { kind: "recording", label, events, rejected, truncated };
+        this.prefixCounts[side] = undefined;
         this.errors[side] = null;
         this.version += 1;
         this.dropPendingIfCurrentUnused();
@@ -145,12 +261,14 @@ export class CompareController {
 
     useCurrent(side: SideId): void {
         this.sources[side] = { kind: "current" };
+        this.prefixCounts[side] = undefined;
         this.errors[side] = null;
         this.version += 1;
     }
 
     clear(side: SideId): void {
         this.sources[side] = { kind: "empty" };
+        this.prefixCounts[side] = undefined;
         this.errors[side] = null;
         this.version += 1;
         this.dropPendingIfCurrentUnused();
@@ -165,6 +283,7 @@ export class CompareController {
 
     swap(): void {
         this.sources = { a: this.sources.b, b: this.sources.a };
+        this.prefixCounts = { a: this.prefixCounts.b, b: this.prefixCounts.a };
         this.errors = { a: this.errors.b, b: this.errors.a };
         this.version += 1;
     }
@@ -180,13 +299,14 @@ export class CompareController {
         const src = this.sources[id];
         const base = { id, title: SIDE_TITLES[id], kind: src.kind, error: this.errors[id] };
         if (src.kind === "empty") {
-            return { ...base, label: "No session selected", events: null, rejected: 0, truncated: null, synthetic: false };
+            return { ...base, label: "No session selected", events: null, rejected: 0, truncated: null, synthetic: false, prefixCount: null };
         }
         const analysis = this.analysis(id);
+        const prefixCount = this.effectiveCount(id);
         if (src.kind === "current") {
-            return { ...base, label: this.currentLabel, events: this.current.length, rejected: 0, truncated: null, synthetic: analysis?.synthetic ?? false };
+            return { ...base, label: this.currentLabel, events: this.current.length, rejected: 0, truncated: null, synthetic: analysis?.synthetic ?? false, prefixCount };
         }
-        return { ...base, label: src.label, events: src.events.length, rejected: src.rejected, truncated: src.truncated, synthetic: analysis?.synthetic ?? false };
+        return { ...base, label: src.label, events: src.events.length, rejected: src.rejected, truncated: src.truncated, synthetic: analysis?.synthetic ?? false, prefixCount };
     }
 
     /** Analysis shown for a side (possibly a throttled, slightly stale one for a growing live session). */
@@ -196,11 +316,28 @@ export class CompareController {
             return null;
         }
         if (src.kind === "recording") {
-            let a = this.recordingAnalyses.get(src.events);
-            if (!a) {
-                a = this.register(isOrdered(src.events) ? analyzeSessionAt(src.events) : analyzeSession(src.events));
-                this.recordingAnalyses.set(src.events, a);
+            const count = clipPrefixCount(src.events.length, this.prefixCounts[id]);
+            if (count === undefined) {
+                let a = this.recordingAnalyses.get(src.events);
+                if (!a) {
+                    a = this.register(isOrdered(src.events) ? analyzeSessionAt(src.events) : analyzeSession(src.events));
+                    this.recordingAnalyses.set(src.events, a);
+                }
+                return a;
             }
+            let prefixMap = this.recordingPrefixAnalyses.get(src.events);
+            if (!prefixMap) {
+                prefixMap = new Map<number, SessionAnalysis>();
+                this.recordingPrefixAnalyses.set(src.events, prefixMap);
+            }
+            const cached = lruGet(prefixMap, count);
+            if (cached !== undefined) {
+                return cached;
+            }
+            const a = this.register(
+                isOrdered(src.events) ? analyzeSessionAt(src.events, count) : analyzeSession(src.events.slice(0, count)),
+            );
+            lruSet(prefixMap, count, a);
             return a;
         }
         if (this.current.length === 0) {
@@ -210,22 +347,77 @@ export class CompareController {
         const events = this.current;
         const first = events[0]!;
         const last = events[events.length - 1]!;
+        const count = clipPrefixCount(events.length, this.prefixCounts[id]);
         const cache = this.currentCache;
         const sameSession = cache !== null && cache.first === first;
-        if (sameSession && cache.length === events.length && cache.last === last) {
+        const sameSnapshot = sameSession && cache.length === events.length && cache.last === last;
+        if (sameSnapshot) {
             this.pendingSince = null;
-            return cache.analysis;
+            if (count === undefined) {
+                if (cache.fullAnalysis !== null) {
+                    return cache.fullAnalysis;
+                }
+                const analysis = this.register(isOrdered(events) ? analyzeSessionAt(events) : analyzeSession(events));
+                cache.fullAnalysis = analysis;
+                return analysis;
+            }
+            const hit = lruGet(cache.prefixes, count);
+            if (hit !== undefined) {
+                return hit;
+            }
+            const analysis = this.register(
+                isOrdered(events) ? analyzeSessionAt(events, count) : analyzeSession(events.slice(0, count)),
+            );
+            lruSet(cache.prefixes, count, analysis);
+            return analysis;
         }
         const now = this.now();
         if (sameSession && now - cache.at < this.throttleMs) {
+            if (count === undefined && cache.fullAnalysis !== null) {
+                this.pendingSince ??= cache.at;
+                return cache.fullAnalysis;
+            }
+            if (count !== undefined) {
+                const hit = lruGet(cache.prefixes, count);
+                if (hit !== undefined) {
+                    this.pendingSince ??= cache.at;
+                    return hit;
+                }
+            }
+        }
+        const analysis = this.register(
+            count === undefined
+                ? isOrdered(events)
+                    ? analyzeSessionAt(events)
+                    : analyzeSession(events)
+                : isOrdered(events)
+                  ? analyzeSessionAt(events, count)
+                  : analyzeSession(events.slice(0, count)),
+        );
+        if (sameSession && now - cache.at < this.throttleMs) {
+            if (count === undefined) {
+                cache.fullAnalysis = analysis;
+            } else {
+                lruSet(cache.prefixes, count, analysis);
+            }
             this.pendingSince ??= cache.at;
-            return cache.analysis;
+            return analysis;
         }
         this.pendingSince = null;
-        const analysis = this.register(isOrdered(events) ? analyzeSessionAt(events) : analyzeSession(events));
         // Stamped after the analysis so a slow one cannot make the next call re-run immediately.
-        this.currentCache = { first, last, length: events.length, at: this.now(), analysis };
-        return this.currentCache.analysis;
+        const prefixes = new Map<number, SessionAnalysis>();
+        if (count !== undefined) {
+            prefixes.set(count, analysis);
+        }
+        this.currentCache = {
+            first,
+            last,
+            length: events.length,
+            at: this.now(),
+            fullAnalysis: count === undefined ? analysis : null,
+            prefixes,
+        };
+        return analysis;
     }
 
     /** Milliseconds until a throttled current-session re-analysis is due, or null if none is pending. */
@@ -236,6 +428,17 @@ export class CompareController {
         return Math.max(0, this.pendingSince + this.throttleMs - this.now());
     }
 
+    private sideEvents(id: SideId): readonly ObservatoryEvent[] | null {
+        const src = this.sources[id];
+        if (src.kind === "empty") {
+            return null;
+        }
+        if (src.kind === "recording") {
+            return src.events;
+        }
+        return this.current.length > 0 ? this.current : null;
+    }
+
     /** The comparison, or null until both sides have events. */
     comparison(): Comparison | null {
         const a = this.analysis("a");
@@ -244,12 +447,20 @@ export class CompareController {
             this.cachedComparison = null;
             return null;
         }
+        const eventsA = this.sideEvents("a");
+        const eventsB = this.sideEvents("b");
+        const aCount = eventsA ? clipPrefixCount(eventsA.length, this.prefixCounts.a) : undefined;
+        const bCount = eventsB ? clipPrefixCount(eventsB.length, this.prefixCounts.b) : undefined;
         const c = this.cachedComparison;
-        if (c && c.a === a && c.b === b && c.mode === this.alignMode) {
+        if (c && c.a === a && c.b === b && c.mode === this.alignMode && c.aCount === aCount && c.bCount === bCount) {
             return c.value;
         }
-        const value = compareAnalyses(a, b, this.alignMode);
-        this.cachedComparison = { a, b, mode: this.alignMode, value };
+        const bounded = aCount !== undefined || bCount !== undefined;
+        const value =
+            bounded && eventsA !== null && eventsB !== null && isOrdered(eventsA) && isOrdered(eventsB) && this.pendingSince === null
+                ? compareSessionsAt(eventsA, eventsB, this.alignMode, aCount, bCount)
+                : compareAnalyses(a, b, this.alignMode);
+        this.cachedComparison = { a, b, mode: this.alignMode, aCount, bCount, value };
         return value;
     }
 
@@ -259,7 +470,9 @@ export class CompareController {
             const a = this.analysis(s);
             return a ? this.analysisIds.get(a) : 0;
         };
-        return `${this.version}|${this.alignMode}|${id("a")}|${id("b")}`;
+        const aPref = this.prefixCounts.a ?? "all";
+        const bPref = this.prefixCounts.b ?? "all";
+        return `${this.version}|${this.alignMode}|${aPref}|${bPref}|${id("a")}|${id("b")}`;
     }
 
     private register(analysis: SessionAnalysis): SessionAnalysis {

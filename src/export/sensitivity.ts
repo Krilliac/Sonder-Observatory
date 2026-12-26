@@ -14,6 +14,8 @@ import {
     NULLABLE_ID_FIELDS,
     type ObservatoryEvent,
 } from "../protocol/events";
+import { readEffectiveSpecMethod } from "../query/attributes";
+import { readCplmLexFormat } from "../query/sharedPrefix";
 import { filterEvents, type ExportRange } from "./filter";
 import { stripUnsafeControls } from "./svg";
 
@@ -432,6 +434,18 @@ function inspectEventSensitivity(
                     !FUSED_Q4_FALLBACK_REASONS.has(str.trim().toLowerCase()) ||
                     !isSafeStructuralStringValue(str)
                 ) {
+                    unrecognizedText = true;
+                }
+                return;
+            }
+            if (k === "effective_spec_method") {
+                if (readEffectiveSpecMethod(str) === null || !isSafeStructuralStringValue(str)) {
+                    unrecognizedText = true;
+                }
+                return;
+            }
+            if (k === "cplm_lex_format") {
+                if (readCplmLexFormat(str) === null || !isSafeStructuralStringValue(str)) {
                     unrecognizedText = true;
                 }
                 return;

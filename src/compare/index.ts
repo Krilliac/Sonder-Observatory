@@ -9,6 +9,7 @@ export {
     CompareController,
     SIDE_TITLES,
     type CompareControllerOptions,
+    type ComparePrefixState,
     type LoadResult,
     type SideId,
     type SideSource,

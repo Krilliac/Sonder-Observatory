@@ -18,8 +18,16 @@ import {
 } from "../query/gpuMemory";
 import { gpuReportProjectionAt } from "../query/gpuMemoryIndex";
 import { createHistoryBookmarkQuery, type HistoryBookmarkIndex, type HistoryBookmarkStats } from "../query/historyBookmark";
+import { registerIndexStatsGetter } from "../query/indexStatsRegistry";
 import { cloneMetrics, deriveMetrics, type Metrics } from "../query/metrics";
 import { metricsAt } from "../query/metricsIndex";
+import {
+    deriveSharedPrefixSummary,
+    SHARED_PREFIX_TELEMETRY_WINDOW,
+    type CplmTelemetryEntry,
+    type SharedPrefixStreamSummary,
+    type SharedPrefixSummary,
+} from "../query/sharedPrefix";
 import { isOrdered, markOrdered } from "../replay/lookup";
 import { bucketize, getEventIndex, TRACKS } from "../renderer/timelineModel";
 import { buildScene, deriveTopology, isTopologyEvent, layoutTopology, topologyAt, type TopologyScene } from "../topology";
@@ -32,6 +40,7 @@ const MAX_GPU_NODES = 64;
 const MAX_GPU_DEVICES_PER_NODE = 64;
 const MAX_GPU_BACKENDS = 64;
 const MAX_GPU_WARNING_CODES = 32;
+const MAX_SHARED_PREFIX_STREAMS = 64;
 
 export interface EvidenceRef {
     eventId: string;
@@ -105,6 +114,13 @@ export interface ReportGpuSummary {
     backends: ReportGpuBackendSummary[];
 }
 
+/** Bounded, producer-scoped shared-prefix KV coalescing & CPLM summary (no raw events or token text). */
+export interface ReportSharedPrefixSummary {
+    scope: string | null;
+    streams: SharedPrefixStreamSummary[];
+    recent: CplmTelemetryEntry[];
+}
+
 export interface ReportInput {
     /** Session events in replay order (e.g. SessionStore.events). */
     events: readonly ObservatoryEvent[];
@@ -115,6 +131,8 @@ export interface ReportInput {
     diagnostics?: DiagnosticsConfigOverrides;
     /** Timeline snapshot resolution (columns). Default 96. */
     timelineColumns?: number;
+    /** Optional producer stream key to scope the `sharedPrefix` report section. */
+    sharedPrefixStream?: string;
 }
 
 export interface Report {
@@ -139,6 +157,8 @@ export interface Report {
     timeline: TimelineSnapshot;
     /** Present when exported events include GPU/UMA device or backend GPU telemetry (Wave 2+). */
     gpu?: ReportGpuSummary;
+    /** Present when exported events include shared-prefix KV coalescing or CPLM telemetry. */
+    sharedPrefix?: ReportSharedPrefixSummary;
     /** The events the report covers (the exported range), replay order. */
     events: readonly ObservatoryEvent[];
 }
@@ -202,6 +222,41 @@ function mapGpuSummary(projection: GpuReportProjection): ReportGpuSummary | unde
         warningCodes: b.warnings.slice(0, MAX_GPU_WARNING_CODES).map((w) => w.code),
     }));
     return { nodes, backends };
+}
+
+function projectSharedPrefix(
+    summary: SharedPrefixSummary,
+    scope: string | undefined,
+): ReportSharedPrefixSummary | undefined {
+    const filteredStreams = (
+        scope === undefined ? summary.streams : summary.streams.filter((s) => s.streamKey === scope)
+    ).filter((s) => s.summary !== null || s.latestToken !== null || s.latestExtended !== null);
+    const filteredRecent =
+        scope === undefined ? summary.recent : summary.recent.filter((r) => r.streamKey === scope);
+    if (filteredStreams.length === 0 && filteredRecent.length === 0) {
+        return undefined;
+    }
+    const streams: SharedPrefixStreamSummary[] = filteredStreams
+        .slice(0, MAX_SHARED_PREFIX_STREAMS)
+        .map((s) => ({
+            streamKey: s.streamKey,
+            summary: s.summary !== null ? { ...s.summary } : null,
+            latestToken: s.latestToken !== null ? { ...s.latestToken } : null,
+            latestExtended: s.latestExtended !== null ? { ...s.latestExtended } : null,
+        }));
+    const recent: CplmTelemetryEntry[] = filteredRecent
+        .slice(-SHARED_PREFIX_TELEMETRY_WINDOW)
+        .map((r) => ({
+            eventId: r.eventId,
+            streamKey: r.streamKey,
+            token: r.token !== null ? { ...r.token } : null,
+            extended: r.extended !== null ? { ...r.extended } : null,
+        }));
+    return {
+        scope: scope ?? null,
+        streams,
+        recent,
+    };
 }
 
 function buildGpuSummary(events: readonly ObservatoryEvent[]): ReportGpuSummary | undefined {
@@ -269,6 +324,10 @@ export function buildReport(input: ReportInput): Report {
     const counts = TRACKS.map((_, t) => Array.from(b.counts.subarray(t * b.width, (t + 1) * b.width)));
     const last = events[events.length - 1];
     const gpu = buildGpuSummary(events);
+    const sharedPrefix = projectSharedPrefix(
+        deriveSharedPrefixSummary(events, events.length, input.sharedPrefixStream),
+        input.sharedPrefixStream,
+    );
     const inputOrigin = input.events[0]?.mono_ns;
     return {
         format: EXPORT_FORMAT,
@@ -298,6 +357,7 @@ export function buildReport(input: ReportInput): Report {
             total: b.total,
         },
         ...(gpu ? { gpu } : {}),
+        ...(sharedPrefix ? { sharedPrefix } : {}),
         events,
     };
 }
@@ -456,6 +516,10 @@ export function buildReportAt(input: ReportInput, count?: number): Report {
     const topology = index.scene(input.events, limit);
     const timeline = index.timeline(input.timelineColumns, relS, originNs);
     const gpu = mapGpuSummary(gpuReportProjectionAt(input.events, limit));
+    const sharedPrefix = projectSharedPrefix(
+        deriveSharedPrefixSummary(input.events, limit, input.sharedPrefixStream),
+        input.sharedPrefixStream,
+    );
     const metrics = cloneMetrics(metricsAt(input.events, limit));
     return {
         format: EXPORT_FORMAT,
@@ -478,6 +542,7 @@ export function buildReportAt(input: ReportInput, count?: number): Report {
         topology,
         timeline,
         ...(gpu ? { gpu } : {}),
+        ...(sharedPrefix ? { sharedPrefix } : {}),
         events,
     };
 }
@@ -486,3 +551,5 @@ export function buildReportAt(input: ReportInput, count?: number): Report {
 export function reportIndexStats(): Readonly<HistoryBookmarkStats> {
     return { ...reportIndexQuery.stats };
 }
+
+registerIndexStatsGetter("report", reportIndexStats);

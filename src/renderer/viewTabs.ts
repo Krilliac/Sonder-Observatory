@@ -9,6 +9,7 @@ import { FocusLink, type Focus } from "../focus/focus";
 import type { Inference3DPanel } from "../inference3d/inference3dPanel";
 import type { HealthBackend, HealthScheduler } from "../ingest/live/health";
 import type { ObservatoryEvent } from "../protocol/events";
+import { readRegisteredIndexStats } from "../query/indexStatsRegistry";
 import { prefillDecodeIndexStats } from "../query/prefillDecodeIndex";
 import { sharedPrefixIndexStats } from "../query/sharedPrefix";
 import type { ReplayCursor } from "../replay/controller";
@@ -71,7 +72,12 @@ export class ViewTabsController {
     private diagRevision = -1;
     /** Explicit diagnostics-boundary snapshot of incremental bookmark index stats (per-generation deltas). */
     private diagIndexGeneration = -1;
-    private diagIndexBaseline: { prefillDecode: DiagnosticIndexCounters; sharedPrefix: DiagnosticIndexCounters } | null = null;
+    private diagIndexBaseline: {
+        prefillDecode: DiagnosticIndexCounters;
+        sharedPrefix: DiagnosticIndexCounters;
+        analysis: DiagnosticIndexCounters;
+        report: DiagnosticIndexCounters;
+    } | null = null;
     private diagIndexStats: DiagnosticIndexStat[] = [];
     private readonly topology: TopologyPanel;
     private topologyDirty = true;
@@ -380,10 +386,19 @@ export class ViewTabsController {
             this.diagIndexGeneration = store.generation;
             const pdBase = prefillDecodeIndexStats();
             const spBase = sharedPrefixIndexStats();
-            this.diagIndexBaseline = { prefillDecode: pdBase, sharedPrefix: spBase };
+            const anBase = readRegisteredIndexStats("analysis");
+            const rpBase = readRegisteredIndexStats("report");
+            this.diagIndexBaseline = {
+                prefillDecode: pdBase,
+                sharedPrefix: spBase,
+                analysis: anBase,
+                report: rpBase,
+            };
             this.diagIndexStats = [
                 sanitizeDiagnosticIndexStat("prefillDecode", deltaCounters(pdBase, pdBase)),
                 sanitizeDiagnosticIndexStat("sharedPrefix", deltaCounters(spBase, spBase)),
+                sanitizeDiagnosticIndexStat("analysis", deltaCounters(anBase, anBase)),
+                sanitizeDiagnosticIndexStat("report", deltaCounters(rpBase, rpBase)),
             ];
         }
         const userChanged = this.diag.revision !== this.diagRevision;
@@ -400,13 +415,6 @@ export class ViewTabsController {
                 this.findingsRunAt = now;
                 this.findingsGeneration = store.generation;
                 const findings = diagnosticsAt(store.events);
-                const pdNow = prefillDecodeIndexStats();
-                const spNow = sharedPrefixIndexStats();
-                const base = this.diagIndexBaseline ?? { prefillDecode: pdNow, sharedPrefix: spNow };
-                this.diagIndexStats = [
-                    sanitizeDiagnosticIndexStat("prefillDecode", deltaCounters(pdNow, base.prefillDecode)),
-                    sanitizeDiagnosticIndexStat("sharedPrefix", deltaCounters(spNow, base.sharedPrefix)),
-                ];
                 const signature = findingsSignature(findings);
                 if (signature !== this.findingsSignature || this.findingsVersion === 0) {
                     this.findingsSignature = signature;
@@ -422,6 +430,22 @@ export class ViewTabsController {
                 }, LIVE_PANEL_REFRESH_MS);
             }
         }
+        const pdNow = prefillDecodeIndexStats();
+        const spNow = sharedPrefixIndexStats();
+        const anNow = readRegisteredIndexStats("analysis");
+        const rpNow = readRegisteredIndexStats("report");
+        const base = this.diagIndexBaseline ?? {
+            prefillDecode: pdNow,
+            sharedPrefix: spNow,
+            analysis: anNow,
+            report: rpNow,
+        };
+        this.diagIndexStats = [
+            sanitizeDiagnosticIndexStat("prefillDecode", deltaCounters(pdNow, base.prefillDecode)),
+            sanitizeDiagnosticIndexStat("sharedPrefix", deltaCounters(spNow, base.sharedPrefix)),
+            sanitizeDiagnosticIndexStat("analysis", deltaCounters(anNow, base.analysis)),
+            sanitizeDiagnosticIndexStat("report", deltaCounters(rpNow, base.report)),
+        ];
         const cursor = this.hooks.getCursor();
         const statsStamp = this.diagIndexStats
             .map((s) => `${s.id}:${s.builds}/${s.transfers}/${s.reads}/${s.events}/${s.rewinds}`)

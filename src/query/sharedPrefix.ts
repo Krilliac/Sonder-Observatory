@@ -19,6 +19,7 @@
  * out-of-bounds numbers (`NaN`, `±Infinity`, negatives, overflows) never leak.
  */
 import type { ObservatoryEvent } from "../protocol/events";
+import { readEffectiveSpecMethod, type EffectiveSpecMethod } from "./attributes";
 import { createHistoryBookmarkQuery, type HistoryBookmarkStats } from "./historyBookmark";
 import type { IdentityKeys } from "./identity";
 
@@ -322,6 +323,9 @@ export interface CplmExtendedTelemetry {
     specTau: number | null;
     specAlpha: number | null;
     lexReceiptSha256?: string;
+    effectiveSpecMethod?: EffectiveSpecMethod;
+    proposedDraftTokens?: number;
+    acceptedDraftTokens?: number;
 }
 
 const CPLM_RECEIPT_HEX_RE = /^(?:sha256:)?([0-9a-f]{64})$/i;
@@ -387,6 +391,29 @@ export function readCplmExtendedTelemetry(attributes: unknown): CplmExtendedTele
         readCplmLexReceiptSha256(pickCplmField(attributes, subA, subB, "lex_receipt_sha256")) ??
         readCplmLexReceiptSha256(pickCplmField(attributes, subA, subB, "orrery_cplm_lex_receipt_sha256")) ??
         (diagCplm !== null ? readCplmLexReceiptSha256(ownProp(diagCplm, "lex_receipt_sha256")) : null);
+    const effectiveSpecMethod =
+        readEffectiveSpecMethod(pickCplmField(attributes, subA, subB, "effective_spec_method")) ??
+        (diagCplm !== null ? readEffectiveSpecMethod(ownProp(diagCplm, "effective_spec_method")) : null);
+    const nativeProposed = boundedNonNegInt(
+        pickCplmField(attributes, subA, subB, "proposed_draft_tokens"),
+        Number.MAX_SAFE_INTEGER,
+    );
+    const nativeAccepted = boundedNonNegInt(
+        pickCplmField(attributes, subA, subB, "accepted_draft_tokens"),
+        Number.MAX_SAFE_INTEGER,
+    );
+    const legacyProposed = boundedNonNegInt(
+        pickCplmField(attributes, subA, subB, "backend_draft_tokens"),
+        Number.MAX_SAFE_INTEGER,
+    );
+    const legacyAccepted = boundedNonNegInt(
+        pickCplmField(attributes, subA, subB, "backend_draft_accepted_tokens"),
+        Number.MAX_SAFE_INTEGER,
+    );
+    const hasNativeDraft = nativeProposed !== null && nativeAccepted !== null && nativeAccepted <= nativeProposed;
+    const hasLegacyDraft = !hasNativeDraft && legacyProposed !== null && legacyAccepted !== null && legacyAccepted <= legacyProposed;
+    const proposedDraftTokens = hasNativeDraft ? nativeProposed : hasLegacyDraft ? legacyProposed : null;
+    const acceptedDraftTokens = hasNativeDraft ? nativeAccepted : hasLegacyDraft ? legacyAccepted : null;
 
     if (
         lexFormat === null &&
@@ -395,7 +422,10 @@ export function readCplmExtendedTelemetry(attributes: unknown): CplmExtendedTele
         dirichletLamBi === null &&
         specTau === null &&
         specAlpha === null &&
-        lexReceiptSha256 === null
+        lexReceiptSha256 === null &&
+        effectiveSpecMethod === null &&
+        proposedDraftTokens === null &&
+        acceptedDraftTokens === null
     ) {
         return null;
     }
@@ -408,6 +438,10 @@ export function readCplmExtendedTelemetry(attributes: unknown): CplmExtendedTele
         specTau,
         specAlpha,
         ...(lexReceiptSha256 !== null ? { lexReceiptSha256 } : {}),
+        ...(effectiveSpecMethod !== null ? { effectiveSpecMethod } : {}),
+        ...(proposedDraftTokens !== null && acceptedDraftTokens !== null
+            ? { proposedDraftTokens, acceptedDraftTokens }
+            : {}),
     };
 }
 

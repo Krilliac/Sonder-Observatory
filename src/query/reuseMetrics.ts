@@ -74,6 +74,8 @@ export type PromptCacheMetrics = PromptCacheTotals & {
 export type SpeculationMetrics = SpeculationTotals & {
     byModel: Record<string, SpeculationTotals>;
     bySession: Record<string, SpeculationTotals>;
+    /** Present only when at least one reporting request carries a valid `effective_spec_method`. */
+    byMethod?: Record<string, SpeculationTotals>;
     eventIds: string[];
 };
 
@@ -150,6 +152,7 @@ export function reuseMetrics(requests: readonly ReuseSpanLike[]): {
     const cacheBySession = new Map<string, CacheAcc>();
     const specByModel = new Map<string, SpecAcc>();
     const specBySession = new Map<string, SpecAcc>();
+    const specByMethod = new Map<string, SpecAcc>();
     const cacheIds: string[] = [];
     const specIds: string[] = [];
     for (const span of requests) {
@@ -165,7 +168,11 @@ export function reuseMetrics(requests: readonly ReuseSpanLike[]): {
         }
         const s = span.speculation;
         if (s) {
-            for (const acc of [spec, grouped(specByModel, span.model ?? UNKNOWN_MODEL, newSpec), grouped(specBySession, span.sessionId, newSpec)]) {
+            const targets = [spec, grouped(specByModel, span.model ?? UNKNOWN_MODEL, newSpec), grouped(specBySession, span.sessionId, newSpec)];
+            if (s.effectiveSpecMethod !== undefined) {
+                targets.push(grouped(specByMethod, s.effectiveSpecMethod, newSpec));
+            }
+            for (const acc of targets) {
                 acc.requests += 1;
                 acc.draftTokens += s.draftTokens;
                 acc.acceptedTokens += s.acceptedTokens;
@@ -191,7 +198,13 @@ export function reuseMetrics(requests: readonly ReuseSpanLike[]): {
     }
     return {
         promptCache: { ...cacheTotals(cache), byModel: mapValues(cacheByModel, cacheTotals), bySession: mapValues(cacheBySession, cacheTotals), eventIds: cacheIds },
-        speculation: { ...specTotals(spec), byModel: mapValues(specByModel, specTotals), bySession: mapValues(specBySession, specTotals), eventIds: specIds },
+        speculation: {
+            ...specTotals(spec),
+            byModel: mapValues(specByModel, specTotals),
+            bySession: mapValues(specBySession, specTotals),
+            ...(specByMethod.size > 0 ? { byMethod: mapValues(specByMethod, specTotals) } : {}),
+            eventIds: specIds,
+        },
     };
 }
 

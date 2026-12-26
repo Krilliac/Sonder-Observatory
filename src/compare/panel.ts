@@ -69,6 +69,8 @@ export class ComparePanel implements ObservatoryPanel {
     private sideLoadTokens: Record<SideId, number> = { a: 0, b: 0 };
     private sideAborts: Record<SideId, AbortController | null> = { a: null, b: null };
     private modeInputs: HTMLInputElement[] = [];
+    private prefixInputs: Partial<Record<SideId, HTMLInputElement>> = {};
+    private prefixResetBtn: HTMLButtonElement | null = null;
     private lastStamp = "";
     private refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -254,16 +256,66 @@ export class ComparePanel implements ObservatoryPanel {
             return input;
         });
         this.modeInputs = radios;
+        const prefixInput = (id: SideId, label: string): HTMLInputElement => {
+            const input = h("input", {
+                type: "number",
+                class: "compare-prefix-input mono",
+                min: "0",
+                step: "1",
+                inputmode: "numeric",
+                placeholder: "All",
+                "aria-label": `${label} prefix event count`,
+                "data-testid": `compare-prefix-${id}`,
+            });
+            input.addEventListener("change", () => {
+                const raw = input.value.trim();
+                if (raw === "") {
+                    this.controller.setPrefixCount(id, undefined);
+                } else {
+                    const parsed = Number(raw);
+                    this.controller.setPrefixCount(id, Number.isFinite(parsed) ? parsed : undefined);
+                }
+                this.update();
+            });
+            return input;
+        };
+        const prefixA = prefixInput("a", "A baseline");
+        const prefixB = prefixInput("b", "B candidate");
+        const prefixReset = h("button", {
+            type: "button",
+            class: "compare-prefix-reset",
+            text: "Full",
+            "aria-label": "Reset both prefix counts to full sessions",
+            "data-testid": "compare-prefix-reset",
+        });
+        prefixReset.addEventListener("click", () => {
+            this.controller.clearPrefixCounts();
+            this.update();
+        });
+        this.prefixInputs = { a: prefixA, b: prefixB };
+        this.prefixResetBtn = prefixReset;
         this.results = h("div", { class: "compare-results", "aria-live": "polite" });
         return h(
             "section",
             { class: "compare", "aria-label": "Session comparison" },
             h("div", { class: "compare-sources" }, sides[0]!, swap, sides[1]!),
             h(
-                "fieldset",
-                { class: "compare-align" },
-                h("legend", { text: "Align by" }),
-                ...radios.map((r, i) => h("label", { class: "check" }, r, ` ${MODE_LABEL[ALIGN_MODES[i]!]}`)),
+                "div",
+                { class: "compare-controls" },
+                h(
+                    "fieldset",
+                    { class: "compare-align" },
+                    h("legend", { text: "Align by" }),
+                    ...radios.map((r, i) => h("label", { class: "check" }, r, ` ${MODE_LABEL[ALIGN_MODES[i]!]}`)),
+                ),
+                h(
+                    "div",
+                    { class: "compare-prefix", role: "group", "aria-label": "Prefix event bounds" },
+                    h("span", { class: "compare-prefix-legend", text: "Prefix" }),
+                    h("label", { class: "compare-prefix-label" }, "A ", prefixA),
+                    h("label", { class: "compare-prefix-label" }, "B ", prefixB),
+                    prefixReset,
+                ),
             ),
             this.results,
         );
@@ -354,7 +406,7 @@ export class ComparePanel implements ObservatoryPanel {
                 parts.push(
                     h("span", {
                         class: "muted",
-                        text: ` · ${v.events ?? 0} events${v.rejected ? ` · ${v.rejected} rejected` : ""}${v.truncated ? " · truncated" : ""}`,
+                        text: ` · ${v.prefixCount !== null && v.events !== null ? `${v.prefixCount}/${v.events}` : (v.events ?? 0)} events${v.rejected ? ` · ${v.rejected} rejected` : ""}${v.truncated ? " · truncated" : ""}`,
                     }),
                 );
                 if (v.synthetic) {
@@ -371,6 +423,19 @@ export class ComparePanel implements ObservatoryPanel {
         }
         for (const input of this.modeInputs) {
             input.checked = input.value === this.controller.mode;
+        }
+        for (const id of ["a", "b"] as const) {
+            const pInput = this.prefixInputs[id];
+            if (pInput) {
+                const eff = this.controller.effectiveCount(id);
+                const nextVal = eff === null ? "" : String(eff);
+                if (pInput.value !== nextVal) {
+                    pInput.value = nextVal;
+                }
+            }
+        }
+        if (this.prefixResetBtn) {
+            this.prefixResetBtn.disabled = !this.controller.compareState().bounded;
         }
         const c = this.controller.comparison();
         this.results.replaceChildren(...(c ? renderComparison(c) : [renderEmpty()]));

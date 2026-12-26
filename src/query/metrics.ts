@@ -816,6 +816,7 @@ export function cloneMetrics(m: Metrics): Metrics {
             ...m.speculation,
             byModel: cloneGroupedTotals(m.speculation.byModel),
             bySession: cloneGroupedTotals(m.speculation.bySession),
+            ...(m.speculation.byMethod ? { byMethod: cloneGroupedTotals(m.speculation.byMethod) } : {}),
             eventIds: m.speculation.eventIds.slice(),
         },
         executionRoutes: {

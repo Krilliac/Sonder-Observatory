@@ -25,6 +25,9 @@ import { NO_CREDENTIALS, NO_REDIRECTS, isRedirect, type FetchLike } from "./tran
 
 export interface HealthCplmDiagnostics {
     lexReceiptSha256: string | null;
+    totalTouchedVocab: number | null;
+    maxTouchedVocab: number | null;
+    lastTouchedVocab: number | null;
 }
 
 export interface HealthBatchPlannerDiagnostics {
@@ -211,8 +214,21 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
 
     if (isObject(raw.cplm)) {
         const lexReceiptSha256 = sha256Hex(raw.cplm.lex_receipt_sha256);
-        if (lexReceiptSha256 !== null) {
-            diagnostics.cplm = { lexReceiptSha256 };
+        const totalTouchedVocab = nonNegInt(raw.cplm.total_touched_vocab);
+        const maxTouchedVocab = nonNegInt(raw.cplm.max_touched_vocab);
+        const lastTouchedVocab = nonNegInt(raw.cplm.last_touched_vocab);
+        if (
+            lexReceiptSha256 !== null ||
+            totalTouchedVocab !== null ||
+            maxTouchedVocab !== null ||
+            lastTouchedVocab !== null
+        ) {
+            diagnostics.cplm = {
+                lexReceiptSha256,
+                totalTouchedVocab,
+                maxTouchedVocab,
+                lastTouchedVocab,
+            };
             hasAny = true;
         }
     }

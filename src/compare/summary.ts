@@ -16,6 +16,7 @@ import { outputTokenCount } from "../query/attributes";
 import { isErrorEvent } from "../query/classify";
 import { createHistoryBookmarkQuery, type HistoryBookmarkIndex, type HistoryBookmarkStats } from "../query/historyBookmark";
 import { createIdentityKeys, tupleKey, type IdentityKeys } from "../query/identity";
+import { registerIndexStatsGetter } from "../query/indexStatsRegistry";
 import { deriveMetrics, type DecodeWindow } from "../query/metrics";
 import { cachedMetrics } from "../query/metricsIndex";
 import { isSyntheticProducer } from "../recording/sobs";
@@ -1178,8 +1179,8 @@ function cloneSessionAnalysis(analysis: SessionAnalysis): SessionAnalysis {
 const analysisIndexQuery = createHistoryBookmarkQuery<void, SessionAnalysis, SessionAnalysisIndex>(() => new SessionAnalysisIndex());
 const analysisMemo = new WeakMap<readonly ObservatoryEvent[], { limit: number; result: SessionAnalysis }>();
 
-function clipCount(length: number, count: number | undefined): number {
-    if (count === undefined) {
+function clipCount(length: number, count: number | null | undefined): number {
+    if (count == null) {
         return length;
     }
     if (Number.isNaN(count)) {
@@ -1220,3 +1221,5 @@ export function analyzeSessionAt(events: readonly ObservatoryEvent[], count?: nu
 export function analysisIndexStats(): Readonly<HistoryBookmarkStats> {
     return { ...analysisIndexQuery.stats };
 }
+
+registerIndexStatsGetter("analysis", analysisIndexStats);
