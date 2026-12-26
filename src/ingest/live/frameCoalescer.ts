@@ -59,6 +59,8 @@ export function classifyLiveEvent(event: Pick<ObservatoryEvent, "event_type">): 
 
 export interface FrameCommitResult {
     dropped?: number;
+    /** Number of arrival units rejected by the sink (e.g. duplicate event IDs). */
+    rejected?: number;
     /** Number of arrival units from `batch` committed before returning. Defaults to `batch.length`. */
     applied?: number;
 }
@@ -72,14 +74,16 @@ export class PartialCommitError extends Error {
     readonly applied: number;
     readonly cause: unknown;
     readonly dropped: number;
+    readonly rejected: number;
 
-    constructor(applied: number, cause: unknown, dropped = 0) {
+    constructor(applied: number, cause: unknown, dropped = 0, rejected = 0) {
         const message = cause instanceof Error ? cause.message : String(cause);
         super(`partial frame commit failed after ${applied} event(s): ${message}`);
         this.name = "PartialCommitError";
         this.applied = Number.isInteger(applied) && applied >= 0 ? applied : 0;
         this.cause = cause;
         this.dropped = Number.isFinite(dropped) && dropped > 0 ? Math.floor(dropped) : 0;
+        this.rejected = Number.isFinite(rejected) && rejected > 0 ? Math.floor(rejected) : 0;
     }
 }
 
@@ -102,6 +106,19 @@ function readDroppedCount(error: unknown): number {
     }
     if (typeof error === "object" && error !== null && "dropped" in error) {
         const value = (error as { dropped: unknown }).dropped;
+        if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+            return Math.floor(value);
+        }
+    }
+    return 0;
+}
+
+function readRejectedCount(error: unknown): number {
+    if (error instanceof PartialCommitError) {
+        return error.rejected;
+    }
+    if (typeof error === "object" && error !== null && "rejected" in error) {
+        const value = (error as { rejected: unknown }).rejected;
         if (typeof value === "number" && Number.isFinite(value) && value > 0) {
             return Math.floor(value);
         }
@@ -414,6 +431,7 @@ export class AdaptiveLiveFrameCoalescer {
             if (gen === this.generation && !this.closed) {
                 const applied = readAppliedPrefix(error, batch.length);
                 const dropped = readDroppedCount(error);
+                const rejected = readRejectedCount(error);
                 const unapplied = applied > 0 ? batch.slice(applied) : batch;
                 if (applied > 0) {
                     this.batchCount += 1;
@@ -426,7 +444,7 @@ export class AdaptiveLiveFrameCoalescer {
                     this.commitFailures = 0;
                 }
                 this.restorePendingFront(unapplied);
-                if (dropped > 0) {
+                if (dropped > 0 || rejected > 0) {
                     this.refreshHighSequence();
                 }
                 this.commitFailures += 1;
@@ -453,6 +471,9 @@ export class AdaptiveLiveFrameCoalescer {
                 : batch.length;
         if (appliedCount === 0) {
             this.restorePendingFront(batch);
+            if ((change?.rejected ?? 0) > 0 && this.retainedSequenceHighsFn !== null) {
+                this.refreshHighSequence();
+            }
             this.commitFailures += 1;
             if (this.commitFailures >= this.maxCommitRetries) {
                 this.commitPaused = true;
@@ -472,7 +493,10 @@ export class AdaptiveLiveFrameCoalescer {
         if (this.closed) {
             return;
         }
-        if ((change?.dropped ?? 0) > 0 && this.retainedSequenceHighsFn !== null) {
+        if (
+            ((change?.dropped ?? 0) > 0 || (change?.rejected ?? 0) > 0) &&
+            this.retainedSequenceHighsFn !== null
+        ) {
             this.refreshHighSequence();
         }
         if (appliedCount === batch.length) {

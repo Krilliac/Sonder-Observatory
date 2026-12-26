@@ -5,7 +5,7 @@
  */
 import { isLoopbackHost, type TransportPreference } from "../ingest/live/endpoint";
 import type { HealthBackend, HealthGpuDevice, HealthGpuPool, HealthScheduler, ProducerNode } from "../ingest/live/health";
-import { LiveConnectionManager, freshScheduler, type ProducerConnection, type ProducerEndpointInput } from "../ingest/live/manager";
+import { LiveConnectionManager, connectedProducerUrls, freshScheduler, type ProducerConnection, type ProducerEndpointInput } from "../ingest/live/manager";
 import { producerState, type ProducerState } from "../ingest/live/status";
 import type { SessionStore } from "../replay/session";
 import { byId, h } from "./dom";
@@ -150,6 +150,8 @@ export interface LiveControllerHooks {
     onEditFill(input: { url: string; transport: TransportPreference }, focus: "url" | "token"): void;
     onRender(): void;
     onQueueRender(): void;
+    /** Notified whenever the connected producer URL set changes (connect, failure, closure, session replacement). */
+    onConnectedUrlsChange?(urls: readonly string[]): void;
     /** Optional sink for async producer teardown/connect errors so faulted transports never reject unhandled. */
     onTeardownError?(message: string, error: unknown): void;
 }
@@ -187,6 +189,24 @@ export class LiveController {
         this.manager.flushBeforeRead?.();
     }
 
+    /** Awaits every owned live client's in-flight flush, then flushes the shared coalescer into the store. */
+    async flushBeforeReadAsync(): Promise<void> {
+        if (this.manager.flushBeforeReadAsync) {
+            await this.manager.flushBeforeReadAsync();
+            return;
+        }
+        this.manager.flushBeforeRead?.();
+    }
+
+    /** URLs of active connections that count as connected (neither failed nor closed). */
+    connectedUrls(): string[] {
+        return connectedProducerUrls(this.activeConnections);
+    }
+
+    private emitConnectedUrls(): void {
+        this.hooks.onConnectedUrlsChange?.(this.connectedUrls());
+    }
+
     get connections(): readonly ProducerConnection[] {
         return this.activeConnections;
     }
@@ -215,6 +235,7 @@ export class LiveController {
         this.manager.subscribe((connections) => {
             this.activeConnections = [...connections];
             this.syncStoreNodes();
+            this.emitConnectedUrls();
             this.hooks.onQueueRender();
         });
     }
@@ -300,6 +321,7 @@ export class LiveController {
         } finally {
             this.activeConnections = this.activeConnections.filter((c) => c.id !== id);
             this.syncStoreNodes();
+            this.emitConnectedUrls();
             this.hooks.onRender();
         }
     }
@@ -346,6 +368,7 @@ export class LiveController {
         } finally {
             this.activeConnections = this.activeConnections.filter((c) => c.id !== id);
             this.syncStoreNodes();
+            this.emitConnectedUrls();
             this.hooks.onRender();
         }
     }
@@ -369,12 +392,16 @@ export class LiveController {
         this.inputs.clear();
         liveNodesByStore.set(this.store, []);
         if (this.manager.list().length === 0 && !(this.manager.hasPendingShutdowns?.() ?? false)) {
+            this.activeConnections = [];
+            this.emitConnectedUrls();
             load();
             return;
         }
         const epoch = this.connectEpoch;
         const settle = (): void => {
+            this.activeConnections = [...this.manager.list()];
             this.syncStoreNodes();
+            this.emitConnectedUrls();
             if (epoch !== this.connectEpoch) {
                 abandoned?.();
                 return;

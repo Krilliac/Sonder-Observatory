@@ -34,6 +34,7 @@ import {
     fetchProducerNode,
     healthUrl,
     nodeUrl,
+    type HealthBackend,
     type HealthGpuDevice,
     type HealthGpuPool,
     HEALTH_TIMEOUT_MS,
@@ -477,10 +478,32 @@ function cloneGpuPool(p: HealthGpuPool): HealthGpuPool {
     return { ...p, recommendedDevices: [...p.recommendedDevices] };
 }
 
+function cloneBackend(b: HealthBackend): HealthBackend {
+    if (!b.runtime) {
+        return { ...b, capabilities: [...b.capabilities] };
+    }
+    const diag = b.runtime.diagnostics;
+    return {
+        ...b,
+        capabilities: [...b.capabilities],
+        runtime: {
+            ...(diag
+                ? {
+                      diagnostics: {
+                          ...(diag.cplm ? { cplm: { ...diag.cplm } } : {}),
+                          ...(diag.batchPlanner ? { batchPlanner: { ...diag.batchPlanner } } : {}),
+                          ...(diag.fusedQ4CpuMoeSwiglu ? { fusedQ4CpuMoeSwiglu: { ...diag.fusedQ4CpuMoeSwiglu } } : {}),
+                      },
+                  }
+                : {}),
+        },
+    };
+}
+
 function cloneHealth(h: ProducerHealth): ProducerHealth {
     return {
         ...(h.instanceId !== undefined ? { instanceId: h.instanceId } : {}),
-        backends: h.backends.map((b) => ({ ...b, capabilities: [...b.capabilities] })),
+        backends: h.backends.map(cloneBackend),
         models: h.models.map((m) => ({ ...m })),
         telemetryLevel: h.telemetryLevel,
         ...(h.scheduler !== undefined
@@ -499,7 +522,7 @@ function cloneNode(n: ProducerNode): ProducerNode {
         gpus: n.gpus.map(cloneGpu),
         gpuPool: n.gpuPool ? cloneGpuPool(n.gpuPool) : null,
         capabilities: { ...n.capabilities },
-        backends: n.backends.map((b) => ({ ...b, capabilities: [...b.capabilities] })),
+        backends: n.backends.map(cloneBackend),
         models: n.models.map((m) => ({ ...m })),
     };
 }
@@ -583,6 +606,7 @@ export class LiveConnectionManager {
     private readonly options: LiveConnectionManagerOptions;
     private readonly entries = new Map<string, Entry>();
     private readonly pendingRemovals = new Set<Promise<void>>();
+    private readonly stoppingClients = new Set<LiveIngestClient>();
     private readonly listeners = new Set<(connections: readonly ProducerConnection[]) => void>();
     private coalescedSink: CoalescedLiveSinkHandle | null = null;
     private counter = 0;
@@ -597,9 +621,30 @@ export class LiveConnectionManager {
         return this.coalescedSink?.coalescer ?? null;
     }
 
-    /** Flushes any queued coalesced live events synchronously into `store`. */
+    /** Drains every owned client's buffer synchronously, then flushes queued coalesced live events into `store`. */
     flushBeforeRead(): void {
+        for (const entry of this.entries.values()) {
+            entry.client?.drainBufferedSync();
+        }
         this.coalescedSink?.flushBeforeRead();
+    }
+
+    /** Awaits every owned (and stopping) client's in-flight/buffered flush, then flushes the shared coalescer into `store`. */
+    async flushBeforeReadAsync(): Promise<void> {
+        const clients: LiveIngestClient[] = [];
+        for (const entry of this.entries.values()) {
+            if (entry.client !== null) {
+                clients.push(entry.client);
+            }
+        }
+        for (const client of this.stoppingClients) {
+            clients.push(client);
+        }
+        try {
+            await Promise.allSettled(clients.map((client) => client.flush()));
+        } finally {
+            this.coalescedSink?.flushBeforeRead();
+        }
     }
 
     private ensureCoalescedSink(): CoalescedLiveSinkHandle | null {
@@ -766,6 +811,9 @@ export class LiveConnectionManager {
         entry.unsubscribe = null;
         const client = entry.client;
         entry.client = null;
+        if (client !== null) {
+            this.stoppingClients.add(client);
+        }
         this.entries.delete(id);
         const shutdown = (async () => {
             try {
@@ -778,6 +826,9 @@ export class LiveConnectionManager {
                     entry.connection.status = { ...entry.connection.status, state: "closed", retryInMs: null };
                 }
             } finally {
+                if (client !== null) {
+                    this.stoppingClients.delete(client);
+                }
                 try {
                     if (this.entries.size === 0) {
                         this.closeCoalescedSink();
@@ -814,6 +865,11 @@ export class LiveConnectionManager {
 
     list(): ProducerConnection[] {
         return [...this.entries.values()].map((e) => cachedSnapshot(e));
+    }
+
+    /** URLs of currently active connections that count as connected (neither failed nor closed). */
+    connectedProducerUrls(): string[] {
+        return connectedProducerUrls(this.list());
     }
 
     /** Subscribes to connection changes; the listener is called immediately. */

@@ -213,7 +213,7 @@ export function parseExecutionRoute(event: ObservatoryEvent): ExecutionRouteReco
     };
 }
 
-function mergeRecord(prev: ExecutionRouteRecord, next: ExecutionRouteRecord): ExecutionRouteRecord {
+export function mergeRecord(prev: ExecutionRouteRecord, next: ExecutionRouteRecord): ExecutionRouteRecord {
     return {
         ...prev,
         eventId: next.eventId,

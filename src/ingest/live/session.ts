@@ -63,6 +63,7 @@ export interface CoalescedLiveSessionHandle {
     readonly client: LiveIngestClient;
     readonly coalescer: AdaptiveLiveFrameCoalescer;
     flushBeforeRead(): void;
+    flushBeforeReadAsync(): Promise<void>;
     close(): void;
 }
 
@@ -124,6 +125,7 @@ export function createCoalescedLiveSink(
                 return;
             }
             const beforeDropped = store.droppedByRetention;
+            const beforeDuplicates = store.duplicates;
             let applied = 0;
             try {
                 for (const event of batch) {
@@ -132,6 +134,7 @@ export function createCoalescedLiveSink(
                 }
             } catch (error) {
                 const dropped = store.droppedByRetention - beforeDropped;
+                const rejected = store.duplicates - beforeDuplicates;
                 if (applied > 0) {
                     try {
                         options.onAppend?.(store);
@@ -139,15 +142,16 @@ export function createCoalescedLiveSink(
                         // Preserve the original partial store commit error as primary.
                     }
                 }
-                throw new PartialCommitError(applied, error, dropped);
+                throw new PartialCommitError(applied, error, dropped, rejected);
             }
             const dropped = store.droppedByRetention - beforeDropped;
+            const rejected = store.duplicates - beforeDuplicates;
             try {
                 options.onAppend?.(store);
             } catch (error) {
-                throw new PartialCommitError(applied, error, dropped);
+                throw new PartialCommitError(applied, error, dropped, rejected);
             }
-            return { dropped, applied };
+            return { dropped, rejected, applied };
         },
     });
 
@@ -317,7 +321,14 @@ export function connectCoalescedLiveSession(
     return {
         client,
         coalescer: handle.coalescer,
-        flushBeforeRead: () => handle.flushBeforeRead(),
+        flushBeforeRead: () => {
+            client.drainBufferedSync();
+            handle.flushBeforeRead();
+        },
+        flushBeforeReadAsync: async () => {
+            await client.flush();
+            handle.flushBeforeRead();
+        },
         close: () => {
             try {
                 handle.close();

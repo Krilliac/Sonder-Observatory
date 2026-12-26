@@ -18,11 +18,11 @@ import {
 } from "../query/gpuMemory";
 import { gpuReportProjectionAt } from "../query/gpuMemoryIndex";
 import { createHistoryBookmarkQuery, type HistoryBookmarkIndex, type HistoryBookmarkStats } from "../query/historyBookmark";
-import { deriveMetrics, type Metrics } from "../query/metrics";
+import { cloneMetrics, deriveMetrics, type Metrics } from "../query/metrics";
 import { metricsAt } from "../query/metricsIndex";
 import { isOrdered, markOrdered } from "../replay/lookup";
 import { bucketize, getEventIndex, TRACKS } from "../renderer/timelineModel";
-import { buildScene, deriveTopology, getTopologyTimeline, isTopologyEvent, layoutTopology, type TopologyScene } from "../topology";
+import { buildScene, deriveTopology, isTopologyEvent, layoutTopology, topologyAt, type TopologyScene } from "../topology";
 import { describeRange, filterEvents, isFullRange, type ExportRange } from "./filter";
 
 export const EXPORT_FORMAT = "sonder.observatory.export/1";
@@ -353,9 +353,9 @@ class ReportIndex implements HistoryBookmarkIndex<void, ReportIndex> {
         return this;
     }
 
-    scene(events: readonly ObservatoryEvent[], full: boolean): TopologyScene {
+    scene(sourceEvents: readonly ObservatoryEvent[], limit: number): TopologyScene {
         if (this.topologyScene === null) {
-            const graph = full ? getTopologyTimeline(events).graphAt(null) : deriveTopology(events);
+            const graph = topologyAt(sourceEvents, limit);
             this.topologyScene = buildScene(graph, layoutTopology(graph));
         }
         // Scene items contain scalar fields; return fresh arrays and items so caller edits cannot mutate cache.
@@ -453,10 +453,10 @@ export function buildReportAt(input: ReportInput, count?: number): Report {
             return { eventId: id, eventType: e?.event_type ?? "unknown", relS: e ? relS(e.mono_ns) : null, cls: e ? classifyEvent(e) : null };
         }),
     }));
-    const topology = index.scene(events, full);
+    const topology = index.scene(input.events, limit);
     const timeline = index.timeline(input.timelineColumns, relS, originNs);
     const gpu = mapGpuSummary(gpuReportProjectionAt(input.events, limit));
-    const metrics = metricsAt(input.events, limit);
+    const metrics = cloneMetrics(metricsAt(input.events, limit));
     return {
         format: EXPORT_FORMAT,
         title: input.title ?? "Sonder Observatory session report",

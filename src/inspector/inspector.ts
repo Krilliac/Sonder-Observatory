@@ -409,6 +409,21 @@ export function renderInspector(
                 ),
             );
         }
+        if (cplmExt.lexReceiptSha256) {
+            cplmExtItems.push(
+                h("dt", { "data-testid": "cplm-lex-receipt-label", text: "lex_receipt_sha256" }),
+                h(
+                    "dd",
+                    { class: "cplm-dd", "data-testid": "cplm-lex-receipt-row" },
+                    h("span", {
+                        class: "mono cplm-val",
+                        "data-testid": "cplm-lex-receipt-value",
+                        title: cplmExt.lexReceiptSha256,
+                        text: cplmExt.lexReceiptSha256,
+                    }),
+                ),
+            );
+        }
     }
     const cplmSidecarSection =
         cplmExtItems.length > 0

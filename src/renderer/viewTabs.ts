@@ -3,12 +3,14 @@
  * Diagnostics findings, Agents topology, and registered extra overview panels.
  */
 import type { ComparePanel } from "../compare/panel";
-import { findingsSignature, FindingsController, renderFindingsPanel } from "../diagnostics";
+import { findingsSignature, FindingsController, renderFindingsPanel, sanitizeDiagnosticIndexStat, type DiagnosticIndexCounters, type DiagnosticIndexStat } from "../diagnostics";
 import { diagnosticsAt } from "../diagnostics/indexed";
 import { FocusLink, type Focus } from "../focus/focus";
 import type { Inference3DPanel } from "../inference3d/inference3dPanel";
 import type { HealthBackend, HealthScheduler } from "../ingest/live/health";
 import type { ObservatoryEvent } from "../protocol/events";
+import { prefillDecodeIndexStats } from "../query/prefillDecodeIndex";
+import { sharedPrefixIndexStats } from "../query/sharedPrefix";
 import type { ReplayCursor } from "../replay/controller";
 import type { SessionStore } from "../replay/session";
 import { TopologyPanel } from "../topology";
@@ -36,6 +38,23 @@ export interface ViewTabsHooks {
     onLiveRender(): void;
 }
 
+function deltaCounters(
+    current: DiagnosticIndexCounters,
+    baseline: DiagnosticIndexCounters,
+): DiagnosticIndexCounters {
+    const diff = (a: number, b: number) => (Number.isFinite(a) && Number.isFinite(b) ? Math.max(0, a - b) : 0);
+    return {
+        builds: diff(current.builds, baseline.builds),
+        reads: diff(current.reads, baseline.reads),
+        events: diff(current.events, baseline.events),
+        transfers: diff(current.transfers, baseline.transfers),
+        declined: diff(current.declined, baseline.declined),
+        rewinds: diff(current.rewinds, baseline.rewinds),
+        faults: diff(current.faults, baseline.faults),
+        lastDelta: current.lastDelta > 0 && current.reads > baseline.reads ? current.lastDelta : 0,
+    };
+}
+
 export class ViewTabsController {
     private readonly hooks: ViewTabsHooks;
     private readonly panels: readonly ObservatoryPanel[];
@@ -50,6 +69,10 @@ export class ViewTabsController {
     private findingsRetryArmed = false;
     /** Controller revision the panel was last built for (a later one means the user changed something). */
     private diagRevision = -1;
+    /** Explicit diagnostics-boundary snapshot of incremental bookmark index stats (per-generation deltas). */
+    private diagIndexGeneration = -1;
+    private diagIndexBaseline: { prefillDecode: DiagnosticIndexCounters; sharedPrefix: DiagnosticIndexCounters } | null = null;
+    private diagIndexStats: DiagnosticIndexStat[] = [];
     private readonly topology: TopologyPanel;
     private topologyDirty = true;
     /**
@@ -306,8 +329,16 @@ export class ViewTabsController {
             container.replaceChildren(xray3d.element);
         }
         xray3d.setActive(true);
+        const cursor = this.hooks.getCursor();
         try {
-            xray3d.update({ visible, session: this.hooks.getStore().generation, focus: this.link().get(), focusRevision: this.link().revision });
+            xray3d.update({
+                visible,
+                events: cursor.events,
+                visibleCount: cursor.visibleCount(),
+                session: this.hooks.getStore().generation,
+                focus: this.link().get(),
+                focusRevision: this.link().revision,
+            });
             this.xray3dWarning?.remove();
         } catch (error) {
             const warning = (this.xray3dWarning ??= h("p", { class: "warning" }));
@@ -345,6 +376,16 @@ export class ViewTabsController {
             return;
         }
         const store = this.hooks.getStore();
+        if (store.generation !== this.diagIndexGeneration) {
+            this.diagIndexGeneration = store.generation;
+            const pdBase = prefillDecodeIndexStats();
+            const spBase = sharedPrefixIndexStats();
+            this.diagIndexBaseline = { prefillDecode: pdBase, sharedPrefix: spBase };
+            this.diagIndexStats = [
+                sanitizeDiagnosticIndexStat("prefillDecode", deltaCounters(pdBase, pdBase)),
+                sanitizeDiagnosticIndexStat("sharedPrefix", deltaCounters(spBase, spBase)),
+            ];
+        }
         const userChanged = this.diag.revision !== this.diagRevision;
         if (this.findingsDirty) {
             const now = performance.now();
@@ -359,6 +400,13 @@ export class ViewTabsController {
                 this.findingsRunAt = now;
                 this.findingsGeneration = store.generation;
                 const findings = diagnosticsAt(store.events);
+                const pdNow = prefillDecodeIndexStats();
+                const spNow = sharedPrefixIndexStats();
+                const base = this.diagIndexBaseline ?? { prefillDecode: pdNow, sharedPrefix: spNow };
+                this.diagIndexStats = [
+                    sanitizeDiagnosticIndexStat("prefillDecode", deltaCounters(pdNow, base.prefillDecode)),
+                    sanitizeDiagnosticIndexStat("sharedPrefix", deltaCounters(spNow, base.sharedPrefix)),
+                ];
                 const signature = findingsSignature(findings);
                 if (signature !== this.findingsSignature || this.findingsVersion === 0) {
                     this.findingsSignature = signature;
@@ -375,7 +423,10 @@ export class ViewTabsController {
             }
         }
         const cursor = this.hooks.getCursor();
-        const stamp = `${this.findingsVersion}|${this.diag.revision}|${store.synthetic}|${cursor.originNs}`;
+        const statsStamp = this.diagIndexStats
+            .map((s) => `${s.id}:${s.builds}/${s.transfers}/${s.reads}/${s.events}/${s.rewinds}`)
+            .join(",");
+        const stamp = `${this.findingsVersion}|${this.diag.revision}|${store.synthetic}|${cursor.originNs}|${statsStamp}`;
         if (stamp === this.diagStamp) {
             return;
         }
@@ -388,6 +439,7 @@ export class ViewTabsController {
                 relativeTime: (ns) => fmtRelNs(ns - origin),
                 onChange: () => this.hooks.onRender(),
                 synthetic: store.synthetic,
+                indexStats: this.diagIndexStats,
             }),
         );
         this.diagRevision = this.diag.revision;

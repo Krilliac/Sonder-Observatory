@@ -178,6 +178,7 @@ export class ObservatoryApp {
             onRender: () => this.render(),
             // Connection status and health updates arrive at the producers' rate.
             onQueueRender: () => this.liveRenders.request(),
+            onConnectedUrlsChange: (urls) => this.connectionPanel?.setConnectedUrls(urls),
         });
         this.loader = new RecordingLoader({
             afterLiveStopped: (load, declined, started) =>
@@ -239,7 +240,14 @@ export class ObservatoryApp {
         if (clean) {
             window.history.replaceState(window.history.state, "", clean);
         }
-        this.connectionPanel = new ConnectionPanel(this.storage, { onConnect: (input) => this.live.addProducer(input) }, params.connect[0] ?? "");
+        this.connectionPanel = new ConnectionPanel(
+            this.storage,
+            {
+                onConnect: (input) => this.live.addProducer(input),
+                getConnectedUrls: () => this.live.connectedUrls(),
+            },
+            params.connect[0] ?? "",
+        );
         this.producersPanel = new ProducersPanel({
             onDisconnect: (id) => void this.live.disconnectProducer(id),
             onReconnect: (id) => this.live.reconnectProducer(id),
@@ -296,6 +304,7 @@ export class ObservatoryApp {
             this.render();
         });
         this.live.subscribe();
+        this.connectionPanel?.setConnectedUrls(this.live.connectedUrls());
         this.loader.mountDropTarget(window, document);
         window.addEventListener("resize", () => this.queueRender());
         // Live renders are held back while the page is hidden: catch up when it shows again.
@@ -575,7 +584,7 @@ export class ObservatoryApp {
      * arrives while it runs still counts as unsaved.
      */
     private async exportAs(choice: ExportChoice): Promise<boolean> {
-        this.live.flushBeforeRead();
+        await this.live.flushBeforeReadAsync();
         this.syncCursor();
         const ingested = this.store.events.length + this.store.droppedByRetention;
         const { notice, saved } = await executeConfirmedExport(choice, this.store.events, () => buildViewRange(this.cursor, this.filterClass, this.filterText));
@@ -644,6 +653,7 @@ export class ObservatoryApp {
         byId<HTMLInputElement>("filter-text").value = "";
         byId<HTMLSelectElement>("filter-class").value = "all";
         this.rebuildCursor();
+        this.connectionPanel?.setConnectedUrls(this.live.connectedUrls());
         this.setFollow(true);
         this.render();
     }

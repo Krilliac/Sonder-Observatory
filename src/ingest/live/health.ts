@@ -23,10 +23,49 @@ import { readBoundedText } from "./discovery";
 import { endpointPolicyViolation } from "./endpoint";
 import { NO_CREDENTIALS, NO_REDIRECTS, isRedirect, type FetchLike } from "./transports";
 
+export interface HealthCplmDiagnostics {
+    lexReceiptSha256: string | null;
+}
+
+export interface HealthBatchPlannerDiagnostics {
+    plannedSteps: number | null;
+    observedSteps: number | null;
+    floorBoundSteps: number | null;
+    starvationFloorSteps: number | null;
+    minChunkFloorSteps: number | null;
+    retrySteps: number | null;
+    abortedPlans: number | null;
+    lastPredictedStepMs: number | null;
+    lastObservedStepMs: number | null;
+    lastTargetItlMs: number | null;
+    lastEffectiveBudget: number | null;
+    lastPrefillBudget: number | null;
+    lastUsedCostEstimator: boolean | null;
+    lastUsedFallbackDefault: boolean | null;
+}
+
+export interface HealthFusedQ4CpuMoeDiagnostics {
+    requested: boolean | null;
+    effective: boolean | null;
+    executed: boolean | null;
+    fallbackReason: string | null;
+}
+
+export interface HealthBackendDiagnostics {
+    cplm?: HealthCplmDiagnostics;
+    batchPlanner?: HealthBatchPlannerDiagnostics;
+    fusedQ4CpuMoeSwiglu?: HealthFusedQ4CpuMoeDiagnostics;
+}
+
+export interface HealthBackendRuntime {
+    diagnostics?: HealthBackendDiagnostics;
+}
+
 export interface HealthBackend {
     name: string;
     available: boolean | null;
     capabilities: string[];
+    runtime?: HealthBackendRuntime;
 }
 
 export interface HealthGpuDevice {
@@ -148,6 +187,71 @@ function nonNegInt(v: unknown): number | null {
     return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null;
 }
 
+const SHA256_HEX_RE = /^(?:sha256:)?([0-9a-f]{64})$/i;
+
+function optBool(v: unknown): boolean | null {
+    return typeof v === "boolean" ? v : null;
+}
+
+function sha256Hex(v: unknown): string | null {
+    if (typeof v !== "string") {
+        return null;
+    }
+    const m = SHA256_HEX_RE.exec(v.trim());
+    return m ? m[1]!.toLowerCase() : null;
+}
+
+function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | undefined {
+    if (!isObject(rawRuntime) || !isObject(rawRuntime.diagnostics)) {
+        return undefined;
+    }
+    const raw = rawRuntime.diagnostics;
+    const diagnostics: HealthBackendDiagnostics = {};
+    let hasAny = false;
+
+    if (isObject(raw.cplm)) {
+        const lexReceiptSha256 = sha256Hex(raw.cplm.lex_receipt_sha256);
+        if (lexReceiptSha256 !== null) {
+            diagnostics.cplm = { lexReceiptSha256 };
+            hasAny = true;
+        }
+    }
+
+    if (isObject(raw.batch_planner)) {
+        const bp = raw.batch_planner;
+        diagnostics.batchPlanner = {
+            plannedSteps: nonNegInt(bp.planned_steps),
+            observedSteps: nonNegInt(bp.observed_steps),
+            floorBoundSteps: nonNegInt(bp.floor_bound_steps),
+            starvationFloorSteps: nonNegInt(bp.starvation_floor_steps),
+            minChunkFloorSteps: nonNegInt(bp.min_chunk_floor_steps),
+            retrySteps: nonNegInt(bp.retry_steps),
+            abortedPlans: nonNegInt(bp.aborted_plans),
+            lastPredictedStepMs: nonNegNum(bp.last_predicted_step_ms),
+            lastObservedStepMs: nonNegNum(bp.last_observed_step_ms),
+            lastTargetItlMs: nonNegNum(bp.last_target_itl_ms),
+            lastEffectiveBudget: nonNegInt(bp.last_effective_budget),
+            lastPrefillBudget: nonNegInt(bp.last_prefill_budget),
+            lastUsedCostEstimator: optBool(bp.last_used_cost_estimator),
+            lastUsedFallbackDefault: optBool(bp.last_used_fallback_default),
+        };
+        hasAny = true;
+    }
+
+    if (isObject(raw.fused_q4_cpu_moe_swiglu)) {
+        const fused = raw.fused_q4_cpu_moe_swiglu;
+        diagnostics.fusedQ4CpuMoeSwiglu = {
+            requested: optBool(fused.requested),
+            effective: optBool(fused.effective),
+            executed: optBool(fused.executed),
+            fallbackReason: boundedText(fused.fallback_reason),
+        };
+        hasAny = true;
+    }
+
+    return hasAny ? { diagnostics } : undefined;
+}
+
 function parseBackends(value: unknown): HealthBackend[] {
     if (!Array.isArray(value)) {
         return [];
@@ -157,10 +261,12 @@ function parseBackends(value: unknown): HealthBackend[] {
         if (!isObject(b) || typeof b.name !== "string" || b.name === "") {
             continue;
         }
+        const runtime = parseBackendDiagnostics(b.runtime);
         backends.push({
             name: b.name,
             available: typeof b.available === "boolean" ? b.available : null,
             capabilities: Array.isArray(b.capabilities) ? b.capabilities.filter((c): c is string => typeof c === "string") : [],
+            ...(runtime ? { runtime } : {}),
         });
     }
     return backends;

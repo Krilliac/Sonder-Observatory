@@ -183,6 +183,18 @@ export function computeTokenMetrics<S extends TokenSpanTarget>(
     firstNs: number | null,
     lastNs: number | null,
 ): TokenMetrics {
+    return publishTokenMetrics(
+        prepareTokenSpans(requests, workOf), looseTokens, chunks, firstNs, lastNs);
+}
+
+export function finalizeTokenSpan(span: TokenSpanTarget, w: SpanWork): void {
+    span.tokenCount = span.backendTokens ?? (span.chunks > 0 && span.tokens === 0 ? null : span.tokens);
+    span.decode = decodeWindow(span, w);
+}
+
+export function prepareTokenSpans<S extends TokenSpanTarget>(
+    requests: readonly S[], workOf: (span: S) => SpanWork, finalized = false,
+) {
     let fromBackend = 0;
     let backendSpans = 0;
     let fromEvents = 0;
@@ -191,24 +203,21 @@ export function computeTokenMetrics<S extends TokenSpanTarget>(
     let decodeTokens = 0;
     let decodeNs = 0;
     /** Measured per-token events that count toward the totals (for the trailing window). */
-    const counted: TokenSeries[] = [looseTokens];
+    const counted: TokenSeries[] = [];
     const spread: DecodeWindow[] = [];
     for (const span of requests) {
         const w = workOf(span);
+        if (!finalized) finalizeTokenSpan(span, w);
         if (span.backendTokens !== null) {
-            span.tokenCount = span.backendTokens;
             fromBackend += span.backendTokens;
             backendSpans += 1;
         } else if (span.chunks > 0 && span.tokens === 0) {
-            span.tokenCount = null;
             uncountedRequests += 1;
         } else {
-            span.tokenCount = span.tokens;
             fromEvents += span.tokens;
             eventCounted += w.tokens.count;
             counted.push(w.tokens);
         }
-        span.decode = decodeWindow(span, w);
         if (span.decode) {
             decodeTokens += span.decode.tokens;
             decodeNs += span.decode.ns;
@@ -217,6 +226,28 @@ export function computeTokenMetrics<S extends TokenSpanTarget>(
             }
         }
     }
+    return {
+        fromBackend,
+        backendSpans,
+        fromEvents,
+        eventCounted,
+        uncountedRequests,
+        decodeTokens,
+        decodeNs,
+        counted,
+        spread,
+    };
+}
+
+export function publishTokenMetrics(
+    prepared: ReturnType<typeof prepareTokenSpans>,
+    looseTokens: TokenSeries,
+    chunks: number,
+    firstNs: number | null,
+    lastNs: number | null,
+): TokenMetrics {
+    const { fromBackend, backendSpans, uncountedRequests, counted, spread } = prepared;
+    let { fromEvents, eventCounted, decodeTokens, decodeNs } = prepared;
     // Token counts are integers, so these sums do not depend on summation order.
     fromEvents += looseTokens.sum;
     eventCounted += looseTokens.count;
@@ -241,7 +272,7 @@ export function computeTokenMetrics<S extends TokenSpanTarget>(
     }
     if (provenance !== "unavailable" && lastNs !== null && windowMs > 0) {
         const windowStart = lastNs - windowMs * 1e6;
-        let recent = 0;
+        let recent = 0 + looseTokens.sumAfter(windowStart);
         for (const series of counted) {
             recent += series.sumAfter(windowStart);
         }

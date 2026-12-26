@@ -1043,12 +1043,12 @@ export class LiveIngestClient {
     }
 
     /**
-     * Best-effort synchronous drain used immediately before disconnect and
-     * resume-gap status transitions so observers do not see lagging counts
-     * for already-received pre-transition events. Defers cleanly if an async
-     * flush is already in flight or the sink returns a Promise.
+     * Best-effort synchronous drain used immediately before disconnect,
+     * resume-gap status transitions, and synchronous read barriers so observers
+     * do not see lagging counts for already-received events. Defers cleanly if
+     * an async flush is already in flight or the sink returns a Promise.
      */
-    private drainBufferedSync(): void {
+    drainBufferedSync(): void {
         if (this.flushing || this.retryBatch !== null || (!this.hasPendingWork())) {
             return;
         }

@@ -32,6 +32,40 @@ function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Record<string, 
 
 const SEVERITY_LABEL: Record<Severity, string> = { info: "INFO", warning: "WARN", critical: "CRIT" };
 
+export interface DiagnosticIndexCounters {
+    readonly builds: number;
+    readonly reads: number;
+    readonly events: number;
+    readonly transfers: number;
+    readonly declined: number;
+    readonly rewinds: number;
+    readonly faults: number;
+    readonly lastDelta: number;
+}
+
+export interface DiagnosticIndexStat extends DiagnosticIndexCounters {
+    readonly id: string;
+}
+
+function finiteInt(value: number): number {
+    return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0;
+}
+
+/** Projects raw bookmark stats into finite non-negative integer counters with index identity attached. */
+export function sanitizeDiagnosticIndexStat(id: string, raw: DiagnosticIndexCounters): DiagnosticIndexStat {
+    return {
+        id,
+        builds: finiteInt(raw.builds),
+        reads: finiteInt(raw.reads),
+        events: finiteInt(raw.events),
+        transfers: finiteInt(raw.transfers),
+        declined: finiteInt(raw.declined),
+        rewinds: finiteInt(raw.rewinds),
+        faults: finiteInt(raw.faults),
+        lastDelta: finiteInt(raw.lastDelta),
+    };
+}
+
 export interface FindingsPanelOptions {
     /** Formats a finding's start time relative to the session (lead's formatter). */
     relativeTime(ns: number): string;
@@ -39,6 +73,8 @@ export interface FindingsPanelOptions {
     onChange(): void;
     /** True when the loaded session is synthetic (labelled per AGENTS.md). */
     synthetic?: boolean;
+    /** Optional read-only bookmark index counters sampled at the diagnostics snapshot boundary. */
+    indexStats?: readonly DiagnosticIndexStat[];
 }
 
 function evidenceId(f: Finding): string {
@@ -74,6 +110,25 @@ function evidenceList(f: Finding, controller: FindingsController, opts: Findings
     return h("div", {}, pager(state, "evidence", (index) => controller.setEvidencePage(index), opts), list);
 }
 
+function renderIndexStats(stats: readonly DiagnosticIndexStat[] | undefined): HTMLElement | null {
+    if (!stats || stats.length === 0) {
+        return null;
+    }
+    const items = stats.map((s) =>
+        h("li", {
+            class: "mono",
+            "data-testid": `diag-index-stat-${s.id}`,
+            text: `${s.id}: builds=${s.builds} extensions=${s.transfers} reads=${s.reads} events=${s.events} rewinds=${s.rewinds} declined=${s.declined} faults=${s.faults} lastDelta=${s.lastDelta}`,
+        }),
+    );
+    return h(
+        "section",
+        { class: "diag-index-stats muted small", "data-testid": "diag-index-stats", "aria-label": "Query index stats" },
+        h("h3", { text: "Query index stats" }),
+        h("ul", { class: "related" }, ...items),
+    );
+}
+
 export function renderFindingsPanel(controller: FindingsController, opts: FindingsPanelOptions): Node[] {
     const counts = controller.counts();
     const state = controller.findingsPage();
@@ -89,8 +144,9 @@ export function renderFindingsPanel(controller: FindingsController, opts: Findin
         class: `provenance${opts.synthetic ? " synthetic" : ""}`,
         text: `${opts.synthetic ? "Synthetic session. " : ""}Findings are derived from the events listed as evidence; select one to highlight them.`,
     });
+    const indexStatsEl = renderIndexStats(opts.indexStats);
     if (visible.length === 0) {
-        return [head, note, h("p", { class: "muted", text: "No findings at the current thresholds." })];
+        return [head, note, h("p", { class: "muted", text: "No findings at the current thresholds." }), ...(indexStatsEl ? [indexStatsEl] : [])];
     }
     // A plain list of buttons: a listbox may only own options, and options may
     // not contain the interactive evidence list shown under the selection.
@@ -134,5 +190,11 @@ export function renderFindingsPanel(controller: FindingsController, opts: Findin
         });
         list.append(h("li", {}, btn, isSel ? evidenceList(f, controller, opts) : null));
     }
-    return [head, note, ...[pager(state, "findings", (index) => controller.setFindingsPage(index), opts)].filter((node): node is HTMLElement => node !== null), list];
+    return [
+        head,
+        note,
+        ...[pager(state, "findings", (index) => controller.setFindingsPage(index), opts)].filter((node): node is HTMLElement => node !== null),
+        list,
+        ...(indexStatsEl ? [indexStatsEl] : []),
+    ];
 }

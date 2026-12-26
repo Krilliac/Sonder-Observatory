@@ -213,7 +213,7 @@ function emptyModel(e: ObservatoryEvent, a: Record<string, unknown>): XrayModel 
  * Builds the view from events in replay order. Only X-ray events are read;
  * a session without any gives `present: false`.
  */
-export function buildXrayView(events: readonly ObservatoryEvent[]): XrayView {
+export function createFlatXrayReducer() {
     const models = new Map<string, XrayModel>();
     const processes = new Map<string, XrayProcess>();
     const changes: XrayChange[] = [];
@@ -252,8 +252,8 @@ export function buildXrayView(events: readonly ObservatoryEvent[]): XrayView {
         return fresh;
     };
 
-    for (const e of events) {
-        if (!isXrayEvent(e)) continue;
+    const apply = (e: ObservatoryEvent): void => {
+        if (!isXrayEvent(e)) return;
         present = true;
         const a = e.attributes as Record<string, unknown>;
         switch (e.event_type) {
@@ -369,17 +369,44 @@ export function buildXrayView(events: readonly ObservatoryEvent[]): XrayView {
             default:
                 break;
         }
-    }
-    const recent = changes.slice(-12).reverse();
-    const keep = new Set(recent.map((c) => c.eventId));
-    for (const id of [...changeEvents.keys()]) if (!keep.has(id)) changeEvents.delete(id);
-    return {
-        present,
-        processes: [...processes.values()],
-        models: [...models.values()],
-        changes: recent,
-        changeEvents,
     };
+    const cloneGpuAdapter = (g: XrayGpuAdapter): XrayGpuAdapter => ({
+        ...g,
+        engines: g.engines.map((en) => ({ ...en })),
+    });
+    const cloneModel = (model: XrayModel): XrayModel => ({
+        ...model,
+        numa: model.numa.map((n) => ({ ...n })),
+        groups: model.groups.map((g) => ({ ...g })),
+        history: model.history.map((s) => ({ ...s, layers: s.layers.slice() })),
+        faultLayers: model.faultLayers ? model.faultLayers.slice() : null,
+    });
+    const report = (): XrayView => {
+        const recent = changes.slice(-12).reverse().map((c) => ({ ...c }));
+        const keep = new Set(recent.map((c) => c.eventId));
+        for (const id of [...changeEvents.keys()]) if (!keep.has(id)) changeEvents.delete(id);
+        return {
+            present,
+            processes: [...processes.values()].map((process) => ({
+                ...process,
+                gpu: process.gpu.map(cloneGpuAdapter),
+            })),
+            models: [...models.values()].map(cloneModel),
+            changes: recent,
+            changeEvents: new Map(changeEvents),
+        };
+    };
+    return { apply, report };
+}
+
+/**
+ * Builds the view from events in replay order. Only X-ray events are read;
+ * a session without any gives `present: false`.
+ */
+export function buildXrayView(events: readonly ObservatoryEvent[]): XrayView {
+    const reducer = createFlatXrayReducer();
+    for (const event of events) reducer.apply(event);
+    return reducer.report();
 }
 
 /** Heat colour for a resident ratio: cold grey, then red, amber, green. */

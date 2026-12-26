@@ -53,6 +53,7 @@ import {
     VIEW_STATUS_ID,
     type ViewDisabled,
 } from "./historyWords";
+import { xray3dStampAt, xray3dViewAt } from "../query/xray3dScrubIndex";
 import { buildXray3dView, xray3dStamp, type Xray3dModel, type Xray3dView } from "./model";
 import {
     buildRows,
@@ -159,6 +160,10 @@ export interface Xray3dCallbacks {
 export interface Xray3dInput {
     /** Events at or before the replay cursor, in replay order. */
     visible: readonly ObservatoryEvent[];
+    /** Optional full ordered store snapshot for O(log N) sparse scrub indexing. */
+    events?: readonly ObservatoryEvent[];
+    /** Optional cursor visible count paired with `events`. */
+    visibleCount?: number;
     /** `SessionStore.generation`: the same number for the same session however it grew, was trimmed or re-ordered; another number for another recording or session. */
     session: number;
     /** The focus shared with 3D Inference (`FocusLink` of the app shell); absent or null for none. */
@@ -851,7 +856,10 @@ export class Xray3dPanel {
      * was trimmed, or got an event that sorts first, is the same recording.
      */
     update(input: Xray3dInput): void {
-        const stamp = xray3dStamp(input.visible);
+        const indexed = input.events !== undefined && input.visibleCount !== undefined;
+        const stamp = indexed
+            ? xray3dStampAt(input.events!, input.visibleCount!)
+            : xray3dStamp(input.visible);
         const first = input.visible[0] ?? null;
         const another = this.session !== null && input.session !== this.session;
         // The focus is part of what makes an update new: by its revision where the caller gives one.
@@ -889,7 +897,9 @@ export class Xray3dPanel {
             this.histState = null;
         }
         try {
-            this.view = buildXray3dView(input.visible);
+            this.view = indexed
+                ? xray3dViewAt(input.events!, input.visibleCount!)
+                : buildXray3dView(input.visible);
             this.loaded = this.view.present ? loadedModels(input.visible) : [];
             if (received) {
                 this.receiveFocus();

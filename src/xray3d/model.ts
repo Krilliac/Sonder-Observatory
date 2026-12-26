@@ -15,7 +15,7 @@
  */
 import type { ObservatoryEvent } from "../protocol/events";
 import { sequenceStreamKey } from "../query/identity";
-import { buildXrayView, isXrayEvent, xrayMapping, xrayModelKey, xraySameName, type XrayGpuAdapter, type XrayModel } from "../xray/model";
+import { createFlatXrayReducer, isXrayEvent, xrayMapping, xrayModelKey, xraySameName, type XrayGpuAdapter, type XrayModel } from "../xray/model";
 import { createPlacementIndex, createPlacementStamp, type Xray3dPlacement, type XrayLayerExecution } from "./placement";
 
 export type Xray3dMode = "tensors" | "layers" | "none";
@@ -462,8 +462,9 @@ function readFilter(): (e: ObservatoryEvent) => boolean {
  * tensor's baseline), then one pass over the tensors of each model. Allocates the
  * per-model maps and the result; nothing is kept between calls.
  */
-export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView {
-    const base = buildXrayView(events);
+export function createXray3dReducer() {
+    const flat = createFlatXrayReducer();
+    let position = 0;
     const states = new Map<string, ModelState>();
     /** The model states of each producer instance: a gap in its main stream resets them all. */
     const byInstance = new Map<string, ModelState[]>();
@@ -542,11 +543,13 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
         return s;
     };
 
-    for (let pos = 0; pos < events.length; pos += 1) {
-        const e = events[pos]!;
+    const apply = (e: ObservatoryEvent): void => {
+        flat.apply(e);
+        const pos = position;
+        position += 1;
         currentPos = pos;
         placements.add(e, pos);
-        if (!reads(e)) continue;
+        if (!reads(e)) return;
         if (onMainStream(e)) {
             const key = mainKey(e);
             const last = lastMainSeq.get(key);
@@ -559,7 +562,7 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
             }
             lastMainSeq.set(key, e.sequence);
         }
-        if (!isXrayEvent(e)) continue;
+        if (!isXrayEvent(e)) return;
         const a = e.attributes as Record<string, unknown>;
         switch (e.event_type) {
             case "xray.model.mapped": {
@@ -741,8 +744,10 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
             default:
                 break;
         }
-    }
+    };
 
+    const report = (): Xray3dView => {
+    const base = flat.report();
     const evidence = new Map<string, ObservatoryEvent>();
     const tracing = new Map<string, string | null>();
     for (const p of base.processes) tracing.set(p.instance, p.hardFaultTracing);
@@ -915,7 +920,82 @@ export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView
     }
 
     return { present: base.present, models: out, gpu: [...gpu.values()], processes, processOf, events: evidence };
+    };
+    return { apply, report };
 }
+
+export function buildXray3dView(events: readonly ObservatoryEvent[]): Xray3dView {
+    const reducer = createXray3dReducer();
+    for (const event of events) reducer.apply(event);
+    return reducer.report();
+}
+
+function cloneXrayGpuAdapter(g: XrayGpuAdapter): XrayGpuAdapter {
+    return { ...g, engines: g.engines.map((en) => ({ ...en })) };
+}
+
+/** Returns a detached deep copy of an `Xray3dView` (borrowing immutable event objects). */
+export function cloneXray3dView(view: Xray3dView): Xray3dView {
+    const gpuByOrig = new Map<XrayGpuAdapter, XrayGpuAdapter>();
+    const cloneGpu = (g: XrayGpuAdapter): XrayGpuAdapter => {
+        let copy = gpuByOrig.get(g);
+        if (!copy) {
+            copy = cloneXrayGpuAdapter(g);
+            gpuByOrig.set(g, copy);
+        }
+        return copy;
+    };
+    const procByOrig = new Map<Xray3dProcess, Xray3dProcess>();
+    const processes = view.processes.map((p) => {
+        const copy: Xray3dProcess = {
+            ...p,
+            instances: p.instances.slice(),
+            gpu: p.gpu.map(cloneGpu),
+        };
+        procByOrig.set(p, copy);
+        return copy;
+    });
+    const processOf = new Map<string, Xray3dProcess>();
+    for (const [inst, proc] of view.processOf) {
+        processOf.set(inst, procByOrig.get(proc) ?? { ...proc, instances: proc.instances.slice(), gpu: proc.gpu.map(cloneGpu) });
+    }
+    const models = view.models.map((m): Xray3dModel => ({
+        ...m,
+        ...(m.placement !== undefined
+            ? {
+                  placement: m.placement
+                      ? {
+                            ...m.placement,
+                            ...(m.placement.numericIssues !== undefined
+                                ? { numericIssues: m.placement.numericIssues.slice() }
+                                : {}),
+                        }
+                      : null,
+              }
+            : {}),
+        ...(m.execution !== undefined
+            ? {
+                  execution: new Map(
+                      [...m.execution].map(([k, v]) => [k, { ...v, devices: v.devices.slice() }]),
+                  ),
+              }
+            : {}),
+        ...(m.tensorsTruncated !== undefined ? { tensorsTruncated: { ...m.tensorsTruncated } } : {}),
+        tensors: m.tensors.map((t) => ({ ...t })),
+        layers: m.layers.slice(),
+        faultLayers: m.faultLayers ? m.faultLayers.slice() : null,
+    }));
+    return {
+        present: view.present,
+        models,
+        gpu: view.gpu.map(cloneGpu),
+        processes,
+        processOf,
+        events: new Map(view.events),
+    };
+}
+
+export { readFilter as xray3dReadFilter };
 
 /**
  * Signature of the X-ray and Inference events `buildXray3dView` reads from

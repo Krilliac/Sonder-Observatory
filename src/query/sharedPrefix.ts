@@ -321,6 +321,18 @@ export interface CplmExtendedTelemetry {
     dirichletLamBi: number | null;
     specTau: number | null;
     specAlpha: number | null;
+    lexReceiptSha256?: string;
+}
+
+const CPLM_RECEIPT_HEX_RE = /^(?:sha256:)?([0-9a-f]{64})$/i;
+
+/** Validates a canonical 64-hex SHA-256 CPLM lexical receipt digest (optional `sha256:` prefix). */
+export function readCplmLexReceiptSha256(value: unknown): string | null {
+    if (typeof value !== "string") {
+        return null;
+    }
+    const m = CPLM_RECEIPT_HEX_RE.exec(value.trim());
+    return m ? m[1]!.toLowerCase() : null;
 }
 
 function pickCplmField(
@@ -368,6 +380,13 @@ export function readCplmExtendedTelemetry(attributes: unknown): CplmExtendedTele
     const dirichletLamBi = readDirichletLamBi(pickCplmField(attributes, subA, subB, "cplm_dirichlet_lam_bi"));
     const specTau = readSpecTau(pickCplmField(attributes, subA, subB, "cplm_spec_tau"));
     const specAlpha = readSpecAlpha(pickCplmField(attributes, subA, subB, "cplm_spec_alpha"));
+    const rawDiag = ownProp(attributes, "diagnostics");
+    const diagCplm = isPlainRecord(rawDiag) && isPlainRecord(ownProp(rawDiag, "cplm")) ? (rawDiag.cplm as Record<string, unknown>) : null;
+    const lexReceiptSha256 =
+        readCplmLexReceiptSha256(pickCplmField(attributes, subA, subB, "cplm_lex_receipt_sha256")) ??
+        readCplmLexReceiptSha256(pickCplmField(attributes, subA, subB, "lex_receipt_sha256")) ??
+        readCplmLexReceiptSha256(pickCplmField(attributes, subA, subB, "orrery_cplm_lex_receipt_sha256")) ??
+        (diagCplm !== null ? readCplmLexReceiptSha256(ownProp(diagCplm, "lex_receipt_sha256")) : null);
 
     if (
         lexFormat === null &&
@@ -375,7 +394,8 @@ export function readCplmExtendedTelemetry(attributes: unknown): CplmExtendedTele
         lexDenseBytes === null &&
         dirichletLamBi === null &&
         specTau === null &&
-        specAlpha === null
+        specAlpha === null &&
+        lexReceiptSha256 === null
     ) {
         return null;
     }
@@ -387,6 +407,7 @@ export function readCplmExtendedTelemetry(attributes: unknown): CplmExtendedTele
         dirichletLamBi,
         specTau,
         specAlpha,
+        ...(lexReceiptSha256 !== null ? { lexReceiptSha256 } : {}),
     };
 }
 

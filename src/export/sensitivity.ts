@@ -268,6 +268,18 @@ const ADDITIVE_STRUCTURAL_KEYS: ReadonlySet<string> = new Set([
 
 const MAX_STRUCTURAL_STRING_LENGTH = 256;
 const SHORT_STRUCTURAL_TOKEN = /^[A-Za-z0-9_.:/-]{1,32}$/;
+const FUSED_Q4_FALLBACK_REASONS: ReadonlySet<string> = new Set([
+    "disabled",
+    "gpu_offload_active",
+    "missing_avx2_fma_f16c",
+    "unsupported_model_layout",
+]);
+const RECEIPT_DIGEST_KEYS: ReadonlySet<string> = new Set([
+    "lex_receipt_sha256",
+    "cplm_lex_receipt_sha256",
+    "orrery_cplm_lex_receipt_sha256",
+]);
+const STRICT_CANONICAL_RECEIPT_DIGEST = /^(?:sha256:)?[0-9a-f]{64}$/i;
 
 const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
     /\bBearer\s+(?!\[redacted\])[A-Za-z0-9._~+/=-]{8,}/i,
@@ -393,11 +405,37 @@ function inspectEventSensitivity(
         }
     };
 
-    const checkStringUnderKey = (k: string, str: string, inAttributesTree: boolean): void => {
+    const checkStringUnderKey = (
+        k: string,
+        str: string,
+        inAttributesTree: boolean,
+        parentKey: string | null = null,
+    ): void => {
+        if (inAttributesTree && RECEIPT_DIGEST_KEYS.has(k)) {
+            if (
+                str === "" ||
+                STRICT_REDACTED_MARKER.test(str) ||
+                (STRICT_CANONICAL_RECEIPT_DIGEST.test(str.trim()) && isSafeStructuralStringValue(str))
+            ) {
+                return;
+            }
+            unrecognizedText = true;
+            return;
+        }
         if (isRedacted(str)) {
             return;
         }
         if (inAttributesTree) {
+            if (k === "fallback_reason") {
+                if (
+                    parentKey !== "fused_q4_cpu_moe_swiglu" ||
+                    !FUSED_Q4_FALLBACK_REASONS.has(str.trim().toLowerCase()) ||
+                    !isSafeStructuralStringValue(str)
+                ) {
+                    unrecognizedText = true;
+                }
+                return;
+            }
             if (!isAllowedAttributeStringKey(e, k) || !isSafeStructuralStringValue(str)) {
                 unrecognizedText = true;
             }
@@ -418,6 +456,7 @@ function inspectEventSensitivity(
         depth: number,
         inAttributesRoot: boolean,
         inAttributesTree: boolean,
+        parentKey: string | null = null,
     ): void => {
         const k = normalizeKey(rawKey);
         if (!secret && SECRET_KEYS.has(k) && !isRedacted(v)) {
@@ -434,9 +473,9 @@ function inspectEventSensitivity(
             flaggedKnownTextOrTool = true;
         }
         if (!unrecognizedText && !flaggedKnownTextOrTool && typeof v === "string") {
-            checkStringUnderKey(k, v, inAttributesTree);
+            checkStringUnderKey(k, v, inAttributesTree, parentKey);
         }
-        visit(v, depth + 1, false, inAttributesTree, flaggedKnownTextOrTool ? null : k);
+        visit(v, depth + 1, false, inAttributesTree, flaggedKnownTextOrTool ? null : k, parentKey);
     };
 
     const visit = (
@@ -445,6 +484,7 @@ function inspectEventSensitivity(
         inAttributesRoot: boolean,
         inAttributesTree: boolean,
         enclosingKey: string | null,
+        parentKey: string | null = null,
     ): void => {
         if (allFlagged()) {
             return;
@@ -454,7 +494,7 @@ function inspectEventSensitivity(
                 secret = true;
             }
             if (!unrecognizedText && enclosingKey !== null) {
-                checkStringUnderKey(enclosingKey, value, inAttributesTree);
+                checkStringUnderKey(enclosingKey, value, inAttributesTree, parentKey);
             }
             return;
         }
@@ -473,7 +513,7 @@ function inspectEventSensitivity(
 
         if (Array.isArray(value)) {
             for (let i = 0; i < value.length; i += 1) {
-                visit(value[i], depth + 1, false, inAttributesTree, enclosingKey);
+                visit(value[i], depth + 1, false, inAttributesTree, enclosingKey, parentKey);
                 if (allFlagged()) {
                     return;
                 }
@@ -482,7 +522,7 @@ function inspectEventSensitivity(
         }
 
         for (const [rawKey, v] of Object.entries(value as Record<string, unknown>)) {
-            checkEntry(rawKey, v, depth, inAttributesRoot, inAttributesTree);
+            checkEntry(rawKey, v, depth, inAttributesRoot, inAttributesTree, enclosingKey);
             if (allFlagged()) {
                 return;
             }
