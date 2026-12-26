@@ -3,7 +3,8 @@
  * Diagnostics findings, Agents topology, and registered extra overview panels.
  */
 import type { ComparePanel } from "../compare/panel";
-import { findingsSignature, FindingsController, renderFindingsPanel, runDiagnostics } from "../diagnostics";
+import { findingsSignature, FindingsController, renderFindingsPanel } from "../diagnostics";
+import { diagnosticsAt } from "../diagnostics/indexed";
 import { FocusLink, type Focus } from "../focus/focus";
 import type { Inference3DPanel } from "../inference3d/inference3dPanel";
 import type { HealthBackend, HealthScheduler } from "../ingest/live/health";
@@ -357,7 +358,7 @@ export class ViewTabsController {
                 this.findingsDirty = false;
                 this.findingsRunAt = now;
                 this.findingsGeneration = store.generation;
-                const findings = runDiagnostics(store.events);
+                const findings = diagnosticsAt(store.events);
                 const signature = findingsSignature(findings);
                 if (signature !== this.findingsSignature || this.findingsVersion === 0) {
                     this.findingsSignature = signature;

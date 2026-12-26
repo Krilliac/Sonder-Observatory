@@ -19,6 +19,14 @@ const externalBaseURL = process.env.E2E_BASE_URL;
 const baseURL = externalBaseURL ?? `http://127.0.0.1:${PORT}`;
 const chromiumPath = process.env.E2E_CHROMIUM_PATH?.trim() || undefined;
 const ecosystem = process.env.E2E_ECOSYSTEM === "1";
+const enableGpu = process.env.OBS_PLAYWRIGHT_ENABLE_GPU === "1";
+const chromiumLaunchOptions =
+    chromiumPath || !enableGpu
+        ? {
+              ...(chromiumPath ? { executablePath: chromiumPath } : {}),
+              ...(!enableGpu ? { args: ["--disable-gpu"] } : {}),
+          }
+        : undefined;
 
 export default defineConfig({
     testDir: "e2e",
@@ -46,7 +54,7 @@ export default defineConfig({
             use: {
                 ...devices["Desktop Chrome"],
                 viewport: { width: 1440, height: 1000 },
-                ...(chromiumPath ? { launchOptions: { executablePath: chromiumPath } } : {}),
+                ...(chromiumLaunchOptions ? { launchOptions: chromiumLaunchOptions } : {}),
             },
         },
     ],
