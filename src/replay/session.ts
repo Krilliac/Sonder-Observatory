@@ -185,6 +185,23 @@ function normalizeSliceIndex(raw: number | undefined, len: number, fallback: num
     return Math.min(n, len);
 }
 
+/** Read-only registry mapping each `SessionStore` snapshot Proxy to its pinned `SnapshotBox`. */
+const snapshotBoxes = new WeakMap<object, SnapshotBox>();
+
+/**
+ * @internal
+ * Read-only backing view of a `SessionStore` snapshot Proxy, preserving its pinned `len`.
+ * Callers MUST treat `backing` as immutable and never read at or past `len`.
+ * Returns `null` for non-snapshot arrays.
+ */
+export function snapshotBacking(events: readonly ObservatoryEvent[]): { backing: readonly ObservatoryEvent[]; len: number } | null {
+    const box = snapshotBoxes.get(events);
+    if (box === undefined) {
+        return null;
+    }
+    return { backing: box.backing, len: box.len };
+}
+
 /**
  * Creates an immutable `Array.isArray === true` read-only view over `box.backing[0 .. box.len - 1]`.
  *
@@ -300,8 +317,10 @@ function createSnapshotProxy(box: SnapshotBox): ObservatoryEvent[] {
             return false;
         },
     };
-    ref.proxy = new Proxy([] as ObservatoryEvent[], handler);
-    return ref.proxy;
+    const proxy = new Proxy([] as ObservatoryEvent[], handler);
+    ref.proxy = proxy;
+    snapshotBoxes.set(proxy, box);
+    return proxy;
 }
 
 /**

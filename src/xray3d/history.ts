@@ -13,6 +13,7 @@ import type { ObservatoryEvent } from "../protocol/events";
 import { sequenceStreamKey } from "../query/identity";
 import { isOrdered, isPureExtension, onPrefixExtended } from "../replay/lookup";
 import { compareEvents } from "../replay/order";
+import { snapshotBacking } from "../replay/session";
 import { isXrayEvent, xrayModelKey } from "../xray/model";
 import type { Xray3dModel } from "./model";
 
@@ -211,6 +212,122 @@ function mergedBins(count: number, limit: number): { from: number; to: number }[
     return out;
 }
 
+function popCount32(x: number): number {
+    let v = x | 0;
+    v = v - ((v >>> 1) & 0x55555555);
+    v = (v & 0x33333333) + ((v >>> 2) & 0x33333333);
+    return Math.imul((v + (v >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24;
+}
+
+const scratchBinFrom = new Int32Array(HISTORY_ROWS);
+const scratchBinTo = new Int32Array(HISTORY_ROWS);
+const scratchBinLevel = new Int32Array(HISTORY_ROWS);
+
+/** Appends dyadic binary-decomposition bins covering `[start, start + rem - 1]`, widest first, into the scratch buffers. */
+function pushBinaryTailFlat(writeIdx: number, start: number, rem: number): number {
+    if (rem <= 0) {
+        return writeIdx;
+    }
+    let idx = writeIdx;
+    let level = 31 - Math.clz32(rem);
+    let bit = 1 << level;
+    let pos = start;
+    let left = rem;
+    while (left > 0) {
+        if (left >= bit) {
+            scratchBinFrom[idx] = pos;
+            scratchBinTo[idx] = pos + bit - 1;
+            scratchBinLevel[idx] = level;
+            idx += 1;
+            pos += bit;
+            left -= bit;
+        }
+        bit >>>= 1;
+        level -= 1;
+    }
+    return idx;
+}
+
+/**
+ * Populates `scratchBinFrom`/`scratchBinTo`/`scratchBinLevel` with the exact same canonical dyadic
+ * intervals as `historyBins(count, HISTORY_ROWS)` without allocating per-bin objects.
+ * Returns the bin count, or -1 if `count` exceeds signed 32-bit range.
+ */
+function fillHistoryBins(count: number): number {
+    if (count <= 0) {
+        return 0;
+    }
+    if (count > 0x7fffffff) {
+        return -1;
+    }
+    const limit = HISTORY_ROWS;
+    if (count <= limit) {
+        for (let i = 0; i < count; i += 1) {
+            scratchBinFrom[i] = i;
+            scratchBinTo[i] = i;
+            scratchBinLevel[i] = 0;
+        }
+        return count;
+    }
+    const mergeCount = count - 1;
+    const mergeLimit = limit - 1;
+    let width = 1;
+    let level = 0;
+    while (width < mergeCount) {
+        const q = Math.floor(mergeCount / width);
+        const rem = mergeCount - q * width;
+        const total = q + popCount32(rem);
+        if (total <= mergeLimit) {
+            let idx = 0;
+            for (let i = 0; i < q; i += 1) {
+                const from = i * width;
+                scratchBinFrom[idx] = from;
+                scratchBinTo[idx] = from + width - 1;
+                scratchBinLevel[idx] = level;
+                idx += 1;
+            }
+            idx = pushBinaryTailFlat(idx, q * width, rem);
+            scratchBinFrom[idx] = mergeCount;
+            scratchBinTo[idx] = mergeCount;
+            scratchBinLevel[idx] = 0;
+            return idx + 1;
+        }
+        const avail = Math.floor(q / 2);
+        const need = total - mergeLimit;
+        if (need <= avail) {
+            let idx = 0;
+            const wide = width * 2;
+            const wideLevel = level + 1;
+            for (let i = 0; i < need; i += 1) {
+                const from = i * wide;
+                scratchBinFrom[idx] = from;
+                scratchBinTo[idx] = from + wide - 1;
+                scratchBinLevel[idx] = wideLevel;
+                idx += 1;
+            }
+            for (let i = need * 2; i < q; i += 1) {
+                const from = i * width;
+                scratchBinFrom[idx] = from;
+                scratchBinTo[idx] = from + width - 1;
+                scratchBinLevel[idx] = level;
+                idx += 1;
+            }
+            idx = pushBinaryTailFlat(idx, q * width, rem);
+            scratchBinFrom[idx] = mergeCount;
+            scratchBinTo[idx] = mergeCount;
+            scratchBinLevel[idx] = 0;
+            return idx + 1;
+        }
+        width *= 2;
+        level += 1;
+    }
+    const idx = pushBinaryTailFlat(0, 0, mergeCount);
+    scratchBinFrom[idx] = mergeCount;
+    scratchBinTo[idx] = mergeCount;
+    scratchBinLevel[idx] = 0;
+    return idx + 1;
+}
+
 /**
  * One row from adjacent samples, oldest first. The share of a slot is the mean of the values reported (a slot no
  * sample reports stays null); its fault count is the sum of the known per-tick counts. The mark is "faults" when
@@ -339,10 +456,55 @@ export function historyParseCount(): number {
     return parseCount;
 }
 
+const MAX_MEMO_KEY_UNITS = 16_384;
+let lastStreamName = "";
+let lastStreamNode = "";
+let lastStreamInst = "";
+let lastStreamNamed: string | null | undefined;
+let lastStreamKey = "";
+
+function clearStreamKeyMemo(): void {
+    lastStreamName = "";
+    lastStreamNode = "";
+    lastStreamInst = "";
+    lastStreamNamed = undefined;
+    lastStreamKey = "";
+}
+
+function sequenceStreamKeyFast(e: ObservatoryEvent): string {
+    const prod = e.producer;
+    const inst = prod.instance_id;
+    if (typeof inst === "string" && inst !== "") {
+        const named = prod.stream;
+        if (
+            lastStreamKey !== "" &&
+            prod.name === lastStreamName &&
+            prod.node_id === lastStreamNode &&
+            inst === lastStreamInst &&
+            named === lastStreamNamed
+        ) {
+            return lastStreamKey;
+        }
+        const key = sequenceStreamKey(e);
+        const totalUnits = prod.name.length + prod.node_id.length + inst.length + (typeof named === "string" ? named.length : 0) + key.length;
+        if (totalUnits <= MAX_MEMO_KEY_UNITS) {
+            lastStreamName = prod.name;
+            lastStreamNode = prod.node_id;
+            lastStreamInst = inst;
+            lastStreamNamed = named;
+            lastStreamKey = key;
+        } else {
+            clearStreamKeyMemo();
+        }
+        return key;
+    }
+    return sequenceStreamKey(e);
+}
+
 function nonSampleStreamOf(e: ObservatoryEvent): string {
     let s = nonSampleStreams.get(e);
     if (s === undefined) {
-        s = sequenceStreamKey(e);
+        s = sequenceStreamKeyFast(e);
         nonSampleStreams.set(e, s);
     }
     return s;
@@ -374,7 +536,7 @@ function parse(e: ObservatoryEvent): Parsed {
         }
     }
     const parsed: Parsed = {
-        stream: sequenceStreamKey(e),
+        stream: sequenceStreamKeyFast(e),
         key: xrayModelKey(e, a),
         residency,
         shares,
@@ -564,10 +726,28 @@ const SHARED_EVENTS_DESCRIPTOR: PropertyDescriptor = {
 };
 
 function makeLazyModelHistory(
-    base: Omit<ModelHistory, "events">,
+    key: string,
+    slots: number,
+    layerBucket: number,
+    layerCount: number,
+    traced: boolean,
+    samples: number,
+    faultedSamples: number,
+    skipped: number,
+    rows: HistoryRow[],
     computeEvents: () => Map<string, ObservatoryEvent>,
 ): ModelHistory {
-    const obj = { ...base } as ModelHistory;
+    const obj = {
+        key,
+        slots,
+        layerBucket,
+        layerCount,
+        traced,
+        samples,
+        faultedSamples,
+        skipped,
+        rows,
+    } as ModelHistory;
     lazyEventLoaders.set(obj, computeEvents);
     Object.defineProperty(obj, "events", SHARED_EVENTS_DESCRIPTOR);
     return obj;
@@ -775,6 +955,15 @@ interface IncrementalState {
     kept: RawEntry[];
     lastKeptPaired: boolean;
     faultedSamples: number;
+    /**
+     * Cached finalized canonical dyadic rows for the active `(slots, bucket, traced)` view,
+     * indexed by `[level][block]` (`width = 2^level`, `from = block * width`, `to = from + width - 1`).
+     * Only rows with `to < finalizedBefore` are stored here, so each node is computed via
+     * `computeRowFromRange` at most once across forward appends (100% IEEE-754 bit-for-bit identical).
+     */
+    dyadicCache: (HistoryRow | undefined)[][];
+    /** Per-level lower-bound cursor of blocks already cleared after that level retired on forward growth. */
+    dyadicPrunedUpTo: number[];
     rows: HistoryRow[];
     /** Optional delta-extendable cache when a caller actually reads `.events` across consecutive forward steps. */
     lastMatEvents: MaterializedEventsCache | null;
@@ -823,6 +1012,32 @@ export function historyWorkCounts(): HistoryWorkCounts {
     return { eventsScanned: workEventsScanned, rowsBuilt: workRowsBuilt };
 }
 
+/** @internal Inspects cached dyadic block retention for a `buildHistory` entry (test hook). */
+export function dyadicCacheStatsForTest(
+    firstEvent: ObservatoryEvent,
+    modelKey: string,
+    level: number,
+    belowBlock: number,
+): { length: number; prunedUpTo: number; definedBelow: number } | null {
+    const state = historyCache.get(firstEvent)?.get(modelKey);
+    if (state === undefined) {
+        return null;
+    }
+    const arr = state.dyadicCache[level];
+    const prunedUpTo = state.dyadicPrunedUpTo[level] ?? 0;
+    if (arr === undefined) {
+        return { length: 0, prunedUpTo, definedBelow: 0 };
+    }
+    const upper = Math.min(belowBlock, arr.length);
+    let definedBelow = 0;
+    for (let i = 0; i < upper; i += 1) {
+        if (arr[i] !== undefined) {
+            definedBelow += 1;
+        }
+    }
+    return { length: arr.length, prunedUpTo, definedBelow };
+}
+
 /** Per-recording (keyed by `events[0]`) and per-model incremental history state. Automatically GC'd with the recording. */
 const historyCache = new WeakMap<ObservatoryEvent, Map<string, IncrementalState>>();
 
@@ -853,6 +1068,8 @@ function emptyState(trackIngested: boolean): IncrementalState {
         kept: [],
         lastKeptPaired: false,
         faultedSamples: 0,
+        dyadicCache: [],
+        dyadicPrunedUpTo: [],
         rows: [],
         lastMatEvents: null,
     };
@@ -903,16 +1120,16 @@ function recordWatermark(state: IncrementalState, events: readonly ObservatoryEv
     }
 }
 
-function boundaryMatches(state: IncrementalState, events: readonly ObservatoryEvent[]): boolean {
+function boundaryMatches(state: IncrementalState, rawEvents: readonly ObservatoryEvent[], eventCount: number): boolean {
     const wmIdx = state.watermark - 1;
-    if (wmIdx < 0 || wmIdx >= events.length) {
+    if (wmIdx < 0 || wmIdx >= eventCount) {
         return false;
     }
-    const first = events[0]!;
+    const first = rawEvents[0]!;
     if (first !== state.firstEvent || first.event_id !== state.firstEventId) {
         return false;
     }
-    const wm = events[wmIdx]!;
+    const wm = rawEvents[wmIdx]!;
     return (
         wm === state.watermarkEvent &&
         wm.event_id === state.watermarkEventId &&
@@ -1060,25 +1277,125 @@ function mergeRawRange(kept: readonly RawEntry[], start: number, end: number, sl
     return computeRowFromRange(kept, start, end, slots, traced, eventCount);
 }
 
-/** Rebuilds `rows` for `state.kept`, reusing unchanged `HistoryRow`s from `prevRows` whose ordinals are strictly below `dirtyFrom`. */
-function updateRows(state: IncrementalState, prevRows: readonly HistoryRow[], dirtyFrom: number, slots: number, traced: boolean, eventCount: number): void {
-    const bins = historyBins(state.kept.length);
-    const nextRows: HistoryRow[] = new Array(bins.length);
-    let pi = 0;
-    for (let bi = 0; bi < bins.length; bi += 1) {
-        const bin = bins[bi]!;
-        while (pi < prevRows.length && prevRows[pi]!.from < bin.from) {
-            pi += 1;
+/** Trims all cached dyadic blocks whose `to >= pruneFrom` on backward scrub. */
+function pruneDyadicCache(cache: (HistoryRow | undefined)[][], prunedUpTo: number[], pruneFrom: number): void {
+    for (let level = 0; level < cache.length; level += 1) {
+        const arr = cache[level];
+        if (arr === undefined) {
+            continue;
         }
-        const prevRow = prevRows[pi];
-        if (prevRow !== undefined && prevRow.from === bin.from && prevRow.to === bin.to && bin.to < dirtyFrom) {
-            nextRows[bi] = prevRow;
-            pi += 1;
+        const keepBlocks = Math.floor(pruneFrom / (1 << level));
+        if (arr.length > keepBlocks) {
+            arr.length = keepBlocks;
+        }
+        if ((prunedUpTo[level] ?? 0) > keepBlocks) {
+            prunedUpTo[level] = keepBlocks;
+        }
+    }
+}
+
+/**
+ * Releases cached dyadic blocks from levels mathematically guaranteed never to be selected as the
+ * active merge width again for any `keptLen' >= keptLen`, keeping live memory O(HISTORY_ROWS * log N).
+ */
+function pruneRetiredDyadicLevels(state: IncrementalState, keptLen: number): void {
+    if (keptLen <= HISTORY_ROWS) {
+        return;
+    }
+    const mergeCount = keptLen - 1;
+    const mergeLimit = HISTORY_ROWS - 1;
+    const cache = state.dyadicCache;
+    const prunedUpTo = state.dyadicPrunedUpTo;
+    for (let level = 0; level < cache.length; level += 1) {
+        const arr = cache[level];
+        if (arr === undefined) {
+            continue;
+        }
+        const q = mergeCount >>> level;
+        if (((q + 1) >>> 1) <= mergeLimit) {
+            break;
+        }
+        const keepFrom = (mergeCount >>> (level + 1)) << 1;
+        const limit = Math.min(keepFrom, arr.length);
+        let from = prunedUpTo[level] ?? 0;
+        if (from < limit) {
+            while (from < limit) {
+                arr[from] = undefined;
+                from += 1;
+            }
+            prunedUpTo[level] = limit;
+        }
+    }
+}
+
+/**
+ * Rebuilds `rows` for `state.kept`, serving every finalized canonical dyadic interval (`to < finalizedBefore`)
+ * from `state.dyadicCache` so each node is computed via `computeRowFromRange` at most once across forward growth.
+ */
+function updateRows(state: IncrementalState, prevRows: readonly HistoryRow[], dirtyFrom: number, slots: number, traced: boolean, eventCount: number): void {
+    const kept = state.kept;
+    const keptLen = kept.length;
+    const finalizedBefore = state.lastKeptPaired ? keptLen : Math.max(0, keptLen - 1);
+    const cache = state.dyadicCache;
+    const prevLast = prevRows.length > 0 ? prevRows[prevRows.length - 1] : undefined;
+    const binCount = fillHistoryBins(keptLen);
+    if (binCount < 0) {
+        const bins = historyBins(keptLen);
+        const nextRows: HistoryRow[] = new Array(bins.length);
+        let pi = 0;
+        for (let bi = 0; bi < bins.length; bi += 1) {
+            const bin = bins[bi]!;
+            while (pi < prevRows.length && prevRows[pi]!.from < bin.from) {
+                pi += 1;
+            }
+            const prevRow = prevRows[pi];
+            if (prevRow !== undefined && prevRow.from === bin.from && prevRow.to === bin.to && bin.to < dirtyFrom) {
+                nextRows[bi] = prevRow;
+                pi += 1;
+            } else {
+                nextRows[bi] = mergeRawRange(kept, bin.from, bin.to + 1, slots, traced, eventCount);
+            }
+        }
+        state.rows = nextRows;
+        return;
+    }
+    const nextRows: HistoryRow[] = new Array(binCount);
+    let lastLevel = -1;
+    let levelArr: (HistoryRow | undefined)[] | undefined;
+    for (let bi = 0; bi < binCount; bi += 1) {
+        const from = scratchBinFrom[bi]!;
+        const to = scratchBinTo[bi]!;
+        if (to < finalizedBefore) {
+            const level = scratchBinLevel[bi]!;
+            if (level !== lastLevel) {
+                lastLevel = level;
+                levelArr = cache[level];
+                if (levelArr === undefined) {
+                    levelArr = [];
+                    cache[level] = levelArr;
+                }
+            }
+            const block = from >>> level;
+            let row = levelArr![block];
+            if (row === undefined) {
+                row = mergeRawRange(kept, from, to + 1, slots, traced, eventCount);
+                levelArr![block] = row;
+                const pruned = state.dyadicPrunedUpTo[level] ?? 0;
+                if (block < pruned) {
+                    state.dyadicPrunedUpTo[level] = block;
+                }
+            }
+            nextRows[bi] = row;
+        } else if (prevLast !== undefined && prevLast.from === from && prevLast.to === to && to < dirtyFrom) {
+            nextRows[bi] = prevLast;
         } else {
-            nextRows[bi] = mergeRawRange(state.kept, bin.from, bin.to + 1, slots, traced, eventCount);
+            nextRows[bi] = mergeRawRange(kept, from, to + 1, slots, traced, eventCount);
         }
     }
     state.rows = nextRows;
+    if ((keptLen & 63) === 0) {
+        pruneRetiredDyadicLevels(state, keptLen);
+    }
 }
 
 function countFaulted(kept: readonly RawEntry[], keptLen: number, traced: boolean, eventCount: number): number {
@@ -1119,6 +1436,8 @@ function rebuildView(state: IncrementalState, numericCount: number, slots: numbe
     const last = kept[kept.length - 1];
     state.lastKeptPaired = last !== undefined && last.paired && last.faultsEventIndex < eventCount;
     state.faultedSamples = faultedSamples;
+    state.dyadicCache = [];
+    state.dyadicPrunedUpTo = [];
     state.lastMatEvents = null;
     updateRows(state, [], 0, slots, traced, eventCount);
 }
@@ -1192,7 +1511,9 @@ function materializeStateEvents(
  * rows that changed, while remaining deep-equal to `buildHistoryFresh`.
  */
 export function buildHistory(events: readonly ObservatoryEvent[], model: Pick<Xray3dModel, "key" | "hardFaultTracing" | "layerCount">): ModelHistory {
-    const eventCount = events.length;
+    const snap = snapshotBacking(events);
+    const rawEvents = snap !== null ? snap.backing : events;
+    const eventCount = snap !== null ? snap.len : events.length;
     if (eventCount === 0) {
         return {
             key: model.key,
@@ -1208,7 +1529,7 @@ export function buildHistory(events: readonly ObservatoryEvent[], model: Pick<Xr
         };
     }
 
-    const first = events[0]!;
+    const first = rawEvents[0]!;
     const orderedInput = isOrdered(events);
     const inputLineage = orderedInput ? arrayLineage.get(events) : undefined;
     let perRecording = historyCache.get(first);
@@ -1226,7 +1547,7 @@ export function buildHistory(events: readonly ObservatoryEvent[], model: Pick<Xr
             matches = true;
         } else if (ingested !== null) {
             for (let i = 0; i < checkLen; i += 1) {
-                if (events[i] !== ingested[i]) {
+                if (rawEvents[i] !== ingested[i]) {
                     matches = false;
                     break;
                 }
@@ -1245,8 +1566,8 @@ export function buildHistory(events: readonly ObservatoryEvent[], model: Pick<Xr
     }
 
     if (eventCount > state.watermark) {
-        ingestRange(state, events, model.key, state.watermark, eventCount);
-        recordWatermark(state, events, eventCount);
+        ingestRange(state, rawEvents, model.key, state.watermark, eventCount);
+        recordWatermark(state, rawEvents, eventCount);
     }
     if (orderedInput && eventCount === state.watermark) {
         let lid = inputLineage;
@@ -1345,6 +1666,8 @@ export function buildHistory(events: readonly ObservatoryEvent[], model: Pick<Xr
         state.viewEventCount = eventCount;
         state.viewNumericCount = numericCount;
         if (newKeptLen !== oldKeptLen || dirtyFrom < newKeptLen) {
+            const finalizedBefore = state.lastKeptPaired ? newKeptLen : Math.max(0, newKeptLen - 1);
+            pruneDyadicCache(state.dyadicCache, state.dyadicPrunedUpTo, Math.min(dirtyFrom, finalizedBefore));
             updateRows(state, state.rows, dirtyFrom, slots, traced, eventCount);
         }
     }
@@ -1353,17 +1676,15 @@ export function buildHistory(events: readonly ObservatoryEvent[], model: Pick<Xr
     const keptSnapshot = activeState.kept;
     const keptLen = keptSnapshot.length;
     return makeLazyModelHistory(
-        {
-            key: model.key,
-            slots,
-            layerBucket: bucket,
-            layerCount: newest !== undefined && newest.layerCount > 0 ? newest.layerCount : model.layerCount,
-            traced,
-            samples: keptLen,
-            faultedSamples: activeState.faultedSamples,
-            skipped: rawsCount - keptLen,
-            rows: activeState.rows.slice(),
-        },
+        model.key,
+        slots,
+        bucket,
+        newest !== undefined && newest.layerCount > 0 ? newest.layerCount : model.layerCount,
+        traced,
+        keptLen,
+        activeState.faultedSamples,
+        rawsCount - keptLen,
+        activeState.rows.slice(),
         () => materializeStateEvents(activeState, keptSnapshot, keptLen, traced, eventCount),
     );
 }
@@ -1466,17 +1787,15 @@ function historyFromState(
     const keptLen = keptSnapshot.length;
     const rawsCount = internal.rawEventIndices.length;
     return makeLazyModelHistory(
-        {
-            key: model.key,
-            slots,
-            layerBucket: bucket,
-            layerCount: newest !== undefined && newest.layerCount > 0 ? newest.layerCount : model.layerCount,
-            traced,
-            samples: keptLen,
-            faultedSamples: internal.faultedSamples,
-            skipped: rawsCount - keptLen,
-            rows: internal.rows.slice(),
-        },
+        model.key,
+        slots,
+        bucket,
+        newest !== undefined && newest.layerCount > 0 ? newest.layerCount : model.layerCount,
+        traced,
+        keptLen,
+        internal.faultedSamples,
+        rawsCount - keptLen,
+        internal.rows.slice(),
         () => materializeStateEvents(internal, keptSnapshot, keptLen, traced, eventCount),
     );
 }
@@ -1502,7 +1821,9 @@ export function updateHistory(
     model: Pick<Xray3dModel, "key" | "hardFaultTracing" | "layerCount">,
     opts?: HistoryUpdateOptions,
 ): HistoryUpdateResult {
-    const eventCount = events.length;
+    const snap = snapshotBacking(events);
+    const rawEvents = snap !== null ? snap.backing : events;
+    const eventCount = snap !== null ? snap.len : events.length;
     const session = opts?.session ?? null;
     const revision = opts?.revision ?? null;
     const pureAppend = opts?.pureAppend === true;
@@ -1555,7 +1876,7 @@ export function updateHistory(
         prev.session === session &&
         eventCount >= prev.watermark &&
         (revision === null || prev.revision === null || revision >= prev.revision) &&
-        boundaryMatches(prev._internal, events);
+        boundaryMatches(prev._internal, rawEvents, eventCount);
 
     if (canContinue && prev !== null) {
         const lineageMismatch =
@@ -1576,7 +1897,7 @@ export function updateHistory(
             canContinue = true;
         } else if (pureAppend) {
             if (eventCount > prev.watermark && prev.watermarkEvent !== null) {
-                canContinue = isDeltaOrdered(prev.watermarkEvent, events, prev.watermark, eventCount);
+                canContinue = isDeltaOrdered(prev.watermarkEvent, rawEvents, prev.watermark, eventCount);
             }
         } else {
             const ingested = prev._internal.ingested;
@@ -1584,13 +1905,13 @@ export function updateHistory(
                 canContinue = false;
             } else {
                 for (let i = 0; i < prev.watermark; i += 1) {
-                    if (events[i] !== ingested[i]) {
+                    if (rawEvents[i] !== ingested[i]) {
                         canContinue = false;
                         break;
                     }
                 }
                 if (canContinue && eventCount > prev.watermark && prev.watermarkEvent !== null) {
-                    canContinue = isDeltaOrdered(prev.watermarkEvent, events, prev.watermark, eventCount);
+                    canContinue = isDeltaOrdered(prev.watermarkEvent, rawEvents, prev.watermark, eventCount);
                 }
             }
         }
@@ -1622,8 +1943,8 @@ export function updateHistory(
             cacheHits += 1;
         } else {
             try {
-                ingestRange(internal, events, model.key, prev.watermark, eventCount);
-                recordWatermark(internal, events, eventCount);
+                ingestRange(internal, rawEvents, model.key, prev.watermark, eventCount);
+                recordWatermark(internal, rawEvents, eventCount);
             } catch (err) {
                 poisonInternal(internal);
                 throw err;
@@ -1634,8 +1955,8 @@ export function updateHistory(
     } else {
         internal = emptyState(!trustedStream);
         try {
-            ingestRange(internal, events, model.key, 0, eventCount);
-            recordWatermark(internal, events, eventCount);
+            ingestRange(internal, rawEvents, model.key, 0, eventCount);
+            recordWatermark(internal, rawEvents, eventCount);
         } catch (err) {
             poisonInternal(internal);
             throw err;

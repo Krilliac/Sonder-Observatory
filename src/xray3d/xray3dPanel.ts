@@ -484,6 +484,16 @@ export class Xray3dPanel {
             this.measureTable();
         }
     };
+    private readonly onFontsLoaded = (): void => {
+        if (!this.active) {
+            return;
+        }
+        this.keyBox = null;
+        this.keyBoxFor = "";
+        this.labelWidths.clear();
+        this.labelStamp = "";
+        this.scene?.invalidateLabels();
+    };
 
     constructor(cb: Xray3dCallbacks) {
         this.cb = cb;
@@ -724,6 +734,7 @@ export class Xray3dPanel {
         this.motion?.addEventListener?.("change", this.onMotionChange);
         document.addEventListener("visibilitychange", this.onVisibilityChange);
         window.addEventListener("resize", this.onWindowResize);
+        document.fonts?.addEventListener?.("loadingdone", this.onFontsLoaded);
         this.renderMotionNote();
         const historyHook: Xray3dHistoryHook = {
             view: () => this.viewNow,
@@ -2160,15 +2171,18 @@ export class Xray3dPanel {
             this.keyBoxFor = size;
             if (this.viewNow === "history") {
                 // The key stands over the foot of the canvas: the whole surface and its labels are framed above it.
-                this.scene?.setBottomInset(height - this.keyBox.top + 4);
-                return this.placeLabels(labels, width, height);
+                if (this.scene?.setBottomInset(height - this.keyBox.top + 4)) {
+                    // Wait for the freshly projected frame requested by setBottomInset rather than stamping stale labels.
+                    return;
+                }
+            } else {
+                // A key that wraps (the marks beside the tones in a narrow canvas) covers more of the scene's foot: the
+                // scene is framed above the rows after the first. One row is one entry's height.
+                const style = getComputedStyle(key);
+                const rows = key.clientHeight - (parseFloat(style.paddingTop) || 0) - (parseFloat(style.paddingBottom) || 0);
+                const row = this.keyItems[0]?.item.offsetHeight ?? 0;
+                this.scene?.setBottomInset(row > 0 && rows - row >= row / 2 ? rows - row : 0);
             }
-            // A key that wraps (the marks beside the tones in a narrow canvas) covers more of the scene's foot: the
-            // scene is framed above the rows after the first. One row is one entry's height.
-            const style = getComputedStyle(key);
-            const rows = key.clientHeight - (parseFloat(style.paddingTop) || 0) - (parseFloat(style.paddingBottom) || 0);
-            const row = this.keyItems[0]?.item.offsetHeight ?? 0;
-            this.scene?.setBottomInset(row > 0 && rows - row >= row / 2 ? rows - row : 0);
         }
         if (this.showState.mode === "all" && !key.hidden && this.keyBox) {
             avoid = [this.keyBox];
@@ -2203,6 +2217,7 @@ export class Xray3dPanel {
         this.motion?.removeEventListener?.("change", this.onMotionChange);
         document.removeEventListener("visibilitychange", this.onVisibilityChange);
         window.removeEventListener("resize", this.onWindowResize);
+        document.fonts?.removeEventListener?.("loadingdone", this.onFontsLoaded);
         this.tableObserver?.disconnect();
         this.focusRow.dispose();
         this.active = false;

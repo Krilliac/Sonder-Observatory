@@ -1196,10 +1196,10 @@ export class MemoryScene {
      * its first (the frame's own air is enough for one row), so a key that wraps does not cover the nearest model.
      * A camera the user moved keeps its place and is only shifted. Main thread, like every call here.
      */
-    setBottomInset(px: number): void {
+    setBottomInset(px: number): boolean {
         const inset = Number.isFinite(px) ? Math.max(0, Math.round(px)) : 0;
         if (inset === this.bottomInset) {
-            return;
+            return false;
         }
         this.bottomInset = inset;
         this.applyInset();
@@ -1209,6 +1209,7 @@ export class MemoryScene {
             this.labelsDirty = true;
             this.requestRender();
         }
+        return true;
     }
 
     /** The share of the canvas height that is framed: all of it without an inset. */
