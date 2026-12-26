@@ -20,8 +20,11 @@ import {
     type ObservatoryEvent,
 } from "../protocol/events";
 import { readEffectiveSpecMethod } from "../query/attributes";
+import { createHistoryBookmarkQuery, type HistoryBookmarkIndex, type HistoryBookmarkStats } from "../query/historyBookmark";
+import { registerIndexStatsGetter } from "../query/indexStatsRegistry";
 import { readCplmLexFormat } from "../query/sharedPrefix";
-import { filterEvents, type ExportRange } from "./filter";
+import { isOrdered } from "../replay/lookup";
+import { filterEvents, isFullRange, type ExportRange } from "./filter";
 import { stripUnsafeControls } from "./svg";
 
 export interface ExportSensitivity {
@@ -612,6 +615,26 @@ function inspectEventSensitivity(
     return { text, toolPayload, secret, unrecognizedText, truncated };
 }
 
+function recordEventCapturePolicy(e: ObservatoryEvent, policies: Set<string>): void {
+    if (!SESSION_DECLARATIONS.has(e.event_type)) {
+        return;
+    }
+    const attrs = e.attributes;
+    if (!attrs || typeof attrs !== "object") {
+        return;
+    }
+    const tc = attrs.text_capture;
+    if (typeof tc === "string" && tc.trim() !== "") {
+        policies.add(tc);
+    } else if (tc === true) {
+        policies.add("full");
+    } else if (tc === false) {
+        policies.add("off");
+    } else if (typeof attrs.capture_policy === "string" && attrs.capture_policy.trim() !== "") {
+        policies.add(attrs.capture_policy);
+    }
+}
+
 /**
  * Capture policy declared by the session(s) in `events` (`session.started`, or
  * Sonder-Inference's `session.created`), comma-joined; "unspecified" if none.
@@ -619,22 +642,173 @@ function inspectEventSensitivity(
 export function declaredCapturePolicy(events: readonly ObservatoryEvent[]): string {
     const policies = new Set<string>();
     for (const e of events) {
-        if (!SESSION_DECLARATIONS.has(e.event_type)) {
-            continue;
-        }
-        const tc = e.attributes.text_capture;
-        if (typeof tc === "string" && tc.trim() !== "") {
-            policies.add(tc);
-        } else if (tc === true) {
-            policies.add("full");
-        } else if (tc === false) {
-            policies.add("off");
-        } else if (typeof e.attributes.capture_policy === "string" && e.attributes.capture_policy.trim() !== "") {
-            policies.add(e.attributes.capture_policy);
-        }
+        recordEventCapturePolicy(e, policies);
     }
     return policies.size > 0 ? [...policies].join(",") : "unspecified";
 }
+
+function buildExportSensitivity(
+    policies: ReadonlySet<string>,
+    lenientCounts: readonly [number, number, number, number, number],
+    strictCounts: readonly [number, number, number, number, number],
+): ExportSensitivity {
+    const capturePolicy = policies.size > 0 ? [...policies].join(",") : "unspecified";
+    const policyParts = capturePolicy.split(",").map((p) => p.trim().toLowerCase());
+    const strictCaptureOff = policyParts.some((p) => CAPTURE_OFF_POLICIES.has(p));
+    const counts = strictCaptureOff ? strictCounts : lenientCounts;
+    const fullText = policyParts.some((p) => FULL_TEXT_POLICIES.has(p)) || counts[0] > 0;
+    const toolPayloadEvents = counts[1];
+    const secretEvents = counts[2];
+    const unrecognizedTextEvents = counts[3];
+    const unverifiedPayloads = counts[4] > 0;
+    const toolPayloads = toolPayloadEvents > 0;
+    const secrets = secretEvents > 0;
+    const unrecognizedText = unrecognizedTextEvents > 0;
+    return {
+        sensitive: fullText || toolPayloads || secrets || unrecognizedText || unverifiedPayloads,
+        fullText,
+        toolPayloads,
+        secrets,
+        ...(unrecognizedText ? { unrecognizedText: true, unrecognizedTextEvents } : {}),
+        ...(unverifiedPayloads ? { unverifiedPayloads: true } : {}),
+        capturePolicy,
+        toolPayloadEvents,
+        secretEvents,
+    };
+}
+
+const sensitivityStatsOffset: HistoryBookmarkStats = {
+    builds: 0,
+    reads: 0,
+    events: 0,
+    transfers: 0,
+    declined: 0,
+    rewinds: 0,
+    faults: 0,
+    lastDelta: 0,
+};
+
+function hasCaptureOffPolicy(policies: ReadonlySet<string>): boolean {
+    for (const policy of policies) {
+        if (policy.split(",").some((p) => CAPTURE_OFF_POLICIES.has(p.trim().toLowerCase()))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+class SensitivityIndex implements HistoryBookmarkIndex<void, ExportSensitivity> {
+    private readonly policies = new Set<string>();
+    private readonly lenientCounts: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+    private readonly strictCounts: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+    private hasCaptureOff = false;
+
+    apply(ev: ObservatoryEvent): void {
+        const prevPolicyCount = this.policies.size;
+        recordEventCapturePolicy(ev, this.policies);
+        if (!this.hasCaptureOff && this.policies.size !== prevPolicyCount) {
+            this.hasCaptureOff = hasCaptureOffPolicy(this.policies);
+        }
+        // Fold both lenient (strictCaptureOff=false) and strict (strictCaptureOff=true) results once
+        // per event so a late session.created(text_capture="off") switches branches in O(1).
+        // Once a capture-off policy is seen (policies is append-only), lenientCounts can never be
+        // selected again, so we skip the lenient scan for the remainder of the session.
+        if (!this.hasCaptureOff) {
+            const hLenient = inspectEventSensitivity(ev, false);
+            if (hLenient.text) this.lenientCounts[0] += 1;
+            if (hLenient.toolPayload) this.lenientCounts[1] += 1;
+            if (hLenient.secret) this.lenientCounts[2] += 1;
+            if (hLenient.unrecognizedText) this.lenientCounts[3] += 1;
+            if (hLenient.truncated) this.lenientCounts[4] += 1;
+        }
+
+        const hStrict = inspectEventSensitivity(ev, true);
+        if (hStrict.text) this.strictCounts[0] += 1;
+        if (hStrict.toolPayload) this.strictCounts[1] += 1;
+        if (hStrict.secret) this.strictCounts[2] += 1;
+        if (hStrict.unrecognizedText) this.strictCounts[3] += 1;
+        if (hStrict.truncated) this.strictCounts[4] += 1;
+    }
+
+    report(): ExportSensitivity {
+        return buildExportSensitivity(this.policies, this.lenientCounts, this.strictCounts);
+    }
+}
+
+let sensitivityIndexQuery = createHistoryBookmarkQuery<void, ExportSensitivity, SensitivityIndex>(
+    () => new SensitivityIndex(),
+);
+
+function clipSensitivityCount(length: number, count: number | undefined): number {
+    if (count === undefined) {
+        return length;
+    }
+    if (Number.isNaN(count)) {
+        return 0;
+    }
+    return Math.max(0, Math.min(length, Math.floor(count)));
+}
+
+/**
+ * Invalidates all cached sensitivity bookmark indexes on explicit caller request
+ * by rolling cumulative stats into the offset and replacing the bookmark query.
+ * Rebuilds once on the next read and immediately resumes O(delta) incremental transfers.
+ * Note: `HistoryBookmarkQuery` uses a `WeakMap` keyed per `SessionStore` snapshot
+ * Proxy, so `SessionStore.reset()` already drops old sessions automatically without
+ * penalizing unrelated live stores via a global `onSessionReset` listener.
+ */
+export function clearExportSensitivityCache(): void {
+    const prev = sensitivityIndexQuery.stats;
+    sensitivityStatsOffset.builds += prev.builds;
+    sensitivityStatsOffset.reads += prev.reads;
+    sensitivityStatsOffset.events += prev.events;
+    sensitivityStatsOffset.transfers += prev.transfers;
+    sensitivityStatsOffset.declined += prev.declined;
+    sensitivityStatsOffset.rewinds += prev.rewinds;
+    sensitivityStatsOffset.faults += prev.faults;
+    if (prev.reads > 0) {
+        sensitivityStatsOffset.lastDelta = prev.lastDelta;
+    }
+    sensitivityIndexQuery = createHistoryBookmarkQuery<void, ExportSensitivity, SensitivityIndex>(
+        () => new SensitivityIndex(),
+    );
+}
+
+/**
+ * Incremental bookmark-backed equivalent of `assessExportSensitivity`.
+ * For ordered full-range queries, folds only newly appended events in O(delta)
+ * without calling `filterEvents(events, {})` (preserving `sharedExportFilterIndex`
+ * semantics). Falls back to pure `assessExportSensitivity` for unordered arrays
+ * and non-full ranges.
+ */
+export function assessExportSensitivityAt(
+    events: readonly ObservatoryEvent[],
+    range: ExportRange = {},
+    count?: number,
+): ExportSensitivity {
+    const limit = clipSensitivityCount(events.length, count);
+    if (!isOrdered(events) || !isFullRange(range)) {
+        return assessExportSensitivity(limit === events.length ? events : events.slice(0, limit), range);
+    }
+    return sensitivityIndexQuery.read(events, limit, undefined);
+}
+
+/** Read-only snapshot of the incremental export sensitivity bookmark index counters. */
+export function exportSensitivityIndexStats(): Readonly<HistoryBookmarkStats> {
+    const cur = sensitivityIndexQuery.stats;
+    return {
+        builds: sensitivityStatsOffset.builds + cur.builds,
+        reads: sensitivityStatsOffset.reads + cur.reads,
+        events: sensitivityStatsOffset.events + cur.events,
+        transfers: sensitivityStatsOffset.transfers + cur.transfers,
+        declined: sensitivityStatsOffset.declined + cur.declined,
+        rewinds: sensitivityStatsOffset.rewinds + cur.rewinds,
+        faults: sensitivityStatsOffset.faults + cur.faults,
+        lastDelta: cur.reads > 0 ? cur.lastDelta : sensitivityStatsOffset.lastDelta,
+    };
+}
+
+registerIndexStatsGetter("sensitivity", exportSensitivityIndexStats);
 
 /**
  * Checks whether exporting `range` of `events` would carry full text, tool

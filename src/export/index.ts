@@ -14,7 +14,7 @@ import { renderJson } from "./json";
 import { renderMarkdown } from "./markdown";
 import { buildReportAt, type ReportInput } from "./report";
 import { saveText, suggestedFileName, type ExportFormat, type SaveOptions, type SaveResult } from "./save";
-import { assessExportSensitivity, SensitiveExportError, type ExportSensitivity } from "./sensitivity";
+import { assessExportSensitivityAt, SensitiveExportError, type ExportSensitivity } from "./sensitivity";
 import { renderSobs } from "./sobs";
 
 export * from "./filter";
@@ -70,7 +70,7 @@ export async function exportSession(format: ExportFormat, input: ReportInput, op
     if (input.events.length === 0) {
         return null;
     }
-    const assessment = assessExportSensitivity(input.events, input.range);
+    const assessment = assessExportSensitivityAt(input.events, input.range);
     if (assessment.sensitive && options.acknowledgeSensitive !== true) {
         throw new SensitiveExportError(assessment);
     }
@@ -92,7 +92,7 @@ export async function exportWithConfirmation(
     if (input.events.length === 0) {
         return null;
     }
-    const assessment = assessExportSensitivity(input.events, input.range);
+    const assessment = assessExportSensitivityAt(input.events, input.range);
     if (assessment.sensitive && !(await confirm(assessment))) {
         return null;
     }

@@ -12,7 +12,7 @@ import type { ObservatoryEvent } from "../protocol/events";
 import type { RecordingTruncation } from "../recording/limits";
 import { loadRecording, type LoadedRecording } from "../recording/sobs";
 import { isOrdered } from "../replay/lookup";
-import { compareAnalyses, compareSessionsAt, type Comparison } from "./compare";
+import { compareAnalyses, type Comparison } from "./compare";
 import { analyzeSession, analyzeSessionAt, type AlignMode, type SessionAnalysis } from "./summary";
 
 export type SideId = "a" | "b";
@@ -455,11 +455,7 @@ export class CompareController {
         if (c && c.a === a && c.b === b && c.mode === this.alignMode && c.aCount === aCount && c.bCount === bCount) {
             return c.value;
         }
-        const bounded = aCount !== undefined || bCount !== undefined;
-        const value =
-            bounded && eventsA !== null && eventsB !== null && isOrdered(eventsA) && isOrdered(eventsB) && this.pendingSince === null
-                ? compareSessionsAt(eventsA, eventsB, this.alignMode, aCount, bCount)
-                : compareAnalyses(a, b, this.alignMode);
+        const value = compareAnalyses(a, b, this.alignMode);
         this.cachedComparison = { a, b, mode: this.alignMode, aCount, bCount, value };
         return value;
     }

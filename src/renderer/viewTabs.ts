@@ -81,6 +81,7 @@ export class ViewTabsController {
         topology: DiagnosticIndexCounters;
         gpuReport: DiagnosticIndexCounters;
         xray3dScrub: DiagnosticIndexCounters;
+        sensitivity: DiagnosticIndexCounters;
     } | null = null;
     private diagIndexStats: DiagnosticIndexStat[] = [];
     private readonly topology: TopologyPanel;
@@ -396,6 +397,7 @@ export class ViewTabsController {
             const tpBase = readRegisteredIndexStats("topology");
             const gpBase = readRegisteredIndexStats("gpuReport");
             const x3Base = readRegisteredIndexStats("xray3dScrub");
+            const snBase = readRegisteredIndexStats("sensitivity");
             this.diagIndexBaseline = {
                 prefillDecode: pdBase,
                 sharedPrefix: spBase,
@@ -405,6 +407,7 @@ export class ViewTabsController {
                 topology: tpBase,
                 gpuReport: gpBase,
                 xray3dScrub: x3Base,
+                sensitivity: snBase,
             };
             this.diagIndexStats = [
                 sanitizeDiagnosticIndexStat("prefillDecode", deltaCounters(pdBase, pdBase)),
@@ -415,6 +418,7 @@ export class ViewTabsController {
                 sanitizeDiagnosticIndexStat("topology", deltaCounters(tpBase, tpBase)),
                 sanitizeDiagnosticIndexStat("gpuReport", deltaCounters(gpBase, gpBase)),
                 sanitizeDiagnosticIndexStat("xray3dScrub", deltaCounters(x3Base, x3Base)),
+                sanitizeDiagnosticIndexStat("sensitivity", deltaCounters(snBase, snBase)),
             ];
         }
         const userChanged = this.diag.revision !== this.diagRevision;
@@ -454,6 +458,7 @@ export class ViewTabsController {
         const tpNow = readRegisteredIndexStats("topology");
         const gpNow = readRegisteredIndexStats("gpuReport");
         const x3Now = readRegisteredIndexStats("xray3dScrub");
+        const snNow = readRegisteredIndexStats("sensitivity");
         const base = this.diagIndexBaseline ?? {
             prefillDecode: pdNow,
             sharedPrefix: spNow,
@@ -463,6 +468,7 @@ export class ViewTabsController {
             topology: tpNow,
             gpuReport: gpNow,
             xray3dScrub: x3Now,
+            sensitivity: snNow,
         };
         this.diagIndexStats = [
             sanitizeDiagnosticIndexStat("prefillDecode", deltaCounters(pdNow, base.prefillDecode)),
@@ -473,6 +479,7 @@ export class ViewTabsController {
             sanitizeDiagnosticIndexStat("topology", deltaCounters(tpNow, base.topology)),
             sanitizeDiagnosticIndexStat("gpuReport", deltaCounters(gpNow, base.gpuReport)),
             sanitizeDiagnosticIndexStat("xray3dScrub", deltaCounters(x3Now, base.xray3dScrub)),
+            sanitizeDiagnosticIndexStat("sensitivity", deltaCounters(snNow, base.sensitivity)),
         ];
         const cursor = this.hooks.getCursor();
         const statsStamp = this.diagIndexStats
