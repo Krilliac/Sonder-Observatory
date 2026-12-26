@@ -16,8 +16,8 @@
  */
 import type { ObservatoryEvent } from "../protocol/events";
 import { eventSearchText, type EventClass } from "../query/classify";
+import { EventFilterIndex } from "../query/eventFilterIndex";
 import { isPureExtension, onPrefixExtended } from "../replay/lookup";
-import { getEventIndex, TRACKS } from "./timelineModel";
 
 export const MAX_SCROLL_HEIGHT = 8_000_000;
 
@@ -126,13 +126,10 @@ function followHistory(): void {
 }
 
 export class FilteredRows {
+    private readonly index = new EventFilterIndex();
     private events: readonly ObservatoryEvent[] | null = null;
     private filter: RowFilter = { cls: "all", text: "" };
-    /** Backing store of `positions` (capacity doubles; `positions` is its used prefix). */
-    private buffer: Uint32Array = new Uint32Array(0);
-    private positions: Uint32Array = this.buffer;
-    private all = true;
-    /** Events of `events` already tested into `positions`. */
+    /** Events of `events` already processed. */
     private processed = 0;
     /** The newest array the store handed out after `events` by plain appends only; null when that chain broke. */
     private followed: readonly ObservatoryEvent[] | null = null;
@@ -150,8 +147,6 @@ export class FilteredRows {
         if (this.followed !== previous) {
             return;
         }
-        // The store never changes an array it has handed out, so `previous` here was only ever read once
-        // (or is the unread tail it appends to in place, previous === next): a plain append keeps the chain.
         this.followed = pure ? next : null;
     }
 
@@ -160,115 +155,55 @@ export class FilteredRows {
         const sameFilter = this.filter.cls === filter.cls && this.filter.text === filter.text;
         if (sameFilter && this.events !== null && this.followed === events && events.length >= this.processed) {
             if (events.length > this.processed) {
-                this.extend(events, filter);
-            } else {
-                this.events = events;
+                this.extensions += 1;
             }
-            return this.length;
+            try {
+                this.index.update(events, filter);
+            } catch (err) {
+                this.events = null;
+                this.followed = null;
+                this.processed = 0;
+                throw err;
+            }
+            this.events = events;
+            this.processed = events.length;
+            return this.index.length;
         }
         if (this.events === events && sameFilter) {
-            return this.length;
+            return this.index.length;
         }
-        const narrowing =
-            this.events === events &&
-            this.filter.cls === filter.cls &&
-            this.filter.text !== "" &&
-            filter.text.includes(this.filter.text);
         this.recomputes += 1;
-        if (filter.cls === "all" && filter.text === "") {
-            this.all = true;
-            this.buffer = new Uint32Array(0);
-            this.positions = this.buffer;
-        } else {
-            const index = getEventIndex(events);
-            const want = filter.cls === "all" ? -1 : TRACKS.indexOf(filter.cls);
-            const out = new Uint32Array(narrowing && !this.all ? this.positions.length : events.length);
-            let n = 0;
-            const test = (i: number) =>
-                (want < 0 || index.cls[i] === want) && (filter.text === "" || eventSearchText(events[i]!).includes(filter.text));
-            if (narrowing && !this.all) {
-                for (const i of this.positions) {
-                    if (test(i)) {
-                        out[n++] = i;
-                    }
-                }
-            } else {
-                for (let i = 0; i < events.length; i += 1) {
-                    if (test(i)) {
-                        out[n++] = i;
-                    }
-                }
-            }
-            this.all = false;
-            this.buffer = out;
-            this.positions = out.subarray(0, n);
+        try {
+            this.index.update(events, filter);
+        } catch (err) {
+            this.events = null;
+            this.followed = null;
+            this.processed = 0;
+            throw err;
         }
         this.events = events;
         this.followed = events;
         this.processed = events.length;
         this.filter = { ...filter };
-        return this.length;
-    }
-
-    /** `events` starts with every event already processed (plain appends): test only the new tail. */
-    private extend(events: readonly ObservatoryEvent[], filter: RowFilter): void {
-        this.extensions += 1;
-        if (!this.all) {
-            const index = getEventIndex(events);
-            const want = filter.cls === "all" ? -1 : TRACKS.indexOf(filter.cls);
-            let n = this.positions.length;
-            for (let i = this.processed; i < events.length; i += 1) {
-                if ((want < 0 || index.cls[i] === want) && (filter.text === "" || eventSearchText(events[i]!).includes(filter.text))) {
-                    if (n === this.buffer.length) {
-                        const grown = new Uint32Array(Math.max(16, n * 2));
-                        grown.set(this.buffer.subarray(0, n));
-                        this.buffer = grown;
-                    }
-                    this.buffer[n++] = i;
-                }
-            }
-            this.positions = this.buffer.subarray(0, n);
-        }
-        this.events = events;
-        this.processed = events.length;
+        return this.index.length;
     }
 
     get length(): number {
-        return this.all ? (this.events?.length ?? 0) : this.positions.length;
+        return this.index.length;
     }
 
     /** Position in the events array of filtered row `row`. */
     positionOf(row: number): number {
-        return this.all ? row : (this.positions[row] ?? -1);
+        return this.index.positionOf(row);
     }
 
-    /** Number of filtered rows whose event position is < `visibleCount` (binary search). */
+    /** Number of filtered rows whose event position is < `visibleCount`. */
     countBefore(visibleCount: number): number {
-        if (this.all) {
-            return Math.min(visibleCount, this.length);
-        }
-        let lo = 0;
-        let hi = this.positions.length;
-        while (lo < hi) {
-            const mid = (lo + hi) >>> 1;
-            if (this.positions[mid]! < visibleCount) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        return lo;
+        return this.index.countBefore(visibleCount);
     }
 
     /** Filtered row index for an event position, or -1 if filtered out. */
     rowOfPosition(position: number): number {
-        if (position < 0) {
-            return -1;
-        }
-        if (this.all) {
-            return position < this.length ? position : -1;
-        }
-        const row = this.countBefore(position);
-        return this.positions[row] === position ? row : -1;
+        return this.index.rowOfPosition(position);
     }
 }

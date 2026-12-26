@@ -37,7 +37,27 @@ export {
     type ProducerEndpointInput,
     type ProducerIdentity,
 } from "./manager";
-export { connectLiveSession, type LiveSessionOptions } from "./session";
+export {
+    connectCoalescedLiveSession,
+    connectLiveSession,
+    type CoalescedLiveSessionHandle,
+    type CoalescedLiveSessionOptions,
+    type LiveSessionOptions,
+} from "./session";
+export {
+    AdaptiveLiveFrameCoalescer,
+    DIRTY_ALL,
+    DIRTY_EVENT_TABLE,
+    DIRTY_GPU_MEMORY,
+    DIRTY_INFERENCE_3D,
+    DIRTY_INSPECTOR_LIFECYCLE,
+    DIRTY_OVERVIEW_CARDS,
+    DIRTY_SEQ_GAP_CHROME,
+    DIRTY_XRAY_3D,
+    classifyLiveEvent,
+    type AdaptiveLiveFrameCoalescerOptions,
+    type FrameCommitResult,
+} from "./frameCoalescer";
 export { LineSplitter, MAX_LINE_CHARS, MAX_SSE_FIELD_CHARS, SseParser, type SseMessage } from "./sse";
 export {
     describeStatus,

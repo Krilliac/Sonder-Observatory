@@ -98,11 +98,37 @@ function ownProp(obj: Record<string, unknown>, key: string): unknown {
     return Object.hasOwn(obj, key) ? obj[key] : undefined;
 }
 
+const UINT64_MAX = (1n << 64n) - 1n;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const DECIMAL_UINT64_RE = /^(?:0|[1-9][0-9]{0,19})$/;
+
 function boundedNonNegInt(value: unknown, max: number): number | null {
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > max) {
         return null;
     }
     return value === 0 ? 0 : value;
+}
+
+/**
+ * Accepts safe non-negative integers OR canonical unsigned decimal strings up
+ * to `UINT64_MAX` (`2^64 - 1`), saturating strings above `MAX_SAFE_INTEGER` to
+ * `Number.MAX_SAFE_INTEGER` (Wave-14 `lane08` Rank 18).
+ * Out-of-range JS numbers (`>= 2^53`) remain rejected to avoid silently
+ * accepting precision-corrupted IEEE-754 floats.
+ */
+function boundedSafeOrUint64String(value: unknown, max: number): number | null {
+    if (typeof value === "number") {
+        return boundedNonNegInt(value, max);
+    }
+    if (typeof value === "string" && DECIMAL_UINT64_RE.test(value)) {
+        const parsed = BigInt(value);
+        if (parsed <= UINT64_MAX) {
+            const cap = BigInt(max) < MAX_SAFE_BIGINT ? BigInt(max) : MAX_SAFE_BIGINT;
+            const saturated = parsed > cap ? Number(cap) : Number(parsed);
+            return saturated === 0 ? 0 : saturated;
+        }
+    }
+    return null;
 }
 
 function clampedSafeAdd(a: number, b: number): number {
@@ -395,6 +421,8 @@ export interface SharedPrefixEventReport {
     kvBytesSaved: number | null;
     coalescedSteps: number | null;
     kvTokenReadsSaved: number | null;
+    /** Planned shared-prefix KV token reads saved (`planned_kv_token_reads_saved`), omitted when not reported. */
+    plannedKvTokenReadsSaved?: number;
     kvTileQuant: KvTileQuant | null;
     /** Cumulative agent-step participations (`cumulative_coalesced_agent_steps` / SI `fused_decode_agents`). */
     cumulativeCoalescedAgentSteps?: number;
@@ -418,6 +446,8 @@ export interface KvSharedPrefixStats {
     coalescedSteps: number;
     /** Cumulative KV token reads saved (0 when not reported). */
     kvTokenReadsSaved: number;
+    /** Planned KV token reads saved (`planned_kv_token_reads_saved`), omitted when not reported. */
+    plannedKvTokenReadsSaved?: number;
     /** Bounded tile quantization mode (e.g. `KVarN-Q8_0`), null when not reported. */
     kvTileQuant: KvTileQuant | null;
     /** Cumulative agent-step participations (`cumulative_coalesced_agent_steps` / `fused_decode_agents`), omitted when not reported. */
@@ -481,7 +511,7 @@ export function readSharedPrefixReport(attributes: unknown): SharedPrefixEventRe
         pickField(attributes, nested, "active_coalesced_agents", "coalesced_agents"),
         MAX_COALESCED_AGENTS,
     );
-    const cumulativeCoalescedAgentSteps = boundedNonNegInt(
+    const cumulativeCoalescedAgentSteps = boundedSafeOrUint64String(
         pickField(attributes, nested, "cumulative_coalesced_agent_steps", "fused_decode_agents"),
         Number.MAX_SAFE_INTEGER,
     );
@@ -489,24 +519,28 @@ export function readSharedPrefixReport(attributes: unknown): SharedPrefixEventRe
         pickField(attributes, nested, "shared_prefix_tokens", "shared_prefix_len"),
         MAX_SHARED_PREFIX_TOKENS,
     );
-    const kvBytesSaved = boundedNonNegInt(
+    const kvBytesSaved = boundedSafeOrUint64String(
         pickField(attributes, nested, "kv_bytes_saved"),
         MAX_KV_BYTES_SAVED,
     );
-    const plannedSavedKvBytes = boundedNonNegInt(
+    const plannedSavedKvBytes = boundedSafeOrUint64String(
         pickField(attributes, nested, "planned_saved_kv_bytes", "planned_kv_bytes_saved"),
         MAX_KV_BYTES_SAVED,
     );
-    const executedSavedKvBytes = boundedNonNegInt(
+    const executedSavedKvBytes = boundedSafeOrUint64String(
         pickField(attributes, nested, "executed_saved_kv_bytes", "executed_kv_bytes_saved"),
         MAX_KV_BYTES_SAVED,
     );
-    const coalescedSteps = boundedNonNegInt(
+    const coalescedSteps = boundedSafeOrUint64String(
         pickField(attributes, nested, "coalesced_steps", "fused_decode_steps"),
         Number.MAX_SAFE_INTEGER,
     );
-    const kvTokenReadsSaved = boundedNonNegInt(
-        pickField(attributes, nested, "kv_token_reads_saved"),
+    const kvTokenReadsSaved = boundedSafeOrUint64String(
+        pickField(attributes, nested, "kv_token_reads_saved", "executed_kv_token_reads_saved"),
+        Number.MAX_SAFE_INTEGER,
+    );
+    const plannedKvTokenReadsSaved = boundedSafeOrUint64String(
+        pickField(attributes, nested, "planned_kv_token_reads_saved"),
         Number.MAX_SAFE_INTEGER,
     );
     const kvTileQuant = readKvTileQuant(pickField(attributes, nested, "kv_tile_quant"));
@@ -520,6 +554,7 @@ export function readSharedPrefixReport(attributes: unknown): SharedPrefixEventRe
         executedSavedKvBytes === null &&
         coalescedSteps === null &&
         kvTokenReadsSaved === null &&
+        plannedKvTokenReadsSaved === null &&
         kvTileQuant === null
     ) {
         return null;
@@ -534,6 +569,7 @@ export function readSharedPrefixReport(attributes: unknown): SharedPrefixEventRe
         ...(cumulativeCoalescedAgentSteps !== null ? { cumulativeCoalescedAgentSteps } : {}),
         ...(plannedSavedKvBytes !== null ? { plannedSavedKvBytes } : {}),
         ...(executedSavedKvBytes !== null ? { executedSavedKvBytes } : {}),
+        ...(plannedKvTokenReadsSaved !== null ? { plannedKvTokenReadsSaved } : {}),
     };
 }
 
@@ -565,6 +601,7 @@ export function activeEventSharedPrefix(event: Pick<ObservatoryEvent, "event_typ
         ...(agentSteps !== undefined ? { cumulativeCoalescedAgentSteps: agentSteps } : {}),
         ...(plannedBytes !== undefined ? { plannedSavedKvBytes: plannedBytes } : {}),
         ...(executedBytes !== undefined ? { executedSavedKvBytes: executedBytes } : {}),
+        ...(r.plannedKvTokenReadsSaved !== undefined ? { plannedKvTokenReadsSaved: r.plannedKvTokenReadsSaved } : {}),
     };
 }
 
@@ -576,6 +613,7 @@ interface ScopedModelBucket {
     gaugeBytes: number;
     gaugeSteps: number;
     gaugeReads: number;
+    gaugePlannedReads: number | null;
     gaugeAgentSteps: number | null;
     gaugePlannedBytes: number | null;
     gaugeExecutedBytes: number | null;
@@ -585,6 +623,7 @@ interface ScopedModelBucket {
     deltaBytes: number;
     deltaSteps: number;
     deltaReads: number;
+    deltaPlannedReads: number | null;
     deltaAgentSteps: number | null;
     deltaPlannedBytes: number | null;
     deltaExecutedBytes: number | null;
@@ -600,6 +639,7 @@ function emptyBucket(model: string | null): ScopedModelBucket {
         gaugeBytes: 0,
         gaugeSteps: 0,
         gaugeReads: 0,
+        gaugePlannedReads: null,
         gaugeAgentSteps: null,
         gaugePlannedBytes: null,
         gaugeExecutedBytes: null,
@@ -608,6 +648,7 @@ function emptyBucket(model: string | null): ScopedModelBucket {
         deltaBytes: 0,
         deltaSteps: 0,
         deltaReads: 0,
+        deltaPlannedReads: null,
         deltaAgentSteps: null,
         deltaPlannedBytes: null,
         deltaExecutedBytes: null,
@@ -621,6 +662,9 @@ function mergeBuckets(into: ScopedModelBucket, from: ScopedModelBucket): void {
     into.gaugeBytes = Math.max(into.gaugeBytes, from.gaugeBytes);
     into.gaugeSteps = Math.max(into.gaugeSteps, from.gaugeSteps);
     into.gaugeReads = Math.max(into.gaugeReads, from.gaugeReads);
+    if (from.gaugePlannedReads !== null) {
+        into.gaugePlannedReads = Math.max(into.gaugePlannedReads ?? 0, from.gaugePlannedReads);
+    }
     if (from.gaugeAgentSteps !== null) {
         into.gaugeAgentSteps = Math.max(into.gaugeAgentSteps ?? 0, from.gaugeAgentSteps);
     }
@@ -636,6 +680,9 @@ function mergeBuckets(into: ScopedModelBucket, from: ScopedModelBucket): void {
     into.deltaBytes = clampedSafeAdd(into.deltaBytes, from.deltaBytes);
     into.deltaSteps = clampedSafeAdd(into.deltaSteps, from.deltaSteps);
     into.deltaReads = clampedSafeAdd(into.deltaReads, from.deltaReads);
+    if (from.deltaPlannedReads !== null) {
+        into.deltaPlannedReads = clampedSafeAdd(into.deltaPlannedReads ?? 0, from.deltaPlannedReads);
+    }
     if (from.deltaAgentSteps !== null) {
         into.deltaAgentSteps = clampedSafeAdd(into.deltaAgentSteps ?? 0, from.deltaAgentSteps);
     }
@@ -925,6 +972,9 @@ export class SharedPrefixStreamState {
             if (report.kvTokenReadsSaved !== null) {
                 bucket.gaugeReads = report.kvTokenReadsSaved;
             }
+            if (report.plannedKvTokenReadsSaved !== undefined) {
+                bucket.gaugePlannedReads = report.plannedKvTokenReadsSaved;
+            }
             if (report.kvTileQuant !== null) {
                 bucket.gaugeTileQuant = report.kvTileQuant;
             }
@@ -953,6 +1003,9 @@ export class SharedPrefixStreamState {
             if (report.kvTokenReadsSaved !== null) {
                 bucket.deltaReads = clampedSafeAdd(bucket.deltaReads, report.kvTokenReadsSaved);
             }
+            if (report.plannedKvTokenReadsSaved !== undefined) {
+                bucket.deltaPlannedReads = clampedSafeAdd(bucket.deltaPlannedReads ?? 0, report.plannedKvTokenReadsSaved);
+            }
             if (report.kvTileQuant !== null) {
                 bucket.deltaTileQuant = report.kvTileQuant;
             }
@@ -980,13 +1033,17 @@ export class SharedPrefixStreamState {
         const effectiveBytes = legacyBytes > 0 ? legacyBytes : (executedBytes ?? 0);
         const steps = Math.max(b.gaugeSteps, b.deltaSteps);
         const reads = Math.max(b.gaugeReads, b.deltaReads);
+        const plannedReads =
+            b.gaugePlannedReads !== null || b.deltaPlannedReads !== null
+                ? Math.max(b.gaugePlannedReads ?? 0, b.deltaPlannedReads ?? 0)
+                : null;
         const agentSteps =
             b.gaugeAgentSteps !== null || b.deltaAgentSteps !== null
                 ? Math.max(b.gaugeAgentSteps ?? 0, b.deltaAgentSteps ?? 0)
                 : null;
         const prefixTokens = b.gaugePrefixTokens ?? b.deltaPrefixTokens;
         const tileQuant = b.gaugeTileQuant ?? b.deltaTileQuant;
-        return { effectiveBytes, plannedBytes, executedBytes, steps, reads, agentSteps, prefixTokens, tileQuant };
+        return { effectiveBytes, plannedBytes, executedBytes, steps, reads, plannedReads, agentSteps, prefixTokens, tileQuant };
     }
 
     /** Produces the bounded summary, or `null` when no active shared-prefix metric is above zero. */
@@ -994,6 +1051,7 @@ export class SharedPrefixStreamState {
         let scopedBytes = 0;
         let scopedSteps = 0;
         let scopedReads = 0;
+        let scopedPlannedReads: number | null = null;
         let scopedPlanned: number | null = null;
         let scopedExecuted: number | null = null;
         let scopedAgentSteps: number | null = null;
@@ -1005,6 +1063,9 @@ export class SharedPrefixStreamState {
             scopedBytes = clampedSafeAdd(scopedBytes, r.effectiveBytes);
             scopedSteps = clampedSafeAdd(scopedSteps, r.steps);
             scopedReads = clampedSafeAdd(scopedReads, r.reads);
+            if (r.plannedReads !== null) {
+                scopedPlannedReads = clampedSafeAdd(scopedPlannedReads ?? 0, r.plannedReads);
+            }
             if (r.plannedBytes !== null) {
                 scopedPlanned = clampedSafeAdd(scopedPlanned ?? 0, r.plannedBytes);
             }
@@ -1041,6 +1102,10 @@ export class SharedPrefixStreamState {
             scopedExecuted !== null || u.executedBytes !== null
                 ? Math.max(scopedExecuted ?? 0, u.executedBytes ?? 0)
                 : undefined;
+        const plannedKvTokenReadsSaved =
+            scopedPlannedReads !== null || u.plannedReads !== null
+                ? Math.max(scopedPlannedReads ?? 0, u.plannedReads ?? 0)
+                : undefined;
         const cumulativeCoalescedAgentSteps =
             scopedAgentSteps !== null || u.agentSteps !== null
                 ? Math.max(scopedAgentSteps ?? 0, u.agentSteps ?? 0)
@@ -1051,6 +1116,7 @@ export class SharedPrefixStreamState {
             kvBytesSaved <= 0 &&
             (plannedSavedKvBytes ?? 0) <= 0 &&
             (executedSavedKvBytes ?? 0) <= 0 &&
+            (plannedKvTokenReadsSaved ?? 0) <= 0 &&
             (cumulativeCoalescedAgentSteps ?? 0) <= 0
         ) {
             return null;
@@ -1066,6 +1132,7 @@ export class SharedPrefixStreamState {
             ...(cumulativeCoalescedAgentSteps !== undefined ? { cumulativeCoalescedAgentSteps } : {}),
             ...(plannedSavedKvBytes !== undefined ? { plannedSavedKvBytes } : {}),
             ...(executedSavedKvBytes !== undefined ? { executedSavedKvBytes } : {}),
+            ...(plannedKvTokenReadsSaved !== undefined ? { plannedKvTokenReadsSaved } : {}),
         };
     }
 }

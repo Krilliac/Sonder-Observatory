@@ -6,6 +6,10 @@
  */
 import type { ObservatoryEvent } from "../protocol/events";
 import { classifyEvent, eventSearchText, type EventClass } from "../query/classify";
+import { EventFilterIndex } from "../query/eventFilterIndex";
+import { snapshotBacking } from "../replay/session";
+
+const sharedExportFilterIndex = new EventFilterIndex();
 
 export interface ExportRange {
     /** Event class, or "all" (default). */
@@ -38,6 +42,9 @@ export function isFullRange(range: ExportRange = {}): boolean {
 export function filterEvents(events: readonly ObservatoryEvent[], range: ExportRange = {}): readonly ObservatoryEvent[] {
     if (isFullRange(range)) {
         return events;
+    }
+    if (snapshotBacking(events) !== null) {
+        return sharedExportFilterIndex.filterEventsForExport(events, range);
     }
     const cls = range.cls ?? "all";
     const text = (range.text ?? "").trim().toLowerCase();
