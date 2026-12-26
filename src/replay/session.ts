@@ -134,6 +134,177 @@ function upperBound(events: readonly ObservatoryEvent[], e: ObservatoryEvent): n
 }
 
 /**
+ * Mutable backing slot for a `SessionStore` snapshot Proxy.
+ * Once a snapshot is handed out via `store.events`, its slot is never mutated again;
+ * an un-handed-out working snapshot updates `backing`/`len` in place so unread
+ * appends, tail merges, and retention drops keep `previous === next`.
+ */
+interface SnapshotBox {
+    backing: ObservatoryEvent[];
+    len: number;
+}
+
+/** Parses a canonical ES array index (`"0"`, `"1"`, ..., `2^32 - 2`) without allocating. */
+function parseArrayIndex(prop: string): number {
+    const n = prop.length;
+    if (n === 0) {
+        return -1;
+    }
+    const first = prop.charCodeAt(0);
+    if (first < 48 || first > 57) {
+        return -1;
+    }
+    if (n === 1) {
+        return first - 48;
+    }
+    if (first === 48) {
+        return -1;
+    }
+    let value = first - 48;
+    for (let i = 1; i < n; i += 1) {
+        const ch = prop.charCodeAt(i);
+        if (ch < 48 || ch > 57) {
+            return -1;
+        }
+        value = value * 10 + (ch - 48);
+    }
+    return value < 4294967295 ? value : -1;
+}
+
+function normalizeSliceIndex(raw: number | undefined, len: number, fallback: number): number {
+    if (raw === undefined) {
+        return fallback;
+    }
+    const n = Math.trunc(Number(raw));
+    if (Number.isNaN(n)) {
+        return 0;
+    }
+    if (n < 0) {
+        return Math.max(len + n, 0);
+    }
+    return Math.min(n, len);
+}
+
+/**
+ * Creates an immutable `Array.isArray === true` read-only view over `box.backing[0 .. box.len - 1]`.
+ *
+ * ES Proxy invariants (ECMA-262 §10.5.5): the Proxy target is an empty, extensible `[]`
+ * whose own `length` is writable and non-configurable and which has no numeric own properties.
+ * That allows `get("length")` and `getOwnPropertyDescriptor("length")` to report a fixed
+ * snapshot `len` (with `writable: true, configurable: false` as required by the invariant,
+ * while `set`/`defineProperty` traps still reject mutation), and allows virtual numeric
+ * indices `[0 .. len - 1]` to be exposed without ever contradicting a real array's length.
+ * All mutating traps return `false` (throwing `TypeError` in strict mode).
+ *
+ * Retention note: snapshots share the store's append-only `backing` array across pure
+ * in-order appends until a tail merge, retention drop, or `reset()`. In live mode,
+ * `maxLiveEvents` / `maxLiveBytes` bounds each backing array to one retention window;
+ * holding an early snapshot across unbounded non-evicting growth retains that backing
+ * array until the snapshot itself is dropped.
+ */
+function createSnapshotProxy(box: SnapshotBox): ObservatoryEvent[] {
+    const ref: { proxy: ObservatoryEvent[] | null } = { proxy: null };
+    const sliceFn = function slice(this: unknown, start?: number, end?: number): ObservatoryEvent[] {
+        if (this !== ref.proxy) {
+            return Array.prototype.slice.call(this, start, end) as ObservatoryEvent[];
+        }
+        const len = box.len;
+        const s = normalizeSliceIndex(start, len, 0);
+        const e = normalizeSliceIndex(end, len, len);
+        return s >= e ? [] : box.backing.slice(s, e);
+    };
+    const iterFn = function iterator(): IterableIterator<ObservatoryEvent> {
+        const backing = box.backing;
+        const len = box.len;
+        let i = 0;
+        const iter: IterableIterator<ObservatoryEvent> = {
+            next(): IteratorResult<ObservatoryEvent> {
+                if (i < len) {
+                    const value = backing[i]!;
+                    i += 1;
+                    return { value, done: false };
+                }
+                return { value: undefined, done: true };
+            },
+            [Symbol.iterator](): IterableIterator<ObservatoryEvent> {
+                return iter;
+            },
+        };
+        return iter;
+    };
+    const handler: ProxyHandler<ObservatoryEvent[]> = {
+        get(target, prop, receiver) {
+            if (prop === "length") {
+                return box.len;
+            }
+            if (prop === Symbol.iterator) {
+                return iterFn;
+            }
+            if (prop === "slice") {
+                return sliceFn;
+            }
+            if (typeof prop === "string") {
+                const idx = parseArrayIndex(prop);
+                if (idx >= 0) {
+                    return idx < box.len ? box.backing[idx] : undefined;
+                }
+            }
+            return Reflect.get(target, prop, receiver);
+        },
+        has(target, prop) {
+            if (typeof prop === "string") {
+                const idx = parseArrayIndex(prop);
+                if (idx >= 0) {
+                    return idx < box.len;
+                }
+            }
+            return Reflect.has(target, prop);
+        },
+        getOwnPropertyDescriptor(target, prop) {
+            if (prop === "length") {
+                return { value: box.len, writable: true, enumerable: false, configurable: false };
+            }
+            if (typeof prop === "string") {
+                const idx = parseArrayIndex(prop);
+                if (idx >= 0) {
+                    if (idx >= box.len) {
+                        return undefined;
+                    }
+                    return { value: box.backing[idx], writable: true, enumerable: true, configurable: true };
+                }
+            }
+            return Reflect.getOwnPropertyDescriptor(target, prop);
+        },
+        ownKeys() {
+            const len = box.len;
+            const keys = new Array<string>(len + 1);
+            for (let i = 0; i < len; i += 1) {
+                keys[i] = String(i);
+            }
+            keys[len] = "length";
+            return keys;
+        },
+        set() {
+            return false;
+        },
+        deleteProperty() {
+            return false;
+        },
+        defineProperty() {
+            return false;
+        },
+        setPrototypeOf() {
+            return false;
+        },
+        preventExtensions() {
+            return false;
+        },
+    };
+    ref.proxy = new Proxy([] as ObservatoryEvent[], handler);
+    return ref.proxy;
+}
+
+/**
  * Holds the events of the currently viewed session (from a fixture, a
  * recording file or a live connection) in replay order.
  *
@@ -142,18 +313,19 @@ function upperBound(events: readonly ObservatoryEvent[], e: ObservatoryEvent): n
  * in-order batch is a plain append), and sequence gaps are tracked per
  * stream as events arrive. The history is never re-sorted as a whole.
  *
- * Storage and cost. The history is one array owned by the store. append()
- * changes it in place (cost: the batch plus the tail it interleaves with, and
- * an amortised retention drop) for as long as no consumer has been handed the
- * array. `events` hands it out as an immutable snapshot; the first change
- * after that copies it once, so a snapshot a view holds never changes and
- * views may cache per array identity. That is one copy per read-then-change
- * cycle (per render), not per batch. `version` counts changes without reading
- * the array, and every change is reported through replay/lookup.ts with the
- * prefix it left alone.
+ * Storage and cost. The history is one append-only backing array owned by the
+ * store. On pure in-order appends with no retention drop, append() pushes onto
+ * the backing array in O(|batch|) time without cloning the history — even when
+ * consumers hold older snapshots. `events` hands out a lightweight immutable
+ * array snapshot view pinned to the current length; its identity changes
+ * exactly when the history changes. Out-of-order merges and retention drops
+ * copy-on-write to a fresh backing array only when a snapshot shares the old
+ * backing (one copy per non-pure mutation while pinned). `version` counts
+ * changes without creating a snapshot, and every change is reported through
+ * replay/lookup.ts with the prefix it left alone.
  *
- * Ownership: the store owns its history and per-event sizes; events are
- * shared by reference with the caller of append(). Main thread only.
+ * Ownership: the store owns its backing history and per-event sizes; events
+ * are shared by reference with the caller of append(). Main thread only.
  */
 export class SessionStore {
     source: SourceKind = "none";
@@ -174,13 +346,19 @@ export class SessionStore {
     readonly maxLiveBytes: number;
     readonly maxRecordingEvents: number;
     readonly maxRecordingBytes: number;
-    /** The history, in replay order. Changed in place only while `shared` is false. */
+    /** The history backing array, in replay order. Pure appends only write past any pinned snapshot's length. */
     private items: ObservatoryEvent[] = [];
-    /** True once `items` was handed out by `events`: the next change copies it first. */
+    /** True once the latest snapshot (`current`) was handed out by `events`. */
     private shared = false;
+    /** True once any handed-out snapshot references the current `items` backing array. */
+    private backingShared = false;
+    /** Current snapshot Proxy (always matches `onPrefixExtended` identities; updated in place while unshared). */
+    private current: ObservatoryEvent[];
+    private currentBox: SnapshotBox;
     private changes = 0;
     private resets = 0;
     private copies = 0;
+    private detaches = 0;
     private eventSizes: number[] = [];
     private retainedBytesCount = 0;
     private seen = new Set<string>();
@@ -204,19 +382,23 @@ export class SessionStore {
         this.maxLiveBytes = Math.max(1, Math.floor(options.maxLiveBytes ?? DEFAULT_MAX_LIVE_BYTES));
         this.maxRecordingEvents = Math.max(1, Math.floor(options.maxRecordingEvents ?? MAX_RECORDING_EVENTS));
         this.maxRecordingBytes = Math.max(1, Math.floor(options.maxRecordingBytes ?? MAX_RECORDING_HEAP_BYTES));
-        markOrdered(this.items);
+        this.currentBox = { backing: this.items, len: 0 };
+        this.current = createSnapshotProxy(this.currentBox);
+        markOrdered(this.current);
     }
 
     /**
      * The history in replay order, as an immutable snapshot: the array a
-     * caller gets is never changed afterwards (the store copies before its
-     * next change), and its identity changes exactly when the history does.
-     * Code that only needs the size or a change stamp should read
-     * `eventCount` / `version`, which do not pin a snapshot.
+     * caller gets is never changed afterwards (pure appends never mutate its
+     * pinned prefix/length; tail merges and retention drops copy the backing
+     * array before mutating), and its identity changes exactly when the
+     * history does. Code that only needs the size or a change stamp should
+     * read `eventCount` / `version`, which do not pin a snapshot.
      */
     get events(): ObservatoryEvent[] {
         this.shared = true;
-        return this.items;
+        this.backingShared = true;
+        return this.current;
     }
 
     /** Number of retained events (same as `events.length`, without taking a snapshot). */
@@ -230,11 +412,21 @@ export class SessionStore {
     }
 
     /**
-     * Times the history was copied because a snapshot was held (bounded-cost
-     * tests): at most one per read-then-change cycle, never one per batch.
+     * Times the backing history array was actually copied because a snapshot
+     * was held across a non-pure change (out-of-order merge or retention drop).
+     * Pure in-order appends with no retention drop never copy the backing array.
      */
     get historyCopies(): number {
         return this.copies;
+    }
+
+    /**
+     * Times a new snapshot view identity was detached because a previous
+     * snapshot was held: at most one per read-then-change cycle, never one
+     * per unread batch.
+     */
+    get snapshotDetaches(): number {
+        return this.detaches;
     }
 
     /** Increases on every reset(): a different session, not more of the same one. */
@@ -261,11 +453,14 @@ export class SessionStore {
         this.rejectedCount = 0;
         this.items = [];
         this.shared = false;
+        this.backingShared = false;
+        this.currentBox = { backing: this.items, len: 0 };
+        this.current = createSnapshotProxy(this.currentBox);
         this.changes += 1;
         this.resets += 1;
         this.eventSizes = [];
         this.retainedBytesCount = 0;
-        markOrdered(this.items);
+        markOrdered(this.current);
         this.duplicates = 0;
         this.droppedByRetention = 0;
         this.seen = new Set();
@@ -396,24 +591,43 @@ export class SessionStore {
         const last = previous[previousLength - 1];
         // First position the batch touches: everything before it stays as it is.
         const at = last === undefined || compareEvents(last, fresh[0]!) <= 0 ? previousLength : upperBound(previous, fresh[0]!);
+        const totalBytes = this.retainedBytesCount + freshBytes;
+        let drop: number;
         let next: ObservatoryEvent[];
         let sizes = this.eventSizes;
         if (previousLength === 0) {
             // The batch is the history: adopt its arrays (the store built them).
             next = fresh;
             sizes = freshSizes;
-        } else if (this.shared && at === previousLength) {
-            // A view holds `previous`: copy once, with V8's bulk copy.
-            next = previous.concat(fresh);
-            for (let k = 0; k < freshSizes.length; k += 1) {
-                sizes.push(freshSizes[k]!);
+            drop = this.retentionDrop(sizes, totalBytes);
+        } else if (at === previousLength) {
+            // Pure in-order append: `[...this.eventSizes, ...freshSizes]` is already
+            // in replay order, so check retention BEFORE mutating `previous`.
+            drop = this.retentionDropFor(this.eventSizes, freshSizes, totalBytes);
+            if (drop > 0 && this.backingShared) {
+                // In-order append that also triggers a retention drop while a snapshot
+                // shares `previous`: fork a fresh backing array before evicting.
+                next = previous.concat(fresh);
+                for (let k = 0; k < freshSizes.length; k += 1) {
+                    sizes.push(freshSizes[k]!);
+                }
+            } else {
+                // Either drop === 0 (push past any pinned snapshot's frozen `len` in
+                // O(|fresh|) time with 0 copies), or backing is unshared so evicting
+                // from `previous` cannot disturb any snapshot.
+                next = previous;
+                for (let k = 0; k < fresh.length; k += 1) {
+                    next.push(fresh[k]!);
+                    sizes.push(freshSizes[k]!);
+                }
             }
         } else {
-            // The part of the history the batch interleaves with (empty for an
-            // in-order batch). A snapshot a view holds is copied, never cut.
-            const tail = this.shared ? previous.slice(at) : previous.splice(at);
+            // Out-of-order merge (`at < previousLength`): merge into replay order FIRST
+            // (forking `backing` when shared), then compute `retentionDrop` against the
+            // merged replay-ordered `sizes` array so byte eviction matches replay order.
+            const tail = this.backingShared ? previous.slice(at) : previous.splice(at);
             const tailSizes = sizes.splice(at);
-            next = this.shared ? previous.slice(0, at) : previous;
+            next = this.backingShared ? previous.slice(0, at) : previous;
             let i = 0;
             let j = 0;
             while (i < tail.length && j < fresh.length) {
@@ -437,22 +651,23 @@ export class SessionStore {
                 sizes.push(freshSizes[j]!);
                 j += 1;
             }
+            drop = this.retentionDrop(sizes, totalBytes);
         }
-        if (next !== previous) {
-            // Deduplicated and in replay order: derived views may skip
-            // re-sorting and cache per array (replay/lookup.ts).
+        const backingCopied = next !== previous;
+        if (backingCopied) {
+            // Backing array replaced; mark ordered and count real O(N) copies.
             markOrdered(next);
             if (previousLength > 0) {
                 this.copies += 1;
             }
         }
-        // `next` is the store's own from here on: nothing else has seen it.
+        // `next` is the store's backing array from here on.
         this.items = next;
         this.eventSizes = sizes;
-        this.shared = false;
+        if (backingCopied) {
+            this.backingShared = false;
+        }
         this.changes += 1;
-        const totalBytes = this.retainedBytesCount + freshBytes;
-        const drop = this.retentionDrop(sizes, totalBytes);
         if (drop > 0) {
             this.retainedBytesCount = this.evict(next, sizes, totalBytes, drop);
             // Live sequence history must follow the retained window, including
@@ -479,12 +694,35 @@ export class SessionStore {
                 this.capturePolicyKnown = null;
             }
         }
+        // Publish the snapshot identity matching `store.events` consistently from
+        // the very first append (no raw-array-to-Proxy identity discontinuity):
+        // - When `current` is pinned (`shared === true`), detach a new O(1) Proxy view.
+        // - When `current` is unpinned (`shared === false`), update its box in place so
+        //   listeners observe `previous === next`.
+        let notifyPrev: ObservatoryEvent[];
+        let notifyNext: ObservatoryEvent[];
+        if (this.shared) {
+            notifyPrev = this.current;
+            const nextBox: SnapshotBox = { backing: next, len: next.length };
+            const nextSnap = createSnapshotProxy(nextBox);
+            markOrdered(nextSnap);
+            this.current = nextSnap;
+            this.currentBox = nextBox;
+            this.shared = false;
+            this.detaches += 1;
+            notifyNext = nextSnap;
+        } else {
+            this.currentBox.backing = next;
+            this.currentBox.len = next.length;
+            notifyPrev = this.current;
+            notifyNext = this.current;
+        }
         // Tell incremental indexes what survived: they extend past an in-order
         // batch, rewind to `stable` for a merged one and rebase after a drop.
         // A drop that reaches past the unchanged prefix (drop > at) leaves
         // nothing stable; `dropped` then counts the prefix only (HistoryChange).
         const dropped = Math.min(drop, at);
-        notifyPrefixExtended(previous, next, { previousLength, dropped, stable: at - dropped });
+        notifyPrefixExtended(notifyPrev, notifyNext, { previousLength, dropped, stable: at - dropped });
     }
 
     addRejected(lines: readonly RejectedLine[], totalCount?: number): void {
@@ -560,7 +798,7 @@ export class SessionStore {
         return this.capturePolicyKnown;
     }
 
-    /** Live sessions only: how many oldest events to evict (down to 90% of count/byte limits, amortised). */
+    /** Live sessions only: how many oldest events to evict over a merged replay-ordered `sizes` array. */
     private retentionDrop(nextSizes: readonly number[], totalBytes: number): number {
         if (this.source !== "live") {
             return 0;
@@ -576,6 +814,35 @@ export class SessionStore {
             let k = 0;
             while (k < total && (remaining > this.maxLiveBytes || (k < total - 1 && remaining > targetBytes))) {
                 remaining -= nextSizes[k]!;
+                k += 1;
+            }
+            if (k > drop) {
+                drop = k;
+            }
+        }
+        return drop;
+    }
+
+    /**
+     * Live sessions only: same calculation as `retentionDrop` for a pure in-order append
+     * (`at === previousLength`), where `[...prevSizes, ...freshSizes]` is already in replay order.
+     */
+    private retentionDropFor(prevSizes: readonly number[], freshSizes: readonly number[], totalBytes: number): number {
+        if (this.source !== "live") {
+            return 0;
+        }
+        const prevLen = prevSizes.length;
+        const total = prevLen + freshSizes.length;
+        let drop = 0;
+        if (total > this.maxLiveEvents) {
+            drop = total - Math.max(1, Math.floor(this.maxLiveEvents * 0.9));
+        }
+        if (totalBytes > this.maxLiveBytes) {
+            const targetBytes = Math.max(1, Math.floor(this.maxLiveBytes * 0.9));
+            let remaining = totalBytes;
+            let k = 0;
+            while (k < total && (remaining > this.maxLiveBytes || (k < total - 1 && remaining > targetBytes))) {
+                remaining -= k < prevLen ? prevSizes[k]! : freshSizes[k - prevLen]!;
                 k += 1;
             }
             if (k > drop) {
