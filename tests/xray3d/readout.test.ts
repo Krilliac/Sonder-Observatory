@@ -767,6 +767,10 @@ describe("the table's count line and the note in the canvas", () => {
     it("count line: the rows, the file order, and the scroll cue only while the tensor table overflows sideways", () => {
         expect(TABLE_SCROLL_CUE).toBe(" · scroll sideways for layer, group and type");
         expect(tableCountText(111, "tensors", false, false)).toBe("111 tensors · file order");
+        expect(tableCountText(111, "tensors", false, false, false, 3)).toBe("111 tensors · keyframe #3 · file order");
+        expect(tableCountText(111, "tensors", false, true, false, 3)).toBe("111 tensors · keyframe #3 · file order · scroll sideways for layer, group and type");
+        expect(tableCountText(111, "tensors", true, true, true, 1)).toBe("111 tensors · keyframe #1 · scroll sideways for layer, group, type and GPU / CPU");
+        expect(tableCountText(12, "layers", false, true, true, 7)).toBe("12 layer cells · file order");
         expect(tableCountText(111, "tensors", false, true)).toBe("111 tensors · file order · scroll sideways for layer, group and type");
         expect(tableCountText(111, "tensors", true, true)).toBe("111 tensors · scroll sideways for layer, group and type");
         expect(tableCountText(111, "tensors", true, false)).toBe("111 tensors");

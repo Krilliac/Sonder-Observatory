@@ -1051,7 +1051,9 @@ test.describe("3D Memory", () => {
             // Where the seven columns do not fit, the count line says that the table scrolls sideways; where they fit, it does not.
             const overflows = m.tableWrap.scrollWidth > m.tableWrap.clientWidth + 1;
             expect(overflows, "the tensor table is wider than its box").toBe(viewport.width < 1440);
-            await expect(page.locator("#view-xray3d .x3d-table-count")).toHaveText(`${TENSORS} tensors · file order${overflows ? SCROLL_CUE : ""}`);
+            await expect(page.locator("#view-xray3d .x3d-table-count")).toHaveText(
+                new RegExp(`^${TENSORS} tensors · keyframe #\\d+ · file order${overflows ? SCROLL_CUE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : ""}$`),
+            );
 
             // Every block of the model is framed: its top face projects inside the canvas.
             const outside = await page.evaluate(() => {
@@ -1203,16 +1205,17 @@ test.describe("3D Memory", () => {
         expect(inSight.cells, "the first row's name, resident and hard-faults cells inside the table's visible box").toEqual([true, true, true]);
         // The rest is reached by scrolling the table sideways, and the count line says so.
         const count = page.locator("#view-xray3d .x3d-table-count");
-        await expect(count).toHaveText(`${TENSORS} tensors · file order${SCROLL_CUE}`);
+        const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        await expect(count).toHaveText(new RegExp(`^${TENSORS} tensors · keyframe #\\d+ · file order${escape(SCROLL_CUE)}$`));
         await shot(page, testInfo, "xray3d-table-1024x768");
         // The cue stays with another sort order, goes when the window is wide enough for every column, and comes back.
         await page.locator('.x3d-table th[data-column="name"]').getByRole("button").click();
-        await expect(count).toHaveText(`${TENSORS} tensors${SCROLL_CUE}`);
+        await expect(count).toHaveText(new RegExp(`^${TENSORS} tensors · keyframe #\\d+${escape(SCROLL_CUE)}$`));
         await page.setViewportSize({ width: 1440, height: 1000 });
-        await expect(count).toHaveText(`${TENSORS} tensors`);
+        await expect(count).toHaveText(new RegExp(`^${TENSORS} tensors · keyframe #\\d+$`));
         expect(await page.locator("#view-xray3d .x3d-table-wrap").evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
         await page.setViewportSize({ width: 1024, height: 768 });
-        await expect(count).toHaveText(`${TENSORS} tensors${SCROLL_CUE}`);
+        await expect(count).toHaveText(new RegExp(`^${TENSORS} tensors · keyframe #\\d+${escape(SCROLL_CUE)}$`));
     });
 });
 

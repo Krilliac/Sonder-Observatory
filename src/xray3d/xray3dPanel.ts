@@ -1882,7 +1882,15 @@ export class Xray3dPanel {
             const words = this.words().table;
             text = words.count !== "" && this.tableOverflows && words.rows.some((r) => r.bytes !== null) ? `${words.count}${words.scrollCue}` : words.count;
         } else {
-            text = tableCountText(this.rows.length, this.layout.mode === "layers" ? "layers" : "tensors", this.shownSort().key !== "file", this.tableOverflows, hasPlacementColumn(this.rows));
+            const tableSeq = this.layout.mode === "tensors" && this.model !== null ? this.model.tableSeq : null;
+            text = tableCountText(
+                this.rows.length,
+                this.layout.mode === "layers" ? "layers" : "tensors",
+                this.shownSort().key !== "file",
+                this.tableOverflows,
+                hasPlacementColumn(this.rows),
+                tableSeq,
+            );
         }
         if (this.tableCount.textContent !== text) {
             this.tableCount.textContent = text;

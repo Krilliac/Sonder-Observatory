@@ -102,6 +102,8 @@ export function createIdentityKeys() {
     };
 }
 
+export type IdentityKeys = ReturnType<typeof createIdentityKeys>;
+
 /** Source name/node of a canonical stream key, for labels only. */
 export function streamNameAndNode(stream: string): { name: string; nodeId: string } | null {
     if (!stream.startsWith(KEY_PREFIX)) {

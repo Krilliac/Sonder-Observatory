@@ -13,8 +13,9 @@
  */
 import type { ObservatoryEvent } from "../protocol/events";
 import { backendEvalMs, backendTokenCount, outputTokenCount, promptCacheReport } from "./attributes";
-import { createIdentityKeys } from "./identity";
+import { createIdentityKeys, type IdentityKeys } from "./identity";
 import { latencyStats, type LatencyStats } from "./latencyMetrics";
+import { Binary64RankTrie, BitOccupancyMask, OrderedBinary64Sums } from "./orderedFold";
 import { sessionCreatedModel } from "./reuseMetrics";
 
 /** Load duration (ms) at or above which a backend load event counts as a model reload rather than a warm ping. */
@@ -111,6 +112,23 @@ export interface PrefillDecodeMetrics {
     ttft: TtftBreakdown;
     requests: RequestPhaseMetrics[];
 }
+
+/**
+ * Bounded card-level projection returned by `prefillDecodeCardAt`.
+ * Carries at most 4 recent eligible request rows under `recentRequests` (with a
+ * distinct discriminant `kind: "card-projection"`) so callers can never mistake
+ * it for the complete `PrefillDecodeMetrics.requests` array.
+ */
+export interface PrefillDecodeCardProjection {
+    readonly kind: "card-projection";
+    prefill: PrefillSummary;
+    decode: DecodeSummary;
+    ttft: TtftBreakdown;
+    recentRequests: RequestPhaseMetrics[];
+}
+
+/** Structural summary accepted by Overview cards and metric strip helpers. */
+export type PrefillDecodeSummaryLike = PrefillDecodeMetrics | PrefillDecodeCardProjection;
 
 function finiteNonNeg(value: unknown): number | null {
     return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
@@ -852,4 +870,556 @@ export function derivePrefillDecode(events: Iterable<ObservatoryEvent>): Prefill
         },
         requests,
     };
+}
+
+interface LinkedRequestWork extends RequestWork {
+    slot: number;
+    waiting: boolean;
+    prev: LinkedRequestWork | null;
+    next: LinkedRequestWork | null;
+}
+
+interface StreamPhaseState {
+    byId: Map<string, LinkedRequestWork>;
+    head: LinkedRequestWork | null;
+    tail: LinkedRequestWork | null;
+    pending: { monoNs: number; durationMs: number } | null;
+}
+
+function unlinkWaiting(streamState: StreamPhaseState, w: LinkedRequestWork): void {
+    if (!w.waiting) {
+        return;
+    }
+    if (w.prev !== null) {
+        w.prev.next = w.next;
+    } else {
+        streamState.head = w.next;
+    }
+    if (w.next !== null) {
+        w.next.prev = w.prev;
+    } else {
+        streamState.tail = w.prev;
+    }
+    w.prev = null;
+    w.next = null;
+    w.waiting = false;
+}
+
+function startLinkedWork(
+    e: ObservatoryEvent,
+    stream: string,
+    sessionKey: string,
+    slot: number,
+    streamState: StreamPhaseState,
+): LinkedRequestWork {
+    const a = e.attributes;
+    const w: LinkedRequestWork = {
+        requestId: e.request_id!,
+        streamKey: stream,
+        producer: e.producer.name,
+        nodeId: e.producer.node_id,
+        sessionKey,
+        envModel: text(e.model_instance_id),
+        attrModel: text(a.model),
+        outcome: "open",
+        startNs: e.mono_ns,
+        endNs: null,
+        firstTokenNs: null,
+        reportedTtftMs: null,
+        totalMs: null,
+        queueMs: extractQueueMs(e),
+        prefillStartNs: null,
+        prefillEndNs: null,
+        promptTokens: intNonNeg(a.prompt_tokens),
+        cachedPromptTokens: null,
+        backendTimingPrefillMs: null,
+        backendPromptEvalMs: null,
+        genericPrefillMs: null,
+        reportedPrefillRate: null,
+        backendTimingDecodeMs: null,
+        backendTimingDecodeTokens: null,
+        backendEvalMs: null,
+        decodeCompletionTokens: null,
+        backendOutcomeTokens: null,
+        reportedDecodeRate: null,
+        tokenCount: 0,
+        firstMeasuredTokenNs: null,
+        firstMeasuredTokenN: 0,
+        lastMeasuredTokenNs: null,
+        loadMs: null,
+        explicitReload: readReloadFlag(e),
+        slot,
+        waiting: true,
+        prev: streamState.tail,
+        next: null,
+    };
+    if (streamState.tail !== null) {
+        streamState.tail.next = w;
+    } else {
+        streamState.head = w;
+    }
+    streamState.tail = w;
+    if (
+        streamState.pending !== null &&
+        e.mono_ns >= streamState.pending.monoNs &&
+        e.mono_ns - streamState.pending.monoNs <= PRE_REQUEST_LOAD_WINDOW_NS
+    ) {
+        w.loadMs = streamState.pending.durationMs;
+        streamState.pending = null;
+    }
+    return w;
+}
+
+function updateLinkedWork(streamState: StreamPhaseState, w: LinkedRequestWork, e: ObservatoryEvent): void {
+    const a = e.attributes;
+    if (w.attrModel === null) {
+        w.attrModel = text(a.model);
+    }
+    if (readReloadFlag(e)) {
+        w.explicitReload = true;
+    }
+    const qMs = extractQueueMs(e);
+    if (qMs !== null) {
+        w.queueMs = qMs;
+    }
+    const cache = promptCacheReport(e);
+    if (cache) {
+        w.promptTokens = cache.promptTokens;
+        w.cachedPromptTokens = cache.cachedTokens;
+    }
+    switch (e.event_type) {
+        case "inference.prefill.started": {
+            if (w.prefillStartNs === null) {
+                w.prefillStartNs = e.mono_ns;
+            }
+            const pt = intNonNeg(a.prompt_tokens);
+            if (pt !== null && w.promptTokens === null) {
+                w.promptTokens = pt;
+            }
+            break;
+        }
+        case "inference.prefill.completed": {
+            w.prefillEndNs = e.mono_ns;
+            const pt = intNonNeg(a.prompt_tokens);
+            if (pt !== null && (w.cachedPromptTokens === null || w.promptTokens === null)) {
+                w.promptTokens = pt;
+            }
+            const bpe = finitePos(a.backend_prompt_eval_ms);
+            if (bpe !== null) {
+                w.backendPromptEvalMs = bpe;
+            }
+            const pms = finitePos(a.prefill_ms);
+            if (pms !== null) {
+                w.genericPrefillMs = pms;
+            }
+            const ttft = finiteNonNeg(a.ttft_ms);
+            if (ttft !== null) {
+                w.reportedTtftMs = ttft;
+            }
+            const rate =
+                finitePos(a.backend_prompt_tokens_per_second) ??
+                finitePos(a.prefill_tokens_per_sec) ??
+                finitePos(a.prompt_tokens_per_sec);
+            if (rate !== null) {
+                w.reportedPrefillRate = rate;
+            }
+            break;
+        }
+        case "backend.timing.prefill": {
+            const pt = intNonNeg(a.prompt_eval_count);
+            if (pt !== null && (w.cachedPromptTokens === null || w.promptTokens === null)) {
+                w.promptTokens = pt;
+            }
+            const durNs = finitePos(a.prompt_eval_duration_ns);
+            if (durNs !== null) {
+                w.backendTimingPrefillMs = durNs / 1e6;
+            }
+            const rate = finitePos(a.prompt_tokens_per_sec);
+            if (rate !== null) {
+                w.reportedPrefillRate = rate;
+            }
+            break;
+        }
+        case "inference.decode.started": {
+            const ttft = finiteNonNeg(a.ttft_ms);
+            if (ttft !== null && w.reportedTtftMs === null) {
+                w.reportedTtftMs = ttft;
+            }
+            break;
+        }
+        case "inference.token.generated": {
+            if (w.firstTokenNs === null) {
+                w.firstTokenNs = e.mono_ns;
+                unlinkWaiting(streamState, w);
+            }
+            const n = outputTokenCount(e);
+            if (n !== null) {
+                if (w.firstMeasuredTokenNs === null) {
+                    w.firstMeasuredTokenNs = e.mono_ns;
+                    w.firstMeasuredTokenN = n;
+                }
+                w.lastMeasuredTokenNs = e.mono_ns;
+                w.tokenCount += n;
+            }
+            break;
+        }
+        case "backend.timing.decode": {
+            const evalCount = intNonNeg(a.eval_count);
+            const evalDurNs = finitePos(a.eval_duration_ns);
+            if (evalCount !== null && evalCount > 0 && evalDurNs !== null) {
+                w.backendTimingDecodeTokens = evalCount;
+                w.backendTimingDecodeMs = evalDurNs / 1e6;
+            }
+            const rate = finitePos(a.decode_tokens_per_sec);
+            if (rate !== null) {
+                w.reportedDecodeRate = rate;
+            }
+            const ttft = finiteNonNeg(a.ttft_ms);
+            if (ttft !== null && w.reportedTtftMs === null) {
+                w.reportedTtftMs = ttft;
+            }
+            break;
+        }
+        case "inference.decode.completed": {
+            const evalMs = backendEvalMs(e);
+            if (evalMs !== null) {
+                w.backendEvalMs = evalMs;
+            }
+            const ct = intNonNeg(a.completion_tokens);
+            if (ct !== null) {
+                w.decodeCompletionTokens = ct;
+            }
+            const bpe = finitePos(a.backend_prompt_eval_ms);
+            if (bpe !== null && w.backendPromptEvalMs === null) {
+                w.backendPromptEvalMs = bpe;
+            }
+            const rate = finitePos(a.backend_tokens_per_sec) ?? finitePos(a.backend_predicted_tokens_per_second);
+            if (rate !== null) {
+                w.reportedDecodeRate = rate;
+            }
+            break;
+        }
+        case "request.completed":
+        case "request.failed":
+        case "request.cancelled": {
+            if (w.endNs !== null) {
+                break;
+            }
+            w.endNs = e.mono_ns;
+            w.outcome =
+                e.event_type === "request.completed"
+                    ? "completed"
+                    : e.event_type === "request.failed"
+                      ? "failed"
+                      : "cancelled";
+            w.backendOutcomeTokens = backendTokenCount(e);
+            w.totalMs = finitePos(a.total_ms);
+            const ttft = finiteNonNeg(a.ttft_ms);
+            if (ttft !== null) {
+                w.reportedTtftMs = ttft;
+            }
+            const pt = intNonNeg(a.prompt_tokens);
+            if (pt !== null && w.promptTokens === null) {
+                w.promptTokens = pt;
+            }
+            const rate = finitePos(a.backend_predicted_tokens_per_second);
+            if (rate !== null && w.reportedDecodeRate === null) {
+                w.reportedDecodeRate = rate;
+            }
+            unlinkWaiting(streamState, w);
+            break;
+        }
+    }
+}
+
+class PhaseRateAccumulator<TSource extends string> {
+    readonly tokens = new OrderedBinary64Sums();
+    readonly duration = new OrderedBinary64Sums();
+    readonly timed = new Binary64RankTrie();
+    readonly measured = new BitOccupancyMask();
+    backend = 0;
+    derived = 0;
+    gauge: number | null = null;
+
+    constructor(private readonly isBackend: (src: TSource) => boolean) {}
+
+    private adjust(rate: number | null, src: TSource | null, delta: 1 | -1): void {
+        if (rate === null || src === null) {
+            return;
+        }
+        if (this.isBackend(src)) {
+            this.backend += delta;
+        } else {
+            this.derived += delta;
+        }
+    }
+
+    put(
+        slot: number,
+        rate: number | null,
+        src: TSource | null,
+        ms: number | null,
+        tokens: number,
+        oldRate: number | null | undefined,
+        oldSource: TSource | null | undefined,
+        oldMs: number | null | undefined,
+    ): void {
+        if (!Object.is(ms, oldMs)) {
+            if (oldMs !== null && oldMs !== undefined) {
+                this.timed.change(oldMs, -1);
+            }
+            if (ms !== null) {
+                this.timed.change(ms, 1);
+            }
+        }
+        if (src !== oldSource || (rate === null) !== (oldRate === null)) {
+            if (oldSource !== undefined) {
+                this.adjust(oldRate ?? null, oldSource, -1);
+            }
+            this.adjust(rate, src, 1);
+        }
+        const isMeasured = rate !== null && src !== null;
+        this.measured.set(slot, isMeasured);
+        const contributes = isMeasured && ms !== null && tokens > 0;
+        this.tokens.put(slot, contributes ? tokens : 0);
+        this.duration.put(slot, contributes ? ms : 0);
+    }
+
+    summary(latest: number | null): {
+        rateTokPerSec: number | null;
+        latestRateTokPerSec: number | null;
+        gaugeRateTokPerSec: number | null;
+        latency: LatencyStats;
+        requests: number;
+        provenance: PhaseProvenance;
+    } {
+        const ms = this.duration.value();
+        const tokens = this.tokens.value();
+        const requests = this.backend + this.derived;
+        return {
+            rateTokPerSec: ms > 0 && tokens > 0 ? tokens / (ms / 1000) : (latest ?? this.gauge),
+            latestRateTokPerSec: latest,
+            gaugeRateTokPerSec: this.gauge,
+            latency: this.timed.stats(),
+            requests,
+            provenance:
+                requests > 0
+                    ? combineProvenance(this.backend, this.derived)
+                    : this.gauge !== null
+                      ? "backend-reported"
+                      : "unavailable",
+        };
+    }
+}
+
+/**
+ * @internal
+ * Stateful incremental Prefill/Decode + TTFT reducer with `Object.is`-exact
+ * IEEE-754 left-fold sums, counted 64-bit rank tries, and 7-level occupancy masks.
+ */
+export class PrefillDecodePhaseIndex {
+    private readonly streams = new Map<string, StreamPhaseState>();
+    private readonly models = new Map<string, string>();
+    private readonly slots: LinkedRequestWork[] = [];
+    private readonly rows: RequestPhaseMetrics[] = [];
+    private readonly dirty = new Set<number>();
+    private readonly prefillRate = new PhaseRateAccumulator<PrefillSource>(isBackendPrefillSource);
+    private readonly decodeRate = new PhaseRateAccumulator<PhaseDecodeSource>(isBackendDecodeSource);
+    private readonly prompts = new OrderedBinary64Sums();
+    private fullCacheHits = 0;
+    private readonly recentMask = new BitOccupancyMask();
+    private readonly hasTtftMask = new BitOccupancyMask();
+    private readonly ttftAll = new Binary64RankTrie();
+    private readonly ttftSteady = new Binary64RankTrie();
+    private readonly ttftReload = new Binary64RankTrie();
+    private readonly ttftOverhead = new Binary64RankTrie();
+
+    apply(event: ObservatoryEvent, keys: IdentityKeys): void {
+        const t = event.event_type;
+        if (!RELEVANT_TYPES.has(t)) {
+            return;
+        }
+        const a = event.attributes;
+        if (t === "session.created") {
+            const m = sessionCreatedModel(event);
+            if (m !== null) {
+                const key = keys.session(keys.stream(event), event.session_id);
+                if (!this.models.has(key)) {
+                    this.models.set(key, m);
+                }
+            }
+            return;
+        }
+        if (t === "backend.metrics.sample") {
+            const m = a.metrics;
+            if (a.status === "ok" && typeof m === "object" && m !== null && !Array.isArray(m)) {
+                const rec = m as Record<string, unknown>;
+                const pRate = finitePos(rec.prompt_tokens_seconds);
+                const dRate = finitePos(rec.predicted_tokens_seconds);
+                if (pRate !== null) {
+                    this.prefillRate.gauge = pRate;
+                }
+                if (dRate !== null) {
+                    this.decodeRate.gauge = dRate;
+                }
+            }
+            return;
+        }
+        const stream = keys.stream(event);
+        const rid = event.request_id ?? null;
+        let streamState = this.streams.get(stream);
+        if (streamState === undefined) {
+            streamState = { byId: new Map(), head: null, tail: null, pending: null };
+            this.streams.set(stream, streamState);
+        }
+        const existing = rid ? streamState.byId.get(rid) : undefined;
+        if (t === "model.load.completed" || t === "backend.model.load.reported") {
+            if (t === "model.load.completed" && a.resident === false) {
+                return;
+            }
+            const ms = extractLoadMs(event);
+            if (ms === null || (existing === undefined && ms < MODEL_RELOAD_MIN_MS)) {
+                return;
+            }
+            const target = existing ?? streamState.head;
+            if (target !== null) {
+                target.loadMs = target.loadMs === null ? ms : Math.max(ms, target.loadMs);
+                this.dirty.add(target.slot);
+            } else {
+                streamState.pending = { monoNs: event.mono_ns, durationMs: ms };
+            }
+        } else if (rid && t === "request.started") {
+            const slot = existing !== undefined ? existing.slot : this.slots.length;
+            if (existing !== undefined) {
+                unlinkWaiting(streamState, existing);
+            }
+            const work = startLinkedWork(event, stream, keys.session(stream, event.session_id), slot, streamState);
+            streamState.byId.set(rid, work);
+            this.slots[slot] = work;
+            this.dirty.add(slot);
+        } else if (existing !== undefined) {
+            updateLinkedWork(streamState, existing, event);
+            this.dirty.add(existing.slot);
+        }
+    }
+
+    private classify(row: RequestPhaseMetrics, delta: 1 | -1): void {
+        if (row.fullPromptCacheHit) {
+            this.fullCacheHits += delta;
+        }
+        if (row.ttftMs !== null) {
+            this.ttftAll.change(row.ttftMs, delta);
+            if (row.ttftClass === "steady-prefill") {
+                this.ttftSteady.change(row.ttftMs, delta);
+            } else if (row.ttftClass === "reload") {
+                this.ttftReload.change(row.ttftMs, delta);
+            } else if (row.ttftClass === "overhead-spike") {
+                this.ttftOverhead.change(row.ttftMs, delta);
+            }
+        }
+    }
+
+    flush(): void {
+        for (const slot of this.dirty) {
+            const prev = this.rows[slot];
+            const row = finalizeRequest(this.slots[slot]!, this.models);
+            this.rows[slot] = row;
+            this.prompts.put(slot, row.promptTokens ?? 0);
+            this.prefillRate.put(
+                slot,
+                row.prefillTokPerSec,
+                row.prefillSource,
+                row.prefillMs,
+                row.evaluatedPromptTokens ?? 0,
+                prev?.prefillTokPerSec,
+                prev?.prefillSource,
+                prev?.prefillMs,
+            );
+            this.decodeRate.put(
+                slot,
+                row.decodeTokPerSec,
+                row.decodeSource,
+                row.decodeMs,
+                row.decodeTokens ?? 0,
+                prev?.decodeTokPerSec,
+                prev?.decodeSource,
+                prev?.decodeMs,
+            );
+            if (
+                prev === undefined ||
+                prev.fullPromptCacheHit !== row.fullPromptCacheHit ||
+                prev.ttftClass !== row.ttftClass ||
+                !Object.is(prev.ttftMs, row.ttftMs)
+            ) {
+                if (prev !== undefined) {
+                    this.classify(prev, -1);
+                }
+                this.classify(row, 1);
+            }
+            this.hasTtftMask.set(slot, row.ttftMs !== null);
+            this.recentMask.set(
+                slot,
+                row.prefillTokPerSec !== null ||
+                    row.decodeTokPerSec !== null ||
+                    row.fullPromptCacheHit ||
+                    row.ttftClass === "reload",
+            );
+        }
+        this.dirty.clear();
+    }
+
+    private copyRow(slot: number): RequestPhaseMetrics {
+        const w = this.slots[slot]!;
+        return {
+            ...this.rows[slot]!,
+            model: w.attrModel ?? this.models.get(w.sessionKey) ?? w.envModel,
+        };
+    }
+
+    report(includeAll: true): PrefillDecodeMetrics;
+    report(includeAll: false): PrefillDecodeCardProjection;
+    report(includeAll: boolean): PrefillDecodeMetrics | PrefillDecodeCardProjection;
+    report(includeAll: boolean): PrefillDecodeMetrics | PrefillDecodeCardProjection {
+        const end = this.rows.length - 1;
+        const lastPrefillIdx = this.prefillRate.measured.last(end);
+        const lastDecodeIdx = this.decodeRate.measured.last(end);
+        const lastTtftIdx = this.hasTtftMask.last(end);
+        const prefill = {
+            ...this.prefillRate.summary(lastPrefillIdx >= 0 ? this.rows[lastPrefillIdx]!.prefillTokPerSec : null),
+            totalPromptTokens: this.prompts.value(),
+            totalEvaluatedTokens: this.prefillRate.tokens.value(),
+            fullCacheHitRequests: this.fullCacheHits,
+        };
+        const decode = {
+            ...this.decodeRate.summary(lastDecodeIdx >= 0 ? this.rows[lastDecodeIdx]!.decodeTokPerSec : null),
+            totalTokens: this.decodeRate.tokens.value(),
+        };
+        const steadyPrefill = this.ttftSteady.stats();
+        const reload = this.ttftReload.stats();
+        const overheadSpike = this.ttftOverhead.stats();
+        const latestTtftRow = lastTtftIdx >= 0 ? this.rows[lastTtftIdx]! : undefined;
+        const ttft: TtftBreakdown = {
+            all: this.ttftAll.stats(),
+            steadyPrefill,
+            reload,
+            overheadSpike,
+            classifiedCount: steadyPrefill.count + reload.count + overheadSpike.count,
+            latestClassification: latestTtftRow?.ttftClass ?? null,
+            latestTtftMs: latestTtftRow?.ttftMs ?? null,
+            latestLoadMs: latestTtftRow?.loadMs ?? null,
+        };
+        if (includeAll) {
+            const requests: RequestPhaseMetrics[] = [];
+            for (let i = 0; i <= end; i += 1) {
+                requests.push(this.copyRow(i));
+            }
+            return { prefill, decode, ttft, requests };
+        }
+        const recentRequests: RequestPhaseMetrics[] = [];
+        for (let i = this.recentMask.last(end); i >= 0 && recentRequests.length < 4; i = this.recentMask.last(i - 1)) {
+            recentRequests.push(this.copyRow(i));
+        }
+        recentRequests.reverse();
+        return { kind: "card-projection", prefill, decode, ttft, recentRequests };
+    }
 }

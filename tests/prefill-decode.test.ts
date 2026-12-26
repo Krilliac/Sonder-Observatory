@@ -169,7 +169,9 @@ describe("derivePrefillDecode", () => {
         store.append(events.slice(0, 14));
         const before = prefillDecodeAt(store.events);
         store.append([at(900001000, "device.memory.sample", { attributes: { kind: "cpu", total_bytes: 100, available_bytes: 50 } })]);
-        expect(prefillDecodeAt(store.events)).toBe(before);
+        const afterUnrelated = prefillDecodeAt(store.events);
+        expect(afterUnrelated).toEqual(before);
+        expect(afterUnrelated).not.toBe(before);
         store.append(events.slice(14));
         expect(prefillDecodeAt(store.events)).toEqual(derivePrefillDecode(store.events));
     });

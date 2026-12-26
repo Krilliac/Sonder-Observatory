@@ -6,7 +6,7 @@ import { isErrorEvent, type EventClass } from "../query/classify";
 import { executionRouteAt } from "../query/executionRouteIndex";
 import type { Metrics } from "../query/metrics";
 import { metricsAt } from "../query/metricsIndex";
-import { prefillDecodeAt } from "../query/prefillDecodeIndex";
+import { prefillDecodeCardAt } from "../query/prefillDecodeIndex";
 import { stripSeries } from "../query/series";
 import { ReplayCursor } from "../replay/controller";
 import { streamKey } from "../replay/order";
@@ -865,7 +865,7 @@ export class ObservatoryApp {
         renderMetricStrip(
             byId("metric-strip"),
             stripItems(metrics, stripSeries(visible, metrics), {
-                prefillDecode: prefillDecodeAt(this.cursor.events, visibleCount),
+                prefillDecode: prefillDecodeCardAt(this.cursor.events, visibleCount),
                 routes: executionRouteAt(this.cursor.events, visibleCount),
             }),
         );

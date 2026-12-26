@@ -19,6 +19,8 @@
  * out-of-bounds numbers (`NaN`, `±Infinity`, negatives, overflows) never leak.
  */
 import type { ObservatoryEvent } from "../protocol/events";
+import { createHistoryBookmarkQuery, type HistoryBookmarkStats } from "./historyBookmark";
+import type { IdentityKeys } from "./identity";
 
 export const MAX_COPY_GATE_OVERSHOOT = 1 + 1e-6;
 export const MAX_NOVEL_LEX_ALPHA_OVERSHOOT = 1 + 1e-6;
@@ -32,7 +34,7 @@ export const MAX_KV_BYTES_SAVED = Number.MAX_SAFE_INTEGER;
 export const MAX_KV_TILE_QUANT_LENGTH = 32;
 const MAX_TRACKED_MODELS_PER_STREAM = 64;
 
-export type CplmLexFormat = "csr_v1" | "csr_u32" | "dense_v1";
+export type CplmLexFormat = "csr_v1" | "csr_u32" | "dense_v1" | "rans_v1";
 
 const CPLM_LEX_FORMATS: Readonly<Record<string, CplmLexFormat>> = Object.assign(
     Object.create(null) as Record<string, CplmLexFormat>,
@@ -40,6 +42,7 @@ const CPLM_LEX_FORMATS: Readonly<Record<string, CplmLexFormat>> = Object.assign(
         csr_v1: "csr_v1",
         csr_u32: "csr_u32",
         dense_v1: "dense_v1",
+        rans_v1: "rans_v1",
     },
 );
 
@@ -221,7 +224,7 @@ export function eventCplmTelemetry(event: Pick<ObservatoryEvent, "event_type" | 
     return { copyGate, novelLexAlpha, supportTilt };
 }
 
-/** Validates `cplm_lex_format` against the strict closed allowlist (`"csr_v1" | "csr_u32" | "dense_v1"`). */
+/** Validates `cplm_lex_format` against the strict closed allowlist (`"csr_v1" | "csr_u32" | "dense_v1" | "rans_v1"`). */
 export function readCplmLexFormat(value: unknown): CplmLexFormat | null {
     if (typeof value !== "string") {
         return null;
@@ -1201,4 +1204,143 @@ export function formatSpecAlphaText(alpha: number): string {
     }
     const clamped = Math.min(1, Math.max(0, alpha));
     return `${(clamped * 100).toFixed(1)}% accepted`;
+}
+
+/** Fixed ring length for recent valid CPLM telemetry records in `SharedPrefixSummary`. */
+export const SHARED_PREFIX_TELEMETRY_WINDOW = 8;
+
+export interface CplmTelemetryEntry {
+    eventId: string;
+    streamKey: string;
+    token: CplmTokenTelemetry | null;
+    extended: CplmExtendedTelemetry | null;
+}
+
+export interface SharedPrefixStreamSummary {
+    streamKey: string;
+    summary: KvSharedPrefixStats | null;
+    latestToken: CplmTokenTelemetry | null;
+    latestExtended: CplmExtendedTelemetry | null;
+}
+
+export interface SharedPrefixSummary {
+    streams: SharedPrefixStreamSummary[];
+    recent: CplmTelemetryEntry[];
+}
+
+interface StreamSharedPrefixEntry {
+    state: SharedPrefixStreamState | null;
+    latestToken: CplmTokenTelemetry | null;
+    latestExtended: CplmExtendedTelemetry | null;
+}
+
+function copyTelemetryEntry(entry: CplmTelemetryEntry): CplmTelemetryEntry {
+    return {
+        eventId: entry.eventId,
+        streamKey: entry.streamKey,
+        token: entry.token !== null ? { ...entry.token } : null,
+        extended: entry.extended !== null ? { ...entry.extended } : null,
+    };
+}
+
+class SharedPrefixSummaryIndex {
+    private readonly streams = new Map<string, StreamSharedPrefixEntry>();
+    private readonly ring: (CplmTelemetryEntry | undefined)[] = new Array<CplmTelemetryEntry | undefined>(
+        SHARED_PREFIX_TELEMETRY_WINDOW,
+    );
+    private cursor = 0;
+    private size = 0;
+
+    apply(event: ObservatoryEvent, keys: IdentityKeys): void {
+        const t = event.event_type;
+        const isKv = isSharedPrefixEventType(t);
+        const token = eventCplmTelemetry(event);
+        const extended = eventCplmExtendedTelemetry(event);
+        if (!isKv && token === null && extended === null && t !== "model.unload") {
+            return;
+        }
+        const key = keys.stream(event);
+        let entry = this.streams.get(key);
+        if (t === "model.unload") {
+            const rawModel = isPlainRecord(event.attributes) ? ownProp(event.attributes, "model") : undefined;
+            entry?.state?.unloadModelByName(typeof rawModel === "string" && rawModel.length > 0 ? rawModel : null);
+            return;
+        }
+        if (entry === undefined) {
+            entry = { state: null, latestToken: null, latestExtended: null };
+            this.streams.set(key, entry);
+        }
+        if (isKv) {
+            const state = (entry.state ??= new SharedPrefixStreamState());
+            if (t === "kv.pool.configured") {
+                state.configureModel(event.attributes);
+            }
+            state.note(event);
+        }
+        if (token !== null || extended !== null) {
+            if (token !== null) {
+                entry.latestToken = token;
+            }
+            if (extended !== null) {
+                entry.latestExtended = extended;
+            }
+            this.ring[this.cursor] = { eventId: event.event_id, streamKey: key, token, extended };
+            this.cursor = (this.cursor + 1) % SHARED_PREFIX_TELEMETRY_WINDOW;
+            if (this.size < SHARED_PREFIX_TELEMETRY_WINDOW) {
+                this.size += 1;
+            }
+        }
+    }
+
+    report(onlyStream: string | undefined): SharedPrefixSummary {
+        const streams: SharedPrefixStreamSummary[] = [];
+        const emit = (streamKey: string, entry: StreamSharedPrefixEntry): void => {
+            streams.push({
+                streamKey,
+                summary: entry.state?.summary() ?? null,
+                latestToken: entry.latestToken !== null ? { ...entry.latestToken } : null,
+                latestExtended: entry.latestExtended !== null ? { ...entry.latestExtended } : null,
+            });
+        };
+        if (onlyStream === undefined) {
+            for (const [streamKey, entry] of this.streams) {
+                emit(streamKey, entry);
+            }
+        } else {
+            const entry = this.streams.get(onlyStream);
+            if (entry !== undefined) {
+                emit(onlyStream, entry);
+            }
+        }
+        const recent: CplmTelemetryEntry[] = [];
+        for (let j = this.size; j > 0; j -= 1) {
+            const slot = (this.cursor - j + SHARED_PREFIX_TELEMETRY_WINDOW) % SHARED_PREFIX_TELEMETRY_WINDOW;
+            recent.push(copyTelemetryEntry(this.ring[slot]!));
+        }
+        return { streams, recent };
+    }
+}
+
+const sharedPrefixQuery = createHistoryBookmarkQuery<
+    string | undefined,
+    SharedPrefixSummary,
+    SharedPrefixSummaryIndex
+>(() => new SharedPrefixSummaryIndex());
+
+/**
+ * Incremental store-bookmark summary of per-stream shared-prefix KV coalescing
+ * plus the global 8-event ring of recent valid CPLM telemetry records.
+ * Returns caller-owned copies on every call.
+ */
+export function deriveSharedPrefixSummary(
+    events: readonly ObservatoryEvent[],
+    count?: number,
+    onlyStream?: string,
+): SharedPrefixSummary {
+    return sharedPrefixQuery.read(events, count, onlyStream);
+}
+
+/** Read-only snapshot of the incremental shared-prefix bookmark index counters. */
+export function sharedPrefixIndexStats(): Readonly<HistoryBookmarkStats> {
+    return { ...sharedPrefixQuery.stats };
 }

@@ -5,7 +5,11 @@
  * Never invents missing measurements; absent rates read "—". Uses dedicated
  * classes (never `.per-producer`) so existing Overview card contracts stay intact.
  */
-import type { PrefillDecodeMetrics, RequestPhaseMetrics, TtftClassification } from "../query/prefillDecode";
+import type {
+    PrefillDecodeSummaryLike,
+    RequestPhaseMetrics,
+    TtftClassification,
+} from "../query/prefillDecode";
 import { h } from "./dom";
 import { fmtMs, fmtRate } from "./format";
 import "./prefillDecodeCard.css";
@@ -121,7 +125,7 @@ function recentRow(r: RequestPhaseMetrics): RecentPhaseRow {
 }
 
 /** Pure model for the Prefill tok/s vs Decode tok/s breakdown inside the Token rate card. */
-export function prefillDecodeSplitModel(pd: PrefillDecodeMetrics): PrefillDecodeSplitModel {
+export function prefillDecodeSplitModel(pd: PrefillDecodeSummaryLike): PrefillDecodeSplitModel {
     const p = pd.prefill;
     const d = pd.decode;
     const hasPrefill = p.rateTokPerSec !== null || p.fullCacheHitRequests > 0;
@@ -166,7 +170,8 @@ export function prefillDecodeSplitModel(pd: PrefillDecodeMetrics): PrefillDecode
         decodeDetails.push("backend /metrics gauge");
     }
 
-    const recent = pd.requests
+    const rows = "kind" in pd ? pd.recentRequests : pd.requests;
+    const recent = rows
         .filter((r) => r.prefillTokPerSec !== null || r.decodeTokPerSec !== null || r.fullPromptCacheHit || r.ttftClass === "reload")
         .slice(-4)
         .reverse()
@@ -198,7 +203,7 @@ export function prefillDecodeSplitModel(pd: PrefillDecodeMetrics): PrefillDecode
 }
 
 /** Pure model for the Steady Prefill vs Model Reload TTFT breakdown inside the TTFT card. */
-export function ttftBreakdownModel(pd: PrefillDecodeMetrics): TtftBreakdownModel {
+export function ttftBreakdownModel(pd: PrefillDecodeSummaryLike): TtftBreakdownModel {
     const t = pd.ttft;
     if (t.classifiedCount === 0) {
         return {
@@ -260,7 +265,7 @@ export function ttftBreakdownModel(pd: PrefillDecodeMetrics): TtftBreakdownModel
 }
 
 /** Compact DOM block separating Prefill tok/s and Decode tok/s inside the Token rate card. */
-export function renderPrefillDecodeSplit(pd: PrefillDecodeMetrics): HTMLElement | null {
+export function renderPrefillDecodeSplit(pd: PrefillDecodeSummaryLike): HTMLElement | null {
     const model = prefillDecodeSplitModel(pd);
     if (!model.hasData) {
         return null;
@@ -321,7 +326,7 @@ export function renderPrefillDecodeSplit(pd: PrefillDecodeMetrics): HTMLElement 
 }
 
 /** Compact DOM block separating Steady Prefill vs Model Reload inside the TTFT card. */
-export function renderTtftBreakdown(pd: PrefillDecodeMetrics): HTMLElement | null {
+export function renderTtftBreakdown(pd: PrefillDecodeSummaryLike): HTMLElement | null {
     const model = ttftBreakdownModel(pd);
     if (!model.hasData) {
         return null;
