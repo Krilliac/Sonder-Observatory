@@ -111,10 +111,26 @@
     min-width: var(--pill-min);
 }
 
+/* Text is being captured: the badge says so in words; the tone repeats it. */
+#shell #capture-badge[data-tone="warn"] {
+    color: var(--color-textWarning);
+    border-color: color-mix(in srgb, var(--color-warning) 70%, var(--color-border));
+    background: color-mix(in srgb, var(--color-warning) 10%, var(--color-surface));
+}
+
+#shell .actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-3);
+    margin-left: auto;
+}
+
 /* One-row bar, compact band (1360 to 1599 px, including 1360 px with two active producers
    under wider Linux fonts): the capture prefix and the word DATA are clipped away visually
    (.sr-only, kept in textContent and title), and the controls pack slightly closer so both
-   source and capture pills stay >= --pill-min on a single row without second-row wrapping. */
+   source and capture pills stay >= --pill-min on a single row without second-row wrapping.
+   Declared after base #shell .actions so gap: var(--space-2) (4 px) wins in cascade order. */
 @media (min-width: 1360px) and (max-width: 1599px) {
     #shell .topbar {
         column-gap: var(--space-3);
@@ -145,21 +161,6 @@
         overflow: hidden;
         clip: rect(0 0 0 0);
     }
-}
-
-/* Text is being captured: the badge says so in words; the tone repeats it. */
-#shell #capture-badge[data-tone="warn"] {
-    color: var(--color-textWarning);
-    border-color: color-mix(in srgb, var(--color-warning) 70%, var(--color-border));
-    background: color-mix(in srgb, var(--color-warning) 10%, var(--color-surface));
-}
-
-#shell .actions {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-3);
-    margin-left: auto;
 }
 
 /* Below 1360 px, and in the desktop shell (which adds a Recent menu), the

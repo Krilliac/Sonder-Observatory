@@ -324,6 +324,68 @@ describe("Task 1C: 1360px 2-producer app-bar single-row fit & Linux-font pill re
         expect(captureRule?.[1]).toContain("min-width: var(--pill-min)");
     });
 
+    it("declares base #shell .actions before the 1360px..1599px media query so compact 4px gap wins in cascade order", () => {
+        const baseActionsMatch = /#shell\s+\.actions\s*\{[^}]*gap:\s*var\(--space-3\);[^}]*\}/.exec(shellCss);
+        const compactMediaIdx = shellCss.indexOf("@media (min-width: 1360px) and (max-width: 1599px)");
+        const narrowMediaIdx = shellCss.indexOf("@media (max-width: 900px)");
+        expect(baseActionsMatch).not.toBeNull();
+        expect(compactMediaIdx).toBeGreaterThan(0);
+        expect(narrowMediaIdx).toBeGreaterThan(compactMediaIdx);
+        // Base #shell .actions (specificity 1,1,0) must precede @media (1360px..1599px) #shell .actions (same specificity 1,1,0).
+        expect(baseActionsMatch!.index).toBeLessThan(compactMediaIdx);
+
+        const compactSlice = shellCss.slice(compactMediaIdx, narrowMediaIdx);
+        expect(compactSlice).toMatch(/#shell\s+\.actions\s*\{\s*gap:\s*var\(--space-2\);\s*\}/);
+        // No later base #shell .actions rule between compact and <=900px bands may re-override gap back to --space-3.
+        expect(compactSlice).not.toMatch(/#shell\s+\.actions\s*\{[^}]*gap:\s*var\(--space-3\)/);
+
+        const tokens: Record<string, string> = {
+            "var(--space-2)": "4px",
+            "var(--space-3)": "6px",
+        };
+        const resolveActionsGapAtWidth = (width: number): string => {
+            let activeGap = "";
+            // Evaluate top-level and @media #shell .actions gap declarations in exact stylesheet source order.
+            const blockRe = /@media\s*\(([^)]+)\)(?:\s*and\s*\(([^)]+)\))?\s*\{([\s\S]*?\n\})|(#shell\s+\.actions\s*\{[^}]*\})/g;
+            for (let m = blockRe.exec(shellCss); m !== null; m = blockRe.exec(shellCss)) {
+                if (m[4] !== undefined) {
+                    const g = /gap:\s*(var\(--space-\d+\))/.exec(m[4]);
+                    if (g?.[1]) {
+                        activeGap = tokens[g[1]] ?? g[1];
+                    }
+                    continue;
+                }
+                const conds = [m[1], m[2]].filter((c): c is string => c !== undefined);
+                const matches = conds.every((cond) => {
+                    const minM = /min-width:\s*(\d+)px/.exec(cond);
+                    if (minM) {
+                        return width >= Number(minM[1]);
+                    }
+                    const maxM = /max-width:\s*(\d+)px/.exec(cond);
+                    if (maxM) {
+                        return width <= Number(maxM[1]);
+                    }
+                    return false;
+                });
+                if (matches && m[3] !== undefined) {
+                    const act = /#shell\s+\.actions\s*\{([^}]*)\}/.exec(m[3]);
+                    const g = act ? /gap:\s*(var\(--space-\d+\))/.exec(act[1]!) : null;
+                    if (g?.[1]) {
+                        activeGap = tokens[g[1]] ?? g[1];
+                    }
+                }
+            }
+            return activeGap;
+        };
+
+        expect(resolveActionsGapAtWidth(1360)).toBe("4px");
+        expect(resolveActionsGapAtWidth(1440)).toBe("4px");
+        expect(resolveActionsGapAtWidth(1599)).toBe("4px");
+        expect(resolveActionsGapAtWidth(1600)).toBe("6px");
+        expect(resolveActionsGapAtWidth(1280)).toBe("6px");
+        expect(resolveActionsGapAtWidth(800)).toBe("4px");
+    });
+
     it.each([
         {
             name: "two live producers + multi-value capture policy",

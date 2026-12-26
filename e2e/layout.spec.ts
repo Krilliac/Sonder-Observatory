@@ -331,6 +331,8 @@ test.describe("app bar with long status text", () => {
             if (READABLE_PILL_WIDTHS.includes(width)) {
                 await expectPillsReadable(page);
             }
+            const expectedActionsGap = width >= 1360 && width <= 1599 ? "4px" : width <= 900 ? "4px" : "6px";
+            await expect(page.locator("#shell .actions")).toHaveCSS("column-gap", expectedActionsGap);
             for (const selector of ["#conn-chip", "#source-badge", "#capture-badge", "#mode-badge", "#file-open", "#save-btn", "#shortcuts-btn"]) {
                 await expect(page.locator(selector), `${selector} is hidden`).toBeVisible();
                 const b = await box(page, selector);
@@ -369,6 +371,7 @@ test.describe("app bar with long status text", () => {
                 await shot(page, testInfo, `layout-appbar-partly-connected-${width}`);
                 expectStatusClearOfActions(await barGeometry(page));
                 await expectPillsReadable(page);
+                await expect(page.locator("#shell .actions")).toHaveCSS("column-gap", "4px");
                 expect((await box(page, ".topbar")).height).toBeLessThanOrEqual(BUDGET.topbarHeightWide);
             });
         }
