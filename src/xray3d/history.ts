@@ -12,6 +12,7 @@
 import type { ObservatoryEvent } from "../protocol/events";
 import { sequenceStreamKey } from "../query/identity";
 import { isOrdered, isPureExtension, onPrefixExtended } from "../replay/lookup";
+import { compareEvents } from "../replay/order";
 import { isXrayEvent, xrayModelKey } from "../xray/model";
 import type { Xray3dModel } from "./model";
 
@@ -737,10 +738,23 @@ interface MaterializedEventsCache {
 }
 
 interface IncrementalState {
-    /** Exact event references ingested so far (indices `0 .. ingested.length - 1`). */
-    ingested: ObservatoryEvent[];
-    /** Non-zero `SessionStore` pure-extension lineage id verified against `ingested`, or 0 when unverified. */
+    /**
+     * Exact event references ingested so far (indices `0 .. watermark - 1`).
+     * `null` on trusted `SessionStore`-lineage or caller-asserted `pureAppend` streams
+     * to avoid cloning the entire event array into a duplicate buffer.
+     */
+    ingested: ObservatoryEvent[] | null;
+    /** Exact number of events ingested so far (append watermark). */
+    watermark: number;
+    /** Non-zero `SessionStore` pure-extension lineage id verified against the watermarked prefix, or 0 when unverified. */
     lineageId: number;
+    /** Boundary identities for O(1) trim/eviction/replacement/watermark mismatch detection. */
+    firstEvent: ObservatoryEvent | null;
+    firstEventId: string;
+    watermarkEvent: ObservatoryEvent | null;
+    watermarkEventId: string;
+    watermarkMonoNs: number;
+    watermarkSequence: number;
     streams: Map<string, { seq: number; gaps: number }>;
     lastKey: string;
     lastState: { seq: number; gaps: number } | undefined;
@@ -812,10 +826,17 @@ export function historyWorkCounts(): HistoryWorkCounts {
 /** Per-recording (keyed by `events[0]`) and per-model incremental history state. Automatically GC'd with the recording. */
 const historyCache = new WeakMap<ObservatoryEvent, Map<string, IncrementalState>>();
 
-function emptyState(): IncrementalState {
+function emptyState(trackIngested: boolean): IncrementalState {
     return {
-        ingested: [],
+        ingested: trackIngested ? [] : null,
+        watermark: 0,
         lineageId: 0,
+        firstEvent: null,
+        firstEventId: "",
+        watermarkEvent: null,
+        watermarkEventId: "",
+        watermarkMonoNs: 0,
+        watermarkSequence: 0,
         streams: new Map(),
         lastKey: "",
         lastState: undefined,
@@ -837,11 +858,77 @@ function emptyState(): IncrementalState {
     };
 }
 
+/** Fast check that `next` does not sort before `prev` in replay order (falls back to `compareEvents` on equal `mono_ns`). */
+function isNonDecreasingEvent(prev: ObservatoryEvent, next: ObservatoryEvent): boolean {
+    if (next.mono_ns > prev.mono_ns) {
+        return true;
+    }
+    if (next.mono_ns < prev.mono_ns) {
+        return false;
+    }
+    return compareEvents(prev, next) <= 0;
+}
+
+/** Checks that every event in `events[start .. end - 1]` stays in non-decreasing replay order starting from `anchor`. */
+function isDeltaOrdered(anchor: ObservatoryEvent, events: readonly ObservatoryEvent[], start: number, end: number): boolean {
+    let prev = anchor;
+    for (let i = start; i < end; i += 1) {
+        const cur = events[i]!;
+        if (!isNonDecreasingEvent(prev, cur)) {
+            return false;
+        }
+        prev = cur;
+    }
+    return true;
+}
+
+function recordWatermark(state: IncrementalState, events: readonly ObservatoryEvent[], end: number): void {
+    state.watermark = end;
+    if (end > 0) {
+        const first = events[0]!;
+        const last = events[end - 1]!;
+        state.firstEvent = first;
+        state.firstEventId = first.event_id;
+        state.watermarkEvent = last;
+        state.watermarkEventId = last.event_id;
+        state.watermarkMonoNs = last.mono_ns;
+        state.watermarkSequence = last.sequence;
+    } else {
+        state.firstEvent = null;
+        state.firstEventId = "";
+        state.watermarkEvent = null;
+        state.watermarkEventId = "";
+        state.watermarkMonoNs = 0;
+        state.watermarkSequence = 0;
+    }
+}
+
+function boundaryMatches(state: IncrementalState, events: readonly ObservatoryEvent[]): boolean {
+    const wmIdx = state.watermark - 1;
+    if (wmIdx < 0 || wmIdx >= events.length) {
+        return false;
+    }
+    const first = events[0]!;
+    if (first !== state.firstEvent || first.event_id !== state.firstEventId) {
+        return false;
+    }
+    const wm = events[wmIdx]!;
+    return (
+        wm === state.watermarkEvent &&
+        wm.event_id === state.watermarkEventId &&
+        wm.mono_ns === state.watermarkMonoNs &&
+        wm.sequence === state.watermarkSequence
+    );
+}
+
 /** Ingests `events[start .. end - 1]` into `state` for `modelKey`. */
 function ingestRange(state: IncrementalState, events: readonly ObservatoryEvent[], modelKey: string, start: number, end: number): void {
+    const ingested = state.ingested;
     for (let i = start; i < end; i += 1) {
         const e = events[i]!;
-        state.ingested.push(e);
+        if (ingested !== null) {
+            ingested.push(e);
+        }
         workEventsScanned += 1;
         const t = e.event_type;
         const isSample = t === "xray.residency.sample" || t === "xray.faults.sample";
@@ -1132,32 +1219,36 @@ export function buildHistory(events: readonly ObservatoryEvent[], model: Pick<Xr
     let state = perRecording.get(model.key);
     if (state !== undefined) {
         const ingested = state.ingested;
-        const checkLen = Math.min(eventCount, ingested.length);
+        const checkLen = Math.min(eventCount, state.watermark);
         let matches = true;
         if (inputLineage !== undefined && state.lineageId !== 0 && inputLineage === state.lineageId) {
-            // `SessionStore` proved via `isPureExtension` that `events` shares its entire `checkLen` prefix with `ingested`.
+            // `SessionStore` proved via `isPureExtension` that `events` shares its entire `checkLen` prefix with the watermarked state.
             matches = true;
-        } else {
+        } else if (ingested !== null) {
             for (let i = 0; i < checkLen; i += 1) {
                 if (events[i] !== ingested[i]) {
                     matches = false;
                     break;
                 }
             }
+        } else {
+            // Previous state omitted `ingested` (trusted ordered lineage), and the new input lacks matching lineage: rebuild soundly.
+            matches = false;
         }
         if (!matches) {
             state = undefined;
         }
     }
     if (state === undefined) {
-        state = emptyState();
+        state = emptyState(!orderedInput);
         perRecording.set(model.key, state);
     }
 
-    if (eventCount > state.ingested.length) {
-        ingestRange(state, events, model.key, state.ingested.length, eventCount);
+    if (eventCount > state.watermark) {
+        ingestRange(state, events, model.key, state.watermark, eventCount);
+        recordWatermark(state, events, eventCount);
     }
-    if (orderedInput && eventCount === state.ingested.length) {
+    if (orderedInput && eventCount === state.watermark) {
         let lid = inputLineage;
         if (lid === undefined) {
             lid = nextLineageId;
@@ -1167,8 +1258,8 @@ export function buildHistory(events: readonly ObservatoryEvent[], model: Pick<Xr
         state.lineageId = lid;
     }
 
-    const rawsCount = eventCount === state.ingested.length ? state.rawEventIndices.length : countIndicesBefore(state.rawEventIndices, eventCount);
-    const numericCount = eventCount === state.ingested.length ? state.numeric.length : countBefore(state.numeric, eventCount);
+    const rawsCount = eventCount === state.watermark ? state.rawEventIndices.length : countIndicesBefore(state.rawEventIndices, eventCount);
+    const numericCount = eventCount === state.watermark ? state.numeric.length : countBefore(state.numeric, eventCount);
     const newest = numericCount > 0 ? state.numeric[numericCount - 1] : undefined;
     const slots = newest === undefined ? 0 : newest.shares.length;
     const bucket = newest === undefined ? 1 : newest.bucket;
@@ -1275,4 +1366,328 @@ export function buildHistory(events: readonly ObservatoryEvent[], model: Pick<Xr
         },
         () => materializeStateEvents(activeState, keptSnapshot, keptLen, traced, eventCount),
     );
+}
+
+// ------------------------------------------------------------------ explicit O(Delta E) append-watermark API
+
+export interface HistoryUpdateOptions {
+    /** Caller-owned session/recording identity. Any change triggers a clean full rebuild. */
+    session?: string | number | null;
+    /** Optional caller-tracked revision/generation. A decrease triggers a clean full rebuild. */
+    revision?: number | null;
+    /**
+     * When true, caller asserts the incoming array is an append-only prefix extension (no
+     * interior mutation strictly before `watermark`). First-event, watermark-boundary identity,
+     * length, session, model key, revision, and appended-tail ordering are still validated on
+     * every call; any mismatch cleanly triggers a full rebuild.
+     */
+    pureAppend?: boolean;
+}
+
+export interface HistoryState {
+    readonly modelKey: string;
+    readonly session: string | number | null;
+    readonly revision: number | null;
+    readonly watermark: number;
+    readonly firstEvent: ObservatoryEvent | null;
+    readonly firstEventId: string;
+    readonly watermarkEvent: ObservatoryEvent | null;
+    readonly watermarkEventId: string;
+    readonly watermarkMonoNs: number;
+    readonly watermarkSequence: number;
+    readonly lineageId: number;
+    readonly incrementalUpdates: number;
+    readonly fullRebuilds: number;
+    readonly cacheHits: number;
+    readonly _internal: IncrementalState;
+}
+
+export type HistoryUpdateMode = "rebuild" | "append" | "hit";
+
+export interface HistoryUpdateResult {
+    state: HistoryState;
+    history: ModelHistory;
+    mode: HistoryUpdateMode;
+}
+
+function advanceForwardView(
+    state: IncrementalState,
+    numericCount: number,
+    slots: number,
+    bucket: number,
+    traced: boolean,
+    eventCount: number,
+): void {
+    if (state.viewEventCount === 0 || traced !== state.viewTraced || slots !== state.viewSlots || bucket !== state.viewBucket) {
+        rebuildView(state, numericCount, slots, bucket, traced, eventCount);
+        return;
+    }
+    const prevKeptLen = state.kept.length;
+    let dirtyFrom = prevKeptLen;
+    if (prevKeptLen > 0) {
+        const lastOld = state.kept[prevKeptLen - 1]!;
+        const nowPaired = lastOld.paired && lastOld.faultsEventIndex < eventCount;
+        if (!state.lastKeptPaired && nowPaired) {
+            dirtyFrom = prevKeptLen - 1;
+            if (traced && lastOld.hasFaults) {
+                state.faultedSamples += 1;
+            }
+            state.lastKeptPaired = true;
+        }
+    }
+    for (let i = state.viewNumericCount; i < numericCount; i += 1) {
+        const r = state.numeric[i]!;
+        if (r.shares.length === slots && r.bucket === bucket) {
+            state.kept.push(r);
+            const isPaired = r.paired && r.faultsEventIndex < eventCount;
+            if (traced && isPaired && r.hasFaults) {
+                state.faultedSamples += 1;
+            }
+            state.lastKeptPaired = isPaired;
+        }
+    }
+    state.viewEventCount = eventCount;
+    state.viewNumericCount = numericCount;
+    if (state.kept.length !== prevKeptLen || dirtyFrom < prevKeptLen) {
+        updateRows(state, state.rows, dirtyFrom, slots, traced, eventCount);
+    }
+}
+
+function historyFromState(
+    internal: IncrementalState,
+    model: Pick<Xray3dModel, "key" | "layerCount">,
+    newest: RawEntry | undefined,
+    slots: number,
+    bucket: number,
+    traced: boolean,
+    eventCount: number,
+): ModelHistory {
+    const keptSnapshot = internal.kept;
+    const keptLen = keptSnapshot.length;
+    const rawsCount = internal.rawEventIndices.length;
+    return makeLazyModelHistory(
+        {
+            key: model.key,
+            slots,
+            layerBucket: bucket,
+            layerCount: newest !== undefined && newest.layerCount > 0 ? newest.layerCount : model.layerCount,
+            traced,
+            samples: keptLen,
+            faultedSamples: internal.faultedSamples,
+            skipped: rawsCount - keptLen,
+            rows: internal.rows.slice(),
+        },
+        () => materializeStateEvents(internal, keptSnapshot, keptLen, traced, eventCount),
+    );
+}
+
+/**
+ * Incremental O(Delta E) append-watermark history builder.
+ *
+ * When `events` is a verified pure append over `prev` (via `SessionStore` lineage or
+ * caller-asserted `opts.pureAppend`), only `events[prev.watermark .. events.length - 1]`
+ * are ingested and no duplicate `ingested` event array is retained or cloned.
+ *
+ * Cleanly triggers a full rebuild on any of:
+ * - missing `prev`, session change, model key change, or decreasing `revision`
+ * - array shrink / scrub-back (`events.length < prev.watermark`)
+ * - trim / eviction / first-event replacement (`events[0]` identity mismatch)
+ * - reference or identity mismatch at the watermark boundary (`events[prev.watermark - 1]`)
+ * - out-of-order event in the newly appended tail (relative to the watermark or within the tail)
+ * - untrusted plain array with any interior mutation or missing lineage proof
+ */
+export function updateHistory(
+    prev: HistoryState | null,
+    events: readonly ObservatoryEvent[],
+    model: Pick<Xray3dModel, "key" | "hardFaultTracing" | "layerCount">,
+    opts?: HistoryUpdateOptions,
+): HistoryUpdateResult {
+    const eventCount = events.length;
+    const session = opts?.session ?? null;
+    const revision = opts?.revision ?? null;
+    const pureAppend = opts?.pureAppend === true;
+    const orderedInput = isOrdered(events);
+    const inputLineage = orderedInput ? arrayLineage.get(events) : undefined;
+    const trustedStream = orderedInput || pureAppend;
+
+    if (eventCount === 0) {
+        const internal = emptyState(false);
+        const state: HistoryState = {
+            modelKey: model.key,
+            session,
+            revision,
+            watermark: 0,
+            firstEvent: null,
+            firstEventId: "",
+            watermarkEvent: null,
+            watermarkEventId: "",
+            watermarkMonoNs: 0,
+            watermarkSequence: 0,
+            lineageId: 0,
+            incrementalUpdates: prev?.incrementalUpdates ?? 0,
+            fullRebuilds: (prev?.fullRebuilds ?? 0) + 1,
+            cacheHits: prev?.cacheHits ?? 0,
+            _internal: internal,
+        };
+        return {
+            state,
+            mode: "rebuild",
+            history: {
+                key: model.key,
+                slots: 0,
+                layerBucket: 1,
+                layerCount: model.layerCount,
+                traced: false,
+                samples: 0,
+                faultedSamples: 0,
+                skipped: 0,
+                rows: [],
+                events: new Map(),
+            },
+        };
+    }
+
+    let canContinue =
+        prev !== null &&
+        prev.watermark > 0 &&
+        prev._internal.watermark === prev.watermark &&
+        prev.modelKey === model.key &&
+        prev.session === session &&
+        eventCount >= prev.watermark &&
+        (revision === null || prev.revision === null || revision >= prev.revision) &&
+        boundaryMatches(prev._internal, events);
+
+    if (canContinue && prev !== null) {
+        const lineageMismatch =
+            orderedInput &&
+            prev.lineageId !== 0 &&
+            inputLineage !== undefined &&
+            inputLineage !== prev.lineageId;
+        const lineageVerified =
+            orderedInput &&
+            inputLineage !== undefined &&
+            prev.lineageId !== 0 &&
+            inputLineage === prev.lineageId;
+        if (lineageMismatch) {
+            // Authoritative `SessionStore` lineage mismatch always forces a rebuild, even when `pureAppend` is set.
+            canContinue = false;
+        } else if (lineageVerified) {
+            // `SessionStore` proved via `isPureExtension` that `events` is an immutable pure extension.
+            canContinue = true;
+        } else if (pureAppend) {
+            if (eventCount > prev.watermark && prev.watermarkEvent !== null) {
+                canContinue = isDeltaOrdered(prev.watermarkEvent, events, prev.watermark, eventCount);
+            }
+        } else {
+            const ingested = prev._internal.ingested;
+            if (ingested === null || ingested.length !== prev.watermark) {
+                canContinue = false;
+            } else {
+                for (let i = 0; i < prev.watermark; i += 1) {
+                    if (events[i] !== ingested[i]) {
+                        canContinue = false;
+                        break;
+                    }
+                }
+                if (canContinue && eventCount > prev.watermark && prev.watermarkEvent !== null) {
+                    canContinue = isDeltaOrdered(prev.watermarkEvent, events, prev.watermark, eventCount);
+                }
+            }
+        }
+    }
+
+    let internal: IncrementalState;
+    let mode: HistoryUpdateMode;
+    let incrementalUpdates = prev?.incrementalUpdates ?? 0;
+    let fullRebuilds = prev?.fullRebuilds ?? 0;
+    let cacheHits = prev?.cacheHits ?? 0;
+    let newest: RawEntry | undefined;
+    let slots: number;
+    let bucket: number;
+    let traced: boolean;
+
+    const poisonInternal = (target: IncrementalState): void => {
+        target.watermark = -1;
+        target.firstEvent = null;
+        target.firstEventId = "";
+        target.watermarkEvent = null;
+        target.watermarkEventId = "";
+        target.lineageId = 0;
+    };
+
+    if (canContinue && prev !== null) {
+        internal = prev._internal;
+        if (eventCount === prev.watermark) {
+            mode = "hit";
+            cacheHits += 1;
+        } else {
+            try {
+                ingestRange(internal, events, model.key, prev.watermark, eventCount);
+                recordWatermark(internal, events, eventCount);
+            } catch (err) {
+                poisonInternal(internal);
+                throw err;
+            }
+            mode = "append";
+            incrementalUpdates += 1;
+        }
+    } else {
+        internal = emptyState(!trustedStream);
+        try {
+            ingestRange(internal, events, model.key, 0, eventCount);
+            recordWatermark(internal, events, eventCount);
+        } catch (err) {
+            poisonInternal(internal);
+            throw err;
+        }
+        mode = "rebuild";
+        fullRebuilds += 1;
+    }
+
+    if (orderedInput) {
+        let lid = inputLineage;
+        if (lid === undefined) {
+            lid = nextLineageId;
+            nextLineageId += 1;
+            arrayLineage.set(events, lid);
+        }
+        internal.lineageId = lid;
+    } else {
+        internal.lineageId = 0;
+    }
+
+    try {
+        const numericCount = internal.numeric.length;
+        newest = numericCount > 0 ? internal.numeric[numericCount - 1] : undefined;
+        slots = newest === undefined ? 0 : newest.shares.length;
+        bucket = newest === undefined ? 1 : newest.bucket;
+        traced = internal.firstFaultEventIndex < eventCount && !tracingOff(model.hardFaultTracing);
+        advanceForwardView(internal, numericCount, slots, bucket, traced, eventCount);
+    } catch (err) {
+        poisonInternal(internal);
+        throw err;
+    }
+
+    const state: HistoryState = {
+        modelKey: model.key,
+        session,
+        revision,
+        watermark: internal.watermark,
+        firstEvent: internal.firstEvent,
+        firstEventId: internal.firstEventId,
+        watermarkEvent: internal.watermarkEvent,
+        watermarkEventId: internal.watermarkEventId,
+        watermarkMonoNs: internal.watermarkMonoNs,
+        watermarkSequence: internal.watermarkSequence,
+        lineageId: internal.lineageId,
+        incrementalUpdates,
+        fullRebuilds,
+        cacheHits,
+        _internal: internal,
+    };
+    return {
+        state,
+        mode,
+        history: historyFromState(internal, model, newest, slots, bucket, traced, eventCount),
+    };
 }

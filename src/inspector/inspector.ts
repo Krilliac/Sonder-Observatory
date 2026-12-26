@@ -2,7 +2,15 @@ import type { ObservatoryEvent } from "../protocol/events";
 import { classifyEvent } from "../query/classify";
 import { producerInstance, samplerSettings } from "../query/attributes";
 import type { RequestSpan } from "../query/metrics";
-import { activeEventSharedPrefix, eventCopyGate, fmtCompactBytes, formatCopyGateText } from "../query/sharedPrefix";
+import {
+    MAX_SUPPORT_TILT_ABS,
+    activeEventSharedPrefix,
+    eventCplmTelemetry,
+    fmtCompactBytes,
+    formatCopyGateText,
+    formatNovelLexAlphaText,
+    formatSupportTiltText,
+} from "../query/sharedPrefix";
 import { isSyntheticProducer } from "../recording/sobs";
 import { h } from "../renderer/dom";
 import { requestReuseRows } from "../renderer/reuseCards";
@@ -163,19 +171,101 @@ export function renderInspector(
               )
             : null;
 
-    const copyGate = eventCopyGate(event);
+    const cplm = eventCplmTelemetry(event);
+    const cplmMeter = (pct: number, label: string, modifier = ""): HTMLElement => {
+        const clampedPct = Math.min(100, Math.max(0, pct));
+        return h(
+            "div",
+            {
+                class: `cplm-meter${modifier ? ` ${modifier}` : ""}`,
+                role: "meter",
+                "aria-label": label,
+                "aria-valuemin": "0",
+                "aria-valuemax": "100",
+                "aria-valuenow": clampedPct.toFixed(1),
+            },
+            h("span", { class: "cplm-meter-fill", style: `width: ${clampedPct.toFixed(2)}%` }),
+        );
+    };
+    const normalizeTilt = (tilt: number): { value: number; text: string; signed: string } => {
+        const clamped = Math.min(MAX_SUPPORT_TILT_ABS, Math.max(-MAX_SUPPORT_TILT_ABS, tilt));
+        const fixed = clamped.toFixed(3);
+        if (fixed === "-0.000" || fixed === "0.000") {
+            return { value: 0, text: "0.000", signed: "0.000" };
+        }
+        return { value: clamped, text: fixed, signed: clamped > 0 ? `+${fixed}` : fixed };
+    };
+    const cplmTiltMeter = (tilt: number): HTMLElement => {
+        const norm = normalizeTilt(tilt);
+        const halfPct = (Math.abs(norm.value) / MAX_SUPPORT_TILT_ABS) * 50;
+        const leftPct = norm.value >= 0 ? 50 : 50 - halfPct;
+        const direction = norm.value > 1e-4 ? "novel" : norm.value < -1e-4 ? "seen" : "neutral";
+        return h(
+            "div",
+            {
+                class: "cplm-meter cplm-meter-bipolar",
+                role: "meter",
+                "aria-label": "CPLM support tilt toward seen (left) or novel (right) tokens",
+                "aria-valuemin": String(-MAX_SUPPORT_TILT_ABS),
+                "aria-valuemax": String(MAX_SUPPORT_TILT_ABS),
+                "aria-valuenow": norm.text,
+            },
+            h("span", { class: "cplm-meter-midline", "aria-hidden": "true" }),
+            h("span", {
+                class: `cplm-meter-fill cplm-tilt-${direction}`,
+                style: `left: ${leftPct.toFixed(2)}%; width: ${Math.max(0, halfPct).toFixed(2)}%`,
+            }),
+        );
+    };
+    const cplmItems: Node[] = [];
+    if (cplm) {
+        if (cplm.copyGate !== null) {
+            const pct = cplm.copyGate * 100;
+            cplmItems.push(
+                h("dt", { "data-testid": "token-copy-gate-label", text: "cplm_copy_gate" }),
+                h(
+                    "dd",
+                    { class: "cplm-dd", "data-testid": "token-copy-gate-row" },
+                    h("span", { class: "mono cplm-val", text: cplm.copyGate.toFixed(3) }),
+                    cplmMeter(pct, "CPLM pointer copy gate percentage"),
+                    h("span", { class: "cplm-detail muted", text: formatCopyGateText(cplm.copyGate) }),
+                ),
+            );
+        }
+        if (cplm.novelLexAlpha !== null) {
+            const pct = cplm.novelLexAlpha * 100;
+            cplmItems.push(
+                h("dt", { "data-testid": "token-novel-lex-alpha-label", text: "cplm_novel_lex_alpha" }),
+                h(
+                    "dd",
+                    { class: "cplm-dd", "data-testid": "token-novel-lex-alpha-row" },
+                    h("span", { class: "mono cplm-val", text: cplm.novelLexAlpha.toFixed(3) }),
+                    cplmMeter(pct, "CPLM novel lexical memory blend percentage", "cplm-meter-lex"),
+                    h("span", { class: "cplm-detail muted", text: formatNovelLexAlphaText(cplm.novelLexAlpha) }),
+                ),
+            );
+        }
+        if (cplm.supportTilt !== null) {
+            const norm = normalizeTilt(cplm.supportTilt);
+            cplmItems.push(
+                h("dt", { "data-testid": "token-support-tilt-label", text: "cplm_support_tilt" }),
+                h(
+                    "dd",
+                    { class: "cplm-dd", "data-testid": "token-support-tilt-row" },
+                    h("span", { class: "mono cplm-val", text: norm.signed }),
+                    cplmTiltMeter(cplm.supportTilt),
+                    h("span", { class: "cplm-detail muted", text: formatSupportTiltText(cplm.supportTilt) }),
+                ),
+            );
+        }
+    }
     const copyGateSection =
-        copyGate !== null
+        cplmItems.length > 0
             ? h(
                   "section",
-                  { "data-testid": "token-copy-gate" },
+                  { "data-testid": "token-copy-gate", "aria-label": "CPLM token attribution" },
                   h("h3", { text: "token copy-gate attribution" }),
-                  h(
-                      "dl",
-                      { class: "kv" },
-                      h("dt", { text: "cplm_copy_gate" }),
-                      h("dd", { class: "mono", text: `${copyGate.toFixed(3)} (${formatCopyGateText(copyGate)})` }),
-                  ),
+                  h("dl", { class: "kv cplm-attribution-kv" }, ...cplmItems),
               )
             : null;
 

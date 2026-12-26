@@ -95,4 +95,172 @@ test.describe("event table + inspector", () => {
             await expect(rows.nth(i).locator("td").nth(3)).toHaveText("error");
         }
     });
+
+    test("inspector surfaces optional cplm_copy_gate, cplm_novel_lex_alpha, and cplm_support_tilt without overflow", async ({ page }) => {
+        const base = {
+            schema: "sonder.observatory.event/1",
+            session_id: "sess-cplm-e2e",
+            run_id: "run-cplm-e2e",
+            request_id: "req-cplm-e2e",
+            agent_id: null,
+            task_id: null,
+            model_instance_id: "mdl-cplm",
+            device_id: "gpu:0",
+            producer: {
+                name: "sonder-inference",
+                version: "0.3.0",
+                node_id: "node1",
+                instance_id: "si-cplm-e2e",
+                role: "inference",
+                synthetic: true,
+            },
+            sampling: { level: "standard", sampled: true },
+        };
+        const events = [
+            {
+                ...base,
+                event_id: "cplm-e2e-0",
+                sequence: 0,
+                event_type: "session.created",
+                wall_time: "2026-12-26T00:00:00.000Z",
+                mono_ns: 1_000_000,
+                request_id: null,
+                attributes: { model: "orrery-cplm-e2e", backend: "llamacpp", text_capture: "off" },
+            },
+            {
+                ...base,
+                event_id: "cplm-e2e-1",
+                sequence: 1,
+                event_type: "request.started",
+                wall_time: "2026-12-26T00:00:00.010Z",
+                mono_ns: 2_000_000,
+                attributes: { kind: "generate", prompt_tokens: 128 },
+            },
+            {
+                ...base,
+                event_id: "cplm-e2e-2",
+                sequence: 2,
+                event_type: "inference.token.generated",
+                wall_time: "2026-12-26T00:00:00.020Z",
+                mono_ns: 3_000_000,
+                attributes: {
+                    index: 0,
+                    unit: "token",
+                    count: 1,
+                    probability: 0.84,
+                    cplm_copy_gate: 0.68,
+                    cplm_novel_lex_alpha: 0.35,
+                    cplm_support_tilt: 0.625,
+                },
+            },
+            {
+                ...base,
+                event_id: "cplm-e2e-3",
+                sequence: 3,
+                event_type: "inference.token.generated",
+                wall_time: "2026-12-26T00:00:00.030Z",
+                mono_ns: 4_000_000,
+                attributes: {
+                    index: 1,
+                    unit: "token",
+                    count: 1,
+                    probability: 0.72,
+                    cplm_copy_gate: 0.25,
+                    cplm_support_tilt: -0.75,
+                },
+            },
+            {
+                ...base,
+                event_id: "cplm-e2e-4",
+                sequence: 4,
+                event_type: "inference.token.generated",
+                wall_time: "2026-12-26T00:00:00.040Z",
+                mono_ns: 5_000_000,
+                attributes: {
+                    index: 2,
+                    unit: "token",
+                    count: 1,
+                    probability: 0.91,
+                },
+            },
+        ];
+        const ndjson = events.map((e) => JSON.stringify(e)).join("\n") + "\n";
+        await page.locator("#file-input").setInputFiles({
+            name: "cplm-inspector.ndjson",
+            mimeType: "application/x-ndjson",
+            buffer: Buffer.from(ndjson, "utf8"),
+        });
+        await expect(page.locator("#cursor-label")).toContainText("5/5 events");
+        await showView(page, "Events");
+        await page.locator("#filter-text").fill("inference.token.generated");
+
+        const rows = page.locator("#table-wrap [data-testid=event-row]");
+        await expect(rows).toHaveCount(3);
+
+        // Select token with all 3 CPLM attributes.
+        await rows.nth(0).click();
+        const section = page.locator("#inspector [data-testid=token-copy-gate]");
+        await expect(section).toBeVisible();
+        await expect(section.locator("[data-testid=token-copy-gate-row]")).toContainText("0.680");
+        await expect(section.locator("[data-testid=token-novel-lex-alpha-row]")).toContainText("0.350");
+        await expect(section.locator("[data-testid=token-novel-lex-alpha-row]")).toContainText("35.0% lexical memory");
+        await expect(section.locator("[data-testid=token-support-tilt-row]")).toContainText("+0.625");
+        await expect(section.locator("[data-testid=token-support-tilt-row]")).toContainText("1.87× toward novel tokens");
+        await expect(section.locator("[role=meter]")).toHaveCount(3);
+        const meters = section.locator("[role=meter]");
+        await expect(meters.nth(0)).toHaveAttribute("aria-label", "CPLM pointer copy gate percentage");
+        await expect(meters.nth(0)).toHaveAttribute("aria-valuemin", "0");
+        await expect(meters.nth(0)).toHaveAttribute("aria-valuemax", "100");
+        await expect(meters.nth(0)).toHaveAttribute("aria-valuenow", "68.0");
+        await expect(meters.nth(1)).toHaveAttribute("aria-label", "CPLM novel lexical memory blend percentage");
+        await expect(meters.nth(1)).toHaveAttribute("aria-valuemin", "0");
+        await expect(meters.nth(1)).toHaveAttribute("aria-valuemax", "100");
+        await expect(meters.nth(1)).toHaveAttribute("aria-valuenow", "35.0");
+        await expect(meters.nth(2)).toHaveAttribute("aria-label", "CPLM support tilt toward seen (left) or novel (right) tokens");
+        await expect(meters.nth(2)).toHaveAttribute("aria-valuemin", "-2");
+        await expect(meters.nth(2)).toHaveAttribute("aria-valuemax", "2");
+        await expect(meters.nth(2)).toHaveAttribute("aria-valuenow", "0.625");
+
+        // Check zero horizontal overflow/clipping at standard (1440x900) and narrow (1024x720) widths,
+        // and confirm the @container rule collapses .cplm-attribution-kv to 1 column at <= 300px.
+        for (const vp of [
+            { width: 1440, height: 900, expectSingleCol: false },
+            { width: 1024, height: 720, expectSingleCol: true },
+        ]) {
+            await page.setViewportSize({ width: vp.width, height: vp.height });
+            const layout = await page.evaluate(() => {
+                const sec = document.querySelector("#inspector [data-testid=token-copy-gate]") as HTMLElement | null;
+                const dl = sec?.querySelector("dl") as HTMLElement | null;
+                if (!sec || !dl) return { ok: false, reason: "missing", secWidth: -1, colCount: -1 };
+                const cols = getComputedStyle(dl).gridTemplateColumns.trim().split(/\s+/).length;
+                return {
+                    ok: dl.scrollWidth <= dl.clientWidth + 1 && sec.scrollWidth <= sec.clientWidth + 1,
+                    dlScroll: dl.scrollWidth,
+                    dlClient: dl.clientWidth,
+                    secScroll: sec.scrollWidth,
+                    secClient: sec.clientWidth,
+                    secWidth: sec.clientWidth,
+                    colCount: cols,
+                };
+            });
+            expect(layout, `overflow at ${vp.width}x${vp.height}`).toMatchObject({ ok: true });
+            if (vp.expectSingleCol) {
+                expect(layout.secWidth).toBeLessThanOrEqual(300);
+                expect(layout.colCount).toBe(1);
+            } else {
+                expect(layout.colCount).toBe(2);
+            }
+        }
+
+        // Partial emission hides cplm_novel_lex_alpha cleanly and renders symmetric negative tilt odds.
+        await rows.nth(1).click();
+        await expect(section.locator("[data-testid=token-copy-gate-row]")).toContainText("0.250");
+        await expect(section.locator("[data-testid=token-novel-lex-alpha-row]")).toHaveCount(0);
+        await expect(section.locator("[data-testid=token-support-tilt-row]")).toContainText("-0.750");
+        await expect(section.locator("[data-testid=token-support-tilt-row]")).toContainText("2.12× toward seen tokens");
+
+        // Plain token without any CPLM scalars hides the section completely.
+        await rows.nth(2).click();
+        await expect(page.locator("#inspector [data-testid=token-copy-gate]")).toHaveCount(0);
+    });
 });

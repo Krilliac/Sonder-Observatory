@@ -5,8 +5,10 @@
  *    `kv_bytes_saved`, `planned_saved_kv_bytes`, `executed_saved_kv_bytes`,
  *    `coalesced_steps`, `cumulative_coalesced_agent_steps` / `fused_decode_agents`,
  *    `kv_token_reads_saved`, `kv_tile_quant` incl. `KVarN-Q8_0`),
- * 2. Optional per-token Bifocal / CPLM pointer copy-gate attribution
- *    (`cplm_copy_gate` in `[0, 1]`, pure float scalar — zero raw text or token IDs).
+ * 2. Optional per-token Bifocal / CPLM pointer attribution scalars
+ *    (`cplm_copy_gate` in `[0, 1]`, `cplm_novel_lex_alpha` in `[0, 1]`,
+ *    and `cplm_support_tilt` in `[-2, 2]` — pure finite float scalars,
+ *    zero raw text or token IDs).
  *
  * Every untrusted object read uses `Object.hasOwn` and null-prototype maps so
  * prototype keys (`__proto__`, `constructor`, `prototype`) and non-finite /
@@ -15,6 +17,9 @@
 import type { ObservatoryEvent } from "../protocol/events";
 
 export const MAX_COPY_GATE_OVERSHOOT = 1 + 1e-6;
+export const MAX_NOVEL_LEX_ALPHA_OVERSHOOT = 1 + 1e-6;
+export const MAX_SUPPORT_TILT_ABS = 2;
+export const MAX_SUPPORT_TILT_OVERSHOOT = MAX_SUPPORT_TILT_ABS + 1e-6;
 export const MAX_COALESCED_AGENTS = 4_096;
 export const MAX_SHARED_PREFIX_TOKENS = 16_777_216;
 export const MAX_KV_BYTES_SAVED = Number.MAX_SAFE_INTEGER;
@@ -114,15 +119,89 @@ export function readCopyGate(value: unknown): number | null {
     return value === 0 ? 0 : Math.min(1, value);
 }
 
+function isTokenAttributionEventType(eventType: string): boolean {
+    return eventType === "inference.token.generated" || eventType === "inference.sampling.candidates";
+}
+
 /** Reads `attributes.cplm_copy_gate` from a token or sampling-candidates event, or null. */
 export function eventCopyGate(event: Pick<ObservatoryEvent, "event_type" | "attributes">): number | null {
-    if (event.event_type !== "inference.token.generated" && event.event_type !== "inference.sampling.candidates") {
-        return null;
-    }
-    if (!isPlainRecord(event.attributes)) {
+    if (!isTokenAttributionEventType(event.event_type) || !isPlainRecord(event.attributes)) {
         return null;
     }
     return readCopyGate(ownProp(event.attributes, "cplm_copy_gate"));
+}
+
+/**
+ * Validates optional per-token `cplm_novel_lex_alpha` (`alpha_t in [0, 1]`,
+ * blend weight for disjoint novel-token lexical memory within outside mass).
+ * Allows tiny FP32 rounding overshoot up to `1 + 1e-6` (clamped to `1`),
+ * normalizes `-0` to `0`, and rejects `NaN`, `±Infinity`, negatives, and
+ * values `> 1 + 1e-6`.
+ */
+export function readNovelLexAlpha(value: unknown): number | null {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+        return null;
+    }
+    if (value < 0 || value > MAX_NOVEL_LEX_ALPHA_OVERSHOOT) {
+        return null;
+    }
+    return value === 0 ? 0 : Math.min(1, value);
+}
+
+/** Reads `attributes.cplm_novel_lex_alpha` from a token or sampling-candidates event, or null. */
+export function eventNovelLexAlpha(event: Pick<ObservatoryEvent, "event_type" | "attributes">): number | null {
+    if (!isTokenAttributionEventType(event.event_type) || !isPlainRecord(event.attributes)) {
+        return null;
+    }
+    return readNovelLexAlpha(ownProp(event.attributes, "cplm_novel_lex_alpha"));
+}
+
+/**
+ * Validates optional per-token `cplm_support_tilt` (`delta_t = 2*tanh(raw_d/2)` in `[-2, 2]`,
+ * signed log-odds tilt toward novel tokens vs previously seen context tokens).
+ * Allows tiny FP32 rounding overshoot up to `±(2 + 1e-6)` (clamped to `[-2, 2]`),
+ * normalizes `-0` to `0`, and rejects `NaN`, `±Infinity`, and out-of-range values.
+ */
+export function readSupportTilt(value: unknown): number | null {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+        return null;
+    }
+    if (value < -MAX_SUPPORT_TILT_OVERSHOOT || value > MAX_SUPPORT_TILT_OVERSHOOT) {
+        return null;
+    }
+    if (value === 0) {
+        return 0;
+    }
+    return Math.min(MAX_SUPPORT_TILT_ABS, Math.max(-MAX_SUPPORT_TILT_ABS, value));
+}
+
+/** Reads `attributes.cplm_support_tilt` from a token or sampling-candidates event, or null. */
+export function eventSupportTilt(event: Pick<ObservatoryEvent, "event_type" | "attributes">): number | null {
+    if (!isTokenAttributionEventType(event.event_type) || !isPlainRecord(event.attributes)) {
+        return null;
+    }
+    return readSupportTilt(ownProp(event.attributes, "cplm_support_tilt"));
+}
+
+/** Validated optional per-token CPLM attribution scalars (pure finite floats; zero raw text/token IDs). */
+export interface CplmTokenTelemetry {
+    copyGate: number | null;
+    novelLexAlpha: number | null;
+    supportTilt: number | null;
+}
+
+/** Reads all optional CPLM attribution scalars from a token or sampling-candidates event, or null if none are valid/present. */
+export function eventCplmTelemetry(event: Pick<ObservatoryEvent, "event_type" | "attributes">): CplmTokenTelemetry | null {
+    if (!isTokenAttributionEventType(event.event_type) || !isPlainRecord(event.attributes)) {
+        return null;
+    }
+    const copyGate = readCopyGate(ownProp(event.attributes, "cplm_copy_gate"));
+    const novelLexAlpha = readNovelLexAlpha(ownProp(event.attributes, "cplm_novel_lex_alpha"));
+    const supportTilt = readSupportTilt(ownProp(event.attributes, "cplm_support_tilt"));
+    if (copyGate === null && novelLexAlpha === null && supportTilt === null) {
+        return null;
+    }
+    return { copyGate, novelLexAlpha, supportTilt };
 }
 
 /** Validates `kv_tile_quant` against the bounded closed allowlist (`<= 32` chars, prototype-safe). */
@@ -888,4 +967,26 @@ export function formatCopyGateText(gate: number): string {
     const ptrPct = (clamped * 100).toFixed(1);
     const trunkPct = ((1 - clamped) * 100).toFixed(1);
     return `CPLM copy gate ${ptrPct}% pointer copy · ${trunkPct}% trunk vocab`;
+}
+
+/** Plain-language attribution readout for `cplm_novel_lex_alpha` (`alpha_t in [0, 1]`). */
+export function formatNovelLexAlphaText(alpha: number): string {
+    const clamped = Math.min(1, Math.max(0, alpha));
+    const memPct = (clamped * 100).toFixed(1);
+    const trunkPct = ((1 - clamped) * 100).toFixed(1);
+    return `CPLM novel lexical alpha ${memPct}% lexical memory · ${trunkPct}% trunk outside`;
+}
+
+/** Plain-language attribution readout for `cplm_support_tilt` (`delta_t in [-2, 2]`). */
+export function formatSupportTiltText(tilt: number): string {
+    const clamped = Math.min(MAX_SUPPORT_TILT_ABS, Math.max(-MAX_SUPPORT_TILT_ABS, tilt));
+    if (Math.abs(clamped) < 1e-4) {
+        return `CPLM support tilt neutral (1.00× novel-vs-seen odds)`;
+    }
+    if (clamped > 0) {
+        const odds = Math.exp(clamped);
+        return `CPLM support tilt +${clamped.toFixed(3)} log-odds (${odds.toFixed(2)}× toward novel tokens)`;
+    }
+    const towardSeenOdds = Math.exp(-clamped);
+    return `CPLM support tilt ${clamped.toFixed(3)} log-odds (${towardSeenOdds.toFixed(2)}× toward seen tokens)`;
 }

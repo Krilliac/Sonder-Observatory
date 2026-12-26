@@ -24,15 +24,23 @@ import { validateEvent } from "../../src/protocol/validate";
 import {
     MAX_COALESCED_AGENTS,
     MAX_SHARED_PREFIX_TOKENS,
+    MAX_SUPPORT_TILT_ABS,
     SharedPrefixStreamState,
     activeEventSharedPrefix,
     eventCopyGate,
+    eventCplmTelemetry,
+    eventNovelLexAlpha,
+    eventSupportTilt,
     fmtCompactBytes,
     formatCopyGateText,
+    formatNovelLexAlphaText,
     formatSharedPrefixReadout,
+    formatSupportTiltText,
     readCopyGate,
     readKvTileQuant,
+    readNovelLexAlpha,
     readSharedPrefixReport,
+    readSupportTilt,
 } from "../../src/query/sharedPrefix";
 
 const INSTANCE = "tel-wave7-1";
@@ -546,5 +554,140 @@ describe("Optional cplm_copy_gate token attribution & privacy invariants", () =>
         renderProbabilities(plainProbEl as unknown as HTMLElement, plainModel, () => undefined);
         expect(plainProbEl.byTestId("prob-copy-gate")).toBeUndefined();
         expect(plainProbEl.byTestId("prob-copy-gate-detail")).toBeUndefined();
+    });
+
+    it("validates and surfaces optional cplm_novel_lex_alpha and cplm_support_tilt alongside cplm_copy_gate in Inspector", () => {
+        // readNovelLexAlpha bounds: [0, 1] with tiny FP32 overshoot clamp and -0 normalization:
+        expect(Object.is(readNovelLexAlpha(-0), 0)).toBe(true);
+        expect(readNovelLexAlpha(0)).toBe(0);
+        expect(readNovelLexAlpha(0.35)).toBe(0.35);
+        expect(readNovelLexAlpha(1)).toBe(1);
+        expect(readNovelLexAlpha(1 + 5e-7)).toBe(1);
+        for (const bad of [-1e-7, -0.5, 1.0001, 2, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, "0.3", true, null, undefined, {}]) {
+            expect(readNovelLexAlpha(bad), String(bad)).toBeNull();
+        }
+
+        // readSupportTilt bounds: [-2, 2] with tiny FP32 overshoot clamp and -0 normalization:
+        expect(Object.is(readSupportTilt(-0), 0)).toBe(true);
+        expect(readSupportTilt(-MAX_SUPPORT_TILT_ABS)).toBe(-2);
+        expect(readSupportTilt(-MAX_SUPPORT_TILT_ABS - 5e-7)).toBe(-2);
+        expect(readSupportTilt(-0.75)).toBe(-0.75);
+        expect(readSupportTilt(0)).toBe(0);
+        expect(readSupportTilt(0.75)).toBe(0.75);
+        expect(readSupportTilt(MAX_SUPPORT_TILT_ABS)).toBe(2);
+        expect(readSupportTilt(MAX_SUPPORT_TILT_ABS + 5e-7)).toBe(2);
+        for (const bad of [-2.0001, 2.0001, 3, -5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, "0.5", true, null, undefined, {}]) {
+            expect(readSupportTilt(bad), String(bad)).toBeNull();
+        }
+
+        // Event type gate and prototype-pollution safety:
+        expect(eventNovelLexAlpha(ev(0, "kv.usage", { cplm_novel_lex_alpha: 0.4 }))).toBeNull();
+        expect(eventSupportTilt(ev(0, "kv.usage", { cplm_support_tilt: 0.4 }))).toBeNull();
+        const proto = Object.create({ cplm_copy_gate: 0.5, cplm_novel_lex_alpha: 0.4, cplm_support_tilt: 0.6 }) as Record<string, unknown>;
+        expect(eventCplmTelemetry(ev(1, "inference.token.generated", proto))).toBeNull();
+
+        // Plain-language formatting checks:
+        expect(formatNovelLexAlphaText(0.35)).toBe("CPLM novel lexical alpha 35.0% lexical memory · 65.0% trunk outside");
+        expect(formatSupportTiltText(0)).toBe("CPLM support tilt neutral (1.00× novel-vs-seen odds)");
+        expect(formatSupportTiltText(0.5)).toBe("CPLM support tilt +0.500 log-odds (1.65× toward novel tokens)");
+        expect(formatSupportTiltText(-0.5)).toBe("CPLM support tilt -0.500 log-odds (1.65× toward seen tokens)");
+
+        // All three present on inference.token.generated:
+        const fullEv = ev(
+            10,
+            "inference.token.generated",
+            {
+                index: 0,
+                unit: "token",
+                count: 1,
+                probability: 0.78,
+                cplm_copy_gate: 0.625,
+                cplm_novel_lex_alpha: 0.35,
+                cplm_support_tilt: 0.5,
+                text: "SECRET_NEVER_SHOWN",
+            },
+            { requestId: "req-cplm-full" },
+        );
+        expect(eventCplmTelemetry(fullEv)).toEqual({
+            copyGate: 0.625,
+            novelLexAlpha: 0.35,
+            supportTilt: 0.5,
+        });
+        const fullRoot = new FakeElement("div");
+        fullRoot.replaceChildren(
+            ...(renderInspector(fullEv, [fullEv], {
+                relativeTime: () => "+10ms",
+                onSelect: () => undefined,
+                onClose: () => undefined,
+            }) as unknown as FakeNode[]),
+        );
+        const fullSection = fullRoot.byTestId("token-copy-gate")!;
+        expect(fullSection).toBeDefined();
+        expect(fullSection.textContent).not.toContain("SECRET_NEVER_SHOWN");
+        expect(fullSection.byTestId("token-copy-gate-row")?.textContent).toContain("0.625");
+        expect(fullSection.byTestId("token-novel-lex-alpha-row")?.textContent).toContain("0.350");
+        expect(fullSection.byTestId("token-novel-lex-alpha-row")?.textContent).toContain("35.0% lexical memory");
+        expect(fullSection.byTestId("token-support-tilt-row")?.textContent).toContain("+0.500");
+        expect(fullSection.byTestId("token-support-tilt-row")?.textContent).toContain("1.65× toward novel tokens");
+        const meters = fullSection.findAll((el) => el.getAttribute("role") === "meter");
+        expect(meters).toHaveLength(3);
+        expect(meters[0]!.getAttribute("aria-label")).toBe("CPLM pointer copy gate percentage");
+        expect(meters[0]!.getAttribute("aria-valuemin")).toBe("0");
+        expect(meters[0]!.getAttribute("aria-valuemax")).toBe("100");
+        expect(meters[0]!.getAttribute("aria-valuenow")).toBe("62.5");
+        expect(meters[1]!.getAttribute("aria-label")).toBe("CPLM novel lexical memory blend percentage");
+        expect(meters[1]!.getAttribute("aria-valuemin")).toBe("0");
+        expect(meters[1]!.getAttribute("aria-valuemax")).toBe("100");
+        expect(meters[1]!.getAttribute("aria-valuenow")).toBe("35.0");
+        expect(meters[2]!.getAttribute("aria-label")).toBe("CPLM support tilt toward seen (left) or novel (right) tokens");
+        expect(meters[2]!.getAttribute("aria-valuemin")).toBe("-2");
+        expect(meters[2]!.getAttribute("aria-valuemax")).toBe("2");
+        expect(meters[2]!.getAttribute("aria-valuenow")).toBe("0.500");
+
+        // Tiny negative tilt normalizing to -0.000 must display as 0.000 (never -0.000).
+        const tinyNegEv = ev(13, "inference.token.generated", { index: 3, unit: "token", count: 1, cplm_support_tilt: -1e-6 });
+        const tinyNegRoot = new FakeElement("div");
+        tinyNegRoot.replaceChildren(
+            ...(renderInspector(tinyNegEv, [tinyNegEv], {
+                relativeTime: () => "+13ms",
+                onSelect: () => undefined,
+                onClose: () => undefined,
+            }) as unknown as FakeNode[]),
+        );
+        expect(tinyNegRoot.byTestId("token-support-tilt-row")?.textContent).not.toContain("-0.000");
+        expect(tinyNegRoot.byTestId("token-support-tilt-row")?.findAll((el) => el.getAttribute("role") === "meter")[0]?.getAttribute("aria-valuenow")).toBe("0.000");
+
+        // Partial emission (only cplm_novel_lex_alpha) + negative/invalid sibling ignored cleanly:
+        const partialEv = ev(11, "inference.sampling.candidates", {
+            index: 1,
+            cplm_copy_gate: Number.NaN,
+            cplm_novel_lex_alpha: 0.2,
+            cplm_support_tilt: 9.9,
+        });
+        const partialRoot = new FakeElement("div");
+        partialRoot.replaceChildren(
+            ...(renderInspector(partialEv, [partialEv], {
+                relativeTime: () => "+11ms",
+                onSelect: () => undefined,
+                onClose: () => undefined,
+            }) as unknown as FakeNode[]),
+        );
+        const partialSection = partialRoot.byTestId("token-copy-gate")!;
+        expect(partialSection).toBeDefined();
+        expect(partialSection.byTestId("token-copy-gate-row")).toBeUndefined();
+        expect(partialSection.byTestId("token-novel-lex-alpha-row")?.textContent).toContain("0.200");
+        expect(partialSection.byTestId("token-support-tilt-row")).toBeUndefined();
+
+        // Completely absent when none emitted or all out of range:
+        const absentEv = ev(12, "inference.token.generated", { index: 2, unit: "token", count: 1, probability: 0.5 });
+        const absentRoot = new FakeElement("div");
+        absentRoot.replaceChildren(
+            ...(renderInspector(absentEv, [absentEv], {
+                relativeTime: () => "+12ms",
+                onSelect: () => undefined,
+                onClose: () => undefined,
+            }) as unknown as FakeNode[]),
+        );
+        expect(absentRoot.byTestId("token-copy-gate")).toBeUndefined();
     });
 });

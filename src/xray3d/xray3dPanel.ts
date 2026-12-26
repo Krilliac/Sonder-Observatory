@@ -24,7 +24,7 @@ import { fmtBytes, xrayMappingSuffix, xrayMappingTitle, type XrayGpuAdapter } fr
 // The tone classes (.xray-cold ... .xray-full) of the flat Memory panel colour the legend and the table here too.
 import "../xray/xray.css";
 import { layoutKey, layoutModel, layoutModels, layoutModelsKey, type Bounds, type MemoryLayout } from "./layout";
-import { buildHistory, historySlotLayers, type ModelHistory, type Xray3dView3d } from "./history";
+import { historySlotLayers, updateHistory, type HistoryState, type ModelHistory, type Xray3dView3d } from "./history";
 import { layoutHistory, type HistoryLayout } from "./historyLayout";
 import type { Xray3dHistoryHook } from "./historyHook";
 import { HistoryTable, rowId } from "./historyTable";
@@ -875,6 +875,7 @@ export class Xray3dPanel {
             this.selected = byName(this.selected);
             this.histCache = null;
             this.histFor = "";
+            this.histState = null;
         }
         try {
             this.view = buildXray3dView(input.visible);
@@ -1253,10 +1254,19 @@ export class Xray3dPanel {
             const firstId = this.firstEventIdentity(this.firstVisible);
             const key = `${this.renderSession}|${firstId}|${this.stamp ?? ""}|${model.key}|${this.visible.length}`;
             if (key !== this.histFor || this.histCache === null) {
-                const built = buildHistory(this.visible, model);
-                const layout = layoutHistory(built);
-                this.histCache = { history: built, layout };
-                this.histFor = key;
+                try {
+                    const updated = updateHistory(this.histState, this.visible, model, {
+                        session: this.renderSession,
+                    });
+                    const built = updated.history;
+                    const layout = layoutHistory(built);
+                    this.histState = updated.state;
+                    this.histCache = { history: built, layout };
+                    this.histFor = key;
+                } catch (err) {
+                    this.histState = null;
+                    throw err;
+                }
             }
             if (this.histCache.history.rows.length === 0) {
                 disabled = "no-samples";
@@ -1270,6 +1280,7 @@ export class Xray3dPanel {
     }
 
     private histCache: { history: ModelHistory; layout: HistoryLayout } | null = null;
+    private histState: HistoryState | null = null;
 
     /**
      * The "View" control at the cursor: which option is shown, why History is disabled (the line under the control,
