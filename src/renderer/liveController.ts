@@ -184,6 +184,16 @@ export class LiveController {
         });
     }
 
+    /** Registers a live panel repaint callback on the shared coalesced sink owner. */
+    mountPanel(bit: number, paint: (now: number) => void): void {
+        this.manager.mountPanel?.(bit, paint);
+    }
+
+    /** Unregisters a live panel repaint callback so removed panels clear state and never fire post-unmount. */
+    unmountPanel(bit: number): void {
+        this.manager.unmountPanel?.(bit);
+    }
+
     /** Flushes any queued live coalescer events synchronously before cursor/export/state reads. */
     flushBeforeRead(): void {
         this.manager.flushBeforeRead?.();
@@ -496,7 +506,13 @@ export class LiveController {
                                   ? `p:${d.batchPlanner.plannedSteps ?? ""}/${d.batchPlanner.floorBoundSteps ?? ""}/${d.batchPlanner.retrySteps ?? ""}/${d.batchPlanner.abortedPlans ?? ""}`
                                   : "",
                               d.cplm
-                                  ? `c:${d.cplm.totalTouchedVocab ?? ""}/${d.cplm.maxTouchedVocab ?? ""}/${d.cplm.lastTouchedVocab ?? ""}/${d.cplm.lexReceiptSha256 ?? ""}`
+                                  ? `c:${d.cplm.totalTouchedVocab ?? ""}/${d.cplm.maxTouchedVocab ?? ""}/${d.cplm.lastTouchedVocab ?? ""}/${d.cplm.lexReceiptSha256 ?? ""}/${d.cplm.richgateActive ?? ""}/${d.cplm.richgateSchema ?? ""}`
+                                  : "",
+                              d.moeRoutingTelemetry
+                                  ? `m:${d.moeRoutingTelemetry.offloadActive}/${d.moeRoutingTelemetry.totalRoutes ?? ""}/${d.moeRoutingTelemetry.hitRate ?? ""}/${d.moeRoutingTelemetry.transferCount ?? ""}/${d.moeRoutingTelemetry.transferBytes ?? ""}/${d.moeRoutingTelemetry.transferWaitMs ?? ""}`
+                                  : "",
+                              d.preemption
+                                  ? `pr:${d.preemption.activePreemptions ?? ""}/${d.preemption.preemptionSpills ?? ""}/${d.preemption.preemptionRecomputes ?? ""}/${d.preemption.preemptionBudgetExceeded ?? ""}/${d.preemption.preemptionRequeueLimitHits ?? ""}/${d.preemption.preemptionProtectedBypasses ?? ""}/${d.preemption.lastPreemptionUsedSpill ?? ""}/${d.preemption.lastPreemptionSpillCostUs ?? ""}/${d.preemption.lastPreemptionRecomputeCostUs ?? ""}`
                                   : "",
                           ]
                               .filter(Boolean)
@@ -518,7 +534,36 @@ export class LiveController {
                 return `${k}:fresh/${s.active}/${s.kv?.totalBlocks}/${s.kv?.freeBlocks}/${s.kv?.pinnedBlocks}/${pre}`;
             })
             .join(";");
-        return { map, levels, schedulers, stamp: `${stamp}|${[...levels.entries()].map(([k, v]) => `${k}=${v}`).join(";")}|${kvStamp}` };
+        const healthExtraStamp = this.activeConnections
+            .map((c) => {
+                const h = c.health;
+                if (!h) {
+                    return "";
+                }
+                const inst = trimNonEmpty(c.identity?.instance_id);
+                if (!inst || !instanceMatches(h.instanceId, inst)) {
+                    return "";
+                }
+                const kvCap = h.residency?.dynamicKvCapacity;
+                const ts = h.taskScheduleSummary;
+                return [
+                    kvCap
+                        ? `kv:${kvCap.usedBlocks ?? ""}/${kvCap.totalBlocks ?? ""}/${kvCap.freeBlocks ?? ""}/${kvCap.budgetBytes ?? ""}/${kvCap.overBudgetBlocks ?? ""}/${kvCap.resizeCount ?? ""}`
+                        : "",
+                    h.devicePolicy ? `dp:${h.devicePolicy}` : "",
+                    ts ? `ts:${ts.readyCount}/${ts.blockedCount}/${ts.batchCount}/${ts.maxFanout}/${ts.scheduleDigest}` : "",
+                ]
+                    .filter(Boolean)
+                    .join(",");
+            })
+            .filter(Boolean)
+            .join(";");
+        return {
+            map,
+            levels,
+            schedulers,
+            stamp: `${stamp}|${[...levels.entries()].map(([k, v]) => `${k}=${v}`).join(";")}|${kvStamp}${healthExtraStamp ? `|${healthExtraStamp}` : ""}`,
+        };
     }
 
     /** Active live node hardware & residency snapshots for Overview and live panels. */
@@ -549,7 +594,35 @@ export class LiveController {
         return {
             map,
             stamp: [...map.entries()]
-                .map(([k, n]) => `${k}:${n.gpus.length}:${n.combinedGpuVramMib ?? ""}:${n.models.length}:${n.gpuPool?.hybridVulkanPoolAvailable ?? ""}`)
+                .map(([k, n]) => {
+                    const gpus = n.gpus
+                        .map(
+                            (g) =>
+                                `${g.id}/${g.name}/${g.isIntegratedUma ?? ""}/${g.effectiveVramMib ?? ""}/${g.effectiveFreeVramMib ?? ""}/${g.dedicatedTotalMib ?? ""}/${g.sharedTotalMib ?? ""}/${g.backendHint ?? ""}`,
+                        )
+                        .join(",");
+                    const pool = n.gpuPool
+                        ? `${n.gpuPool.discreteGpuCount ?? ""}/${n.gpuPool.integratedUmaGpuCount ?? ""}/${n.gpuPool.combinedGpuVramMib ?? ""}/${n.gpuPool.combinedFreeGpuVramMib ?? ""}/${n.gpuPool.hybridVulkanPoolAvailable ?? ""}/${n.gpuPool.llamaArgDevice ?? ""}/${n.gpuPool.recommendedDevices.join("+")}`
+                        : "";
+                    const models = n.models.map((m) => `${m.id}@${m.backend ?? ""}`).join(",");
+                    const backends = n.backends.map((b) => `${b.name}:${b.available ?? ""}:${b.capabilities.join("+")}`).join(",");
+                    const caps = Object.entries(n.capabilities)
+                        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+                        .map(([ck, cv]) => `${ck}=${cv ? 1 : 0}`)
+                        .join(",");
+                    const warmup = n.warmup
+                        ? `${n.warmup.state}:${n.warmup.attempted ? 1 : 0}:${n.warmup.errorCategory ?? ""}:${n.warmup.targetCount ?? ""}:${n.warmup.targets.join("+")}`
+                        : "";
+                    const kvCap = n.residency?.dynamicKvCapacity;
+                    const kv = kvCap
+                        ? `${kvCap.usedBlocks ?? ""}/${kvCap.totalBlocks ?? ""}/${kvCap.freeBlocks ?? ""}/${kvCap.budgetBytes ?? ""}/${kvCap.overBudgetBlocks ?? ""}/${kvCap.resizeCount ?? ""}`
+                        : "";
+                    const dp = n.devicePolicy ?? "";
+                    const ts = n.taskScheduleSummary
+                        ? `${n.taskScheduleSummary.readyCount}/${n.taskScheduleSummary.blockedCount}/${n.taskScheduleSummary.batchCount}/${n.taskScheduleSummary.maxFanout}/${n.taskScheduleSummary.scheduleDigest}`
+                        : "";
+                    return `${k}|${n.nodeId ?? ""}|${n.platform ?? ""}|${n.version ?? ""}|${n.synthetic ? 1 : 0}|${n.combinedGpuVramMib ?? ""}|${gpus}|${pool}|${models}|${backends}|${caps}|${warmup}|${kv}|${dp}|${ts}`;
+                })
                 .join(";"),
         };
     }

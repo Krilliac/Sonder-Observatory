@@ -9,6 +9,8 @@
  * closes it, and focus returns to the control that opened it.
  */
 import { EXPORT_FORMAT_IDS, EXPORT_FORMATS, type ExportFormat } from "../export/save";
+import type { ObservatoryEvent } from "../protocol/events";
+import { EventFilterIndex, type EventFilterRange } from "../query/eventFilterIndex";
 import { h } from "./dom";
 
 export type ExportScope = "session" | "view";
@@ -29,11 +31,18 @@ const FORMAT_HELP: Record<ExportFormat, string> = {
     sobs: "the selected events as a recording that Observatory can open",
 };
 
+export interface ExportPreviewSource {
+    events: readonly ObservatoryEvent[];
+    range: EventFilterRange;
+}
+
 export class ExportDialog {
     readonly element: HTMLDialogElement;
     private readonly formatInputs: HTMLInputElement[];
     private readonly scopeInputs: HTMLInputElement[];
     private readonly viewHint: HTMLElement;
+    private previewIndex: EventFilterIndex | null = null;
+    private lastPreviewCount: number | null = null;
     private returnFocus: HTMLElement | null = null;
 
     constructor(doc: Document, private readonly options: ExportDialogOptions) {
@@ -102,12 +111,31 @@ export class ExportDialog {
         return this.element.open;
     }
 
+    /** Most recent zero-allocation preview count for the "Current view" range, or null when closed. */
+    get currentPreviewCount(): number | null {
+        return this.lastPreviewCount;
+    }
+
+    /** Computes the selected export count without materializing an event array. */
+    previewCount(events: readonly ObservatoryEvent[], range: EventFilterRange = {}): number {
+        const index = (this.previewIndex ??= new EventFilterIndex());
+        const count = index.selectRange(events, range);
+        this.lastPreviewCount = count;
+        return count;
+    }
+
     /** Opens the dialog; `viewDescription` explains what "Current view" covers right now. */
-    open(viewDescription: string): void {
+    open(viewDescription: string, preview?: ExportPreviewSource): void {
         if (this.element.open) {
             return;
         }
-        this.viewHint.textContent = viewDescription;
+        if (preview) {
+            const count = this.previewCount(preview.events, preview.range);
+            this.viewHint.textContent = `${viewDescription} (${count} matching event${count === 1 ? "" : "s"}).`;
+        } else {
+            this.lastPreviewCount = null;
+            this.viewHint.textContent = viewDescription;
+        }
         const active = this.element.ownerDocument.activeElement;
         this.returnFocus = active instanceof HTMLElement ? active : null;
         this.element.showModal();
@@ -119,8 +147,19 @@ export class ExportDialog {
             return;
         }
         this.element.close();
+        this.releasePreview();
         this.returnFocus?.focus();
         this.returnFocus = null;
+    }
+
+    /** Releases the owned preview filter index cleanly when its UI owner closes or unmounts. */
+    dispose(): void {
+        this.releasePreview();
+    }
+
+    private releasePreview(): void {
+        this.previewIndex = null;
+        this.lastPreviewCount = null;
     }
 
     choice(): ExportChoice {

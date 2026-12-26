@@ -612,6 +612,7 @@ export class LiveConnectionManager {
     private readonly stoppingClients = new Set<LiveIngestClient>();
     private readonly listeners = new Set<(connections: readonly ProducerConnection[]) => void>();
     private coalescedSink: CoalescedLiveSinkHandle | null = null;
+    private readonly mountedPanels = new Map<number, (now: number) => void>();
     private counter = 0;
 
     constructor(store: SessionStore, options: LiveConnectionManagerOptions = {}) {
@@ -622,6 +623,18 @@ export class LiveConnectionManager {
     /** Active frame coalescer when `coalesceFrames` is enabled, or null in direct-append mode. */
     get frameCoalescer(): CoalescedLiveSinkHandle["coalescer"] | null {
         return this.coalescedSink?.coalescer ?? null;
+    }
+
+    /** Registers a live panel repaint callback for one dirty-subsystem bit. */
+    mountPanel(bit: number, paint: (now: number) => void): void {
+        this.mountedPanels.set(bit, paint);
+        this.coalescedSink?.mountPanel(bit, paint);
+    }
+
+    /** Unregisters a live panel repaint callback and clears its dirty/pause/failure state. */
+    unmountPanel(bit: number): void {
+        this.mountedPanels.delete(bit);
+        this.coalescedSink?.unmountPanel(bit);
     }
 
     /** Drains every owned client's buffer synchronously, then flushes queued coalesced live events into `store`. */
@@ -669,6 +682,9 @@ export class LiveConnectionManager {
             maxBatch: this.options.maxBatch,
             maxPendingBytes: this.options.maxPendingBytes,
         });
+        for (const [bit, paint] of this.mountedPanels) {
+            handle.mountPanel(bit, paint);
+        }
         this.coalescedSink = handle;
         return handle;
     }
@@ -679,6 +695,9 @@ export class LiveConnectionManager {
         }
         const sink = this.coalescedSink;
         this.coalescedSink = null;
+        for (const bit of this.mountedPanels.keys()) {
+            sink.unmountPanel(bit);
+        }
         sink.close();
     }
 

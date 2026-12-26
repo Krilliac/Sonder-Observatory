@@ -229,7 +229,9 @@ async function readChunk(
 /**
  * Reads a whole entry in chunks (up to 16 MiB per IPC read), up to `maxBytes`
  * in total (default MAX_RECORDING_BYTES; past it the read stops with an error).
- * Enforces `maxBytes` across IPC by requesting at most `maxBytes - total + 1`.
+ * Enforces `maxBytes` across IPC by requesting at most `maxBytes - total`
+ * bytes per read, issuing a 1-byte overflow-detection read only after prior
+ * reads have exactly filled `maxBytes`.
  * `entry` is omitted for file grants.
  */
 export async function readRecordingEntry(grant: string, entry?: string, maxBytes = MAX_RECORDING_BYTES): Promise<Uint8Array> {
@@ -239,7 +241,7 @@ export async function readRecordingEntry(grant: string, entry?: string, maxBytes
     const parts: Uint8Array[] = [];
     let total = 0;
     for (let offset = 0; ; ) {
-        const requestBytes = Math.min(CHUNK_BYTES, Math.max(1, maxBytes - total + 1));
+        const requestBytes = Math.min(CHUNK_BYTES, Math.max(1, maxBytes - total));
         const buf = await readChunk(grant, entry, offset, requestBytes);
         total += buf.byteLength;
         if (total > maxBytes) {

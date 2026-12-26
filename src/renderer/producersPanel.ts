@@ -504,7 +504,112 @@ export function producerBackendDiagnostics(c: ProducerConnection): [string, stri
             } else if (cplm.lexReceiptSha256 !== null) {
                 rows.push([`${prefix}CPLM receipt`, `${cplm.lexReceiptSha256.slice(0, 12)}…`]);
             }
+            if (cplm.richgateActive === true || cplm.richgateSchema != null) {
+                const label = cplm.richgateSchema
+                    ? cplm.richgateSchema.includes("10f")
+                        ? "10f_noc3"
+                        : "6f"
+                    : "active";
+                const state = cplm.richgateActive === false ? `off (${label})` : label;
+                rows.push([`${prefix}richgate`, state]);
+            }
         }
+        const moe = d.moeRoutingTelemetry;
+        if (moe) {
+            const parts: string[] = [];
+            parts.push(moe.offloadActive ? "offload on" : "offload off");
+            if (moe.hitRate !== null) {
+                parts.push(`${Math.round(moe.hitRate * 1000) / 10}% hit`);
+            }
+            if (moe.totalRoutes !== null) {
+                parts.push(`${moe.totalRoutes} routes`);
+            }
+            if (moe.transferCount !== null) {
+                const bytes = moe.transferBytes !== null ? ` (${fmtBytes(moe.transferBytes)})` : "";
+                parts.push(`${moe.transferCount} xfer${bytes}`);
+            } else if (moe.transferBytes !== null) {
+                parts.push(fmtBytes(moe.transferBytes));
+            }
+            if (moe.transferWaitMs !== null) {
+                parts.push(`wait ${Math.round(moe.transferWaitMs * 10) / 10}ms`);
+            }
+            rows.push([`${prefix}MoE routing`, parts.join(" · ")]);
+        }
+        const pre = d.preemption;
+        if (pre) {
+            const parts: string[] = [];
+            if (pre.activePreemptions !== null) {
+                parts.push(`${pre.activePreemptions} active`);
+            }
+            if (pre.preemptionSpills !== null) {
+                parts.push(`${pre.preemptionSpills} spills`);
+            }
+            if (pre.preemptionRecomputes !== null) {
+                parts.push(`${pre.preemptionRecomputes} recomputes`);
+            }
+            if (pre.preemptionBudgetExceeded !== null && pre.preemptionBudgetExceeded > 0) {
+                parts.push(`${pre.preemptionBudgetExceeded} budget exceeded`);
+            }
+            if (pre.preemptionRequeueLimitHits !== null && pre.preemptionRequeueLimitHits > 0) {
+                parts.push(`${pre.preemptionRequeueLimitHits} requeue cap`);
+            }
+            if (pre.preemptionProtectedBypasses !== null && pre.preemptionProtectedBypasses > 0) {
+                parts.push(`${pre.preemptionProtectedBypasses} protected bypass`);
+            }
+            if (pre.lastPreemptionUsedSpill !== null) {
+                const cost = pre.lastPreemptionUsedSpill
+                    ? pre.lastPreemptionSpillCostUs
+                    : pre.lastPreemptionRecomputeCostUs;
+                const mode = pre.lastPreemptionUsedSpill ? "spill" : "recompute";
+                parts.push(cost !== null ? `last ${mode} ${Math.round(cost)}µs` : `last ${mode}`);
+            } else if (pre.lastPreemptionSpillCostUs !== null || pre.lastPreemptionRecomputeCostUs !== null) {
+                const costParts: string[] = [];
+                if (pre.lastPreemptionSpillCostUs !== null) {
+                    costParts.push(`spill ${Math.round(pre.lastPreemptionSpillCostUs)}µs`);
+                }
+                if (pre.lastPreemptionRecomputeCostUs !== null) {
+                    costParts.push(`recompute ${Math.round(pre.lastPreemptionRecomputeCostUs)}µs`);
+                }
+                parts.push(`last ${costParts.join("/")}`);
+            }
+            if (parts.length > 0) {
+                rows.push([`${prefix}phys preempt`, parts.join(" · ")]);
+            }
+        }
+    }
+    const kvCap = health.residency?.dynamicKvCapacity;
+    if (kvCap) {
+        const parts: string[] = [];
+        if (kvCap.usedBlocks !== null && kvCap.totalBlocks !== null) {
+            parts.push(`${kvCap.usedBlocks}/${kvCap.totalBlocks} blocks`);
+        } else if (kvCap.totalBlocks !== null) {
+            parts.push(`${kvCap.totalBlocks} blocks`);
+        }
+        if (kvCap.freeBlocks !== null) {
+            parts.push(`${kvCap.freeBlocks} free`);
+        }
+        if (kvCap.budgetBytes !== null) {
+            parts.push(fmtBytes(kvCap.budgetBytes));
+        }
+        if (kvCap.overBudgetBlocks !== null && kvCap.overBudgetBlocks > 0) {
+            parts.push(`${kvCap.overBudgetBlocks} over budget`);
+        }
+        if (kvCap.resizeCount !== null && kvCap.resizeCount > 0) {
+            parts.push(`${kvCap.resizeCount} resizes`);
+        }
+        if (parts.length > 0) {
+            rows.push(["KV capacity", parts.join(" · ")]);
+        }
+    }
+    if (health.devicePolicy) {
+        rows.push(["device policy", health.devicePolicy]);
+    }
+    const sched = health.taskScheduleSummary;
+    if (sched) {
+        rows.push([
+            "task schedule",
+            `${sched.readyCount} ready · ${sched.blockedCount} blocked · ${sched.batchCount} batches · fanout ${sched.maxFanout} · ${sched.scheduleDigest.slice(0, 12)}…`,
+        ]);
     }
     const preemptions = health.scheduler?.counters?.preemptions;
     if (preemptions && preemptions.size > 0) {

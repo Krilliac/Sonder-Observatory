@@ -69,6 +69,7 @@ export class DesktopIntegration {
     private status: HTMLElement | null = null;
     private recent: HTMLSelectElement | null = null;
     private recentItems = new Map<string, RecentRecording>();
+    private previewEpoch = 0;
 
     constructor(
         private readonly host: RecordingHost,
@@ -107,45 +108,78 @@ export class DesktopIntegration {
         if (!this.api.previewRecordingManifest) {
             return null;
         }
+        const epoch = ++this.previewEpoch;
         try {
             const preview = await this.api.previewRecordingManifest(grant);
-            this.applyManifestPreview(preview);
+            if (epoch === this.previewEpoch) {
+                this.applyManifestPreview(preview);
+            }
             return preview;
         } catch (err) {
-            this.setStatus(`manifest preview unavailable: ${errorText(err)}`);
+            if (epoch === this.previewEpoch) {
+                this.setStatus(`manifest preview unavailable: ${errorText(err)}`);
+            }
             return null;
         }
     }
 
     /** Load a recording through the native dialog (desktop only). */
     async openNative(folder = false): Promise<void> {
+        const epoch = ++this.previewEpoch;
         if (folder) {
             this.setStatus("");
-            await this.run(() => this.api.openRecordingNative(true, { onPreview: (p) => this.applyManifestPreview(p) }), false);
+            await this.run(
+                () =>
+                    this.api.openRecordingNative(true, {
+                        onPreview: (p) => {
+                            if (epoch === this.previewEpoch) {
+                                this.applyManifestPreview(p);
+                            }
+                        },
+                    }),
+                false,
+                epoch,
+            );
             return;
         }
-        await this.run(() => this.api.openRecordingNative());
+        await this.run(() => this.api.openRecordingNative(), true, epoch);
     }
 
     async openRecent(id: string): Promise<void> {
+        const epoch = ++this.previewEpoch;
         if (id === RECENT_CLEAR) {
-            await this.run(async () => {
-                await this.api.clearRecentRecordings();
-                return null;
-            });
+            await this.run(
+                async () => {
+                    await this.api.clearRecentRecordings();
+                    return null;
+                },
+                true,
+                epoch,
+            );
             return;
         }
         if (id !== RECENT_PLACEHOLDER) {
             if (this.recentItems.get(id)?.kind === "file") {
-                await this.run(() => this.api.openRecentRecordingText(id));
+                await this.run(() => this.api.openRecentRecordingText(id), true, epoch);
             } else {
                 this.setStatus("");
-                await this.run(() => this.api.openRecentRecordingText(id, { onPreview: (p) => this.applyManifestPreview(p) }), false);
+                await this.run(
+                    () =>
+                        this.api.openRecentRecordingText(id, {
+                            onPreview: (p) => {
+                                if (epoch === this.previewEpoch) {
+                                    this.applyManifestPreview(p);
+                                }
+                            },
+                        }),
+                    false,
+                    epoch,
+                );
             }
         }
     }
 
-    async refreshRecent(): Promise<void> {
+    async refreshRecent(epoch = this.previewEpoch): Promise<void> {
         if (!this.recent) {
             return;
         }
@@ -153,7 +187,12 @@ export class DesktopIntegration {
         try {
             items = await this.api.listRecentRecordings();
         } catch (err) {
-            this.setStatus(`recent recordings unavailable: ${errorText(err)}`);
+            if (epoch === this.previewEpoch) {
+                this.setStatus(`recent recordings unavailable: ${errorText(err)}`);
+            }
+        }
+        if (epoch !== this.previewEpoch) {
+            return;
         }
         this.recentItems = new Map(items.map((item) => [item.id, item]));
         this.recent.replaceChildren(
@@ -170,9 +209,10 @@ export class DesktopIntegration {
     }
 
     private async applyLaunch(): Promise<void> {
+        const launchEpoch = this.previewEpoch;
         try {
             const info = await this.api.getLaunchInfo();
-            if (!info) {
+            if (!info || launchEpoch !== this.previewEpoch) {
                 return;
             }
             if (info.warnings.length > 0) {
@@ -181,20 +221,34 @@ export class DesktopIntegration {
             const open = info.open;
             const producers = launchProducers(info);
             if (open) {
+                const epoch = ++this.previewEpoch;
                 if (producers.length > 0) {
                     // One source at a time: the recording wins over --connect.
                     this.setStatus([...info.warnings, "--open and --connect both given; opened the recording"].join(" · "));
                 }
                 if (open.kind === "folder") {
-                    await this.run(() => this.api.readGrantText(open, { onPreview: (p) => this.applyManifestPreview(p) }), false);
+                    await this.run(
+                        () =>
+                            this.api.readGrantText(open, {
+                                onPreview: (p) => {
+                                    if (epoch === this.previewEpoch) {
+                                        this.applyManifestPreview(p);
+                                    }
+                                },
+                            }),
+                        false,
+                        epoch,
+                    );
                 } else {
-                    await this.run(() => this.api.readGrantText(open), false);
+                    await this.run(() => this.api.readGrantText(open), false, epoch);
                 }
             } else if (producers.length > 0) {
                 this.connectLaunchProducers(producers, info.warnings);
             }
         } catch (err) {
-            this.setStatus(`launch arguments unavailable: ${errorText(err)}`);
+            if (launchEpoch === this.previewEpoch) {
+                this.setStatus(`launch arguments unavailable: ${errorText(err)}`);
+            }
         }
     }
 
@@ -218,7 +272,11 @@ export class DesktopIntegration {
         }
     }
 
-    private async run(load: () => Promise<OpenedRecording | null>, clearStatus = true): Promise<void> {
+    private async run(
+        load: () => Promise<OpenedRecording | null>,
+        clearStatus = true,
+        epoch = this.previewEpoch,
+    ): Promise<void> {
         try {
             const opened = await load();
             if (opened?.stream !== undefined && this.host.openRecordingStream) {
@@ -228,14 +286,16 @@ export class DesktopIntegration {
                 this.host.openRecordingText(text, opened.label);
             }
             if (opened) {
-                if (clearStatus) {
+                if (clearStatus && epoch === this.previewEpoch) {
                     this.setStatus("");
                 }
             }
         } catch (err) {
-            this.setStatus(`could not open recording: ${errorText(err)}`);
+            if (epoch === this.previewEpoch) {
+                this.setStatus(`could not open recording: ${errorText(err)}`);
+            }
         }
-        await this.refreshRecent();
+        await this.refreshRecent(epoch);
     }
 
     private setStatus(text: string): void {

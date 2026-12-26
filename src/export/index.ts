@@ -12,7 +12,8 @@
 import { renderHtml } from "./html";
 import { renderJson } from "./json";
 import { renderMarkdown } from "./markdown";
-import { buildReportAt, type ReportInput } from "./report";
+import { type ReportInput } from "./report";
+import { buildReportForExportRender } from "./reportSelection";
 import { saveText, suggestedFileName, type ExportFormat, type SaveOptions, type SaveResult } from "./save";
 import { assessExportSensitivityAt, SensitiveExportError, type ExportSensitivity } from "./sensitivity";
 import { renderSobs } from "./sobs";
@@ -47,7 +48,7 @@ export function renderExport(format: ExportFormat, input: ReportInput): Rendered
     if (format === "sobs") {
         return { format, fileName, content: renderSobs(input.events, input.range, at) };
     }
-    const report = buildReportAt(withStamp);
+    const report = buildReportForExportRender(withStamp);
     const content = format === "html" ? renderHtml(report) : format === "markdown" ? renderMarkdown(report) : renderJson(report);
     return { format, fileName, content };
 }

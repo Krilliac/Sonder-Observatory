@@ -1,6 +1,7 @@
 import fixtureText from "../../fixtures/synthetic-session.ndjson?raw";
 import { clearExportFilterCache } from "../export/filter";
 import { renderInspector, selectRequestLifecycleForEvent } from "../inspector/inspector";
+import { DIRTY_OVERVIEW_CARDS } from "../ingest/live/frameCoalescer";
 import type { ProducerEndpointInput } from "../ingest/live/manager";
 import type { ObservatoryEvent } from "../protocol/events";
 import { classifyEvent, eventSearchText, isErrorEvent, type EventClass } from "../query/classify";
@@ -166,6 +167,7 @@ export class ObservatoryApp {
             onBeforeAddProducer: () => {
                 this.loader.supersede();
                 this.notices = [];
+                this.live.mountPanel(DIRTY_OVERVIEW_CARDS, () => this.liveRenders.request());
                 if (this.store.source !== "live") {
                     this.saveMark = null;
                     this.selectedId = null;
@@ -211,6 +213,7 @@ export class ObservatoryApp {
             isFollow: () => this.follow,
             describeSource: () => this.describeSource(),
             healthByInstance: () => this.live.healthByInstance(),
+            nodeByInstance: () => this.live.nodeByInstance(),
             setHighlighted: (ids) => {
                 this.highlighted = new Set(ids);
             },
@@ -305,6 +308,7 @@ export class ObservatoryApp {
             this.render();
         });
         this.live.subscribe();
+        this.live.mountPanel(DIRTY_OVERVIEW_CARDS, () => this.liveRenders.request());
         this.connectionPanel?.setConnectedUrls(this.live.connectedUrls());
         this.loader.mountDropTarget(window, document);
         window.addEventListener("resize", () => this.queueRender());
@@ -373,7 +377,13 @@ export class ObservatoryApp {
             openExport: () => {
                 this.live.flushBeforeRead();
                 this.syncCursor();
-                this.exportDialog?.open(formatViewRangeText(this.cursor, this.filterClass, this.filterText));
+                this.exportDialog?.open(
+                    formatViewRangeText(this.cursor, this.filterClass, this.filterText),
+                    {
+                        events: this.cursor.events,
+                        range: buildViewRange(this.cursor, this.filterClass, this.filterText),
+                    },
+                );
             },
             openShortcuts: () => this.shortcuts?.open(),
             cancelLoad: () => this.loader.cancel(),
@@ -643,7 +653,12 @@ export class ObservatoryApp {
     /** Empties the session (events, selection, filters, cursor) into the given source. */
     private resetToStart(source: "none" | "live", label: string): void {
         clearExportFilterCache();
+        this.live.unmountPanel(DIRTY_OVERVIEW_CARDS);
+        this.exportDialog?.dispose();
         this.store.reset(source, label);
+        if (source === "live") {
+            this.live.mountPanel(DIRTY_OVERVIEW_CARDS, () => this.liveRenders.request());
+        }
         this.saveMark = null;
         this.notices = [];
         this.exportNotice = null;
@@ -766,9 +781,11 @@ export class ObservatoryApp {
         this.syncCursor();
         const cls = this.filterClass;
         const text = this.filterText;
-        const match = this.cursor.nextMatching(
-            (e) => (cls === "all" || classifyEvent(e) === cls) && (text === "" || eventSearchText(e).includes(text)),
-        );
+        const match = this.eventTable
+            ? this.eventTable.findNextMatch(this.cursor.events, this.cursor.visibleCount(), cls, text)
+            : this.cursor.nextMatching(
+                  (e) => (cls === "all" || classifyEvent(e) === cls) && (text === "" || eventSearchText(e).includes(text)),
+              );
         if (match) {
             this.seekTo(match);
         } else {

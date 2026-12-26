@@ -488,6 +488,15 @@ function clipCount(length: number, count: number | undefined): number {
  * ordered full-range `SessionStore` snapshots.
  */
 export function buildReportAt(input: ReportInput, count?: number): Report {
+    return buildReportPublication(input, count, true);
+}
+
+/** Internal synchronous render path. Only strings may escape this report. */
+export function buildReportForRender(input: ReportInput, count?: number): Report {
+    return buildReportPublication(input, count, false);
+}
+
+function buildReportPublication(input: ReportInput, count: number | undefined, detachMetrics: boolean): Report {
     const limit = clipCount(input.events.length, count);
     const full = limit === input.events.length;
     const events = full ? input.events : input.events.slice(0, limit);
@@ -520,7 +529,8 @@ export function buildReportAt(input: ReportInput, count?: number): Report {
         deriveSharedPrefixSummary(input.events, limit, input.sharedPrefixStream),
         input.sharedPrefixStream,
     );
-    const metrics = cloneMetrics(metricsAt(input.events, limit));
+    const publication = metricsAt(input.events, limit);
+    const metrics = detachMetrics ? cloneMetrics(publication) : publication;
     return {
         format: EXPORT_FORMAT,
         title: input.title ?? "Sonder Observatory session report",

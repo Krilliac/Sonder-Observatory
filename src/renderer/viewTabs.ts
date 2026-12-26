@@ -7,7 +7,7 @@ import { findingsSignature, FindingsController, renderFindingsPanel, sanitizeDia
 import { diagnosticsAt } from "../diagnostics/indexed";
 import { FocusLink, type Focus } from "../focus/focus";
 import type { Inference3DPanel } from "../inference3d/inference3dPanel";
-import type { HealthBackend, HealthScheduler } from "../ingest/live/health";
+import type { HealthBackend, HealthScheduler, ProducerNode } from "../ingest/live/health";
 import type { ObservatoryEvent } from "../protocol/events";
 import { readRegisteredIndexStats } from "../query/indexStatsRegistry";
 import { prefillDecodeIndexStats } from "../query/prefillDecodeIndex";
@@ -30,6 +30,8 @@ export interface ViewTabsHooks {
     isFollow(): boolean;
     describeSource(): string;
     healthByInstance(): { map: Map<string, readonly HealthBackend[]>; levels: Map<string, string>; schedulers?: Map<string, HealthScheduler>; stamp: string };
+    /** Optional instance-keyed `/v1/sonder/node` lookup rejecting stale node documents on rollover. */
+    nodeByInstance?(): { map: Map<string, ProducerNode>; stamp: string };
     setHighlighted(ids: readonly string[]): void;
     selectEventById(id: string): void;
     selectEvent(event: ObservatoryEvent): void;
@@ -289,6 +291,8 @@ export class ViewTabsController {
         }
         inference3d.setActive(true);
         const health = this.hooks.healthByInstance();
+        const nodes = this.hooks.nodeByInstance?.();
+        const healthStamp = nodes?.stamp ? `${health.stamp}|node:${nodes.stamp}` : health.stamp;
         const cursor = this.hooks.getCursor();
         const store = this.hooks.getStore();
         try {
@@ -300,7 +304,7 @@ export class ViewTabsController {
                 declaredLevels: health.levels,
                 schedulers: health.schedulers,
                 follow: this.hooks.isFollow(),
-                healthStamp: health.stamp,
+                healthStamp,
                 relativeTime: (ns) => fmtRelNs(ns - cursor.originNs),
                 focus: this.link().get(),
             });

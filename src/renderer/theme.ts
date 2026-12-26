@@ -9,9 +9,10 @@
  *    blocked storage just fall through);
  * 3. otherwise `prefers-color-scheme`, followed live while nothing overrides it.
  */
-import { THEME_NAMES, type ThemeName } from "../design/tokens";
+import { THEME_NAMES, validateThemeContrast, type ThemeContrastReport, type ThemeName } from "../design/tokens";
 
 export type { ThemeName } from "../design/tokens";
+export { validateThemeContrast, type ThemeContrastReport } from "../design/tokens";
 
 export const THEME_STORAGE_KEY = "sonder-observatory.theme";
 
@@ -96,6 +97,11 @@ export class ThemeController {
 
     get current(): ThemeName {
         return this.theme;
+    }
+
+    /** Diagnostics helper: validates contrast of the active theme outside the render hot path. */
+    validateContrast(tokens: object): ThemeContrastReport {
+        return validateThemeContrast(tokens, this.theme);
     }
 
     /** Switches theme; a user toggle is saved for this viewer. */

@@ -245,9 +245,9 @@ export function isAutoConnectAllowedUrl(url: string): boolean {
 
 /**
  * Security policy shared by every live URL (stream, discovery or base URL):
- * no credentials in the URL, no token/access_token/api_key query parameters
- * (delimited by either `&` or `;`), and plain http:// or ws:// only to a
- * loopback host. Returns the refusal message, or null when the URL is acceptable.
+ * no credentials in the URL, no URL fragments, no token/access_token/api_key
+ * query parameters (delimited by either `&` or `;`), and plain http:// or ws://
+ * only to a loopback host. Returns the refusal message, or null when the URL is acceptable.
  */
 export function endpointPolicyViolation(parsed: URL): string | null {
     const isHttp = parsed.protocol === "http:" || parsed.protocol === "https:";
@@ -257,6 +257,9 @@ export function endpointPolicyViolation(parsed: URL): string | null {
     }
     if (parsed.username !== "" || parsed.password !== "") {
         return "credentials in the URL are not allowed; pass a bearer token separately";
+    }
+    if (parsed.hash !== "") {
+        return "URL fragments are not allowed; pass a bearer token separately";
     }
     const rawSecrets = findSecretQueryParams(parsed.search);
     if (rawSecrets.length > 0) {

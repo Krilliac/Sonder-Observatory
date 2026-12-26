@@ -6,6 +6,15 @@
  * goes through the same check.
  */
 import {
+    MOE_ROUTING_TELEMETRY_SCHEMA,
+    TASK_SCHEDULE_SUMMARY_KEYS,
+    TASK_SCHEDULE_SUMMARY_SCHEMA,
+    isLowerSha256Hex,
+    parseTaskScheduleSummary,
+    readDevicePolicy,
+    readRichgateSchema,
+} from "../ingest/live/diagnosticsSchemas";
+import {
     isAllowedNpuWarmupErrorCategory,
     readNpuWarmupState,
     readNpuWarmupTarget,
@@ -472,6 +481,42 @@ function inspectEventSensitivity(
                     return;
                 }
             }
+            if (k === "device_policy") {
+                if (readDevicePolicy(str) === null || !isSafeStructuralStringValue(str)) {
+                    unrecognizedText = true;
+                }
+                return;
+            }
+            if (k === "richgate_schema") {
+                if (readRichgateSchema(str) === null || !isSafeStructuralStringValue(str)) {
+                    unrecognizedText = true;
+                }
+                return;
+            }
+            if (parentKey === "moe_routing_telemetry" && k === "schema") {
+                if (str.trim() !== MOE_ROUTING_TELEMETRY_SCHEMA || !isSafeStructuralStringValue(str)) {
+                    unrecognizedText = true;
+                }
+                return;
+            }
+            if (parentKey === "task_schedule_summary") {
+                if (k === "schema") {
+                    if (str.trim() !== TASK_SCHEDULE_SUMMARY_SCHEMA || !isSafeStructuralStringValue(str)) {
+                        unrecognizedText = true;
+                    }
+                    return;
+                }
+                if (k === "schedule_digest") {
+                    if (!isLowerSha256Hex(str.trim()) || !isSafeStructuralStringValue(str)) {
+                        unrecognizedText = true;
+                    }
+                    return;
+                }
+                if (!TASK_SCHEDULE_SUMMARY_KEYS.has(k)) {
+                    unrecognizedText = true;
+                    return;
+                }
+            }
             if (k === "cplm_lex_format") {
                 if (readCplmLexFormat(str) === null || !isSafeStructuralStringValue(str)) {
                     unrecognizedText = true;
@@ -516,6 +561,16 @@ function inspectEventSensitivity(
         }
         if (!unrecognizedText && !flaggedKnownTextOrTool && typeof v === "string") {
             checkStringUnderKey(k, v, inAttributesTree, parentKey);
+        }
+        if (
+            !unrecognizedText &&
+            !flaggedKnownTextOrTool &&
+            inAttributesTree &&
+            k === "task_schedule_summary" &&
+            !isRedacted(v) &&
+            parseTaskScheduleSummary(v) === null
+        ) {
+            unrecognizedText = true;
         }
         visit(v, depth + 1, false, inAttributesTree, flaggedKnownTextOrTool ? null : k, parentKey);
     };

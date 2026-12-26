@@ -42,6 +42,10 @@ export interface CoalescedLiveSinkHandle {
     addRejected(lines: readonly RejectedLine[], generation?: number): void;
     /** Wraps a status callback so connection transitions/reconnects/resume-gaps flush synchronously first. */
     wrapOnStatus(onStatus?: LiveIngestOptions["onStatus"], generation?: () => number): (status: LiveIngestStatus) => void;
+    /** Registers a panel repaint callback for one dirty-subsystem bit. */
+    mountPanel(bit: number, paint: (now: number) => void): void;
+    /** Unregisters a panel repaint callback and clears its dirty/pause/failure state. */
+    unmountPanel(bit: number): void;
     flushBeforeRead(): void;
     resetGeneration(generation?: number): number;
     close(): void;
@@ -241,6 +245,8 @@ export function createCoalescedLiveSink(
         enqueueEvents,
         addRejected,
         wrapOnStatus,
+        mountPanel: (bit, paint) => coalescer.mount(bit, paint),
+        unmountPanel: (bit) => coalescer.unmount(bit),
         flushBeforeRead: () => coalescer.flushBeforeRead(),
         resetGeneration,
         close: () => coalescer.close(),

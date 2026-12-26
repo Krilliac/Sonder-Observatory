@@ -19,6 +19,16 @@
  * - Redirects are refused, credentials are omitted, bodies are byte-capped,
  *   and failures are silent.
  */
+import {
+    MOE_ROUTING_TELEMETRY_SCHEMA,
+    TASK_SCHEDULE_SUMMARY_SCHEMA,
+    parseTaskScheduleSummary,
+    readDevicePolicy,
+    readRichgateSchema,
+    type DevicePolicy,
+    type RichgateSchema,
+    type TaskScheduleSummary,
+} from "./diagnosticsSchemas";
 import { readBoundedText } from "./discovery";
 import { endpointPolicyViolation } from "./endpoint";
 import {
@@ -31,11 +41,19 @@ import {
 import { NO_CREDENTIALS, NO_REDIRECTS, isRedirect, type FetchLike } from "./transports";
 
 export {
+    MOE_ROUTING_TELEMETRY_SCHEMA,
+    TASK_SCHEDULE_SUMMARY_SCHEMA,
     parseNpuWarmup,
+    parseTaskScheduleSummary,
+    readDevicePolicy,
+    readRichgateSchema,
+    type DevicePolicy,
     type HealthNpuWarmup,
     type NpuWarmupErrorCategory,
     type NpuWarmupState,
     type NpuWarmupTarget,
+    type RichgateSchema,
+    type TaskScheduleSummary,
 };
 
 export interface HealthCplmDiagnostics {
@@ -43,6 +61,73 @@ export interface HealthCplmDiagnostics {
     totalTouchedVocab: number | null;
     maxTouchedVocab: number | null;
     lastTouchedVocab: number | null;
+    richgateActive?: boolean | null;
+    richgateSchema?: RichgateSchema | null;
+}
+
+export interface HealthMoeTopExpert {
+    expertId: number;
+    activations: number | null;
+    hits: number | null;
+    misses: number | null;
+    overestimateError: number | null;
+    share: number | null;
+}
+
+export interface HealthMoeLayerTelemetry {
+    layerId: number;
+    totalRoutes: number | null;
+    hits: number | null;
+    misses: number | null;
+    transferBytes: number | null;
+    transferWaitMs: number | null;
+    trackedExperts: number | null;
+    tableEvictions: number | null;
+    topExperts: HealthMoeTopExpert[];
+}
+
+export interface HealthMoeRoutingTelemetry {
+    schema: typeof MOE_ROUTING_TELEMETRY_SCHEMA;
+    offloadActive: boolean;
+    totalRoutes: number | null;
+    expertHits: number | null;
+    expertMisses: number | null;
+    transferCount: number | null;
+    transferBytes: number | null;
+    droppedLayerObservations: number | null;
+    trackedLayers: number | null;
+    maxLayers: number | null;
+    maxExpertsPerLayer: number | null;
+    hitRate: number | null;
+    transferWaitMs: number | null;
+    maxTransferWaitMs: number | null;
+    layers: HealthMoeLayerTelemetry[];
+}
+
+export interface HealthBackendPreemptionDiagnostics {
+    activePreemptions: number | null;
+    preemptionSpills: number | null;
+    preemptionRecomputes: number | null;
+    preemptionBudgetExceeded: number | null;
+    preemptionRequeueLimitHits: number | null;
+    preemptionProtectedBypasses: number | null;
+    lastPreemptionRecomputeCostUs: number | null;
+    lastPreemptionSpillCostUs: number | null;
+    lastPreemptionUsedSpill: boolean | null;
+}
+
+export interface HealthDynamicKvCapacity {
+    budgetBytes: number | null;
+    blockSizeTokens: number | null;
+    totalBlocks: number | null;
+    usedBlocks: number | null;
+    freeBlocks: number | null;
+    overBudgetBlocks: number | null;
+    resizeCount: number | null;
+}
+
+export interface HealthResidency {
+    dynamicKvCapacity: HealthDynamicKvCapacity | null;
 }
 
 export interface HealthSwaRollbackDiagnostics {
@@ -79,6 +164,8 @@ export interface HealthBackendDiagnostics {
     batchPlanner?: HealthBatchPlannerDiagnostics;
     fusedQ4CpuMoeSwiglu?: HealthFusedQ4CpuMoeDiagnostics;
     swaRollback?: HealthSwaRollbackDiagnostics;
+    moeRoutingTelemetry?: HealthMoeRoutingTelemetry;
+    preemption?: HealthBackendPreemptionDiagnostics;
 }
 
 export interface HealthBackendRuntime {
@@ -169,6 +256,12 @@ export interface ProducerHealth {
     combinedGpuVramMib?: number | null;
     /** Optional NPU startup warmup status (`warmup` or `npu.warmup`). */
     warmup?: HealthNpuWarmup;
+    /** Optional physical residency diagnostics (`residency.dynamic_kv_capacity`). */
+    residency?: HealthResidency;
+    /** Optional canonical placement policy (`device_policy`). */
+    devicePolicy?: DevicePolicy;
+    /** Optional bounded count-only task schedule summary (`sonder.task-schedule-summary.v1`). */
+    taskScheduleSummary?: TaskScheduleSummary;
 }
 
 export interface ProducerNode {
@@ -186,6 +279,12 @@ export interface ProducerNode {
     models: { id: string; backend: string | null }[];
     /** Optional NPU startup warmup status (`warmup` or `npu.warmup`). */
     warmup?: HealthNpuWarmup;
+    /** Optional physical residency diagnostics (`residency.dynamic_kv_capacity`). */
+    residency?: HealthResidency;
+    /** Optional canonical placement policy (`device_policy`). */
+    devicePolicy?: DevicePolicy;
+    /** Optional bounded count-only task schedule summary (`sonder.task-schedule-summary.v1`). */
+    taskScheduleSummary?: TaskScheduleSummary;
 }
 
 export const MAX_HEALTH_BYTES = 64 * 1024;
@@ -194,6 +293,8 @@ export const HEALTH_TIMEOUT_MS = 4000;
 const MAX_GPUS = 64;
 const MAX_RECOMMENDED_DEVICES = 32;
 const MAX_CAPABILITIES = 64;
+const MAX_MOE_LAYERS = 64;
+const MAX_MOE_TOP_EXPERTS = 16;
 const MAX_TEXT_LEN = 256;
 
 function isObject(v: unknown): v is Record<string, unknown> {
@@ -233,6 +334,176 @@ function sha256Hex(v: unknown): string | null {
     return m ? m[1]!.toLowerCase() : null;
 }
 
+function finiteNonNeg(v: unknown): number | null {
+    return typeof v === "number" && Number.isFinite(v) && v >= 0 ? (v === 0 ? 0 : v) : null;
+}
+
+function finiteUnit(v: unknown): number | null {
+    const n = finiteNonNeg(v);
+    return n !== null && n <= 1 ? n : null;
+}
+
+/** Parses versioned `moe_routing_telemetry` (`sonder.inference.moe_routing_telemetry/1`). */
+export function parseMoeRoutingTelemetry(value: unknown): HealthMoeRoutingTelemetry | null {
+    if (!isObject(value)) {
+        return null;
+    }
+    if (ownProp(value, "schema") !== MOE_ROUTING_TELEMETRY_SCHEMA) {
+        return null;
+    }
+    const offloadActive = optBool(ownProp(value, "offload_active"));
+    if (offloadActive === null) {
+        return null;
+    }
+    const layers: HealthMoeLayerTelemetry[] = [];
+    const rawLayers = ownProp(value, "layers");
+    if (Array.isArray(rawLayers)) {
+        for (const item of rawLayers) {
+            if (layers.length >= MAX_MOE_LAYERS) {
+                break;
+            }
+            if (!isObject(item)) {
+                continue;
+            }
+            const layerId = nonNegInt(ownProp(item, "layer_id"));
+            if (layerId === null) {
+                continue;
+            }
+            const topExperts: HealthMoeTopExpert[] = [];
+            const rawExperts = ownProp(item, "top_experts");
+            if (Array.isArray(rawExperts)) {
+                for (const exp of rawExperts) {
+                    if (topExperts.length >= MAX_MOE_TOP_EXPERTS) {
+                        break;
+                    }
+                    if (!isObject(exp)) {
+                        continue;
+                    }
+                    const expertId = nonNegInt(ownProp(exp, "expert_id"));
+                    if (expertId === null) {
+                        continue;
+                    }
+                    const overestimate = ownProp(exp, "overestimate_error");
+                    topExperts.push({
+                        expertId,
+                        activations: nonNegInt(ownProp(exp, "activations")),
+                        hits: nonNegInt(ownProp(exp, "hits")),
+                        misses: nonNegInt(ownProp(exp, "misses")),
+                        overestimateError:
+                            typeof overestimate === "number" && Number.isFinite(overestimate)
+                                ? (overestimate === 0 ? 0 : overestimate)
+                                : null,
+                        share: finiteUnit(ownProp(exp, "share")),
+                    });
+                }
+            }
+            layers.push({
+                layerId,
+                totalRoutes: nonNegInt(ownProp(item, "total_routes")),
+                hits: nonNegInt(ownProp(item, "hits")),
+                misses: nonNegInt(ownProp(item, "misses")),
+                transferBytes: nonNegInt(ownProp(item, "transfer_bytes")),
+                transferWaitMs: finiteNonNeg(ownProp(item, "transfer_wait_ms")),
+                trackedExperts: nonNegInt(ownProp(item, "tracked_experts")),
+                tableEvictions: nonNegInt(ownProp(item, "table_evictions")),
+                topExperts,
+            });
+        }
+    }
+    const rawHitRate = finiteNonNeg(ownProp(value, "hit_rate"));
+    return {
+        schema: MOE_ROUTING_TELEMETRY_SCHEMA,
+        offloadActive,
+        totalRoutes: nonNegInt(ownProp(value, "total_routes")),
+        expertHits: nonNegInt(ownProp(value, "expert_hits")),
+        expertMisses: nonNegInt(ownProp(value, "expert_misses")),
+        transferCount: nonNegInt(ownProp(value, "transfer_count")),
+        transferBytes: nonNegInt(ownProp(value, "transfer_bytes")),
+        droppedLayerObservations: nonNegInt(ownProp(value, "dropped_layer_observations")),
+        trackedLayers: nonNegInt(ownProp(value, "tracked_layers")),
+        maxLayers: nonNegInt(ownProp(value, "max_layers")),
+        maxExpertsPerLayer: nonNegInt(ownProp(value, "max_experts_per_layer")),
+        hitRate: rawHitRate !== null && rawHitRate <= 1 ? rawHitRate : null,
+        transferWaitMs: finiteNonNeg(ownProp(value, "transfer_wait_ms")),
+        maxTransferWaitMs: finiteNonNeg(ownProp(value, "max_transfer_wait_ms")),
+        layers,
+    };
+}
+
+/** Parses optional backend physical preemption counters and nullable last-choice costs. */
+export function parseBackendPreemptionDiagnostics(value: unknown): HealthBackendPreemptionDiagnostics | null {
+    if (!isObject(value)) {
+        return null;
+    }
+    const activePreemptions = nonNegInt(ownProp(value, "active_preemptions"));
+    const preemptionSpills = nonNegInt(ownProp(value, "preemption_spills"));
+    const preemptionRecomputes = nonNegInt(ownProp(value, "preemption_recomputes"));
+    const preemptionBudgetExceeded = nonNegInt(ownProp(value, "preemption_budget_exceeded"));
+    const preemptionRequeueLimitHits = nonNegInt(ownProp(value, "preemption_requeue_limit_hits"));
+    const preemptionProtectedBypasses = nonNegInt(ownProp(value, "preemption_protected_bypasses"));
+    const lastPreemptionRecomputeCostUs = finiteNonNeg(ownProp(value, "last_preemption_recompute_cost_us"));
+    const lastPreemptionSpillCostUs = finiteNonNeg(ownProp(value, "last_preemption_spill_cost_us"));
+    const lastPreemptionUsedSpill = optBool(ownProp(value, "last_preemption_used_spill"));
+    const hasAny =
+        activePreemptions !== null ||
+        preemptionSpills !== null ||
+        preemptionRecomputes !== null ||
+        preemptionBudgetExceeded !== null ||
+        preemptionRequeueLimitHits !== null ||
+        preemptionProtectedBypasses !== null ||
+        lastPreemptionRecomputeCostUs !== null ||
+        lastPreemptionSpillCostUs !== null ||
+        lastPreemptionUsedSpill !== null;
+    if (!hasAny) {
+        return null;
+    }
+    return {
+        activePreemptions,
+        preemptionSpills,
+        preemptionRecomputes,
+        preemptionBudgetExceeded,
+        preemptionRequeueLimitHits,
+        preemptionProtectedBypasses,
+        lastPreemptionRecomputeCostUs,
+        lastPreemptionSpillCostUs,
+        lastPreemptionUsedSpill,
+    };
+}
+
+/** Parses optional `residency.dynamic_kv_capacity` physical KV block counters (distinct from logical `scheduler.kv`). */
+export function parseDynamicKvCapacity(value: unknown): HealthDynamicKvCapacity | null {
+    if (!isObject(value)) {
+        return null;
+    }
+    const budgetBytes = nonNegInt(ownProp(value, "budget_bytes"));
+    const blockSizeTokens = nonNegInt(ownProp(value, "block_size_tokens"));
+    const totalBlocks = nonNegInt(ownProp(value, "total_blocks"));
+    const usedBlocks = nonNegInt(ownProp(value, "used_blocks"));
+    const freeBlocks = nonNegInt(ownProp(value, "free_blocks"));
+    const overBudgetBlocks = nonNegInt(ownProp(value, "over_budget_blocks"));
+    const resizeCount = nonNegInt(ownProp(value, "resize_count"));
+    const hasAny =
+        budgetBytes !== null ||
+        blockSizeTokens !== null ||
+        totalBlocks !== null ||
+        usedBlocks !== null ||
+        freeBlocks !== null ||
+        overBudgetBlocks !== null ||
+        resizeCount !== null;
+    if (!hasAny) {
+        return null;
+    }
+    return {
+        budgetBytes,
+        blockSizeTokens,
+        totalBlocks,
+        usedBlocks,
+        freeBlocks,
+        overBudgetBlocks,
+        resizeCount,
+    };
+}
+
 function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | undefined {
     if (!isObject(rawRuntime) || !isObject(rawRuntime.diagnostics)) {
         return undefined;
@@ -247,17 +518,23 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
         const totalTouchedVocab = nonNegInt(ownProp(rawCplm, "total_touched_vocab"));
         const maxTouchedVocab = nonNegInt(ownProp(rawCplm, "max_touched_vocab"));
         const lastTouchedVocab = nonNegInt(ownProp(rawCplm, "last_touched_vocab"));
+        const richgateActive = optBool(ownProp(rawCplm, "richgate_active"));
+        const richgateSchema = readRichgateSchema(ownProp(rawCplm, "richgate_schema"));
         if (
             lexReceiptSha256 !== null ||
             totalTouchedVocab !== null ||
             maxTouchedVocab !== null ||
-            lastTouchedVocab !== null
+            lastTouchedVocab !== null ||
+            richgateActive !== null ||
+            richgateSchema !== null
         ) {
             diagnostics.cplm = {
                 lexReceiptSha256,
                 totalTouchedVocab,
                 maxTouchedVocab,
                 lastTouchedVocab,
+                ...(richgateActive !== null ? { richgateActive } : {}),
+                ...(richgateSchema !== null ? { richgateSchema } : {}),
             };
             hasAny = true;
         }
@@ -292,6 +569,20 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
             lastUsedCostEstimator: optBool(ownProp(bp, "last_used_cost_estimator")),
             lastUsedFallbackDefault: optBool(ownProp(bp, "last_used_fallback_default")),
         };
+        hasAny = true;
+    }
+
+    const preemption =
+        parseBackendPreemptionDiagnostics(ownProp(raw, "preemption")) ??
+        parseBackendPreemptionDiagnostics(rawPlanner);
+    if (preemption !== null) {
+        diagnostics.preemption = preemption;
+        hasAny = true;
+    }
+
+    const moeRoutingTelemetry = parseMoeRoutingTelemetry(ownProp(raw, "moe_routing_telemetry"));
+    if (moeRoutingTelemetry !== null) {
+        diagnostics.moeRoutingTelemetry = moeRoutingTelemetry;
         hasAny = true;
     }
 
@@ -518,6 +809,21 @@ export function parseHealth(value: unknown): ProducerHealth | null {
     if (warmup !== null) {
         out.warmup = warmup;
     }
+    const rawResidency = ownProp(value, "residency");
+    if (isObject(rawResidency)) {
+        const dynamicKvCapacity = parseDynamicKvCapacity(ownProp(rawResidency, "dynamic_kv_capacity"));
+        if (dynamicKvCapacity !== null) {
+            out.residency = { dynamicKvCapacity };
+        }
+    }
+    const devicePolicy = readDevicePolicy(ownProp(value, "device_policy"));
+    if (devicePolicy !== null) {
+        out.devicePolicy = devicePolicy;
+    }
+    const taskScheduleSummary = parseTaskScheduleSummary(ownProp(value, "task_schedule_summary"));
+    if (taskScheduleSummary !== null) {
+        out.taskScheduleSummary = taskScheduleSummary;
+    }
     return out;
 }
 
@@ -556,6 +862,10 @@ export function parseNode(value: unknown): ProducerNode | null {
     }
     const rawWarmup = ownProp(value, "warmup") ?? (isObject(ownProp(value, "npu")) ? ownProp(ownProp(value, "npu") as Record<string, unknown>, "warmup") : undefined);
     const warmup = parseNpuWarmup(rawWarmup);
+    const rawResidency = ownProp(value, "residency");
+    const dynamicKvCapacity = isObject(rawResidency) ? parseDynamicKvCapacity(ownProp(rawResidency, "dynamic_kv_capacity")) : null;
+    const devicePolicy = readDevicePolicy(ownProp(value, "device_policy"));
+    const taskScheduleSummary = parseTaskScheduleSummary(ownProp(value, "task_schedule_summary"));
     return {
         schema,
         nodeId: boundedText(value.node_id),
@@ -570,6 +880,9 @@ export function parseNode(value: unknown): ProducerNode | null {
         backends: parseBackends(value.backends),
         models: parseModels(value.models),
         ...(warmup !== null ? { warmup } : {}),
+        ...(dynamicKvCapacity !== null ? { residency: { dynamicKvCapacity } } : {}),
+        ...(devicePolicy !== null ? { devicePolicy } : {}),
+        ...(taskScheduleSummary !== null ? { taskScheduleSummary } : {}),
     };
 }
 

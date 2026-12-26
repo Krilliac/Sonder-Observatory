@@ -12,7 +12,7 @@
  * still selects the row the press started on.
  */
 import type { ObservatoryEvent } from "../protocol/events";
-import type { EventClass } from "../query/classify";
+import { classifyEvent, eventSearchText, type EventClass } from "../query/classify";
 import { h } from "./dom";
 import "./eventTable.css";
 import { fmtRelNs, summarizeAttributes } from "./format";
@@ -111,6 +111,31 @@ export class EventTable {
             this.revealSelected();
         }
         return { shown: this.rowCount, atCursor: state.visibleCount };
+    }
+
+    /** First matching event after the cursor, including unrendered future rows. */
+    findNextMatch(
+        events: readonly ObservatoryEvent[],
+        visibleCount: number,
+        filterClass: EventClass | "all",
+        filterText: string,
+    ): ObservatoryEvent | undefined {
+        const state = this.state;
+        if (state?.events === events && state.filterClass === filterClass && state.filterText === filterText) {
+            const row = this.rows.countBefore(visibleCount);
+            return row < this.rows.length ? events[this.rows.positionOf(row)] : undefined;
+        }
+        // A hidden tab or a queued render can leave the table index stale.
+        for (let i = visibleCount; i < events.length; i += 1) {
+            const event = events[i]!;
+            if (
+                (filterClass === "all" || classifyEvent(event) === filterClass) &&
+                (filterText === "" || eventSearchText(event).includes(filterText))
+            ) {
+                return event;
+            }
+        }
+        return undefined;
     }
 
     /**

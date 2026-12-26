@@ -233,7 +233,7 @@ describe("Wave-15F Deliverable 5: W19-N11 bounded desktop recording manifest pre
             grant: "g-1",
             entry: "manifest.json",
             offset: 0,
-            maxBytes: 513,
+            maxBytes: 512,
         });
         expect(ok).toEqual({
             status: "ok",
@@ -282,7 +282,7 @@ describe("Wave-15F Deliverable 5: W19-N11 bounded desktop recording manifest pre
                 ];
             }
             if (cmd === "read_recording_entry" && args.entry === "manifest.json") {
-                expect(args.maxBytes).toBe(16 * 1024 + 1);
+                expect(args.maxBytes).toBe(16 * 1024);
                 return body.buffer;
             }
             if (cmd === "read_recording_entry" && args.entry === "events.sobs") {
