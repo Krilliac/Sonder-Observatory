@@ -359,6 +359,7 @@ interface BackendWork {
     warnings: Map<string, GpuWarning>;
     warningCounts: Map<string, number>;
     sampleCount: number | null;
+    trackedSampleCount: number;
     epoch: number;
     activeDevices: string[];
 }
@@ -555,6 +556,136 @@ function enrichBackendFromNode(work: BackendWork, node: NodeGpuMetrics | undefin
     b.effectiveTotalBytes = latest?.effectiveTotalBytes ?? inferredEffectiveTotal;
 }
 
+function applyBackendEvent(backends: Map<string, BackendWork>, event: ObservatoryEvent, trackSeries: boolean): void {
+    if (!isGpuEvent(event)) {
+        return;
+    }
+    const a = event.attributes;
+    const code = event.event_type === "backend.warning" ? text(a.code) : null;
+    if (event.event_type === "backend.warning" && code === null) {
+        return;
+    }
+    const instanceId = producerInstance(event);
+    const backend = text(a.backend);
+    const deviceId = backendDeviceId(event);
+    const sessionFallback = instanceId === null ? event.session_id : null;
+    const nodeScopeKey = JSON.stringify([event.producer.name, event.producer.node_id, instanceId, sessionFallback]);
+    const key = JSON.stringify([event.producer.name, event.producer.node_id, instanceId, sessionFallback, backend, deviceId]);
+    let work = backends.get(key);
+    if (!work) {
+        work = {
+            nodeScopeKey,
+            metrics: {
+                key,
+                backend,
+                producer: event.producer.name,
+                nodeId: event.producer.node_id,
+                instanceId,
+                synthetic: event.producer.synthetic === true,
+                samples: [],
+                latest: null,
+                fittedCtx: null,
+                contextChanges: [],
+                warnings: [],
+                deviceId,
+                deviceName: null,
+                gpuClass: "unknown",
+                memoryMode: "unknown",
+                isIntegratedUma: null,
+                umaMode: null,
+                dedicatedTotalBytes: null,
+                sharedTotalBytes: null,
+                effectiveTotalBytes: null,
+            },
+            sampleFlags: [],
+            warnings: new Map(),
+            warningCounts: new Map(),
+            sampleCount: null,
+            trackedSampleCount: 0,
+            epoch: 0,
+            activeDevices: [],
+        };
+        backends.set(key, work);
+    }
+    const b = work.metrics;
+    b.synthetic ||= event.producer.synthetic === true;
+    const sampleName = trimmedText(a.device_name) ?? trimmedText(a.gpu_name) ?? trimmedText(a.name);
+    if (sampleName !== null) {
+        b.deviceName = sampleName;
+    }
+    const activeDevs = stringList(a.active_devices);
+    const eventDevs = stringList(a.devices);
+    if (activeDevs.length > 0) {
+        work.activeDevices = activeDevs;
+    } else if (eventDevs.length > 0) {
+        work.activeDevices = eventDevs;
+    }
+    const sample = gpuMemorySample(event);
+    if (sample) {
+        const semantics = parseSampleMemorySemantics(a);
+        if (sample.sampleCount !== null) {
+            if (work.sampleCount !== null && sample.sampleCount < work.sampleCount) {
+                work.epoch += 1;
+            }
+            work.sampleCount = sample.sampleCount;
+        }
+        sample.epoch = work.epoch;
+        work.trackedSampleCount += 1;
+        const sampleStatus = text(a.status);
+        const sampleUsable = (sampleStatus === null || sampleStatus === "ok") && sample.sampleCount !== 0;
+        const flags: SampleFlags = {
+            usable: sampleUsable,
+            explicitDiscrete: semantics.explicitDiscrete,
+            explicitDiscreteSpilled: semantics.explicitDiscreteSpilled,
+        };
+        if (trackSeries) {
+            b.samples.push(sample);
+            work.sampleFlags.push(flags);
+        } else {
+            work.sampleFlags[0] = flags;
+        }
+        b.latest = sample;
+        if (Object.hasOwn(a, "fitted_ctx")) {
+            if (trackSeries) {
+                const previous = b.contextChanges.at(-1);
+                if (!previous || previous.fittedCtx !== sample.fittedCtx) {
+                    b.contextChanges.push({ eventId: event.event_id, monoNs: event.mono_ns, fittedCtx: sample.fittedCtx, fitOutcome: text(a.fit_outcome) });
+                }
+            }
+            b.fittedCtx = sample.fittedCtx;
+        }
+    } else if (code !== null) {
+        const existing = work.warnings.get(code);
+        // Inference emits the first cumulative snapshot for each distinct
+        // code/source/message. Repeated snapshots must not inflate counts;
+        // different messages of the same code are independent occurrences.
+        const signature = JSON.stringify([code, text(a.source), text(a.message)]);
+        const previousCount = work.warningCounts.get(signature) ?? 0;
+        const reported = nonnegative(a.count);
+        const nextCount = reported !== null && reported > 0 ? Math.max(previousCount, reported) : previousCount + 1;
+        work.warningCounts.set(signature, nextCount);
+        const count = nextCount - previousCount;
+        if (existing) {
+            existing.lastSeenNs = event.mono_ns;
+            existing.lastSeenWallTime = event.wall_time;
+            existing.lastEventId = event.event_id;
+            existing.message = text(a.message) ?? existing.message;
+            existing.severity = text(a.severity) ?? existing.severity;
+            existing.source = text(a.source) ?? existing.source;
+            existing.count += count;
+        } else {
+            const warning: GpuWarning = {
+                code, count, message: text(a.message), severity: text(a.severity), source: text(a.source),
+                firstSeenNs: event.mono_ns, lastSeenNs: event.mono_ns,
+                firstSeenWallTime: event.wall_time, lastSeenWallTime: event.wall_time,
+                firstEventId: event.event_id, lastEventId: event.event_id,
+            };
+            work.warnings.set(code, warning);
+            b.warnings.push(warning);
+        }
+    }
+}
+
 /**
  * First/last seen and warning counts describe retained telemetry, not wall-clock
  * polling. Backend process IDs are not in this contract: scope by producer
@@ -568,124 +699,7 @@ export function deriveGpuMemory(events: Iterable<ObservatoryEvent>): GpuMetrics 
         if (isNodeGpuDeviceEvent(event)) {
             nodeEvents.push(event);
         }
-        if (!isGpuEvent(event)) {
-            continue;
-        }
-        const a = event.attributes;
-        const code = event.event_type === "backend.warning" ? text(a.code) : null;
-        if (event.event_type === "backend.warning" && code === null) {
-            continue;
-        }
-        const instanceId = producerInstance(event);
-        const backend = text(a.backend);
-        const deviceId = backendDeviceId(event);
-        const sessionFallback = instanceId === null ? event.session_id : null;
-        const nodeScopeKey = JSON.stringify([event.producer.name, event.producer.node_id, instanceId, sessionFallback]);
-        const key = JSON.stringify([event.producer.name, event.producer.node_id, instanceId, sessionFallback, backend, deviceId]);
-        let work = backends.get(key);
-        if (!work) {
-            work = {
-                nodeScopeKey,
-                metrics: {
-                    key,
-                    backend,
-                    producer: event.producer.name,
-                    nodeId: event.producer.node_id,
-                    instanceId,
-                    synthetic: event.producer.synthetic === true,
-                    samples: [],
-                    latest: null,
-                    fittedCtx: null,
-                    contextChanges: [],
-                    warnings: [],
-                    deviceId,
-                    deviceName: null,
-                    gpuClass: "unknown",
-                    memoryMode: "unknown",
-                    isIntegratedUma: null,
-                    umaMode: null,
-                    dedicatedTotalBytes: null,
-                    sharedTotalBytes: null,
-                    effectiveTotalBytes: null,
-                },
-                sampleFlags: [],
-                warnings: new Map(),
-                warningCounts: new Map(),
-                sampleCount: null,
-                epoch: 0,
-                activeDevices: [],
-            };
-            backends.set(key, work);
-        }
-        const b = work.metrics;
-        b.synthetic ||= event.producer.synthetic === true;
-        const sampleName = trimmedText(a.device_name) ?? trimmedText(a.gpu_name) ?? trimmedText(a.name);
-        if (sampleName !== null) {
-            b.deviceName = sampleName;
-        }
-        const activeDevs = stringList(a.active_devices);
-        const eventDevs = stringList(a.devices);
-        if (activeDevs.length > 0) {
-            work.activeDevices = activeDevs;
-        } else if (eventDevs.length > 0) {
-            work.activeDevices = eventDevs;
-        }
-        const sample = gpuMemorySample(event);
-        if (sample) {
-            const semantics = parseSampleMemorySemantics(a);
-            if (sample.sampleCount !== null) {
-                if (work.sampleCount !== null && sample.sampleCount < work.sampleCount) {
-                    work.epoch += 1;
-                }
-                work.sampleCount = sample.sampleCount;
-            }
-            sample.epoch = work.epoch;
-            b.samples.push(sample);
-            const sampleStatus = text(a.status);
-            const sampleUsable = (sampleStatus === null || sampleStatus === "ok") && sample.sampleCount !== 0;
-            work.sampleFlags.push({
-                usable: sampleUsable,
-                explicitDiscrete: semantics.explicitDiscrete,
-                explicitDiscreteSpilled: semantics.explicitDiscreteSpilled,
-            });
-            b.latest = sample;
-            if (Object.hasOwn(a, "fitted_ctx")) {
-                const previous = b.contextChanges.at(-1);
-                if (!previous || previous.fittedCtx !== sample.fittedCtx) {
-                    b.contextChanges.push({ eventId: event.event_id, monoNs: event.mono_ns, fittedCtx: sample.fittedCtx, fitOutcome: text(a.fit_outcome) });
-                }
-                b.fittedCtx = sample.fittedCtx;
-            }
-        } else if (code !== null) {
-            const existing = work.warnings.get(code);
-            // Inference emits the first cumulative snapshot for each distinct
-            // code/source/message. Repeated snapshots must not inflate counts;
-            // different messages of the same code are independent occurrences.
-            const signature = JSON.stringify([code, text(a.source), text(a.message)]);
-            const previousCount = work.warningCounts.get(signature) ?? 0;
-            const reported = nonnegative(a.count);
-            const nextCount = reported !== null && reported > 0 ? Math.max(previousCount, reported) : previousCount + 1;
-            work.warningCounts.set(signature, nextCount);
-            const count = nextCount - previousCount;
-            if (existing) {
-                existing.lastSeenNs = event.mono_ns;
-                existing.lastSeenWallTime = event.wall_time;
-                existing.lastEventId = event.event_id;
-                existing.message = text(a.message) ?? existing.message;
-                existing.severity = text(a.severity) ?? existing.severity;
-                existing.source = text(a.source) ?? existing.source;
-                existing.count += count;
-            } else {
-                const warning: GpuWarning = {
-                    code, count, message: text(a.message), severity: text(a.severity), source: text(a.source),
-                    firstSeenNs: event.mono_ns, lastSeenNs: event.mono_ns,
-                    firstSeenWallTime: event.wall_time, lastSeenWallTime: event.wall_time,
-                    firstEventId: event.event_id, lastEventId: event.event_id,
-                };
-                work.warnings.set(code, warning);
-                b.warnings.push(warning);
-            }
-        }
+        applyBackendEvent(backends, event, true);
     }
     if (backends.size > 0) {
         const nodeMap = new Map<string, NodeGpuMetrics>();
@@ -937,19 +951,68 @@ export function nodeGpuDeviceSample(event: ObservatoryEvent): NodeGpuDeviceSampl
     };
 }
 
+interface NodeGpuDeviceWork extends NodeGpuDeviceMetrics {
+    sampleCount: number;
+}
+
 interface NodeGpuWork {
     key: string;
     nodeId: string;
     producer: string;
     instanceId: string | null;
     synthetic: boolean;
-    devices: Map<string, NodeGpuDeviceMetrics>;
+    devices: Map<string, NodeGpuDeviceWork>;
     reportedCombinedTotalBytes: number | null;
     activeDevices: string[];
     /** True only when activeDevices came from actual active/loaded device lists (not planner-only recommendations). */
     activeDevicesConfirmed: boolean;
     combinedPoolActiveReported: boolean | null;
     latestWallTime: string | null;
+}
+
+/** Bounded GPU projection for reports (omits historical sample arrays, preserving counts and latest state). */
+export interface GpuReportDeviceProjection {
+    deviceId: string;
+    name: string;
+    vendor: string | null;
+    gpuClass: GpuDeviceClass;
+    isIntegratedUma: boolean | null;
+    latest: NodeGpuDeviceSample | null;
+    peakUsedBytes: number | null;
+    carryingModelWeights: boolean;
+    weightsEvidence: GpuWeightsEvidence;
+    sampleCount: number;
+}
+
+export interface GpuReportNodeProjection {
+    key: string;
+    nodeId: string;
+    producer: string;
+    instanceId: string | null;
+    synthetic: boolean;
+    devices: GpuReportDeviceProjection[];
+    combinedPool: CombinedGpuPool | null;
+}
+
+export interface GpuReportBackendWarningProjection {
+    code: string;
+    count: number;
+}
+
+export interface GpuReportBackendProjection {
+    backend: string | null;
+    producer: string;
+    nodeId: string;
+    instanceId: string | null;
+    latest: GpuMemorySample | null;
+    fittedCtx: number | null;
+    sampleCount: number;
+    warnings: GpuReportBackendWarningProjection[];
+}
+
+export interface GpuReportProjection {
+    nodes: GpuReportNodeProjection[];
+    backends: GpuReportBackendProjection[];
 }
 
 function classifyDeviceWeights(
@@ -1058,6 +1121,169 @@ function buildCombinedPool(work: NodeGpuWork, devices: readonly NodeGpuDeviceMet
     };
 }
 
+function getOrCreateNodeWork(nodes: Map<string, NodeGpuWork>, event: ObservatoryEvent): NodeGpuWork {
+    const instanceId = producerInstance(event);
+    const key = JSON.stringify([event.producer.name, event.producer.node_id, instanceId, instanceId === null ? event.session_id : null]);
+    let work = nodes.get(key);
+    if (!work) {
+        work = {
+            key,
+            nodeId: event.producer.node_id,
+            producer: event.producer.name,
+            instanceId,
+            synthetic: event.producer.synthetic === true,
+            devices: new Map(),
+            reportedCombinedTotalBytes: null,
+            activeDevices: [],
+            activeDevicesConfirmed: false,
+            combinedPoolActiveReported: null,
+            latestWallTime: null,
+        };
+        nodes.set(key, work);
+    }
+    work.synthetic ||= event.producer.synthetic === true;
+    return work;
+}
+
+function applyNodeGpuEvent(nodes: Map<string, NodeGpuWork>, event: ObservatoryEvent, trackSeries: boolean): void {
+    if (!isNodeGpuDeviceEvent(event)) {
+        return;
+    }
+    const a = event.attributes;
+    if (event.event_type !== "device.memory.sample") {
+        if (event.event_type === "model.load.completed" && a.resident === false) {
+            return;
+        }
+        // Optional placement/pool metadata attached to model.load.completed or backend.gpu_memory.sample.
+        // Nodes without any GPU device samples are skipped when assembling the final list.
+        const work = getOrCreateNodeWork(nodes, event);
+        const reportedCombined = mibToBytes(a.combined_gpu_vram_mib);
+        if (reportedCombined !== null) {
+            work.reportedCombinedTotalBytes = reportedCombined;
+        }
+        const devs = stringList(a.active_devices);
+        const loadDevs = stringList(a.devices);
+        const rec = stringList(a.recommended_devices);
+        if (devs.length > 0) {
+            work.activeDevices = devs;
+            work.activeDevicesConfirmed = true;
+        } else if (loadDevs.length > 0) {
+            work.activeDevices = loadDevs;
+            work.activeDevicesConfirmed = true;
+        } else if (rec.length > 0) {
+            work.activeDevices = rec;
+        }
+        if (typeof a.combined_pool_active === "boolean") {
+            work.combinedPoolActiveReported = a.combined_pool_active;
+        }
+        return;
+    }
+
+    const sample = nodeGpuDeviceSample(event);
+    if (!sample) {
+        return;
+    }
+    const work = getOrCreateNodeWork(nodes, event);
+    work.latestWallTime = event.wall_time || work.latestWallTime;
+
+    const reportedCombined = mibToBytes(a.combined_gpu_vram_mib);
+    if (reportedCombined !== null) {
+        work.reportedCombinedTotalBytes = reportedCombined;
+    }
+    const activeDevs = stringList(a.active_devices);
+    const recDevs = stringList(a.recommended_devices);
+    if (activeDevs.length > 0) {
+        work.activeDevices = activeDevs;
+        work.activeDevicesConfirmed = true;
+    } else if (recDevs.length > 0) {
+        work.activeDevices = recDevs;
+    }
+    if (typeof a.combined_pool_active === "boolean") {
+        work.combinedPoolActiveReported = a.combined_pool_active;
+    }
+
+    const deviceId = text(event.device_id) ?? text(a.name) ?? `gpu:${work.devices.size}`;
+    const name = text(a.name) ?? deviceId;
+    const isUma = typeof a.is_integrated_uma === "boolean" ? a.is_integrated_uma : null;
+    const gpuClass: GpuDeviceClass = isUma === true ? "integrated-uma" : isUma === false ? "discrete" : "unknown";
+    let dev = work.devices.get(deviceId);
+    if (!dev) {
+        dev = {
+            key: JSON.stringify([work.key, deviceId]),
+            deviceId,
+            name,
+            vendor: text(a.vendor),
+            gpuClass,
+            isIntegratedUma: isUma,
+            backendHint: text(a.backend_hint),
+            source: text(a.source),
+            samples: [],
+            latest: null,
+            baselineUsedBytes: null,
+            peakUsedBytes: null,
+            carryingModelWeights: false,
+            weightsEvidence: "none",
+            sampleCount: 0,
+        };
+        work.devices.set(deviceId, dev);
+    } else {
+        dev.name = text(a.name) ?? dev.name;
+        dev.vendor = text(a.vendor) ?? dev.vendor;
+        if (isUma !== null) {
+            dev.isIntegratedUma = isUma;
+            dev.gpuClass = isUma ? "integrated-uma" : "discrete";
+        }
+        dev.backendHint = text(a.backend_hint) ?? dev.backendHint;
+        dev.source = text(a.source) ?? dev.source;
+    }
+    if (trackSeries) {
+        dev.samples.push(sample);
+    }
+    dev.sampleCount += 1;
+    dev.latest = sample;
+    if (dev.baselineUsedBytes === null && sample.effectiveUsedBytes !== null) {
+        dev.baselineUsedBytes = sample.effectiveUsedBytes;
+    }
+    if (sample.effectiveUsedBytes !== null && (dev.peakUsedBytes === null || sample.effectiveUsedBytes > dev.peakUsedBytes)) {
+        dev.peakUsedBytes = sample.effectiveUsedBytes;
+    }
+}
+
+function publishNodes(nodes: Map<string, NodeGpuWork>, copyForReport: boolean): MultiGpuMetrics {
+    const result: NodeGpuMetrics[] = [];
+    for (const work of nodes.values()) {
+        if (work.devices.size === 0) {
+            continue;
+        }
+        const rawDevices = [...work.devices.values()];
+        const devices: NodeGpuDeviceMetrics[] = copyForReport
+            ? rawDevices.map((dev) => ({
+                  ...dev,
+                  latest: dev.latest === null ? null : { ...dev.latest },
+                  samples: [],
+              }))
+            : rawDevices;
+        const activeDeviceSet = new Set(work.activeDevices.map((d) => d.toLowerCase()));
+        for (const device of devices) {
+            const w = classifyDeviceWeights(device, activeDeviceSet, work.activeDevices.length, work.activeDevicesConfirmed, devices.length);
+            device.carryingModelWeights = w.carrying;
+            device.weightsEvidence = w.evidence;
+        }
+        const poolWork = copyForReport ? { ...work, activeDevices: [...work.activeDevices] } : work;
+        result.push({
+            key: work.key,
+            nodeId: work.nodeId,
+            producer: work.producer,
+            instanceId: work.instanceId,
+            synthetic: work.synthetic,
+            devices,
+            combinedPool: buildCombinedPool(poolWork, devices),
+            latestWallTime: work.latestWallTime,
+        });
+    }
+    return { nodes: result };
+}
+
 /**
  * Derives per-node multi-GPU VRAM inventory from `device.memory.sample` events
  * with `kind === "gpu"`. Isolates nodes/instances cleanly so dual-PC setups
@@ -1066,153 +1292,75 @@ function buildCombinedPool(work: NodeGpuWork, devices: readonly NodeGpuDeviceMet
  */
 export function deriveNodeGpuMemory(events: Iterable<ObservatoryEvent>): MultiGpuMetrics {
     const nodes = new Map<string, NodeGpuWork>();
-
-    const getOrCreateNode = (event: ObservatoryEvent): NodeGpuWork => {
-        const instanceId = producerInstance(event);
-        const key = JSON.stringify([event.producer.name, event.producer.node_id, instanceId, instanceId === null ? event.session_id : null]);
-        let work = nodes.get(key);
-        if (!work) {
-            work = {
-                key,
-                nodeId: event.producer.node_id,
-                producer: event.producer.name,
-                instanceId,
-                synthetic: event.producer.synthetic === true,
-                devices: new Map(),
-                reportedCombinedTotalBytes: null,
-                activeDevices: [],
-                activeDevicesConfirmed: false,
-                combinedPoolActiveReported: null,
-                latestWallTime: null,
-            };
-            nodes.set(key, work);
-        }
-        work.synthetic ||= event.producer.synthetic === true;
-        return work;
-    };
-
     for (const event of events) {
-        if (!isNodeGpuDeviceEvent(event)) {
-            continue;
-        }
-        const a = event.attributes;
-        if (event.event_type !== "device.memory.sample") {
-            if (event.event_type === "model.load.completed" && a.resident === false) {
-                continue;
-            }
-            // Optional placement/pool metadata attached to model.load.completed or backend.gpu_memory.sample.
-            // Nodes without any GPU device samples are skipped when assembling the final list.
-            const work = getOrCreateNode(event);
-            const reportedCombined = mibToBytes(a.combined_gpu_vram_mib);
-            if (reportedCombined !== null) {
-                work.reportedCombinedTotalBytes = reportedCombined;
-            }
-            const devs = stringList(a.active_devices);
-            const loadDevs = stringList(a.devices);
-            const rec = stringList(a.recommended_devices);
-            if (devs.length > 0) {
-                work.activeDevices = devs;
-                work.activeDevicesConfirmed = true;
-            } else if (loadDevs.length > 0) {
-                work.activeDevices = loadDevs;
-                work.activeDevicesConfirmed = true;
-            } else if (rec.length > 0) {
-                work.activeDevices = rec;
-            }
-            if (typeof a.combined_pool_active === "boolean") {
-                work.combinedPoolActiveReported = a.combined_pool_active;
-            }
-            continue;
-        }
-
-        const sample = nodeGpuDeviceSample(event);
-        if (!sample) {
-            continue;
-        }
-        const work = getOrCreateNode(event);
-        work.latestWallTime = event.wall_time || work.latestWallTime;
-
-        const reportedCombined = mibToBytes(a.combined_gpu_vram_mib);
-        if (reportedCombined !== null) {
-            work.reportedCombinedTotalBytes = reportedCombined;
-        }
-        const activeDevs = stringList(a.active_devices);
-        const recDevs = stringList(a.recommended_devices);
-        if (activeDevs.length > 0) {
-            work.activeDevices = activeDevs;
-            work.activeDevicesConfirmed = true;
-        } else if (recDevs.length > 0) {
-            work.activeDevices = recDevs;
-        }
-        if (typeof a.combined_pool_active === "boolean") {
-            work.combinedPoolActiveReported = a.combined_pool_active;
-        }
-
-        const deviceId = text(event.device_id) ?? text(a.name) ?? `gpu:${work.devices.size}`;
-        const name = text(a.name) ?? deviceId;
-        const isUma = typeof a.is_integrated_uma === "boolean" ? a.is_integrated_uma : null;
-        const gpuClass: GpuDeviceClass = isUma === true ? "integrated-uma" : isUma === false ? "discrete" : "unknown";
-        let dev = work.devices.get(deviceId);
-        if (!dev) {
-            dev = {
-                key: JSON.stringify([work.key, deviceId]),
-                deviceId,
-                name,
-                vendor: text(a.vendor),
-                gpuClass,
-                isIntegratedUma: isUma,
-                backendHint: text(a.backend_hint),
-                source: text(a.source),
-                samples: [],
-                latest: null,
-                baselineUsedBytes: null,
-                peakUsedBytes: null,
-                carryingModelWeights: false,
-                weightsEvidence: "none",
-            };
-            work.devices.set(deviceId, dev);
-        } else {
-            dev.name = text(a.name) ?? dev.name;
-            dev.vendor = text(a.vendor) ?? dev.vendor;
-            if (isUma !== null) {
-                dev.isIntegratedUma = isUma;
-                dev.gpuClass = isUma ? "integrated-uma" : "discrete";
-            }
-            dev.backendHint = text(a.backend_hint) ?? dev.backendHint;
-            dev.source = text(a.source) ?? dev.source;
-        }
-        dev.samples.push(sample);
-        dev.latest = sample;
-        if (dev.baselineUsedBytes === null && sample.effectiveUsedBytes !== null) {
-            dev.baselineUsedBytes = sample.effectiveUsedBytes;
-        }
-        if (sample.effectiveUsedBytes !== null && (dev.peakUsedBytes === null || sample.effectiveUsedBytes > dev.peakUsedBytes)) {
-            dev.peakUsedBytes = sample.effectiveUsedBytes;
-        }
+        applyNodeGpuEvent(nodes, event, true);
     }
+    return publishNodes(nodes, false);
+}
 
-    const result: NodeGpuMetrics[] = [];
-    for (const work of nodes.values()) {
-        if (work.devices.size === 0) {
-            continue;
-        }
-        const devices = [...work.devices.values()];
-        const activeDeviceSet = new Set(work.activeDevices.map((d) => d.toLowerCase()));
-        for (const device of devices) {
-            const w = classifyDeviceWeights(device, activeDeviceSet, work.activeDevices.length, work.activeDevicesConfirmed, devices.length);
-            device.carryingModelWeights = w.carrying;
-            device.weightsEvidence = w.evidence;
-        }
-        result.push({
-            key: work.key,
-            nodeId: work.nodeId,
-            producer: work.producer,
-            instanceId: work.instanceId,
-            synthetic: work.synthetic,
-            devices,
-            combinedPool: buildCombinedPool(work, devices),
-            latestWallTime: work.latestWallTime,
-        });
-    }
-    return { nodes: result };
+/**
+ * Incremental fold for report GPU summaries. Retains only bounded per-device
+ * and per-backend state (no sample history arrays) while producing identical
+ * enrichment, retroactive UMA spill classification, and warning totals.
+ */
+export function createGpuReportFold(): {
+    apply(event: ObservatoryEvent): void;
+    report(): GpuReportProjection;
+} {
+    const backends = new Map<string, BackendWork>();
+    const nodes = new Map<string, NodeGpuWork>();
+    return {
+        apply(event: ObservatoryEvent): void {
+            applyNodeGpuEvent(nodes, event, false);
+            applyBackendEvent(backends, event, false);
+        },
+        report(): GpuReportProjection {
+            const multiGpu = publishNodes(nodes, true);
+            const nodeMap = new Map<string, NodeGpuMetrics>();
+            const nodeRows: GpuReportNodeProjection[] = [];
+            for (const node of multiGpu.nodes) {
+                nodeMap.set(node.key, node);
+                const sourceNode = nodes.get(node.key)!;
+                const devices: GpuReportDeviceProjection[] = node.devices.map((dev) => ({
+                    deviceId: dev.deviceId,
+                    name: dev.name,
+                    vendor: dev.vendor,
+                    gpuClass: dev.gpuClass,
+                    isIntegratedUma: dev.isIntegratedUma,
+                    latest: dev.latest,
+                    peakUsedBytes: dev.peakUsedBytes,
+                    carryingModelWeights: dev.carryingModelWeights,
+                    weightsEvidence: dev.weightsEvidence,
+                    sampleCount: sourceNode.devices.get(dev.deviceId)?.sampleCount ?? 0,
+                }));
+                nodeRows.push({
+                    key: node.key,
+                    nodeId: node.nodeId,
+                    producer: node.producer,
+                    instanceId: node.instanceId,
+                    synthetic: node.synthetic,
+                    devices,
+                    combinedPool: node.combinedPool,
+                });
+            }
+            const backendRows: GpuReportBackendProjection[] = [];
+            for (const work of backends.values()) {
+                const b = work.metrics;
+                const latest = b.latest === null ? null : { ...b.latest };
+                const metrics: GpuBackendMetrics = { ...b, latest, samples: latest === null ? [] : [latest] };
+                enrichBackendFromNode({ ...work, metrics }, nodeMap.get(work.nodeScopeKey));
+                backendRows.push({
+                    backend: metrics.backend,
+                    producer: metrics.producer,
+                    nodeId: metrics.nodeId,
+                    instanceId: metrics.instanceId,
+                    latest: metrics.latest,
+                    fittedCtx: metrics.fittedCtx,
+                    sampleCount: work.trackedSampleCount,
+                    warnings: b.warnings.map(({ code, count }) => ({ code, count })),
+                });
+            }
+            return { nodes: nodeRows, backends: backendRows };
+        },
+    };
 }

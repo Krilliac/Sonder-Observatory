@@ -11,8 +11,9 @@
 import type { ObservatoryEvent } from "../protocol/events";
 import type { RecordingTruncation } from "../recording/limits";
 import { loadRecording, type LoadedRecording } from "../recording/sobs";
+import { isOrdered } from "../replay/lookup";
 import { compareAnalyses, type Comparison } from "./compare";
-import { analyzeSession, type AlignMode, type SessionAnalysis } from "./summary";
+import { analyzeSession, analyzeSessionAt, type AlignMode, type SessionAnalysis } from "./summary";
 
 export type SideId = "a" | "b";
 
@@ -197,7 +198,7 @@ export class CompareController {
         if (src.kind === "recording") {
             let a = this.recordingAnalyses.get(src.events);
             if (!a) {
-                a = this.register(analyzeSession(src.events));
+                a = this.register(isOrdered(src.events) ? analyzeSessionAt(src.events) : analyzeSession(src.events));
                 this.recordingAnalyses.set(src.events, a);
             }
             return a;
@@ -221,7 +222,7 @@ export class CompareController {
             return cache.analysis;
         }
         this.pendingSince = null;
-        const analysis = this.register(analyzeSession(events));
+        const analysis = this.register(isOrdered(events) ? analyzeSessionAt(events) : analyzeSession(events));
         // Stamped after the analysis so a slow one cannot make the next call re-run immediately.
         this.currentCache = { first, last, length: events.length, at: this.now(), analysis };
         return this.currentCache.analysis;

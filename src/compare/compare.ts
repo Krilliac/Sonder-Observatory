@@ -6,7 +6,7 @@ import { alignUnits, type Alignment } from "./align";
 import { deltas, type MetricDelta } from "./delta";
 import { diffFindings, type FindingsDiff, type SubjectMap } from "./findings";
 import { diffGraphs, type GraphDiff } from "./graphDiff";
-import { analyzeSession, type AlignMode, type SessionAnalysis } from "./summary";
+import { analyzeSession, analyzeSessionAt, type AlignMode, type SessionAnalysis } from "./summary";
 
 export interface AlignedRow {
     label: string;
@@ -85,4 +85,15 @@ export function compareSessions(
     mode: AlignMode = "request",
 ): Comparison {
     return compareAnalyses(analyzeSession(a), analyzeSession(b), mode);
+}
+
+/** Convenience: incrementally analyze and compare two event lists (with optional prefix counts). */
+export function compareSessionsAt(
+    a: readonly ObservatoryEvent[],
+    b: readonly ObservatoryEvent[],
+    mode: AlignMode = "request",
+    aCount?: number,
+    bCount?: number,
+): Comparison {
+    return compareAnalyses(analyzeSessionAt(a, aCount), analyzeSessionAt(b, bCount), mode);
 }

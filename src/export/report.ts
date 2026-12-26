@@ -5,6 +5,7 @@
  * deterministic for a given (events, range, generatedAt).
  */
 import { runDiagnostics, type DiagnosticsConfigOverrides, type Finding } from "../diagnostics";
+import { diagnosticsAt } from "../diagnostics/indexed";
 import type { ObservatoryEvent } from "../protocol/events";
 import { classifyEvent, type EventClass } from "../query/classify";
 import {
@@ -12,12 +13,17 @@ import {
     deriveNodeGpuMemory,
     type CombinedGpuPool,
     type GpuDeviceClass,
+    type GpuReportProjection,
     type GpuWeightsEvidence,
 } from "../query/gpuMemory";
+import { gpuReportProjectionAt } from "../query/gpuMemoryIndex";
+import { createHistoryBookmarkQuery, type HistoryBookmarkIndex, type HistoryBookmarkStats } from "../query/historyBookmark";
 import { deriveMetrics, type Metrics } from "../query/metrics";
+import { metricsAt } from "../query/metricsIndex";
+import { isOrdered, markOrdered } from "../replay/lookup";
 import { bucketize, getEventIndex, TRACKS } from "../renderer/timelineModel";
-import { buildScene, deriveTopology, layoutTopology, type TopologyScene } from "../topology";
-import { describeRange, filterEvents, type ExportRange } from "./filter";
+import { buildScene, deriveTopology, getTopologyTimeline, isTopologyEvent, layoutTopology, type TopologyScene } from "../topology";
+import { describeRange, filterEvents, isFullRange, type ExportRange } from "./filter";
 
 export const EXPORT_FORMAT = "sonder.observatory.export/1";
 
@@ -153,13 +159,11 @@ function clampTimelineColumns(columns: number | undefined): number {
     return Math.max(1, Math.min(Math.floor(columns), MAX_TIMELINE_COLUMNS));
 }
 
-function buildGpuSummary(events: readonly ObservatoryEvent[]): ReportGpuSummary | undefined {
-    const multiGpu = deriveNodeGpuMemory(events);
-    const backendGpu = deriveGpuMemory(events);
-    if (multiGpu.nodes.length === 0 && backendGpu.backends.length === 0) {
+function mapGpuSummary(projection: GpuReportProjection): ReportGpuSummary | undefined {
+    if (projection.nodes.length === 0 && projection.backends.length === 0) {
         return undefined;
     }
-    const nodes: ReportGpuNodeSummary[] = multiGpu.nodes.slice(0, MAX_GPU_NODES).map((node) => ({
+    const nodes: ReportGpuNodeSummary[] = projection.nodes.slice(0, MAX_GPU_NODES).map((node) => ({
         nodeId: node.nodeId,
         producer: node.producer,
         instanceId: node.instanceId,
@@ -179,11 +183,11 @@ function buildGpuSummary(events: readonly ObservatoryEvent[]): ReportGpuSummary 
             usedFraction: dev.latest?.usedFraction ?? null,
             carryingModelWeights: dev.carryingModelWeights,
             weightsEvidence: dev.weightsEvidence,
-            sampleCount: dev.samples.length,
+            sampleCount: dev.sampleCount,
         })),
         combinedPool: node.combinedPool,
     }));
-    const backends: ReportGpuBackendSummary[] = backendGpu.backends.slice(0, MAX_GPU_BACKENDS).map((b) => ({
+    const backends: ReportGpuBackendSummary[] = projection.backends.slice(0, MAX_GPU_BACKENDS).map((b) => ({
         backend: b.backend,
         producer: b.producer,
         nodeId: b.nodeId,
@@ -193,11 +197,48 @@ function buildGpuSummary(events: readonly ObservatoryEvent[]): ReportGpuSummary 
         spillLimitBytes: b.latest?.spillLimitBytes ?? null,
         spilled: b.latest?.spilled ?? null,
         fittedCtx: b.fittedCtx,
-        sampleCount: b.samples.length,
+        sampleCount: b.sampleCount,
         warningCount: b.warnings.reduce((sum, w) => sum + w.count, 0),
         warningCodes: b.warnings.slice(0, MAX_GPU_WARNING_CODES).map((w) => w.code),
     }));
     return { nodes, backends };
+}
+
+function buildGpuSummary(events: readonly ObservatoryEvent[]): ReportGpuSummary | undefined {
+    const multiGpu = deriveNodeGpuMemory(events);
+    const backendGpu = deriveGpuMemory(events);
+    return mapGpuSummary({
+        nodes: multiGpu.nodes.map((node) => ({
+            key: node.key,
+            nodeId: node.nodeId,
+            producer: node.producer,
+            instanceId: node.instanceId,
+            synthetic: node.synthetic,
+            devices: node.devices.map((dev) => ({
+                deviceId: dev.deviceId,
+                name: dev.name,
+                vendor: dev.vendor,
+                gpuClass: dev.gpuClass,
+                isIntegratedUma: dev.isIntegratedUma,
+                latest: dev.latest,
+                peakUsedBytes: dev.peakUsedBytes,
+                carryingModelWeights: dev.carryingModelWeights,
+                weightsEvidence: dev.weightsEvidence,
+                sampleCount: dev.samples.length,
+            })),
+            combinedPool: node.combinedPool,
+        })),
+        backends: backendGpu.backends.map((b) => ({
+            backend: b.backend,
+            producer: b.producer,
+            nodeId: b.nodeId,
+            instanceId: b.instanceId,
+            latest: b.latest,
+            fittedCtx: b.fittedCtx,
+            sampleCount: b.samples.length,
+            warnings: b.warnings.map(({ code, count }) => ({ code, count })),
+        })),
+    });
 }
 
 export function buildReport(input: ReportInput): Report {
@@ -259,4 +300,189 @@ export function buildReport(input: ReportInput): Report {
         ...(gpu ? { gpu } : {}),
         events,
     };
+}
+
+const TRACK_INDEX = new Map<EventClass, number>(TRACKS.map((name, i) => [name, i]));
+
+function firstTrue(values: readonly number[], predicate: (value: number) => boolean): number {
+    let lo = 0;
+    let hi = values.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (predicate(values[mid]!)) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    return lo;
+}
+
+class ReportIndex implements HistoryBookmarkIndex<void, ReportIndex> {
+    readonly byId = new Map<string, ObservatoryEvent>();
+    readonly sessions = new Set<string>();
+    readonly producers = new Set<string>();
+    synthetic = false;
+    first: ObservatoryEvent | undefined = undefined;
+    last: ObservatoryEvent | undefined = undefined;
+    readonly trackTimes: number[][] = TRACKS.map(() => []);
+    validTimes = true;
+    private topologyScene: TopologyScene | null = null;
+
+    apply(event: ObservatoryEvent): void {
+        this.first ??= event;
+        const relativeTime = event.mono_ns - this.first.mono_ns;
+        if (!Number.isFinite(relativeTime) || (this.last !== undefined && event.mono_ns < this.last.mono_ns)) {
+            this.validTimes = false;
+        }
+        this.last = event;
+        if (isTopologyEvent(event.event_type)) {
+            this.topologyScene = null;
+        }
+        if (!this.byId.has(event.event_id)) {
+            this.byId.set(event.event_id, event);
+        }
+        this.sessions.add(event.session_id);
+        this.producers.add(`${event.producer.name} ${event.producer.version}`);
+        this.synthetic ||= event.producer.synthetic === true;
+        const track = TRACK_INDEX.get(classifyEvent(event)) ?? TRACKS.length - 1;
+        this.trackTimes[track]!.push(relativeTime);
+    }
+
+    report(): ReportIndex {
+        return this;
+    }
+
+    scene(events: readonly ObservatoryEvent[], full: boolean): TopologyScene {
+        if (this.topologyScene === null) {
+            const graph = full ? getTopologyTimeline(events).graphAt(null) : deriveTopology(events);
+            this.topologyScene = buildScene(graph, layoutTopology(graph));
+        }
+        // Scene items contain scalar fields; return fresh arrays and items so caller edits cannot mutate cache.
+        const scene = this.topologyScene;
+        return {
+            ...scene,
+            nodes: scene.nodes.map((node) => ({ ...node })),
+            edges: scene.edges.map((edge) => ({ ...edge })),
+            columns: scene.columns.map((column) => ({ ...column })),
+            legend: scene.legend.map((entry) => ({ ...entry })),
+            unplacedNodeIds: scene.unplacedNodeIds.slice(),
+        };
+    }
+
+    timeline(columns: number | undefined, relS: (ns: number) => number, originNs: number): TimelineSnapshot {
+        const width = clampTimelineColumns(columns);
+        const durationNs = this.last && this.first ? this.last.mono_ns - this.first.mono_ns : 0;
+        const scale = width / Math.max(durationNs, 1);
+        const counts: number[][] = [];
+        const maxPerTrack: number[] = [];
+        let total = 0;
+        for (const times of this.trackTimes) {
+            const row = new Array<number>(width);
+            const start = firstTrue(times, (time) => time >= 0);
+            const end = firstTrue(times, (time) => time > durationNs);
+            let previous = start;
+            let maximum = 0;
+            for (let column = 0; column < width; column += 1) {
+                // Reproduce bucketize's multiply-before-floor expression to match IEEE-754 rounding ties.
+                const next =
+                    column + 1 === width
+                        ? end
+                        : Math.min(end, firstTrue(times, (time) => Math.floor(time * scale) >= column + 1));
+                const value = next - previous;
+                row[column] = value;
+                maximum = Math.max(maximum, value);
+                previous = next;
+            }
+            counts.push(row);
+            maxPerTrack.push(maximum);
+            total += end - start;
+        }
+        return {
+            tracks: TRACKS,
+            width,
+            durationS: Math.max(0, relS(originNs + durationNs)),
+            counts,
+            maxPerTrack,
+            total,
+        };
+    }
+}
+
+const reportIndexQuery = createHistoryBookmarkQuery<void, ReportIndex, ReportIndex>(() => new ReportIndex());
+
+function clipCount(length: number, count: number | undefined): number {
+    if (count === undefined) {
+        return length;
+    }
+    if (Number.isNaN(count)) {
+        return 0;
+    }
+    return Math.max(0, Math.min(length, Math.floor(count)));
+}
+
+/**
+ * Equal to `buildReport({ ...input, events: input.events.slice(0, count) })`.
+ * Uses store-bookmark incremental folds for metadata, evidence, timeline buckets,
+ * topology scene caching, diagnostics, metrics, and bounded GPU summaries on
+ * ordered full-range `SessionStore` snapshots.
+ */
+export function buildReportAt(input: ReportInput, count?: number): Report {
+    const limit = clipCount(input.events.length, count);
+    const full = limit === input.events.length;
+    const events = full ? input.events : input.events.slice(0, limit);
+    if (!isOrdered(input.events) || !isFullRange(input.range)) {
+        return buildReport({ ...input, events });
+    }
+    const index = reportIndexQuery.read(input.events, limit, undefined);
+    if (!index.validTimes) {
+        return buildReport({ ...input, events });
+    }
+    if (!full) {
+        markOrdered(events);
+    }
+    const rawOrigin = index.first?.mono_ns;
+    const originNs = typeof rawOrigin === "number" && Number.isFinite(rawOrigin) ? rawOrigin : 0;
+    const relS = (ns: number): number => (Number.isFinite(ns) ? Math.round((ns - originNs) / 1e6) / 1e3 : 0);
+    const findings: ReportFinding[] = diagnosticsAt(input.events, limit, { config: input.diagnostics }).map((f) => ({
+        ...f,
+        startRelS: relS(f.startNs),
+        endRelS: relS(f.endNs),
+        evidence: f.evidenceEventIds.map((id) => {
+            const e = index.byId.get(id);
+            return { eventId: id, eventType: e?.event_type ?? "unknown", relS: e ? relS(e.mono_ns) : null, cls: e ? classifyEvent(e) : null };
+        }),
+    }));
+    const topology = index.scene(events, full);
+    const timeline = index.timeline(input.timelineColumns, relS, originNs);
+    const gpu = mapGpuSummary(gpuReportProjectionAt(input.events, limit));
+    const metrics = metricsAt(input.events, limit);
+    return {
+        format: EXPORT_FORMAT,
+        title: input.title ?? "Sonder Observatory session report",
+        generatedAt: safeIsoDate(input.generatedAt),
+        source: {
+            sessionIds: [...index.sessions],
+            producers: [...index.producers],
+            synthetic: index.synthetic,
+            totalEvents: limit,
+            exportedEvents: limit,
+            range: describeRange(input.range ?? {}, originNs),
+            firstWallTime: index.first?.wall_time ?? null,
+            lastWallTime: index.last?.wall_time ?? null,
+            originMonoNs: originNs,
+            durationS: index.last ? Math.max(0, relS(index.last.mono_ns)) : 0,
+        },
+        metrics,
+        findings,
+        topology,
+        timeline,
+        ...(gpu ? { gpu } : {}),
+        events,
+    };
+}
+
+/** Read-only snapshot of the incremental report bookmark index counters. */
+export function reportIndexStats(): Readonly<HistoryBookmarkStats> {
+    return { ...reportIndexQuery.stats };
 }
