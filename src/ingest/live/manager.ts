@@ -514,6 +514,7 @@ function cloneHealth(h: ProducerHealth): ProducerHealth {
         ...(h.gpus !== undefined ? { gpus: h.gpus.map(cloneGpu) } : {}),
         ...(h.gpuPool !== undefined ? { gpuPool: h.gpuPool ? cloneGpuPool(h.gpuPool) : null } : {}),
         ...(h.combinedGpuVramMib !== undefined ? { combinedGpuVramMib: h.combinedGpuVramMib } : {}),
+        ...(h.warmup !== undefined ? { warmup: { ...h.warmup, targets: [...h.warmup.targets] } } : {}),
     };
 }
 
@@ -525,6 +526,7 @@ function cloneNode(n: ProducerNode): ProducerNode {
         capabilities: { ...n.capabilities },
         backends: n.backends.map(cloneBackend),
         models: n.models.map((m) => ({ ...m })),
+        ...(n.warmup !== undefined ? { warmup: { ...n.warmup, targets: [...n.warmup.targets] } } : {}),
     };
 }
 

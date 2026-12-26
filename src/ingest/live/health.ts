@@ -21,7 +21,22 @@
  */
 import { readBoundedText } from "./discovery";
 import { endpointPolicyViolation } from "./endpoint";
+import {
+    parseNpuWarmup,
+    type HealthNpuWarmup,
+    type NpuWarmupErrorCategory,
+    type NpuWarmupState,
+    type NpuWarmupTarget,
+} from "./npuWarmup";
 import { NO_CREDENTIALS, NO_REDIRECTS, isRedirect, type FetchLike } from "./transports";
+
+export {
+    parseNpuWarmup,
+    type HealthNpuWarmup,
+    type NpuWarmupErrorCategory,
+    type NpuWarmupState,
+    type NpuWarmupTarget,
+};
 
 export interface HealthCplmDiagnostics {
     lexReceiptSha256: string | null;
@@ -152,6 +167,8 @@ export interface ProducerHealth {
     gpuPool?: HealthGpuPool | null;
     /** Optional combined discrete + integrated UMA VRAM (MiB) when reported. */
     combinedGpuVramMib?: number | null;
+    /** Optional NPU startup warmup status (`warmup` or `npu.warmup`). */
+    warmup?: HealthNpuWarmup;
 }
 
 export interface ProducerNode {
@@ -167,6 +184,8 @@ export interface ProducerNode {
     capabilities: Record<string, boolean>;
     backends: HealthBackend[];
     models: { id: string; backend: string | null }[];
+    /** Optional NPU startup warmup status (`warmup` or `npu.warmup`). */
+    warmup?: HealthNpuWarmup;
 }
 
 export const MAX_HEALTH_BYTES = 64 * 1024;
@@ -494,6 +513,11 @@ export function parseHealth(value: unknown): ProducerHealth | null {
     if (scheduler !== null) {
         out.scheduler = scheduler;
     }
+    const rawWarmup = ownProp(value, "warmup") ?? (isObject(ownProp(value, "npu")) ? ownProp(ownProp(value, "npu") as Record<string, unknown>, "warmup") : undefined);
+    const warmup = parseNpuWarmup(rawWarmup);
+    if (warmup !== null) {
+        out.warmup = warmup;
+    }
     return out;
 }
 
@@ -530,6 +554,8 @@ export function parseNode(value: unknown): ProducerNode | null {
             }
         }
     }
+    const rawWarmup = ownProp(value, "warmup") ?? (isObject(ownProp(value, "npu")) ? ownProp(ownProp(value, "npu") as Record<string, unknown>, "warmup") : undefined);
+    const warmup = parseNpuWarmup(rawWarmup);
     return {
         schema,
         nodeId: boundedText(value.node_id),
@@ -543,6 +569,7 @@ export function parseNode(value: unknown): ProducerNode | null {
         capabilities,
         backends: parseBackends(value.backends),
         models: parseModels(value.models),
+        ...(warmup !== null ? { warmup } : {}),
     };
 }
 

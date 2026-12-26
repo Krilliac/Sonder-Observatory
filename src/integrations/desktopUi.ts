@@ -68,6 +68,7 @@ function errorText(err: unknown): string {
 export class DesktopIntegration {
     private status: HTMLElement | null = null;
     private recent: HTMLSelectElement | null = null;
+    private recentItems = new Map<string, RecentRecording>();
 
     constructor(
         private readonly host: RecordingHost,
@@ -95,8 +96,10 @@ export class DesktopIntegration {
             const bits = [preview.sessionId, preview.eventCount !== null ? `${preview.eventCount} events` : null, preview.capturePolicy].filter(Boolean);
             if (bits.length > 0) {
                 this.setStatus(`preview: ${bits.join(" · ")}`);
+                return;
             }
         }
+        this.setStatus("");
     }
 
     /** Reads a bounded manifest preview for a granted session folder without opening the full event stream. */
@@ -117,6 +120,7 @@ export class DesktopIntegration {
     /** Load a recording through the native dialog (desktop only). */
     async openNative(folder = false): Promise<void> {
         if (folder) {
+            this.setStatus("");
             await this.run(() => this.api.openRecordingNative(true, { onPreview: (p) => this.applyManifestPreview(p) }), false);
             return;
         }
@@ -132,7 +136,12 @@ export class DesktopIntegration {
             return;
         }
         if (id !== RECENT_PLACEHOLDER) {
-            await this.run(() => this.api.openRecentRecordingText(id));
+            if (this.recentItems.get(id)?.kind === "file") {
+                await this.run(() => this.api.openRecentRecordingText(id));
+            } else {
+                this.setStatus("");
+                await this.run(() => this.api.openRecentRecordingText(id, { onPreview: (p) => this.applyManifestPreview(p) }), false);
+            }
         }
     }
 
@@ -146,6 +155,7 @@ export class DesktopIntegration {
         } catch (err) {
             this.setStatus(`recent recordings unavailable: ${errorText(err)}`);
         }
+        this.recentItems = new Map(items.map((item) => [item.id, item]));
         this.recent.replaceChildren(
             ...recentOptions(items).map((o) => {
                 const opt = this.doc.createElement("option");

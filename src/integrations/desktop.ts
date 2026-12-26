@@ -348,8 +348,8 @@ export async function openRecordingNative(folder = false, options?: ReadGrantOpt
 }
 
 /** Re-open a recording from the recent list. */
-export async function openRecentRecordingText(id: string): Promise<OpenedRecording> {
-    return readGrantText(await openRecentRecording(id));
+export async function openRecentRecordingText(id: string, options?: ReadGrantOptions): Promise<OpenedRecording> {
+    return readGrantText(await openRecentRecording(id), options);
 }
 
 /** File-type filter shown in the native save dialog. */

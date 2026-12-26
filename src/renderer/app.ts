@@ -1,4 +1,5 @@
 import fixtureText from "../../fixtures/synthetic-session.ndjson?raw";
+import { clearExportFilterCache } from "../export/filter";
 import { renderInspector, selectRequestLifecycleForEvent } from "../inspector/inspector";
 import type { ProducerEndpointInput } from "../ingest/live/manager";
 import type { ObservatoryEvent } from "../protocol/events";
@@ -641,6 +642,7 @@ export class ObservatoryApp {
 
     /** Empties the session (events, selection, filters, cursor) into the given source. */
     private resetToStart(source: "none" | "live", label: string): void {
+        clearExportFilterCache();
         this.store.reset(source, label);
         this.saveMark = null;
         this.notices = [];

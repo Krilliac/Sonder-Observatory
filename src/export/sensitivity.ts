@@ -6,6 +6,11 @@
  * goes through the same check.
  */
 import {
+    isAllowedNpuWarmupErrorCategory,
+    readNpuWarmupState,
+    readNpuWarmupTarget,
+} from "../ingest/live/npuWarmup";
+import {
     KNOWN_EVENT_KEYS,
     KNOWN_PRODUCER_KEYS,
     KNOWN_SAMPLING_KEYS,
@@ -443,6 +448,26 @@ function inspectEventSensitivity(
                     unrecognizedText = true;
                 }
                 return;
+            }
+            if (parentKey === "warmup") {
+                if (k === "state") {
+                    if (readNpuWarmupState(str) === null || !isSafeStructuralStringValue(str)) {
+                        unrecognizedText = true;
+                    }
+                    return;
+                }
+                if (k === "error_category") {
+                    if (!isAllowedNpuWarmupErrorCategory(str) || !isSafeStructuralStringValue(str)) {
+                        unrecognizedText = true;
+                    }
+                    return;
+                }
+                if (k === "targets" || k === "target") {
+                    if (readNpuWarmupTarget(str) === null || !isSafeStructuralStringValue(str)) {
+                        unrecognizedText = true;
+                    }
+                    return;
+                }
             }
             if (k === "cplm_lex_format") {
                 if (readCplmLexFormat(str) === null || !isSafeStructuralStringValue(str)) {

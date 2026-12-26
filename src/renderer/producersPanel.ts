@@ -11,8 +11,8 @@
  * connection id, built once and patched in place, so buttons stay the same
  * elements (focus and a slow mouse click survive) while counters change.
  */
-import type { HealthGpuDevice } from "../ingest/live/health";
-import { producerState, type ProducerState } from "../ingest/live/status";
+import type { HealthGpuDevice, HealthNpuWarmup } from "../ingest/live/health";
+import { describeStatus, producerState, type ProducerState, type StatusTone, type StatusView } from "../ingest/live/status";
 import type { ProducerConnection } from "../ingest/live/manager";
 import { connectionAdvice } from "./connectionPanel";
 import { h } from "./dom";
@@ -68,6 +68,17 @@ export interface ProducerNodeSummary {
     residencyLabel: string | null;
 }
 
+export interface ProducerNpuWarmupView {
+    attempted: boolean;
+    state: HealthNpuWarmup["state"];
+    errorCategory: HealthNpuWarmup["errorCategory"];
+    targetCount: number | null;
+    targets: readonly string[];
+    label: string;
+    tone: StatusTone;
+    detail: string;
+}
+
 export interface ProducerCardModel {
     id: string;
     /** producer.name once known (discovery or first event), else "". */
@@ -81,6 +92,10 @@ export interface ProducerCardModel {
     transport: string;
     url: string;
     state: ProducerState;
+    /** Structured status badge/tooltip diagnostics from `describeStatus()`. */
+    statusView?: StatusView;
+    /** Optional NPU startup warmup pill view from `/v1/sonder/health` or `/v1/sonder/node`. */
+    npuWarmup?: ProducerNpuWarmupView;
     /** Total valid events decoded from this producer (for rolling live rate). */
     received: number;
     counters: [string, string][];
@@ -510,6 +525,63 @@ export function producerBackendDiagnostics(c: ProducerConnection): [string, stri
     return rows.length > 0 ? rows : undefined;
 }
 
+const NPU_WARMUP_TONE: Record<HealthNpuWarmup["state"], StatusTone> = {
+    ready: "ok",
+    warming: "warn",
+    started: "warn",
+    no_targets: "warn",
+    failed: "error",
+    warmup_failed: "error",
+    disabled: "idle",
+    skipped: "idle",
+    not_attempted: "idle",
+};
+
+const NPU_WARMUP_LABEL: Record<HealthNpuWarmup["state"], string> = {
+    ready: "NPU ready",
+    warming: "NPU warming",
+    started: "NPU warming",
+    no_targets: "NPU no targets",
+    failed: "NPU failed",
+    warmup_failed: "NPU warmup failed",
+    disabled: "NPU disabled",
+    skipped: "NPU skipped",
+    not_attempted: "NPU idle",
+};
+
+/** Formats optional NPU startup `warmup` metadata for the ProducersPanel pill. */
+export function producerNpuWarmup(c: ProducerConnection): ProducerNpuWarmupView | undefined {
+    const warmup = c.health?.warmup ?? c.node?.warmup ?? null;
+    if (!warmup) {
+        return undefined;
+    }
+    const tone = NPU_WARMUP_TONE[warmup.state];
+    const baseLabel = NPU_WARMUP_LABEL[warmup.state];
+    const label = warmup.errorCategory ? `${baseLabel} · ${warmup.errorCategory}` : baseLabel;
+    const details: string[] = [
+        `NPU warmup: ${warmup.state}`,
+        `attempted: ${warmup.attempted ? "yes" : "no"}`,
+    ];
+    if (warmup.errorCategory) {
+        details.push(`error: ${warmup.errorCategory}`);
+    }
+    if (warmup.targets.length > 0) {
+        details.push(`targets: ${warmup.targets.join(", ")}`);
+    } else if (warmup.targetCount !== null) {
+        details.push(`targets: ${warmup.targetCount}`);
+    }
+    return {
+        attempted: warmup.attempted,
+        state: warmup.state,
+        errorCategory: warmup.errorCategory,
+        targetCount: warmup.targetCount,
+        targets: [...warmup.targets],
+        label,
+        tone,
+        detail: details.join(" · "),
+    };
+}
+
 /**
  * Card model for a connection. `closed` marks a connection the user
  * disconnected (kept in the list with its final counters).
@@ -525,6 +597,13 @@ export function producerCardModel(c: ProducerConnection, closed = false): Produc
               ? [c.hasToken ? "edit" : "reconnect", "remove"]
               : ["disconnect"];
     const error = s.lastError;
+    const safeUrl = redactUrlSecrets(c.streamUrl ?? c.url);
+    const statusView = describeStatus({
+        ...s,
+        state: closed ? "closed" : s.state,
+        url: safeUrl,
+    });
+    const npuWarmup = producerNpuWarmup(c);
     const backendDiagnostics = producerBackendDiagnostics(c);
     return {
         id: c.id,
@@ -535,8 +614,10 @@ export function producerCardModel(c: ProducerConnection, closed = false): Produc
         version: identity?.version ?? c.node?.version ?? "—",
         instance: shortInstance(identity?.instance_id ?? c.node?.instanceId),
         transport: s.transport ?? "—",
-        url: redactUrlSecrets(c.streamUrl ?? c.url),
+        url: safeUrl,
         state,
+        statusView,
+        ...(npuWarmup ? { npuWarmup } : {}),
         received: s.received,
         counters: [
             ["received", String(s.received)],
@@ -582,6 +663,7 @@ interface CardParts {
     title: HTMLHeadingElement;
     node: HTMLElement;
     synthetic: HTMLElement;
+    npuWarmup: HTMLElement;
     state: HTMLElement;
     metaHead: Text;
     instance: HTMLElement;
@@ -694,6 +776,11 @@ export class ProducersPanel {
         const title = h("h3", { id: titleId, class: "producer-name" });
         const node = h("span", { class: "tag producer-node mono", "data-testid": "producer-node", hidden: true });
         const synthetic = h("span", { class: "tag tag-synthetic", text: "SYNTHETIC", hidden: true });
+        const npuWarmup = h("span", {
+            class: "tag producer-npu-warmup",
+            "data-testid": "producer-npu-warmup",
+            hidden: true,
+        });
         const state = h("span", { class: "state-word", "data-testid": "producer-state" });
         const metaHead = document.createTextNode("");
         const instance = h("span", { class: "mono" });
@@ -737,7 +824,7 @@ export class ProducersPanel {
         const article = h(
             "article",
             { class: "producer-card", "data-testid": "producer-card", "aria-labelledby": titleId },
-            h("div", { class: "producer-head" }, title, node, synthetic, state),
+            h("div", { class: "producer-head" }, title, node, synthetic, npuWarmup, state),
             h("p", { class: "producer-meta" }, metaHead, instance, metaTail),
             url,
             hwBox,
@@ -753,6 +840,7 @@ export class ProducersPanel {
             title,
             node,
             synthetic,
+            npuWarmup,
             state,
             metaHead,
             instance,
@@ -798,8 +886,54 @@ export class ProducersPanel {
         }
         setText(p.title, m.title);
         p.synthetic.hidden = !m.synthetic;
+        if (m.npuWarmup) {
+            const w = m.npuWarmup;
+            p.npuWarmup.hidden = false;
+            setText(p.npuWarmup, w.label);
+            setAttr(p.npuWarmup, "data-tone", w.tone);
+            setAttr(p.npuWarmup, "data-warmup-state", w.state);
+            setAttr(p.npuWarmup, "data-warmup-attempted", w.attempted ? "true" : "false");
+            if (w.errorCategory) {
+                setAttr(p.npuWarmup, "data-warmup-error-category", w.errorCategory);
+            } else {
+                p.npuWarmup.removeAttribute("data-warmup-error-category");
+            }
+            if (w.targets.length > 0) {
+                setAttr(p.npuWarmup, "data-warmup-targets", w.targets.join(","));
+            } else if (w.targetCount !== null) {
+                setAttr(p.npuWarmup, "data-warmup-targets", String(w.targetCount));
+            } else {
+                p.npuWarmup.removeAttribute("data-warmup-targets");
+            }
+            setAttr(p.npuWarmup, "title", w.detail);
+            setAttr(p.npuWarmup, "aria-label", w.detail);
+        } else {
+            p.npuWarmup.hidden = true;
+            setText(p.npuWarmup, "");
+            p.npuWarmup.removeAttribute("data-tone");
+            p.npuWarmup.removeAttribute("data-warmup-state");
+            p.npuWarmup.removeAttribute("data-warmup-attempted");
+            p.npuWarmup.removeAttribute("data-warmup-error-category");
+            p.npuWarmup.removeAttribute("data-warmup-targets");
+            p.npuWarmup.removeAttribute("title");
+            p.npuWarmup.removeAttribute("aria-label");
+        }
         setText(p.state, m.state);
-        setAttr(p.state, "data-tone", STATE_TONE[m.state]);
+        const statusTone = m.statusView?.tone ?? STATE_TONE[m.state];
+        setAttr(p.state, "data-tone", statusTone);
+        setAttr(p.state, "data-status-tone", statusTone);
+        if (m.statusView) {
+            setAttr(p.state, "data-status-label", m.statusView.label);
+            setAttr(p.state, "data-status-detail", m.statusView.detail);
+            setAttr(p.state, "title", m.statusView.detail);
+            const singleLineDetail = m.statusView.detail.replace(/\n+/g, " · ");
+            setAttr(p.state, "aria-label", `${m.state} (${m.statusView.label}): ${singleLineDetail}`);
+        } else {
+            p.state.removeAttribute("data-status-label");
+            p.state.removeAttribute("data-status-detail");
+            p.state.removeAttribute("title");
+            p.state.removeAttribute("aria-label");
+        }
         setText(p.metaHead, `${m.role} · ${m.version} · instance `);
         setText(p.instance, m.instance);
         setText(p.metaTail, ` · ${m.transport}`);

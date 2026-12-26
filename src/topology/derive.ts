@@ -1,7 +1,7 @@
 import type { ObservatoryEvent } from "../protocol/events";
 import { createHistoryBookmarkQuery } from "../query/historyBookmark";
 import { registerIndexStatsGetter } from "../query/indexStatsRegistry";
-import { isOrdered, isPureExtension, onPrefixExtended } from "../replay/lookup";
+import { isOrdered } from "../replay/lookup";
 import { orderEvents } from "../replay/order";
 import { snapshotBacking } from "../replay/session";
 import {
@@ -787,41 +787,12 @@ export class TopologyTimeline {
     }
 }
 
-const timelines = new WeakMap<readonly ObservatoryEvent[], TopologyTimeline>();
-
-// Store appends after its last event: the new array extends the old one.
-// A merged batch or a retention drop changes what the builder already applied:
-// the next array gets a new timeline.
-onPrefixExtended((previous, next, change) => {
-    const t = timelines.get(previous);
-    if (!t) {
-        return;
-    }
-    if (!isPureExtension(change)) {
-        if (previous === next) {
-            timelines.delete(next);
-        }
-        return;
-    }
-    if (!timelines.has(next)) {
-        timelines.set(next, t.extendTo(next));
-    }
-});
-
 /**
- * The cached topology timeline for an events array. Only store /
- * orderEvents arrays (never mutated) are cached; others get a fresh one.
+ * The cached topology timeline for an events array. Consolidated onto
+ * `topologyTimelineAt` so there is a single bookmarked cache across callers.
  */
-export function getTopologyTimeline(events: readonly ObservatoryEvent[]): TopologyTimeline {
-    if (!isOrdered(events)) {
-        return new TopologyTimeline(events);
-    }
-    let t = timelines.get(events);
-    if (!t) {
-        t = new TopologyTimeline(events);
-        timelines.set(events, t);
-    }
-    return t;
+export function getTopologyTimeline(events: readonly ObservatoryEvent[]): IndexedTopologyTimeline {
+    return topologyTimelineAt(events);
 }
 
 /** All diagnostics (node-attached and unattached), in time order. */
@@ -1173,8 +1144,16 @@ export class IndexedTopologyTimeline {
         return this.index.graph(count, atMonoNs);
     }
 
-    continues(previous: IndexedTopologyTimeline): boolean {
-        return this.index === previous.index && this.events.length >= previous.events.length;
+    extendTo(next: readonly ObservatoryEvent[]): IndexedTopologyTimeline {
+        return topologyTimelineAt(next);
+    }
+
+    continues(previous: TopologyTimeline | IndexedTopologyTimeline): boolean {
+        return (
+            previous instanceof IndexedTopologyTimeline &&
+            this.index === previous.index &&
+            this.events.length >= previous.events.length
+        );
     }
 }
 
