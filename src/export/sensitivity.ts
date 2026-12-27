@@ -35,7 +35,9 @@ import {
     parseW2RepackPlanReceipt,
     parseW2RepackPlanReceiptEnvelope,
     readDevicePolicy,
+    readPreemptionVictimAction,
     readRichgateSchema,
+    readSpecSuspendReason,
     readTree2BudgetSchema,
     readTree2DraftSchema,
     readTree2LazySchema,
@@ -569,6 +571,26 @@ function inspectEventSensitivity(
                 }
                 return;
             }
+            if (k === "spec_last_suspend_reason") {
+                if (
+                    parentKey !== "batch_planner" ||
+                    readSpecSuspendReason(str) === null ||
+                    !isSafeStructuralStringValue(str)
+                ) {
+                    unrecognizedText = true;
+                }
+                return;
+            }
+            if (k === "last_victim_action") {
+                if (
+                    (parentKey !== "batch_planner" && parentKey !== "preemption") ||
+                    readPreemptionVictimAction(str) === null ||
+                    !isSafeStructuralStringValue(str)
+                ) {
+                    unrecognizedText = true;
+                }
+                return;
+            }
             if (k === "effective_spec_method") {
                 if (readEffectiveSpecMethod(str) === null || !isSafeStructuralStringValue(str)) {
                     unrecognizedText = true;
@@ -757,6 +779,40 @@ function inspectEventSensitivity(
             unrecognizedText = true;
         }
         if (
+            !unrecognizedText &&
+            !flaggedKnownTextOrTool &&
+            inAttributesTree &&
+            k === "spec_permanently_disabled" &&
+            !isRedacted(v) &&
+            (parentKey !== "batch_planner" ||
+                (typeof v !== "boolean" &&
+                    !(typeof v === "number" && Number.isFinite(v) && Number.isSafeInteger(v) && v >= 0)))
+        ) {
+            unrecognizedText = true;
+        }
+        if (
+            !unrecognizedText &&
+            !flaggedKnownTextOrTool &&
+            inAttributesTree &&
+            k === "spec_last_suspend_reason" &&
+            v !== null &&
+            !isRedacted(v) &&
+            (parentKey !== "batch_planner" || readSpecSuspendReason(v) === null)
+        ) {
+            unrecognizedText = true;
+        }
+        if (
+            !unrecognizedText &&
+            !flaggedKnownTextOrTool &&
+            inAttributesTree &&
+            k === "last_victim_action" &&
+            v !== null &&
+            !isRedacted(v) &&
+            ((parentKey !== "batch_planner" && parentKey !== "preemption") || readPreemptionVictimAction(v) === null)
+        ) {
+            unrecognizedText = true;
+        }
+        if (
             !flaggedKnownTextOrTool &&
             inAttributesTree &&
             k === "lazy_tree2" &&
@@ -920,7 +976,11 @@ function inspectEventSensitivity(
 
         if (Array.isArray(value)) {
             const isScalarEnumAttrKey =
-                inAttributesTree && (enclosingKey === "down_encoding" || enclosingKey === "fallback_reason");
+                inAttributesTree &&
+                (enclosingKey === "down_encoding" ||
+                    enclosingKey === "fallback_reason" ||
+                    enclosingKey === "spec_last_suspend_reason" ||
+                    enclosingKey === "last_victim_action");
             if (isScalarEnumAttrKey) {
                 unrecognizedText = true;
             }

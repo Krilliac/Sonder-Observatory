@@ -19,8 +19,10 @@ import type {
     W2RepackPlanReceipt,
 } from "../ingest/live/diagnosticsSchemas";
 import {
+    cloneBatchPlannerDiagnostics,
     cloneToolCallingPosture,
     positiveCtxInt,
+    type HealthBatchPlannerDiagnostics,
     type HealthGpuDevice,
     type HealthModelToolCallingPosture,
     type HealthNpuWarmup,
@@ -126,6 +128,8 @@ export interface ProducerCardModel {
     backendDiagnosticTreeDraft?: (HealthTreeDraftVerifyDiagnostics | null)[];
     /** Optional per-row `prefix_coalescer` payloads aligned 1:1 with `backendDiagnostics` (prevents cross-backend pill mixing). */
     backendDiagnosticPrefixCoalescer?: (HealthPrefixCoalescerDiagnostics | null)[];
+    /** Optional per-row `batch_planner` payloads aligned 1:1 with `backendDiagnostics` (for cost-model & spec-transition pills/tooltips). */
+    backendDiagnosticBatchPlanner?: (HealthBatchPlannerDiagnostics | null)[];
     /** Optional displayed model tool-calling posture entries for 5-key flag pills & tooltips. */
     modelToolPostures?: { id: string; posture: HealthModelToolCallingPosture }[];
     /** Optional structured KV-hint (`DFT`/`MTP`) inspect receipt for rich operator badges. */
@@ -585,10 +589,12 @@ interface CollectedBackendDiagnostics {
     fusedQ8ByRow: (HealthFusedQ8LmHeadDiagnostics | null)[];
     treeDraftByRow: (HealthTreeDraftVerifyDiagnostics | null)[];
     prefixCoalescerByRow: (HealthPrefixCoalescerDiagnostics | null)[];
+    batchPlannerByRow: (HealthBatchPlannerDiagnostics | null)[];
     modelToolPostures: ModelToolPostureDisplay[];
     hasFusedQ8Row: boolean;
     hasTreeDraftRow: boolean;
     hasPrefixCoalescerRow: boolean;
+    hasBatchPlannerStructuredRow: boolean;
 }
 
 function fmtMsPerTok(n: number): string | null {
@@ -599,26 +605,92 @@ function fmtMsPerTok(n: number): string | null {
     return Number.isFinite(rounded) ? String(rounded) : null;
 }
 
+function fmtFixedMs(n: number): string | null {
+    if (!Number.isFinite(n) || n < 0 || n >= 1e305) {
+        return null;
+    }
+    return n.toFixed(2);
+}
+
+function fmtCostUs(us: number | null | undefined): string | null {
+    return typeof us === "number" && Number.isFinite(us) && us >= 0 && us < 1e305 ? `${Math.round(us)}µs` : null;
+}
+
+interface SpecTransitionStatusView {
+    isPermDisabled: boolean;
+    isSuspended: boolean;
+    badgeTone: "error" | "warn" | "ok";
+    badgeText: "permanently disabled" | "suspended" | "active";
+    rowStatusText: string | null;
+}
+
+function specTransitionStatus(bp: HealthBatchPlannerDiagnostics): SpecTransitionStatusView {
+    const hasPermDisabledField =
+        bp.specPermanentlyDisabled != null || bp.specPermanentlyDisabledSlots != null;
+    const isPermDisabled =
+        bp.specPermanentlyDisabled === true ||
+        (bp.specPermanentlyDisabledSlots != null && bp.specPermanentlyDisabledSlots > 0);
+    const suspends = bp.specBatchSuspends != null ? bp.specBatchSuspends : 0;
+    const reactivations = bp.specReactivationCount != null ? bp.specReactivationCount : 0;
+    const isSuspended = !isPermDisabled && bp.specBatchSuspends != null && suspends > reactivations;
+    const hasStateSignal =
+        hasPermDisabledField || bp.specBatchSuspends != null || bp.specReactivationCount != null;
+    if (isPermDisabled) {
+        const slots = bp.specPermanentlyDisabledSlots;
+        const rowStatusText =
+            slots != null && slots > 0
+                ? `permanently disabled (${slots} ${slots === 1 ? "slot" : "slots"})`
+                : "permanently disabled";
+        return {
+            isPermDisabled: true,
+            isSuspended: false,
+            badgeTone: "error",
+            badgeText: "permanently disabled",
+            rowStatusText,
+        };
+    }
+    if (isSuspended) {
+        return {
+            isPermDisabled: false,
+            isSuspended: true,
+            badgeTone: "warn",
+            badgeText: "suspended",
+            rowStatusText: "suspended",
+        };
+    }
+    return {
+        isPermDisabled: false,
+        isSuspended: false,
+        badgeTone: "ok",
+        badgeText: "active",
+        rowStatusText: hasStateSignal ? "active" : null,
+    };
+}
+
 function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagnostics | undefined {
     const rows: [string, string][] = [];
     const fusedQ8ByRow: (HealthFusedQ8LmHeadDiagnostics | null)[] = [];
     const treeDraftByRow: (HealthTreeDraftVerifyDiagnostics | null)[] = [];
     const prefixCoalescerByRow: (HealthPrefixCoalescerDiagnostics | null)[] = [];
+    const batchPlannerByRow: (HealthBatchPlannerDiagnostics | null)[] = [];
     const modelToolPostures: ModelToolPostureDisplay[] = [];
     let hasFusedQ8Row = false;
     let hasTreeDraftRow = false;
     let hasPrefixCoalescerRow = false;
+    let hasBatchPlannerStructuredRow = false;
     const pushRow = (
         label: string,
         value: string,
         fusedQ8: HealthFusedQ8LmHeadDiagnostics | null = null,
         treeDraft: HealthTreeDraftVerifyDiagnostics | null = null,
         prefixCoalescer: HealthPrefixCoalescerDiagnostics | null = null,
+        batchPlanner: HealthBatchPlannerDiagnostics | null = null,
     ): void => {
         rows.push([label, value]);
         fusedQ8ByRow.push(fusedQ8);
         treeDraftByRow.push(treeDraft);
         prefixCoalescerByRow.push(prefixCoalescer);
+        batchPlannerByRow.push(batchPlanner);
         if (fusedQ8 !== null) {
             hasFusedQ8Row = true;
         }
@@ -627,6 +699,9 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
         }
         if (prefixCoalescer !== null) {
             hasPrefixCoalescerRow = true;
+        }
+        if (batchPlanner !== null) {
+            hasBatchPlannerStructuredRow = true;
         }
     };
     const cursorDiag = c.lastCursorDiagnostic;
@@ -715,10 +790,12 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
                   fusedQ8ByRow,
                   treeDraftByRow,
                   prefixCoalescerByRow,
+                  batchPlannerByRow,
                   modelToolPostures,
                   hasFusedQ8Row,
                   hasTreeDraftRow,
                   hasPrefixCoalescerRow,
+                  hasBatchPlannerStructuredRow,
               }
             : undefined;
     const health = c.health;
@@ -820,16 +897,86 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
                 parts.push(`${bp.plannedSteps} planned`);
             }
             if (bp.estimatorTotalSamples !== undefined && bp.estimatorTotalSamples !== null) {
-                const msPart =
-                    bp.estimatorLastObservedMs !== undefined && bp.estimatorLastObservedMs !== null
-                        ? ` · ${bp.estimatorLastObservedMs.toFixed(2)} ms`
-                        : "";
+                let msPart = "";
+                if (bp.estimatorLastObservedMs !== undefined && bp.estimatorLastObservedMs !== null) {
+                    const fmtObs = fmtFixedMs(bp.estimatorLastObservedMs);
+                    msPart = fmtObs !== null ? ` · ${fmtObs} ms` : " · n/a";
+                }
                 parts.push(
                     `est ${bp.estimatorTotalSamples} (${bp.estimatorDecodeSamples ?? 0} dec / ${bp.estimatorMixedSamples ?? 0} mix${msPart})`,
                 );
             }
+            const hasCostModel =
+                (bp.estimatorBaseMs !== undefined && bp.estimatorBaseMs !== null) ||
+                (bp.estimatorMsPerDecodeToken !== undefined && bp.estimatorMsPerDecodeToken !== null) ||
+                (bp.estimatorMsPerKvKtoken !== undefined && bp.estimatorMsPerKvKtoken !== null);
+            if (hasCostModel) {
+                const modelParts: string[] = [];
+                if (bp.estimatorBaseMs !== undefined && bp.estimatorBaseMs !== null) {
+                    const baseStr = fmtMsPerTok(bp.estimatorBaseMs);
+                    modelParts.push(`base ${baseStr !== null ? `${baseStr}ms` : "n/a"}`);
+                }
+                if (bp.estimatorMsPerDecodeToken !== undefined && bp.estimatorMsPerDecodeToken !== null) {
+                    const decStr = fmtMsPerTok(bp.estimatorMsPerDecodeToken);
+                    modelParts.push(`dec ${decStr !== null ? `${decStr}ms/tok` : "n/a"}`);
+                }
+                if (bp.estimatorMsPerKvKtoken !== undefined && bp.estimatorMsPerKvKtoken !== null) {
+                    const kvStr = fmtMsPerTok(bp.estimatorMsPerKvKtoken);
+                    modelParts.push(`kv ${kvStr !== null ? `${kvStr}ms/ktok` : "n/a"}`);
+                }
+                parts.push(`model ${modelParts.join(" + ")}`);
+            }
+            const clonedBp = hasCostModel ? cloneBatchPlannerDiagnostics(bp) : null;
             if (parts.length > 0) {
-                pushRow(`${prefix}planner`, parts.join(" · "));
+                pushRow(`${prefix}planner`, parts.join(" · "), null, null, null, clonedBp);
+            }
+            const hasSpecTransitions =
+                (bp.specBatchSuspends !== undefined && bp.specBatchSuspends !== null) ||
+                (bp.specPermanentlyDisabled !== undefined && bp.specPermanentlyDisabled !== null) ||
+                (bp.specPermanentlyDisabledSlots !== undefined && bp.specPermanentlyDisabledSlots !== null) ||
+                (bp.specLowConcurrencySteps !== undefined && bp.specLowConcurrencySteps !== null) ||
+                (bp.specReactivationCount !== undefined && bp.specReactivationCount !== null) ||
+                (bp.specLastSuspendReason !== undefined && bp.specLastSuspendReason !== null);
+            if (hasSpecTransitions) {
+                const specParts: string[] = [];
+                const status = specTransitionStatus(bp);
+                if (status.rowStatusText !== null) {
+                    specParts.push(status.rowStatusText);
+                }
+                if (bp.specBatchSuspends !== undefined && bp.specBatchSuspends !== null) {
+                    specParts.push(
+                        bp.specBatchSuspends === 1 ? "1 suspend" : `${bp.specBatchSuspends} suspends`,
+                    );
+                }
+                if (bp.specReactivationCount !== undefined && bp.specReactivationCount !== null) {
+                    specParts.push(
+                        bp.specReactivationCount === 1
+                            ? "1 reactivation"
+                            : `${bp.specReactivationCount} reactivations`,
+                    );
+                }
+                if (bp.specLowConcurrencySteps !== undefined && bp.specLowConcurrencySteps !== null) {
+                    specParts.push(
+                        bp.specLowConcurrencySteps === 1
+                            ? "1 low-conc step"
+                            : `${bp.specLowConcurrencySteps} low-conc steps`,
+                    );
+                }
+                if (
+                    bp.specLastSuspendReason !== undefined &&
+                    bp.specLastSuspendReason !== null &&
+                    (bp.specLastSuspendReason !== "none" || specParts.length === 0)
+                ) {
+                    specParts.push(`reason ${bp.specLastSuspendReason}`);
+                }
+                pushRow(
+                    `${prefix}spec transitions`,
+                    specParts.join(" · "),
+                    null,
+                    null,
+                    null,
+                    cloneBatchPlannerDiagnostics(bp),
+                );
             }
         }
         const cplm = d.cplm;
@@ -1059,20 +1206,33 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
                     : null);
             const showLastPreemption = completedPreemptions === null || completedPreemptions > 0;
             if (showLastPreemption && pre.lastPreemptionUsedSpill !== null) {
-                const cost = pre.lastPreemptionUsedSpill
-                    ? pre.lastPreemptionSpillCostUs
-                    : pre.lastPreemptionRecomputeCostUs;
+                const costStr = fmtCostUs(
+                    pre.lastPreemptionUsedSpill ? pre.lastPreemptionSpillCostUs : pre.lastPreemptionRecomputeCostUs,
+                );
                 const mode = pre.lastPreemptionUsedSpill ? "spill" : "recompute";
-                parts.push(cost !== null ? `last ${mode} ${Math.round(cost)}µs` : `last ${mode}`);
+                parts.push(costStr !== null ? `last ${mode} ${costStr}` : `last ${mode}`);
+            } else if (showLastPreemption && pre.lastVictimAction !== undefined) {
+                const costStr = fmtCostUs(
+                    pre.lastVictimAction === "spill"
+                        ? pre.lastPreemptionSpillCostUs
+                        : pre.lastPreemptionRecomputeCostUs,
+                );
+                parts.push(
+                    costStr !== null ? `last ${pre.lastVictimAction} ${costStr}` : `last ${pre.lastVictimAction}`,
+                );
             } else if (showLastPreemption && (pre.lastPreemptionSpillCostUs !== null || pre.lastPreemptionRecomputeCostUs !== null)) {
                 const costParts: string[] = [];
-                if (pre.lastPreemptionSpillCostUs !== null) {
-                    costParts.push(`spill ${Math.round(pre.lastPreemptionSpillCostUs)}µs`);
+                const spillStr = fmtCostUs(pre.lastPreemptionSpillCostUs);
+                if (spillStr !== null) {
+                    costParts.push(`spill ${spillStr}`);
                 }
-                if (pre.lastPreemptionRecomputeCostUs !== null) {
-                    costParts.push(`recompute ${Math.round(pre.lastPreemptionRecomputeCostUs)}µs`);
+                const recomputeStr = fmtCostUs(pre.lastPreemptionRecomputeCostUs);
+                if (recomputeStr !== null) {
+                    costParts.push(`recompute ${recomputeStr}`);
                 }
-                parts.push(`last ${costParts.join("/")}`);
+                if (costParts.length > 0) {
+                    parts.push(`last ${costParts.join("/")}`);
+                }
             }
             if (parts.length > 0) {
                 pushRow(`${prefix}phys preempt`, parts.join(" · "));
@@ -1260,10 +1420,23 @@ export interface ProducerDiagnosticsSummaryEntry {
     toolCallingPosture?: HealthModelToolCallingPosture;
     concurrentSpecRegressed?: boolean;
     concurrentSpecTrips?: number;
+    estimatorBaseMs?: number;
+    estimatorMsPerDecodeToken?: number;
+    estimatorMsPerKvKtoken?: number;
+    specBatchSuspends?: number;
+    specReactivationCount?: number;
+    specLowConcurrencySteps?: number;
+    specPermanentlyDisabled?: boolean;
+    specPermanentlyDisabledSlots?: number;
+    specLastSuspendReason?: string;
 }
 
 function isNonNegativeSafeInt(value: unknown): value is number {
     return typeof value === "number" && Number.isFinite(value) && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isBoundedNonNegFloat(value: unknown): value is number {
+    return typeof value === "number" && Number.isFinite(value) && value >= 0 && value < 1e305;
 }
 
 /**
@@ -1297,10 +1470,82 @@ export function buildProducerDiagnosticsSummary(
         let concurrentSpecRegressed = false;
         let concurrentSpecTrips = 0;
         let hasConcurrentSpecGate = false;
+        let estimatorBaseMs: number | undefined;
+        let estimatorMsPerDecodeToken: number | undefined;
+        let estimatorMsPerKvKtoken: number | undefined;
+        let specBatchSuspends = 0;
+        let hasSpecBatchSuspends = false;
+        let specReactivationCount = 0;
+        let hasSpecReactivationCount = false;
+        let specLowConcurrencySteps = 0;
+        let hasSpecLowConcurrencySteps = false;
+        let specPermanentlyDisabled = false;
+        let hasSpecPermanentlyDisabled = false;
+        let specPermanentlyDisabledSlots = 0;
+        let hasSpecPermanentlyDisabledSlots = false;
+        let specLastSuspendReason: string | undefined;
         for (const b of conn.health?.backends ?? []) {
             const d = b.runtime?.diagnostics;
             if (!d) {
                 continue;
+            }
+            const bp = d.batchPlanner;
+            if (bp) {
+                if (isBoundedNonNegFloat(bp.estimatorBaseMs)) {
+                    estimatorBaseMs = bp.estimatorBaseMs === 0 ? 0 : bp.estimatorBaseMs;
+                }
+                if (isBoundedNonNegFloat(bp.estimatorMsPerDecodeToken)) {
+                    estimatorMsPerDecodeToken =
+                        bp.estimatorMsPerDecodeToken === 0 ? 0 : bp.estimatorMsPerDecodeToken;
+                }
+                if (isBoundedNonNegFloat(bp.estimatorMsPerKvKtoken)) {
+                    estimatorMsPerKvKtoken = bp.estimatorMsPerKvKtoken === 0 ? 0 : bp.estimatorMsPerKvKtoken;
+                }
+                if (isNonNegativeSafeInt(bp.specBatchSuspends)) {
+                    const next = specBatchSuspends + (bp.specBatchSuspends === 0 ? 0 : bp.specBatchSuspends);
+                    if (Number.isSafeInteger(next)) {
+                        specBatchSuspends = next;
+                        hasSpecBatchSuspends = true;
+                    }
+                }
+                if (isNonNegativeSafeInt(bp.specReactivationCount)) {
+                    const next =
+                        specReactivationCount + (bp.specReactivationCount === 0 ? 0 : bp.specReactivationCount);
+                    if (Number.isSafeInteger(next)) {
+                        specReactivationCount = next;
+                        hasSpecReactivationCount = true;
+                    }
+                }
+                if (isNonNegativeSafeInt(bp.specLowConcurrencySteps)) {
+                    const cur = bp.specLowConcurrencySteps === 0 ? 0 : bp.specLowConcurrencySteps;
+                    if (!hasSpecLowConcurrencySteps || cur > specLowConcurrencySteps) {
+                        specLowConcurrencySteps = cur;
+                    }
+                    hasSpecLowConcurrencySteps = true;
+                }
+                if (isNonNegativeSafeInt(bp.specPermanentlyDisabledSlots)) {
+                    const cur = bp.specPermanentlyDisabledSlots === 0 ? 0 : bp.specPermanentlyDisabledSlots;
+                    const next = specPermanentlyDisabledSlots + cur;
+                    if (Number.isSafeInteger(next)) {
+                        specPermanentlyDisabledSlots = next;
+                        hasSpecPermanentlyDisabledSlots = true;
+                    }
+                    if (cur > 0) {
+                        specPermanentlyDisabled = true;
+                    }
+                    hasSpecPermanentlyDisabled = true;
+                }
+                if (typeof bp.specPermanentlyDisabled === "boolean") {
+                    if (bp.specPermanentlyDisabled) {
+                        specPermanentlyDisabled = true;
+                    }
+                    hasSpecPermanentlyDisabled = true;
+                }
+                if (typeof bp.specLastSuspendReason === "string" && bp.specLastSuspendReason.length > 0) {
+                    if (bp.specLastSuspendReason !== "none" || specLastSuspendReason === undefined) {
+                        specLastSuspendReason = bp.specLastSuspendReason;
+                    }
+                }
             }
             const cplmBytes = d.cplm?.residentPayloadBytes;
             if (cplmBytes !== null && cplmBytes !== undefined && isNonNegativeSafeInt(cplmBytes)) {
@@ -1383,6 +1628,15 @@ export function buildProducerDiagnosticsSummary(
             ...(configuredCtx !== undefined ? { configuredCtx } : {}),
             ...(toolCallingPosture !== undefined ? { toolCallingPosture } : {}),
             ...(hasConcurrentSpecGate ? { concurrentSpecRegressed, concurrentSpecTrips } : {}),
+            ...(estimatorBaseMs !== undefined ? { estimatorBaseMs } : {}),
+            ...(estimatorMsPerDecodeToken !== undefined ? { estimatorMsPerDecodeToken } : {}),
+            ...(estimatorMsPerKvKtoken !== undefined ? { estimatorMsPerKvKtoken } : {}),
+            ...(hasSpecBatchSuspends ? { specBatchSuspends } : {}),
+            ...(hasSpecReactivationCount ? { specReactivationCount } : {}),
+            ...(hasSpecLowConcurrencySteps ? { specLowConcurrencySteps } : {}),
+            ...(hasSpecPermanentlyDisabled ? { specPermanentlyDisabled } : {}),
+            ...(hasSpecPermanentlyDisabledSlots ? { specPermanentlyDisabledSlots } : {}),
+            ...(specLastSuspendReason !== undefined ? { specLastSuspendReason } : {}),
         });
     }
     return out;
@@ -1484,6 +1738,9 @@ export function producerCardModel(c: ProducerConnection, closed = false): Produc
     const backendDiagnosticFusedQ8 = collected?.hasFusedQ8Row ? collected.fusedQ8ByRow : undefined;
     const backendDiagnosticTreeDraft = collected?.hasTreeDraftRow ? collected.treeDraftByRow : undefined;
     const backendDiagnosticPrefixCoalescer = collected?.hasPrefixCoalescerRow ? collected.prefixCoalescerByRow : undefined;
+    const backendDiagnosticBatchPlanner = collected?.hasBatchPlannerStructuredRow
+        ? collected.batchPlannerByRow
+        : undefined;
     const modelToolPostures =
         collected && collected.modelToolPostures.length > 0 ? collected.modelToolPostures : undefined;
     const kvHintInspect = producerKvHintInspect(c);
@@ -1525,6 +1782,7 @@ export function producerCardModel(c: ProducerConnection, closed = false): Produc
         ...(backendDiagnosticFusedQ8 ? { backendDiagnosticFusedQ8 } : {}),
         ...(backendDiagnosticTreeDraft ? { backendDiagnosticTreeDraft } : {}),
         ...(backendDiagnosticPrefixCoalescer ? { backendDiagnosticPrefixCoalescer } : {}),
+        ...(backendDiagnosticBatchPlanner ? { backendDiagnosticBatchPlanner } : {}),
         ...(modelToolPostures ? { modelToolPostures } : {}),
         ...(kvHintInspect ? { kvHintInspect } : {}),
         ...(w2TierPlan ? { w2TierPlan } : {}),
@@ -1883,6 +2141,7 @@ export class ProducersPanel {
             m.backendDiagnosticFusedQ8,
             m.backendDiagnosticTreeDraft,
             m.backendDiagnosticPrefixCoalescer,
+            m.backendDiagnosticBatchPlanner,
             m.modelToolPostures,
         );
         for (const [name, value] of m.counters) {
@@ -1916,6 +2175,7 @@ export class ProducersPanel {
         fusedQ8ByRow?: readonly (HealthFusedQ8LmHeadDiagnostics | null)[],
         treeDraftByRow?: readonly (HealthTreeDraftVerifyDiagnostics | null)[],
         prefixCoalescerByRow?: readonly (HealthPrefixCoalescerDiagnostics | null)[],
+        batchPlannerByRow?: readonly (HealthBatchPlannerDiagnostics | null)[],
         modelToolPostures?: readonly ModelToolPostureDisplay[],
     ): void {
         if (!rows || rows.length === 0) {
@@ -1927,6 +2187,7 @@ export class ProducersPanel {
         let fusedQ8RowIndex = 0;
         let treeDraftRowIndex = 0;
         let prefixCoalescerRowIndex = 0;
+        let specTransitionsRowIndex = 0;
         p.diagBox.replaceChildren(
             ...rows.map(([label, value], rowIdx) => {
                 const isW2 = label === "w2_repack" || label.endsWith(" w2_repack");
@@ -1939,7 +2200,13 @@ export class ProducersPanel {
                 const isFusedQ8 = label === "fused Q8 head" || label.endsWith(" fused Q8 head");
                 const isTreeDraftVerify = label === "tree_draft_verify" || label.endsWith(" tree_draft_verify");
                 const isPrefixCoalescer = label === "prefix_coalescer" || label.endsWith(" prefix_coalescer");
+                const isPlanner = label === "planner" || label.endsWith(" planner");
+                const isSpecTransitions = label === "spec transitions" || label.endsWith(" spec transitions");
                 const isModelContext = label === "model context";
+                const rowBatchPlanner =
+                    (isPlanner || isSpecTransitions) && batchPlannerByRow !== undefined
+                        ? (batchPlannerByRow[rowIdx] ?? null)
+                        : null;
                 const rowFusedQ8 = isFusedQ8
                     ? fusedQ8ByRow !== undefined
                         ? (fusedQ8ByRow[rowIdx] ?? null)
@@ -1964,6 +2231,7 @@ export class ProducersPanel {
                 const fusedOrd = isFusedQ8 ? fusedQ8RowIndex++ : -1;
                 const treeDraftOrd = isTreeDraftVerify ? treeDraftRowIndex++ : -1;
                 const prefixCoalescerOrd = isPrefixCoalescer ? prefixCoalescerRowIndex++ : -1;
+                const specTransitionsOrd = isSpecTransitions ? specTransitionsRowIndex++ : -1;
                 const testId = isW2
                     ? "producer-w2-repack"
                     : isTree2Lazy
@@ -1990,12 +2258,18 @@ export class ProducersPanel {
                                       ? prefixCoalescerOrd === 0
                                           ? "producer-prefix-coalescer"
                                           : `producer-prefix-coalescer-${prefixCoalescerOrd + 1}`
-                                      : undefined;
+                                      : isSpecTransitions
+                                        ? specTransitionsOrd === 0
+                                            ? "producer-spec-transitions"
+                                            : `producer-spec-transitions-${specTransitionsOrd + 1}`
+                                        : undefined;
                 const hasFusedPerPath = Boolean(
                     isFusedQ8 && rowFusedQ8 && rowFusedQ8.topkGumbelCalls !== undefined,
                 );
                 const hasTreeDraftPills = Boolean(isTreeDraftVerify && rowTreeDraft);
                 const hasPrefixCoalescerPills = Boolean(isPrefixCoalescer && rowPrefixCoalescer);
+                const hasPlannerCostPills = Boolean(isPlanner && rowBatchPlanner);
+                const hasSpecTransitionPills = Boolean(isSpecTransitions && rowBatchPlanner);
                 const hasModelPostureFlags = Boolean(
                     isModelContext &&
                         modelToolPostures &&
@@ -2013,6 +2287,8 @@ export class ProducersPanel {
                         hasFusedPerPath ||
                         hasTreeDraftPills ||
                         hasPrefixCoalescerPills ||
+                        hasPlannerCostPills ||
+                        hasSpecTransitionPills ||
                         hasModelPostureFlags
                             ? "mono producer-diag-value producer-diag-structured"
                             : "mono producer-diag-value",
@@ -2020,6 +2296,114 @@ export class ProducersPanel {
                     ...(testId ? { "data-testid": testId } : {}),
                     text: value,
                 });
+                if (isPlanner && rowBatchPlanner) {
+                    const kv: string[] = [];
+                    if (rowBatchPlanner.estimatorTotalSamples !== undefined && rowBatchPlanner.estimatorTotalSamples !== null) {
+                        kv.push(`total_samples=${rowBatchPlanner.estimatorTotalSamples}`);
+                    }
+                    if (rowBatchPlanner.estimatorDecodeSamples !== undefined && rowBatchPlanner.estimatorDecodeSamples !== null) {
+                        kv.push(`decode_samples=${rowBatchPlanner.estimatorDecodeSamples}`);
+                    }
+                    if (rowBatchPlanner.estimatorMixedSamples !== undefined && rowBatchPlanner.estimatorMixedSamples !== null) {
+                        kv.push(`mixed_samples=${rowBatchPlanner.estimatorMixedSamples}`);
+                    }
+                    if (rowBatchPlanner.estimatorLastObservedMs !== undefined && rowBatchPlanner.estimatorLastObservedMs !== null) {
+                        kv.push(`last_observed_ms=${fmtFixedMs(rowBatchPlanner.estimatorLastObservedMs) ?? "n/a"}`);
+                    }
+                    const pillNodes: (HTMLElement | string)[] = [];
+                    const pushCostPill = (metric: string, rawVal: number | null | undefined, labelPrefix: string, unit: string): void => {
+                        if (rawVal === undefined || rawVal === null) {
+                            return;
+                        }
+                        const fmt = fmtMsPerTok(rawVal);
+                        kv.push(`${metric.replace(/^estimator_/, "")}=${fmt ?? "n/a"}`);
+                        if (pillNodes.length > 0) {
+                            pillNodes.push(" ");
+                        }
+                        pillNodes.push(
+                            h("span", {
+                                class: "producer-hw-pill mono",
+                                "data-testid": "producer-planner-cost-pill",
+                                "data-metric": metric,
+                                "data-value": fmt ?? "n/a",
+                                text: `${labelPrefix} ${fmt !== null ? `${fmt}${unit}` : "n/a"}`,
+                            }),
+                        );
+                    };
+                    pushCostPill("estimator_base_ms", rowBatchPlanner.estimatorBaseMs, "base", "ms");
+                    pushCostPill(
+                        "estimator_ms_per_decode_token",
+                        rowBatchPlanner.estimatorMsPerDecodeToken,
+                        "dec",
+                        "ms/tok",
+                    );
+                    pushCostPill(
+                        "estimator_ms_per_kv_ktoken",
+                        rowBatchPlanner.estimatorMsPerKvKtoken,
+                        "kv",
+                        "ms/ktok",
+                    );
+                    if (kv.length > 0) {
+                        dd.setAttribute("title", `StepCostEstimator: ${kv.join(", ")}`);
+                    }
+                    if (pillNodes.length > 0) {
+                        dd.append(" ", h("div", { class: "producer-diag-pills" }, ...pillNodes));
+                    }
+                } else if (isSpecTransitions && rowBatchPlanner) {
+                    const kv: string[] = [];
+                    if (typeof rowBatchPlanner.specPermanentlyDisabled === "boolean") {
+                        kv.push(`permanently_disabled=${rowBatchPlanner.specPermanentlyDisabled}`);
+                    }
+                    if (
+                        rowBatchPlanner.specPermanentlyDisabledSlots !== undefined &&
+                        rowBatchPlanner.specPermanentlyDisabledSlots !== null
+                    ) {
+                        kv.push(`permanently_disabled_slots=${rowBatchPlanner.specPermanentlyDisabledSlots}`);
+                    }
+                    if (rowBatchPlanner.specBatchSuspends !== undefined && rowBatchPlanner.specBatchSuspends !== null) {
+                        kv.push(`batch_suspends=${rowBatchPlanner.specBatchSuspends}`);
+                    }
+                    if (rowBatchPlanner.specReactivationCount !== undefined && rowBatchPlanner.specReactivationCount !== null) {
+                        kv.push(`reactivations=${rowBatchPlanner.specReactivationCount}`);
+                    }
+                    if (
+                        rowBatchPlanner.specLowConcurrencySteps !== undefined &&
+                        rowBatchPlanner.specLowConcurrencySteps !== null
+                    ) {
+                        kv.push(`low_concurrency_steps=${rowBatchPlanner.specLowConcurrencySteps}`);
+                    }
+                    if (rowBatchPlanner.specLastSuspendReason !== undefined && rowBatchPlanner.specLastSuspendReason !== null) {
+                        kv.push(`last_suspend_reason=${rowBatchPlanner.specLastSuspendReason}`);
+                    }
+                    if (kv.length > 0) {
+                        dd.setAttribute("title", `SpeculationTransitionState: ${kv.join(", ")}`);
+                    }
+                    const status = specTransitionStatus(rowBatchPlanner);
+                    const pillNodes: (HTMLElement | string)[] = [
+                        h("span", {
+                            class: "producer-hw-pill producer-diag-badge",
+                            "data-testid": "producer-spec-status-badge",
+                            "data-tone": status.badgeTone,
+                            "data-disabled": String(status.isPermDisabled),
+                            text: status.badgeText,
+                        }),
+                    ];
+                    if (
+                        rowBatchPlanner.specLastSuspendReason !== undefined &&
+                        rowBatchPlanner.specLastSuspendReason !== null &&
+                        rowBatchPlanner.specLastSuspendReason !== "none"
+                    ) {
+                        pillNodes.push(
+                            " ",
+                            h("span", {
+                                class: "producer-hw-pill mono",
+                                "data-testid": "producer-spec-suspend-reason",
+                                text: `reason=${rowBatchPlanner.specLastSuspendReason}`,
+                            }),
+                        );
+                    }
+                    dd.append(" ", h("div", { class: "producer-diag-pills" }, ...pillNodes));
+                }
                 if (isModelContext && modelToolPostures && modelToolPostures.length > 0) {
                     const tooltipLines = modelToolPostures.map((entry) => {
                         const p = entry.posture;
