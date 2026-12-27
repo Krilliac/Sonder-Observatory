@@ -18,7 +18,13 @@ import type {
     KvHintInspectReceipt,
     W2RepackPlanReceipt,
 } from "../ingest/live/diagnosticsSchemas";
-import { positiveCtxInt, type HealthGpuDevice, type HealthNpuWarmup, type IgpuSchedulePlan } from "../ingest/live/health";
+import {
+    positiveCtxInt,
+    type HealthGpuDevice,
+    type HealthModelToolCallingPosture,
+    type HealthNpuWarmup,
+    type IgpuSchedulePlan,
+} from "../ingest/live/health";
 import { describeStatus, producerState, type ProducerState, type StatusTone, type StatusView } from "../ingest/live/status";
 import type { ProducerConnection } from "../ingest/live/manager";
 import { connectionAdvice } from "./connectionPanel";
@@ -1120,9 +1126,23 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
         } else if (ctxLen !== null) {
             ctxLabel = `${ctxLen.toLocaleString("en-US")} ctx`;
         }
-        if (ctxLabel !== null) {
-            const toolsSuffix = m.promptInjectedToolsReady === true ? " · prompt-tools ready" : "";
-            modelContexts.push(`${m.id} (${ctxLabel}${toolsSuffix})`);
+        if (ctxLabel !== null || m.toolCallingPosture !== undefined) {
+            const parts: string[] = [];
+            if (ctxLabel !== null) {
+                parts.push(ctxLabel);
+            }
+            if (m.toolCallingPosture !== undefined) {
+                const grammarSuffix =
+                    m.toolCallingPosture.structuredGrammar === true
+                        ? " + grammar"
+                        : m.toolCallingPosture.structuredGrammar === false
+                          ? " (no grammar)"
+                          : "";
+                parts.push(`tools: ${m.toolCallingPosture.mode}${grammarSuffix}`);
+            } else if (m.promptInjectedToolsReady === true) {
+                parts.push("prompt-tools ready");
+            }
+            modelContexts.push(`${m.id} (${parts.join(" · ")})`);
         }
     }
     if (modelContexts.length === 0) {
@@ -1188,6 +1208,7 @@ export interface ProducerDiagnosticsSummaryEntry {
     fusedQ4ExecutedCount?: number;
     fittedCtx?: number;
     configuredCtx?: number;
+    toolCallingPosture?: HealthModelToolCallingPosture;
 }
 
 function isNonNegativeSafeInt(value: unknown): value is number {
@@ -1278,6 +1299,16 @@ export function buildProducerDiagnosticsSummary(
                 }
             }
         }
+        let toolCallingPosture: HealthModelToolCallingPosture | undefined;
+        for (const m of conn.health?.models ?? []) {
+            if (m.toolCallingPosture !== undefined) {
+                toolCallingPosture = {
+                    mode: m.toolCallingPosture.mode,
+                    structuredGrammar: m.toolCallingPosture.structuredGrammar,
+                };
+                break;
+            }
+        }
         out.push({
             id: conn.id,
             rows,
@@ -1285,6 +1316,7 @@ export function buildProducerDiagnosticsSummary(
             ...(hasFusedQ4ExecutedCount ? { fusedQ4ExecutedCount } : {}),
             ...(fittedCtx !== undefined ? { fittedCtx } : {}),
             ...(configuredCtx !== undefined ? { configuredCtx } : {}),
+            ...(toolCallingPosture !== undefined ? { toolCallingPosture } : {}),
         });
     }
     return out;

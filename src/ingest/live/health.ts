@@ -308,6 +308,16 @@ export interface HealthModelFootprint {
     vram: number | null;
 }
 
+/** Exact tool-calling posture modes emitted by SI `/v1/models` (`sonder.tool_calling_posture.mode`). */
+export const TOOL_CALLING_POSTURE_MODES = ["backend_native", "server_prompt_injected"] as const;
+export type ToolCallingPostureMode = (typeof TOOL_CALLING_POSTURE_MODES)[number];
+
+/** Bounded tool-calling posture summary reported under `sonder.tool_calling_posture`. */
+export interface HealthModelToolCallingPosture {
+    mode: ToolCallingPostureMode;
+    structuredGrammar: boolean | null;
+}
+
 export interface HealthModelSummary {
     id: string;
     backend: string | null;
@@ -317,6 +327,7 @@ export interface HealthModelSummary {
     configuredCtx?: number;
     fittedCtx?: number;
     promptInjectedToolsReady?: boolean;
+    toolCallingPosture?: HealthModelToolCallingPosture;
 }
 
 /** Bounded speculative verifier distribution metrics (SI `llamacpp_core_backend.cpp:1263-1270`). */
@@ -1246,6 +1257,22 @@ function parseBackends(value: unknown): HealthBackend[] {
     return backends;
 }
 
+const TOOL_CALLING_POSTURE_MODE_SET: ReadonlySet<string> = new Set(TOOL_CALLING_POSTURE_MODES);
+
+function parseToolCallingPosture(value: unknown): HealthModelToolCallingPosture | null {
+    if (!isObject(value)) {
+        return null;
+    }
+    const rawMode = ownProp(value, "mode");
+    if (typeof rawMode !== "string" || !TOOL_CALLING_POSTURE_MODE_SET.has(rawMode)) {
+        return null;
+    }
+    return {
+        mode: rawMode as ToolCallingPostureMode,
+        structuredGrammar: optBool(ownProp(value, "structured_grammar")),
+    };
+}
+
 function parseModelSummary(m: unknown, requireNonEmptyId: boolean): HealthModelSummary | null {
     if (!isObject(m)) {
         return null;
@@ -1279,6 +1306,7 @@ function parseModelSummary(m: unknown, requireNonEmptyId: boolean): HealthModelS
         optBool(ownProp(m, "prompt_injected_tools_ready")) ??
         (sonder ? optBool(ownProp(sonder, "prompt_injected_tools_ready")) : null) ??
         (toolPosture ? optBool(ownProp(toolPosture, "server_prompt_injected_tools")) : null);
+    const toolCallingPosture = toolPosture ? parseToolCallingPosture(toolPosture) : null;
 
     return {
         id: rawId,
@@ -1289,6 +1317,7 @@ function parseModelSummary(m: unknown, requireNonEmptyId: boolean): HealthModelS
         ...(configuredCtx !== null ? { configuredCtx } : {}),
         ...(fittedCtx !== null ? { fittedCtx } : {}),
         ...(promptInjectedToolsReady !== null ? { promptInjectedToolsReady } : {}),
+        ...(toolCallingPosture !== null ? { toolCallingPosture } : {}),
     };
 }
 
@@ -1335,12 +1364,20 @@ function copyModelSummary(m: HealthModelSummary): HealthModelSummary {
     return {
         id: m.id,
         backend: m.backend,
-        ...(m.footprint !== undefined ? { footprint: { ...m.footprint } } : {}),
+        ...(m.footprint !== undefined ? { footprint: { ram: m.footprint.ram, vram: m.footprint.vram } } : {}),
         ...(m.resident !== undefined ? { resident: m.resident } : {}),
         ...(m.contextLength !== undefined ? { contextLength: m.contextLength } : {}),
         ...(m.configuredCtx !== undefined ? { configuredCtx: m.configuredCtx } : {}),
         ...(m.fittedCtx !== undefined ? { fittedCtx: m.fittedCtx } : {}),
         ...(m.promptInjectedToolsReady !== undefined ? { promptInjectedToolsReady: m.promptInjectedToolsReady } : {}),
+        ...(m.toolCallingPosture !== undefined
+            ? {
+                  toolCallingPosture: {
+                      mode: m.toolCallingPosture.mode,
+                      structuredGrammar: m.toolCallingPosture.structuredGrammar,
+                  },
+              }
+            : {}),
     };
 }
 
@@ -1394,6 +1431,13 @@ export function mergeModelsCatalog(
         const promptInjectedToolsReady = cat.promptInjectedToolsReady ?? base.promptInjectedToolsReady;
         if (promptInjectedToolsReady !== undefined) {
             merged.promptInjectedToolsReady = promptInjectedToolsReady;
+        }
+        const toolCallingPosture = cat.toolCallingPosture ?? base.toolCallingPosture;
+        if (toolCallingPosture !== undefined) {
+            merged.toolCallingPosture = {
+                mode: toolCallingPosture.mode,
+                structuredGrammar: toolCallingPosture.structuredGrammar,
+            };
         }
         out.push(merged);
     }

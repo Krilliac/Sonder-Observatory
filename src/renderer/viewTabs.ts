@@ -12,14 +12,14 @@ import type { HealthBackend, HealthScheduler, ProducerNode } from "../ingest/liv
 import type { ObservatoryEvent } from "../protocol/events";
 import { readRegisteredIndexStats } from "../query/indexStatsRegistry";
 import type { HistoryBookmarkStats } from "../query/historyBookmark";
-import type { PrefillDecodeMetrics } from "../query/prefillDecode";
-import { prefillDecodeIndexStats } from "../query/prefillDecodeIndex";
+import { derivePrefillDecode, type PrefillDecodeMetrics } from "../query/prefillDecode";
+import { prefillDecodeAt, prefillDecodeIndexStats } from "../query/prefillDecodeIndex";
 import type { TokenMetricsParityResult } from "../query/metricsIndex";
 import { sharedPrefixIndexStats } from "../query/sharedPrefix";
 import type { ReplayCursor } from "../replay/controller";
 import type { SessionStore } from "../replay/session";
 import { TopologyPanel } from "../topology";
-import type { HistoryWorkCounts } from "../xray3d/history";
+import { buildHistory, buildHistoryFresh, type HistoryWorkCounts } from "../xray3d/history";
 import type { Xray3dPanel } from "../xray3d/xray3dPanel";
 import { VIEWS, type ViewId } from "./appLayout";
 import { byId, h } from "./dom";
@@ -212,6 +212,12 @@ export class ViewTabsController {
     private ndjsonSnapshotError: string | null = null;
     private ndjsonSnapshotRevision = 0;
     private builtinSelfCheckStatus: { passed: number; total: number } | null = null;
+    private builtinSelfCheckParity: {
+        ok: boolean;
+        exportSessionOk: boolean;
+        prefillDecodeOk: boolean;
+        xrayHistoryOk: boolean;
+    } | null = null;
     private builtinSelfCheckError: string | null = null;
     private builtinSelfCheckRevision = 0;
     private builtinSelfCheckRunning = false;
@@ -924,7 +930,10 @@ export class ViewTabsController {
             this.renderDiagnostics();
             void (async () => {
                 try {
-                    const { DIAGNOSTIC_CASES } = await import("../diagnostics/fixtures");
+                    const [{ DIAGNOSTIC_CASES }, { exportSession }] = await Promise.all([
+                        import("../diagnostics/fixtures"),
+                        import("../export"),
+                    ]);
                     let passed = 0;
                     for (const c of DIAGNOSTIC_CASES) {
                         const found = runDiagnostics(c.events, { kinds: [c.kind] });
@@ -937,10 +946,137 @@ export class ViewTabsController {
                             passed += 1;
                         }
                     }
+                    // Bounded, non-sensitive, in-memory parity check across exported APIs (zero hot-path cost).
+                    const scProducer = {
+                        name: "sonder-inference",
+                        version: "0.0.0",
+                        node_id: "selfcheck",
+                        instance_id: "selfcheck",
+                        role: "inference" as const,
+                        synthetic: true,
+                    };
+                    const scSessionEvent: ObservatoryEvent = {
+                        schema: "sonder.observatory.event/1",
+                        event_id: "sc-session-1",
+                        sequence: 1,
+                        event_type: "session.started",
+                        wall_time: "2026-01-01T00:00:00.000Z",
+                        mono_ns: 1_000_000,
+                        session_id: "selfcheck",
+                        producer: scProducer,
+                        request_id: null,
+                        model_instance_id: null,
+                        attributes: { text_capture: "off" },
+                    };
+                    let createdUrls = 0;
+                    let revokedUrls = 0;
+                    let clickedDownloads = 0;
+                    const saved = await exportSession(
+                        "json",
+                        { events: [scSessionEvent], range: { cls: "all" } },
+                        {
+                            desktop: false,
+                            host: {
+                                createObjectURL: () => {
+                                    createdUrls += 1;
+                                    return "about:blank";
+                                },
+                                revokeObjectURL: () => {
+                                    revokedUrls += 1;
+                                },
+                                clickDownload: () => {
+                                    clickedDownloads += 1;
+                                },
+                                setTimeout: (fn) => {
+                                    fn();
+                                    return 0;
+                                },
+                            },
+                        },
+                    );
+                    const exportSessionOk =
+                        saved?.via === "download" && createdUrls === 1 && clickedDownloads === 1 && revokedUrls === 1;
+
+                    const pfEvents: ObservatoryEvent[] = [
+                        scSessionEvent,
+                        {
+                            ...scSessionEvent,
+                            event_id: "sc-req-1",
+                            sequence: 2,
+                            event_type: "request.finished",
+                            mono_ns: 51_000_000,
+                            request_id: "sc-r1",
+                            attributes: { prompt_tokens: 16, output_tokens: 8, prefill_ms: 10, decode_ms: 40 },
+                        },
+                    ];
+                    const deepEq = (a: unknown, b: unknown): boolean => {
+                        if (Object.is(a, b)) {
+                            return true;
+                        }
+                        if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) {
+                            return false;
+                        }
+                        if (Array.isArray(a) || Array.isArray(b)) {
+                            return (
+                                Array.isArray(a) &&
+                                Array.isArray(b) &&
+                                a.length === b.length &&
+                                a.every((v, idx) => deepEq(v, b[idx]))
+                            );
+                        }
+                        const ao = a as Record<string, unknown>;
+                        const bo = b as Record<string, unknown>;
+                        const aKeys = Object.keys(ao);
+                        const bKeys = Object.keys(bo);
+                        return (
+                            aKeys.length === bKeys.length &&
+                            aKeys.every((k) => Object.hasOwn(bo, k) && deepEq(ao[k], bo[k]))
+                        );
+                    };
+                    const pfCold = derivePrefillDecode(pfEvents);
+                    const pfInc = prefillDecodeAt(pfEvents, pfEvents.length);
+                    const prefillDecodeOk = deepEq(pfInc, pfCold);
+
+                    const xrayEvents: ObservatoryEvent[] = [
+                        {
+                            ...scSessionEvent,
+                            event_id: "sc-xray-1",
+                            sequence: 1,
+                            event_type: "xray.residency.sample",
+                            producer: { ...scProducer, role: "system" },
+                            attributes: { mapping: 1, layer_count: 2, layers: [0.5, 1.0] },
+                        },
+                        {
+                            ...scSessionEvent,
+                            event_id: "sc-xray-2",
+                            sequence: 2,
+                            event_type: "xray.residency.sample",
+                            mono_ns: 2_000_000,
+                            producer: { ...scProducer, role: "system" },
+                            attributes: { mapping: 1, layer_count: 2, layers: [0.75, 1.0] },
+                        },
+                    ];
+                    const xrayModel = { key: "selfcheck#1", hardFaultTracing: null, layerCount: 2 };
+                    const xrayFresh = buildHistoryFresh(xrayEvents, xrayModel);
+                    const xrayInc = buildHistory(xrayEvents, xrayModel);
+                    const xrayHistoryOk =
+                        xrayFresh.samples === 2 &&
+                        xrayInc.samples === xrayFresh.samples &&
+                        xrayInc.slots === xrayFresh.slots &&
+                        xrayInc.rows.length === xrayFresh.rows.length &&
+                        JSON.stringify(xrayInc.rows) === JSON.stringify(xrayFresh.rows);
+
                     this.builtinSelfCheckStatus = { passed, total: DIAGNOSTIC_CASES.length };
+                    this.builtinSelfCheckParity = {
+                        ok: exportSessionOk && prefillDecodeOk && xrayHistoryOk,
+                        exportSessionOk,
+                        prefillDecodeOk,
+                        xrayHistoryOk,
+                    };
                     this.builtinSelfCheckError = null;
                 } catch {
                     this.builtinSelfCheckStatus = null;
+                    this.builtinSelfCheckParity = null;
                     this.builtinSelfCheckError = "Built-in rules: unavailable (self-check failed)";
                 } finally {
                     this.builtinSelfCheckRunning = false;
@@ -976,6 +1112,21 @@ export class ViewTabsController {
                     text: `Built-in rules: ${passed}/${total} verified`,
                 }),
             );
+            if (this.builtinSelfCheckParity !== null) {
+                const p = this.builtinSelfCheckParity;
+                section.append(
+                    h("p", {
+                        class: "muted small mono",
+                        role: "status",
+                        "data-testid": "diagnostics-builtin-selfcheck-parity",
+                        "data-ok": String(p.ok),
+                        "data-export-session": String(p.exportSessionOk),
+                        "data-prefill-decode": String(p.prefillDecodeOk),
+                        "data-xray-history": String(p.xrayHistoryOk),
+                        text: `Self-check parity: export=${p.exportSessionOk ? "ok" : "fail"} · prefill=${p.prefillDecodeOk ? "ok" : "fail"} · xrayHistory=${p.xrayHistoryOk ? "ok" : "fail"}`,
+                    }),
+                );
+            }
         } else if (this.builtinSelfCheckError !== null) {
             section.append(
                 h("p", {

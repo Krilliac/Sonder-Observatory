@@ -501,8 +501,28 @@ function cloneMoeRoutingTelemetry(m: HealthMoeRoutingTelemetry): HealthMoeRoutin
 
 function cloneModelSummary(m: HealthModelSummary): HealthModelSummary {
     return {
-        ...m,
-        ...(m.footprint != null ? { footprint: { ...m.footprint } } : {}),
+        id: m.id,
+        backend: m.backend,
+        ...(m.footprint != null
+            ? { footprint: { ram: m.footprint.ram, vram: m.footprint.vram } }
+            : m.footprint !== undefined
+              ? { footprint: m.footprint }
+              : {}),
+        ...(m.resident !== undefined ? { resident: m.resident } : {}),
+        ...(m.contextLength !== undefined ? { contextLength: m.contextLength } : {}),
+        ...(m.configuredCtx !== undefined ? { configuredCtx: m.configuredCtx } : {}),
+        ...(m.fittedCtx !== undefined ? { fittedCtx: m.fittedCtx } : {}),
+        ...(m.promptInjectedToolsReady !== undefined ? { promptInjectedToolsReady: m.promptInjectedToolsReady } : {}),
+        ...(m.toolCallingPosture != null
+            ? {
+                  toolCallingPosture: {
+                      mode: m.toolCallingPosture.mode,
+                      structuredGrammar: m.toolCallingPosture.structuredGrammar,
+                  },
+              }
+            : m.toolCallingPosture !== undefined
+              ? { toolCallingPosture: m.toolCallingPosture }
+              : {}),
     };
 }
 
