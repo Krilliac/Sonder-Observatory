@@ -49,6 +49,20 @@ export type Tree2BudgetSchema =
     | "cplm_tree2_budget_controller_2x12_v1"
     | "cplm_tree2_budget_9f_v1";
 
+/** Closed TREE2 lazy pre-gate schema version (Wave-15P / SI sidecar diagnostics). */
+export const TREE2_LAZY_PREGATE_SCHEMA = "cplm_tree2_lazy_pregate_v1";
+export type Tree2LazySchema = typeof TREE2_LAZY_PREGATE_SCHEMA;
+
+/** Closed SI `lazy_tree2` conservation-sum counters (Wave-15P). */
+export interface HealthLazyTree2Counters {
+    calls: number;
+    ordinaryB1: number;
+    rootB2: number;
+    previewEvals: number;
+    greedyFixedB3Plus: number;
+    fallbackUncalibrated: number;
+}
+
 /** Closed KV rotation verdict vocabulary (Wave-15L / lane07 Seam 4). */
 export const KV_ROTATION_SUPPORTS = new Set([
     "supported",
@@ -165,6 +179,102 @@ export function readTree2DraftSchema(value: unknown): Tree2DraftSchema | null {
 /** Strict exact closed validator for CPLM `tree2_budget_schema` (no trimming). */
 export function readTree2BudgetSchema(value: unknown): Tree2BudgetSchema | null {
     return typeof value === "string" && TREE2_BUDGET_SCHEMAS.has(value) ? (value as Tree2BudgetSchema) : null;
+}
+
+/** Strict exact closed validator for CPLM `tree2_lazy_schema` (no trimming). */
+export function readTree2LazySchema(value: unknown): Tree2LazySchema | null {
+    return value === TREE2_LAZY_PREGATE_SCHEMA ? TREE2_LAZY_PREGATE_SCHEMA : null;
+}
+
+const LAZY_TREE2_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+    "calls",
+    "ordinary_b1",
+    "root_b2",
+    "preview_evals",
+    "greedy_fixed_b3_plus",
+    "fallback_uncalibrated",
+]);
+
+function hasOnlyClosedEnumerableKeys(value: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {
+    const keys = Reflect.ownKeys(value);
+    for (const key of keys) {
+        if (typeof key !== "string" || !allowed.has(key) || !Object.prototype.propertyIsEnumerable.call(value, key)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function hasExactClosedEnumerableKeys(value: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {
+    const keys = Reflect.ownKeys(value);
+    if (keys.length !== allowed.size) {
+        return false;
+    }
+    for (const key of keys) {
+        if (typeof key !== "string" || !allowed.has(key) || !Object.prototype.propertyIsEnumerable.call(value, key)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Closed-key validator for SI `lazy_tree2` conservation-sum counters.
+ * Rejects Symbol keys, non-enumerable own keys, unknown keys, negative or
+ * non-safe integers, and mismatched conservation sums. `greedy_fixed_b3_plus`
+ * is optional and defaults to `0` when omitted.
+ */
+export function parseLazyTree2Diagnostics(value: unknown): HealthLazyTree2Counters | null {
+    if (!isObj(value) || !hasOnlyClosedEnumerableKeys(value, LAZY_TREE2_ALLOWED_KEYS)) {
+        return null;
+    }
+    if (
+        !Object.hasOwn(value, "calls") ||
+        !Object.hasOwn(value, "ordinary_b1") ||
+        !Object.hasOwn(value, "root_b2") ||
+        !Object.hasOwn(value, "preview_evals") ||
+        !Object.hasOwn(value, "fallback_uncalibrated")
+    ) {
+        return null;
+    }
+    const calls = nonNegSafeInt(own(value, "calls"));
+    const ordinaryB1 = nonNegSafeInt(own(value, "ordinary_b1"));
+    const rootB2 = nonNegSafeInt(own(value, "root_b2"));
+    const previewEvals = nonNegSafeInt(own(value, "preview_evals"));
+    const hasGreedy = Object.hasOwn(value, "greedy_fixed_b3_plus");
+    const greedyFixedB3Plus = hasGreedy ? nonNegSafeInt(own(value, "greedy_fixed_b3_plus")) : 0;
+    const fallbackUncalibrated = nonNegSafeInt(own(value, "fallback_uncalibrated"));
+    if (
+        calls === null ||
+        ordinaryB1 === null ||
+        rootB2 === null ||
+        previewEvals === null ||
+        greedyFixedB3Plus === null ||
+        fallbackUncalibrated === null
+    ) {
+        return null;
+    }
+    const sum1 = ordinaryB1 + rootB2;
+    const sum2 = sum1 + previewEvals;
+    const sum3 = sum2 + greedyFixedB3Plus;
+    const total = sum3 + fallbackUncalibrated;
+    if (
+        !Number.isSafeInteger(sum1) ||
+        !Number.isSafeInteger(sum2) ||
+        !Number.isSafeInteger(sum3) ||
+        !Number.isSafeInteger(total) ||
+        calls !== total
+    ) {
+        return null;
+    }
+    return {
+        calls,
+        ordinaryB1,
+        rootB2,
+        previewEvals,
+        greedyFixedB3Plus,
+        fallbackUncalibrated,
+    };
 }
 
 /** Strict closed parser for SI `kv_rotation` health diagnostics. */
@@ -671,9 +781,680 @@ export function parsePrepackerStatusEnvelope(value: unknown): PrepackerStatus | 
     if (!isObj(value)) {
         return null;
     }
-    const keys = Object.keys(value);
-    if (keys.length === 1 && keys[0] === "prepacker_status") {
+    const keys = Reflect.ownKeys(value);
+    if (
+        keys.length === 1 &&
+        keys[0] === "prepacker_status" &&
+        Object.prototype.propertyIsEnumerable.call(value, "prepacker_status")
+    ) {
         return parsePrepackerStatus(own(value, "prepacker_status"));
     }
     return parsePrepackerStatus(value);
+}
+
+/** Closed `sonder.runtime.acceleration_status/1` diagnostic schema (Wave-15P). */
+export const ACCELERATION_STATUS_SCHEMA = "sonder.runtime.acceleration_status/1";
+
+export const ACCELERATION_STATUS_KEYS: ReadonlySet<string> = new Set([
+    "schema",
+    "headline",
+    "authorized_scope_ok",
+    "prewarm",
+    "scheduler",
+    "prepacker",
+    "sonder_inference",
+    "npu_diagnostics",
+    "pool_capabilities",
+]);
+
+const ACCEL_PREWARM_KEYS: ReadonlySet<string> = new Set([
+    "status",
+    "authorized",
+    "enabled",
+    "armed",
+    "reason",
+    "lower_bound",
+    "fdr_upper_bound",
+    "support",
+    "successes",
+    "fresh_support",
+    "lease_state",
+    "scope_sha256_prefix",
+]);
+
+const ACCEL_PREWARM_STATUS_VALUES = new Set([
+    "ok",
+    "unauthorized_scope",
+    "unbound",
+    "owner_thread_unavailable",
+] as const);
+export type AccelerationPrewarmStatus =
+    | "ok"
+    | "unauthorized_scope"
+    | "unbound"
+    | "owner_thread_unavailable";
+
+const ACCEL_PREWARM_LEASE_STATES = new Set([
+    "pinned",
+    "idle",
+    "revoked",
+    "masked",
+] as const);
+export type AccelerationPrewarmLeaseState = "pinned" | "idle" | "revoked" | "masked";
+
+const ACCEL_SCHEDULER_KEYS: ReadonlySet<string> = new Set([
+    "routing_target",
+    "foreground_tree2_target",
+    "training_active_guard",
+    "breaker_open",
+    "w2_crossover_2048_pq2",
+    "w2_crossover_2048_q4",
+]);
+
+const ACCEL_TRAINING_GUARD_VALUES = new Set([
+    "active_zero_vram",
+    "inactive",
+    "unknown",
+] as const);
+export type AccelerationTrainingActiveGuard = "active_zero_vram" | "inactive" | "unknown";
+
+const ACCEL_W2_CROSSOVER_KEYS: ReadonlySet<string> = new Set([
+    "cpu_us",
+    "crossover_blocks",
+    "meets_2048_floor",
+]);
+
+const ACCEL_PREPACKER_KEYS: ReadonlySet<string> = new Set([
+    "status",
+    "dirty_blocks",
+    "block_count",
+    "clean_reuse_ratio",
+    "cold_reads",
+    "hot_reads",
+    "link_domain_closed",
+]);
+
+const ACCEL_SI_KEYS: ReadonlySet<string> = new Set([
+    "available",
+    "w2_repack",
+    "cplm",
+    "speculative_distribution",
+]);
+
+const ACCEL_SI_W2_REPACK_KEYS: ReadonlySet<string> = new Set([
+    "calls",
+    "pq2_groups",
+    "q4_groups",
+    "groups",
+    "ccd1_pinned",
+    "last_elapsed_us",
+]);
+
+const ACCEL_SI_CPLM_KEYS: ReadonlySet<string> = new Set([
+    "tree2_budget_active",
+    "tree2_budget_schema",
+    "tree2_draft_active",
+    "richgate_schema",
+    "tree2_lazy_active",
+    "tree2_lazy_schema",
+    "tree2_lazy_sha256",
+    "lazy_tree2",
+]);
+
+const ACCEL_SI_SPEC_DIST_KEYS: ReadonlySet<string> = new Set([
+    "verifier_mode",
+    "sample_count",
+    "mean_expected_acceptance",
+    "observed_accept_rate",
+    "mean_tv_distance",
+    "finite",
+]);
+
+const LOWER_HEX_12_RE = /^[0-9a-f]{12}$/;
+const RAW_URL_RE = /\b(?:https?|ftp|file|ssh|ws|wss):\/\//i;
+const WINDOWS_DRIVE_PATH_RE = /[A-Za-z]:[\\/]/;
+const POSIX_THREE_SEG_PATH_RE = /(?:^|[^A-Za-z0-9_])\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+/;
+const ACCEL_SECRET_PATTERNS: readonly RegExp[] = [
+    /\bBearer\s+(?!\[redacted\])[A-Za-z0-9._~+/=-]{8,}/i,
+    /\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}\b/,
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
+    /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b/,
+    /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/,
+    /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
+    /\bAIza[0-9A-Za-z_-]{30,}\b/,
+    /\bAKIA[0-9A-Z]{16}\b/,
+    /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/,
+    /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
+];
+// eslint-disable-next-line no-control-regex
+const UNSAFE_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const MAX_ACCEL_HEADLINE_LEN = 400;
+const MAX_ACCEL_NPU_LEN = 240;
+const MAX_ACCEL_REASON_LEN = 128;
+const MAX_POOL_CAPABILITIES = 16;
+const MAX_POOL_CAPABILITY_LEN = 200;
+
+function isScrubbedSafeText(value: unknown, maxLen: number): value is string {
+    if (typeof value !== "string" || value.length > maxLen) {
+        return false;
+    }
+    if (
+        UNSAFE_CONTROL_CHAR_RE.test(value) ||
+        RAW_URL_RE.test(value) ||
+        WINDOWS_DRIVE_PATH_RE.test(value) ||
+        POSIX_THREE_SEG_PATH_RE.test(value) ||
+        ACCEL_SECRET_PATTERNS.some((re) => re.test(value))
+    ) {
+        return false;
+    }
+    return true;
+}
+
+function unitFloatOrNull(value: unknown): { ok: true; value: number | null } | { ok: false } {
+    if (value === null) {
+        return { ok: true, value: null };
+    }
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+        return { ok: false };
+    }
+    return { ok: true, value: value === 0 ? 0 : value };
+}
+
+function nonNegFloatOrNull(value: unknown): { ok: true; value: number | null } | { ok: false } {
+    if (value === null) {
+        return { ok: true, value: null };
+    }
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+        return { ok: false };
+    }
+    return { ok: true, value: value === 0 ? 0 : value };
+}
+
+function nonNegSafeIntOrNull(value: unknown): { ok: true; value: number | null } | { ok: false } {
+    if (value === null) {
+        return { ok: true, value: null };
+    }
+    const n = nonNegSafeInt(value);
+    return n === null ? { ok: false } : { ok: true, value: n };
+}
+
+export interface AccelerationPrewarmStatusView {
+    status: AccelerationPrewarmStatus;
+    authorized: boolean;
+    enabled: boolean;
+    armed: boolean;
+    reason: string;
+    lowerBound: number | null;
+    fdrUpperBound: number | null;
+    support: number;
+    successes: number;
+    freshSupport: number;
+    leaseState: AccelerationPrewarmLeaseState;
+    scopeSha256Prefix: string | null;
+}
+
+export interface AccelerationW2Crossover {
+    cpuUs: number | null;
+    crossoverBlocks: number | null;
+    meets2048Floor: boolean;
+}
+
+export interface AccelerationSchedulerStatus {
+    routingTarget: IgpuSchedulePlacement;
+    foregroundTree2Target: IgpuSchedulePlacement;
+    trainingActiveGuard: AccelerationTrainingActiveGuard;
+    breakerOpen: boolean;
+    w2Crossover2048Pq2: AccelerationW2Crossover;
+    w2Crossover2048Q4: AccelerationW2Crossover;
+}
+
+export interface AccelerationPrepackerStatus {
+    status: PrepackerStatusValue;
+    dirtyBlocks: number;
+    blockCount: number;
+    cleanReuseRatio: number;
+    coldReads: number;
+    hotReads: number;
+    linkDomainClosed: boolean;
+}
+
+export interface AccelerationSiW2Repack {
+    calls: number;
+    pq2Groups: number;
+    q4Groups: number;
+    groups: number;
+    ccd1Pinned: boolean;
+    lastElapsedUs: number;
+}
+
+export interface AccelerationSiCplm {
+    tree2BudgetActive: boolean | null;
+    tree2BudgetSchema: Tree2BudgetSchema | null;
+    tree2DraftActive: boolean | null;
+    richgateSchema: RichgateSchema | null;
+    tree2LazyActive: boolean | null;
+    tree2LazySchema: Tree2LazySchema | null;
+    tree2LazySha256: string | null;
+    lazyTree2: HealthLazyTree2Counters | null;
+}
+
+export interface AccelerationSiSpeculativeDistribution {
+    verifierMode: string;
+    sampleCount: number;
+    meanExpectedAcceptance: number | null;
+    observedAcceptRate: number | null;
+    meanTvDistance: number | null;
+    finite: boolean;
+}
+
+export interface AccelerationSonderInferenceStatus {
+    available: boolean;
+    w2Repack: AccelerationSiW2Repack | null;
+    cplm: AccelerationSiCplm | null;
+    speculativeDistribution: AccelerationSiSpeculativeDistribution | null;
+}
+
+export interface RuntimeAccelerationStatus {
+    schema: typeof ACCELERATION_STATUS_SCHEMA;
+    headline: string;
+    authorizedScopeOk: boolean;
+    prewarm: AccelerationPrewarmStatusView;
+    scheduler: AccelerationSchedulerStatus;
+    prepacker: AccelerationPrepackerStatus;
+    sonderInference: AccelerationSonderInferenceStatus;
+    npuDiagnostics: string;
+    poolCapabilities: string[];
+}
+
+function parseAccelW2Crossover(value: unknown): AccelerationW2Crossover | null {
+    if (!isObj(value) || !hasExactClosedEnumerableKeys(value, ACCEL_W2_CROSSOVER_KEYS)) {
+        return null;
+    }
+    const cpuUs = nonNegSafeIntOrNull(own(value, "cpu_us"));
+    const crossoverBlocks = nonNegSafeIntOrNull(own(value, "crossover_blocks"));
+    const meets2048Floor = own(value, "meets_2048_floor");
+    if (!cpuUs.ok || !crossoverBlocks.ok || typeof meets2048Floor !== "boolean") {
+        return null;
+    }
+    const expectedFloor = crossoverBlocks.value !== null && crossoverBlocks.value >= 2048;
+    if (meets2048Floor !== expectedFloor) {
+        return null;
+    }
+    return {
+        cpuUs: cpuUs.value,
+        crossoverBlocks: crossoverBlocks.value,
+        meets2048Floor,
+    };
+}
+
+function parseAccelSiW2Repack(value: unknown): AccelerationSiW2Repack | null {
+    if (!isObj(value) || !hasExactClosedEnumerableKeys(value, ACCEL_SI_W2_REPACK_KEYS)) {
+        return null;
+    }
+    const calls = nonNegSafeInt(own(value, "calls"));
+    const pq2Groups = nonNegSafeInt(own(value, "pq2_groups"));
+    const q4Groups = nonNegSafeInt(own(value, "q4_groups"));
+    const groups = nonNegSafeInt(own(value, "groups"));
+    const ccd1Pinned = own(value, "ccd1_pinned");
+    const lastElapsedUs = nonNegSafeInt(own(value, "last_elapsed_us"));
+    if (
+        calls === null ||
+        pq2Groups === null ||
+        q4Groups === null ||
+        groups === null ||
+        !Number.isSafeInteger(pq2Groups + q4Groups) ||
+        groups !== pq2Groups + q4Groups ||
+        typeof ccd1Pinned !== "boolean" ||
+        lastElapsedUs === null
+    ) {
+        return null;
+    }
+    return { calls, pq2Groups, q4Groups, groups, ccd1Pinned, lastElapsedUs };
+}
+
+function parseAccelSiCplm(value: unknown): AccelerationSiCplm | null {
+    if (!isObj(value) || !hasExactClosedEnumerableKeys(value, ACCEL_SI_CPLM_KEYS)) {
+        return null;
+    }
+    const rawBudgetActive = own(value, "tree2_budget_active");
+    const rawBudgetSchema = own(value, "tree2_budget_schema");
+    const rawDraftActive = own(value, "tree2_draft_active");
+    const rawRichgateSchema = own(value, "richgate_schema");
+    const rawLazyActive = own(value, "tree2_lazy_active");
+    const rawLazySchema = own(value, "tree2_lazy_schema");
+    const rawLazySha = own(value, "tree2_lazy_sha256");
+    const rawLazyTree2 = own(value, "lazy_tree2");
+
+    if (rawBudgetActive !== null && typeof rawBudgetActive !== "boolean") {
+        return null;
+    }
+    let tree2BudgetSchema: Tree2BudgetSchema | null = null;
+    if (rawBudgetSchema !== null) {
+        tree2BudgetSchema = readTree2BudgetSchema(rawBudgetSchema);
+        if (tree2BudgetSchema === null) {
+            return null;
+        }
+    }
+    if (rawDraftActive !== null && typeof rawDraftActive !== "boolean") {
+        return null;
+    }
+    let richgateSchema: RichgateSchema | null = null;
+    if (rawRichgateSchema !== null) {
+        richgateSchema = readRichgateSchema(rawRichgateSchema);
+        if (richgateSchema === null) {
+            return null;
+        }
+    }
+    if (rawLazyActive !== null && typeof rawLazyActive !== "boolean") {
+        return null;
+    }
+    let tree2LazySchema: Tree2LazySchema | null = null;
+    if (rawLazySchema !== null) {
+        tree2LazySchema = readTree2LazySchema(rawLazySchema);
+        if (tree2LazySchema === null) {
+            return null;
+        }
+    }
+    let tree2LazySha256: string | null = null;
+    if (rawLazySha !== null) {
+        if (!isLowerSha256Hex(rawLazySha)) {
+            return null;
+        }
+        tree2LazySha256 = rawLazySha;
+    }
+    let lazyTree2: HealthLazyTree2Counters | null = null;
+    if (rawLazyTree2 !== null) {
+        lazyTree2 = parseLazyTree2Diagnostics(rawLazyTree2);
+        if (lazyTree2 === null) {
+            return null;
+        }
+    }
+    return {
+        tree2BudgetActive: rawBudgetActive,
+        tree2BudgetSchema,
+        tree2DraftActive: rawDraftActive,
+        richgateSchema,
+        tree2LazyActive: rawLazyActive,
+        tree2LazySchema,
+        tree2LazySha256,
+        lazyTree2,
+    };
+}
+
+function parseAccelSiSpecDist(value: unknown): AccelerationSiSpeculativeDistribution | null {
+    if (!isObj(value) || !hasExactClosedEnumerableKeys(value, ACCEL_SI_SPEC_DIST_KEYS)) {
+        return null;
+    }
+    const verifierMode = own(value, "verifier_mode");
+    const sampleCount = nonNegSafeInt(own(value, "sample_count"));
+    const meanExp = nonNegFloatOrNull(own(value, "mean_expected_acceptance"));
+    const obsAcc = nonNegFloatOrNull(own(value, "observed_accept_rate"));
+    const meanTvd = nonNegFloatOrNull(own(value, "mean_tv_distance"));
+    const finite = own(value, "finite");
+    if (
+        !isScrubbedSafeText(verifierMode, 64) ||
+        sampleCount === null ||
+        !meanExp.ok ||
+        !obsAcc.ok ||
+        !meanTvd.ok ||
+        typeof finite !== "boolean"
+    ) {
+        return null;
+    }
+    return {
+        verifierMode,
+        sampleCount,
+        meanExpectedAcceptance: meanExp.value,
+        observedAcceptRate: obsAcc.value,
+        meanTvDistance: meanTvd.value,
+        finite,
+    };
+}
+
+/**
+ * Closed validator for content-free `sonder.runtime.acceleration_status/1` payloads.
+ * Uses `Reflect.ownKeys` at every object level so Symbol keys and non-enumerable
+ * own properties are rejected fail-closed. Enforces cross-field scope-masking,
+ * Wilson 95% LCB + FDR bound, `2,048`-group W2 crossover, and prepacker bounds.
+ */
+export function parseAccelerationStatus(value: unknown): RuntimeAccelerationStatus | null {
+    if (!isObj(value) || !hasExactClosedEnumerableKeys(value, ACCELERATION_STATUS_KEYS)) {
+        return null;
+    }
+    if (own(value, "schema") !== ACCELERATION_STATUS_SCHEMA) {
+        return null;
+    }
+    const headline = own(value, "headline");
+    const authorizedScopeOk = own(value, "authorized_scope_ok");
+    const npuDiagnostics = own(value, "npu_diagnostics");
+    const rawPoolCaps = own(value, "pool_capabilities");
+    if (
+        !isScrubbedSafeText(headline, MAX_ACCEL_HEADLINE_LEN) ||
+        typeof authorizedScopeOk !== "boolean" ||
+        !isScrubbedSafeText(npuDiagnostics, MAX_ACCEL_NPU_LEN) ||
+        !Array.isArray(rawPoolCaps) ||
+        rawPoolCaps.length > MAX_POOL_CAPABILITIES
+    ) {
+        return null;
+    }
+    const poolCapabilities: string[] = [];
+    for (const cap of rawPoolCaps) {
+        if (typeof cap !== "string" || cap.length === 0 || !isScrubbedSafeText(cap, MAX_POOL_CAPABILITY_LEN)) {
+            return null;
+        }
+        poolCapabilities.push(cap);
+    }
+
+    const rawPrewarm = own(value, "prewarm");
+    if (!isObj(rawPrewarm) || !hasExactClosedEnumerableKeys(rawPrewarm, ACCEL_PREWARM_KEYS)) {
+        return null;
+    }
+    const pwStatus = own(rawPrewarm, "status");
+    const pwAuth = own(rawPrewarm, "authorized");
+    const pwEnabled = own(rawPrewarm, "enabled");
+    const pwArmed = own(rawPrewarm, "armed");
+    const pwReason = own(rawPrewarm, "reason");
+    const pwLower = unitFloatOrNull(own(rawPrewarm, "lower_bound"));
+    const pwFdr = unitFloatOrNull(own(rawPrewarm, "fdr_upper_bound"));
+    const pwSupport = nonNegSafeInt(own(rawPrewarm, "support"));
+    const pwSuccesses = nonNegSafeInt(own(rawPrewarm, "successes"));
+    const pwFresh = nonNegSafeInt(own(rawPrewarm, "fresh_support"));
+    const pwLease = own(rawPrewarm, "lease_state");
+    const rawScopePrefix = own(rawPrewarm, "scope_sha256_prefix");
+    if (
+        typeof pwStatus !== "string" ||
+        !ACCEL_PREWARM_STATUS_VALUES.has(pwStatus as AccelerationPrewarmStatus) ||
+        typeof pwAuth !== "boolean" ||
+        typeof pwEnabled !== "boolean" ||
+        typeof pwArmed !== "boolean" ||
+        !isScrubbedSafeText(pwReason, MAX_ACCEL_REASON_LEN) ||
+        !pwLower.ok ||
+        !pwFdr.ok ||
+        pwSupport === null ||
+        pwSuccesses === null ||
+        pwFresh === null ||
+        pwSuccesses > pwSupport ||
+        pwFresh > pwSupport ||
+        typeof pwLease !== "string" ||
+        !ACCEL_PREWARM_LEASE_STATES.has(pwLease as AccelerationPrewarmLeaseState)
+    ) {
+        return null;
+    }
+    if (rawScopePrefix !== null && (typeof rawScopePrefix !== "string" || !LOWER_HEX_12_RE.test(rawScopePrefix))) {
+        return null;
+    }
+    if (
+        pwLower.value !== null &&
+        pwFdr.value !== null &&
+        Math.abs(pwLower.value + pwFdr.value - 1) > 1e-6
+    ) {
+        return null;
+    }
+    if (authorizedScopeOk !== pwAuth) {
+        return null;
+    }
+
+    const rawScheduler = own(value, "scheduler");
+    if (!isObj(rawScheduler) || !hasExactClosedEnumerableKeys(rawScheduler, ACCEL_SCHEDULER_KEYS)) {
+        return null;
+    }
+    const routingTarget = own(rawScheduler, "routing_target");
+    const fgTree2Target = own(rawScheduler, "foreground_tree2_target");
+    const trainingGuard = own(rawScheduler, "training_active_guard");
+    const breakerOpen = own(rawScheduler, "breaker_open");
+    const pq2Crossover = parseAccelW2Crossover(own(rawScheduler, "w2_crossover_2048_pq2"));
+    const q4Crossover = parseAccelW2Crossover(own(rawScheduler, "w2_crossover_2048_q4"));
+    if (
+        typeof routingTarget !== "string" ||
+        !IGPU_SCHEDULE_PLACEMENTS.has(routingTarget as IgpuSchedulePlacement) ||
+        typeof fgTree2Target !== "string" ||
+        !IGPU_SCHEDULE_PLACEMENTS.has(fgTree2Target as IgpuSchedulePlacement) ||
+        typeof trainingGuard !== "string" ||
+        !ACCEL_TRAINING_GUARD_VALUES.has(trainingGuard as AccelerationTrainingActiveGuard) ||
+        typeof breakerOpen !== "boolean" ||
+        pq2Crossover === null ||
+        q4Crossover === null
+    ) {
+        return null;
+    }
+
+    const rawPrepacker = own(value, "prepacker");
+    if (!isObj(rawPrepacker) || !hasExactClosedEnumerableKeys(rawPrepacker, ACCEL_PREPACKER_KEYS)) {
+        return null;
+    }
+    const ppStatus = own(rawPrepacker, "status");
+    const ppDirty = nonNegSafeInt(own(rawPrepacker, "dirty_blocks"));
+    const ppBlocks = nonNegSafeInt(own(rawPrepacker, "block_count"));
+    const ppRatio = unitFloatOrNull(own(rawPrepacker, "clean_reuse_ratio"));
+    const ppCold = nonNegSafeInt(own(rawPrepacker, "cold_reads"));
+    const ppHot = nonNegSafeInt(own(rawPrepacker, "hot_reads"));
+    const ppClosed = own(rawPrepacker, "link_domain_closed");
+    if (
+        typeof ppStatus !== "string" ||
+        !PREPACKER_STATUS_VALUES.has(ppStatus as PrepackerStatusValue) ||
+        ppDirty === null ||
+        ppBlocks === null ||
+        ppBlocks > 16 ||
+        ppDirty > 16 ||
+        ppDirty > ppBlocks ||
+        !ppRatio.ok ||
+        ppRatio.value === null ||
+        ppCold === null ||
+        ppHot === null ||
+        typeof ppClosed !== "boolean"
+    ) {
+        return null;
+    }
+
+    if (!authorizedScopeOk) {
+        if (
+            pwStatus !== "unauthorized_scope" ||
+            pwLease !== "masked" ||
+            pwEnabled !== false ||
+            pwArmed !== false ||
+            pwLower.value !== null ||
+            ppStatus !== "disabled" ||
+            ppBlocks !== 0 ||
+            ppDirty !== 0
+        ) {
+            return null;
+        }
+    }
+
+    const rawSi = own(value, "sonder_inference");
+    if (!isObj(rawSi) || !hasExactClosedEnumerableKeys(rawSi, ACCEL_SI_KEYS)) {
+        return null;
+    }
+    const siAvailable = own(rawSi, "available");
+    if (typeof siAvailable !== "boolean") {
+        return null;
+    }
+    const rawSiW2 = own(rawSi, "w2_repack");
+    let siW2: AccelerationSiW2Repack | null = null;
+    if (rawSiW2 !== null) {
+        siW2 = parseAccelSiW2Repack(rawSiW2);
+        if (siW2 === null) {
+            return null;
+        }
+    }
+    const rawSiCplm = own(rawSi, "cplm");
+    let siCplm: AccelerationSiCplm | null = null;
+    if (rawSiCplm !== null) {
+        siCplm = parseAccelSiCplm(rawSiCplm);
+        if (siCplm === null) {
+            return null;
+        }
+    }
+    const rawSiSpec = own(rawSi, "speculative_distribution");
+    let siSpec: AccelerationSiSpeculativeDistribution | null = null;
+    if (rawSiSpec !== null) {
+        siSpec = parseAccelSiSpecDist(rawSiSpec);
+        if (siSpec === null) {
+            return null;
+        }
+    }
+
+    return {
+        schema: ACCELERATION_STATUS_SCHEMA,
+        headline,
+        authorizedScopeOk,
+        prewarm: {
+            status: pwStatus as AccelerationPrewarmStatus,
+            authorized: pwAuth,
+            enabled: pwEnabled,
+            armed: pwArmed,
+            reason: pwReason,
+            lowerBound: pwLower.value,
+            fdrUpperBound: pwFdr.value,
+            support: pwSupport,
+            successes: pwSuccesses,
+            freshSupport: pwFresh,
+            leaseState: pwLease as AccelerationPrewarmLeaseState,
+            scopeSha256Prefix: rawScopePrefix,
+        },
+        scheduler: {
+            routingTarget: routingTarget as IgpuSchedulePlacement,
+            foregroundTree2Target: fgTree2Target as IgpuSchedulePlacement,
+            trainingActiveGuard: trainingGuard as AccelerationTrainingActiveGuard,
+            breakerOpen,
+            w2Crossover2048Pq2: pq2Crossover,
+            w2Crossover2048Q4: q4Crossover,
+        },
+        prepacker: {
+            status: ppStatus as PrepackerStatusValue,
+            dirtyBlocks: ppDirty,
+            blockCount: ppBlocks,
+            cleanReuseRatio: ppRatio.value,
+            coldReads: ppCold,
+            hotReads: ppHot,
+            linkDomainClosed: ppClosed,
+        },
+        sonderInference: {
+            available: siAvailable,
+            w2Repack: siW2,
+            cplm: siCplm,
+            speculativeDistribution: siSpec,
+        },
+        npuDiagnostics,
+        poolCapabilities,
+    };
+}
+
+/**
+ * Validates `runtime.acceleration.status` attributes in either wrapped form
+ * (`{ acceleration_status: {...9 fields...} }`) or flat 9-field attributes.
+ */
+export function parseAccelerationStatusEnvelope(value: unknown): RuntimeAccelerationStatus | null {
+    if (!isObj(value)) {
+        return null;
+    }
+    const keys = Reflect.ownKeys(value);
+    if (
+        keys.length === 1 &&
+        keys[0] === "acceleration_status" &&
+        Object.prototype.propertyIsEnumerable.call(value, "acceleration_status")
+    ) {
+        return parseAccelerationStatus(own(value, "acceleration_status"));
+    }
+    return parseAccelerationStatus(value);
 }

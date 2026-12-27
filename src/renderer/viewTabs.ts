@@ -47,6 +47,7 @@ export interface ViewTabsHooks {
     getTheme?(): ThemeController | null;
     getDesignTokens?(): object | null;
     runThemeContrastCheck?(): ThemeContrastReport | null;
+    getRenderDiagnostics?(): { readonly generation: number; readonly timelineMode: string };
     healthByInstance(): { map: Map<string, readonly HealthBackend[]>; levels: Map<string, string>; schedulers?: Map<string, HealthScheduler>; stamp: string };
     /** Optional instance-keyed `/v1/sonder/node` lookup rejecting stale node documents on rollover. */
     nodeByInstance?(): { map: Map<string, ProducerNode>; stamp: string };
@@ -704,11 +705,13 @@ export class ViewTabsController {
                 lastDelta: 0,
             }),
         ];
+        const renderDiag = this.hooks.getRenderDiagnostics?.() ?? null;
+        const renderDiagStamp = renderDiag ? `${renderDiag.generation}:${renderDiag.timelineMode}` : "";
         const cursor = this.hooks.getCursor();
         const statsStamp = this.diagIndexStats
             .map((s) => `${s.id}:${s.builds}/${s.transfers}/${s.reads}/${s.events}/${s.rewinds}`)
             .join(",");
-        const stamp = `${this.findingsVersion}|${this.diag.revision}|${store.synthetic}|${cursor.originNs}|${statsStamp}`;
+        const stamp = `${this.findingsVersion}|${this.diag.revision}|${store.synthetic}|${cursor.originNs}|${statsStamp}|${renderDiagStamp}`;
         if (stamp === this.diagStamp) {
             return;
         }
@@ -716,6 +719,27 @@ export class ViewTabsController {
         const focused = container.contains(document.activeElement) ? (document.activeElement as HTMLElement) : null;
         const focusKey = focused?.dataset.focusKey ?? null;
         const origin = cursor.originNs;
+        const renderModeSection = renderDiag
+            ? h(
+                  "section",
+                  {
+                      id: "diagnostics-render-mode",
+                      class: "panel diagnostics-render-mode-panel",
+                      "data-testid": "diagnostics-render-mode",
+                      "data-timeline-mode": renderDiag.timelineMode,
+                      "data-generation": String(renderDiag.generation),
+                      "aria-label": "Timeline renderer diagnostics",
+                  },
+                  h(
+                      "p",
+                      {
+                          class: "muted small mono",
+                          role: "status",
+                          text: `Timeline renderer: ${renderDiag.timelineMode} · gen ${renderDiag.generation}`,
+                      },
+                  ),
+              )
+            : null;
         const contrastSection = this.renderContrastDiagnosticsSection();
         container.replaceChildren(
             ...renderFindingsPanel(this.diag, {
@@ -725,6 +749,7 @@ export class ViewTabsController {
                 indexStats: this.diagIndexStats,
                 getEvents: () => this.hooks.getStore().events,
             }),
+            ...(renderModeSection ? [renderModeSection] : []),
             ...(contrastSection ? [contrastSection] : []),
         );
         this.diagRevision = this.diag.revision;

@@ -26,6 +26,8 @@ import { normalizeAdapted, selectLiveAdapterForProfile, type EventAdapter } from
 import { Backoff, type BackoffOptions } from "./backoff";
 import { BoundedBuffer, type OverflowPolicy } from "./buffer";
 import {
+    parseAccelerationStatus,
+    parseAccelerationStatusEnvelope,
     parseIgpuSchedulePlan,
     parseIgpuSchedulePlanEnvelope,
     parsePrepackerStatus,
@@ -833,6 +835,14 @@ export class LiveIngestClient {
             }
             if (Object.hasOwn(ev.attributes, "prepacker_status") && parsePrepackerStatus(ev.attributes.prepacker_status) === null) {
                 this.reject({ line, reason: "invalid prepacker_status attribute (closed schema required)", raw });
+                continue;
+            }
+            if (ev.event_type === "runtime.acceleration.status" && parseAccelerationStatusEnvelope(ev.attributes) === null) {
+                this.reject({ line, reason: "invalid runtime.acceleration.status attributes (closed schema required)", raw });
+                continue;
+            }
+            if (Object.hasOwn(ev.attributes, "acceleration_status") && parseAccelerationStatus(ev.attributes.acceleration_status) === null) {
+                this.reject({ line, reason: "invalid acceleration_status attribute (closed schema required)", raw });
                 continue;
             }
             yield { event: ev, rawChars: !adapter && values.length === 1 ? raw.length : 0 };

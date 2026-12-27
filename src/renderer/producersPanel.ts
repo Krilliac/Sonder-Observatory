@@ -580,6 +580,32 @@ export function producerBackendDiagnostics(c: ProducerConnection): [string, stri
                 rows.push([`${prefix}TREE2 budget digest`, `${cplm.tree2BudgetSha256.slice(0, 12)}…`]);
             }
         }
+        const hasTree2Lazy =
+            (cplm?.tree2LazyActive !== undefined && cplm.tree2LazyActive !== null) ||
+            (cplm?.tree2LazySchema !== undefined && cplm.tree2LazySchema !== null) ||
+            (cplm?.tree2LazySha256 !== undefined && cplm.tree2LazySha256 !== null) ||
+            d.lazyTree2 !== undefined;
+        if (hasTree2Lazy) {
+            const parts: string[] = [];
+            if (cplm?.tree2LazyActive === false) {
+                parts.push("off");
+            } else if (cplm?.tree2LazyActive === true) {
+                parts.push("active");
+            }
+            if (cplm?.tree2LazySchema != null) {
+                parts.push(cplm.tree2LazySchema);
+            }
+            if (cplm?.tree2LazySha256 != null) {
+                parts.push(`${cplm.tree2LazySha256.slice(0, 12)}…`);
+            }
+            if (d.lazyTree2) {
+                const lt = d.lazyTree2;
+                parts.push(
+                    `${lt.calls} calls (b1 ${lt.ordinaryB1} / b2 ${lt.rootB2} / prev ${lt.previewEvals} / g3+ ${lt.greedyFixedB3Plus} / fb ${lt.fallbackUncalibrated})`,
+                );
+            }
+            rows.push([`${prefix}TREE2 lazy`, parts.join(" · ")]);
+        }
         const kvRot = d.kvRotation;
         if (kvRot) {
             rows.push([
@@ -750,6 +776,21 @@ export function producerBackendDiagnostics(c: ProducerConnection): [string, stri
     const igpuPlan = health.igpuSchedulePlan ?? c.node?.igpuSchedulePlan;
     if (igpuPlan) {
         rows.push(["iGPU schedule", formatIgpuSchedulePlanBadge(igpuPlan)]);
+    }
+    const accel = health.accelerationStatus ?? c.node?.accelerationStatus;
+    if (accel) {
+        const scopeLabel = accel.authorizedScopeOk ? "scope ok" : "scope masked";
+        const p4Label = accel.prewarm.armed
+            ? accel.prewarm.lowerBound !== null
+                ? `P4 armed ${(accel.prewarm.lowerBound * 100).toFixed(1)}%`
+                : "P4 armed"
+            : `P4 ${accel.prewarm.status}${accel.prewarm.lowerBound !== null ? ` ${(accel.prewarm.lowerBound * 100).toFixed(1)}%` : ""}`;
+        const pq2Floor = accel.scheduler.w2Crossover2048Pq2.meets2048Floor ? "PQ2>=2048" : "PQ2<2048";
+        const q4Floor = accel.scheduler.w2Crossover2048Q4.meets2048Floor ? "Q4>=2048" : "Q4<2048";
+        const routeLabel = `${accel.scheduler.routingTarget} · ${pq2Floor}/${q4Floor}`;
+        const pp = accel.prepacker;
+        const prepackLabel = `prepack ${pp.status} ${Math.round(pp.cleanReuseRatio * 100)}% clean (${pp.dirtyBlocks}/${pp.blockCount} dirty)`;
+        rows.push(["acceleration", `${scopeLabel} · ${p4Label} · ${routeLabel} · ${prepackLabel}`]);
     }
     const modelFootprints: string[] = [];
     for (const m of health.models) {
@@ -1026,7 +1067,10 @@ export class ProducersPanel {
     }
 
     /** Updates the bounded live teardown troubleshooting banner without exposing raw transport text or connection IDs. */
-    setTeardownCategory(category: "none" | "teardown_failed"): void {
+    setTeardownCategory(category: "none" | "teardown_failed", generation?: number): void {
+        if (generation !== undefined) {
+            this.teardownNotice.dataset.generation = String(generation);
+        }
         if (category === "teardown_failed") {
             setText(this.teardownNotice, "Previous live teardown failed; reconnect remains available.");
             this.teardownNotice.dataset.category = category;
@@ -1281,6 +1325,15 @@ export class ProducersPanel {
         p.diagBox.replaceChildren(
             ...rows.map(([label, value]) => {
                 const isW2 = label === "w2_repack" || label.endsWith(" w2_repack");
+                const isTree2Lazy = label === "TREE2 lazy" || label.endsWith(" TREE2 lazy");
+                const isAccel = label === "acceleration";
+                const testId = isW2
+                    ? "producer-w2-repack"
+                    : isTree2Lazy
+                      ? "producer-tree2-lazy"
+                      : isAccel
+                        ? "producer-acceleration-status"
+                        : undefined;
                 return h(
                     "div",
                     { class: "producer-diag-item" },
@@ -1288,7 +1341,7 @@ export class ProducersPanel {
                     h("dd", {
                         class: "mono producer-diag-value",
                         "data-diag": label,
-                        ...(isW2 ? { "data-testid": "producer-w2-repack" } : {}),
+                        ...(testId ? { "data-testid": testId } : {}),
                         text: value,
                     }),
                 );

@@ -16,10 +16,13 @@ import {
     isCanonicalU64DecimalString,
     isLowerSha256Hex,
     isValidPrefixCheckpointFieldValue,
+    parseAccelerationStatus,
+    parseAccelerationStatusEnvelope,
     parseIgpuSchedulePlan,
     parseIgpuSchedulePlanEnvelope,
     parseKvRotation,
     parseLastPrefixCheckpointEvent,
+    parseLazyTree2Diagnostics,
     parsePrepackerStatus,
     parsePrepackerStatusEnvelope,
     parseTaskScheduleSummary,
@@ -28,6 +31,7 @@ import {
     readRichgateSchema,
     readTree2BudgetSchema,
     readTree2DraftSchema,
+    readTree2LazySchema,
 } from "../ingest/live/diagnosticsSchemas";
 import {
     isAllowedNpuWarmupErrorCategory,
@@ -604,7 +608,7 @@ function inspectEventSensitivity(
                 }
                 return;
             }
-            if (k === "tree2_draft_sha256" || k === "tree2_budget_sha256") {
+            if (k === "tree2_draft_sha256" || k === "tree2_budget_sha256" || k === "tree2_lazy_sha256") {
                 if (parentKey !== "cplm" || !isLowerSha256Hex(str) || !isSafeStructuralStringValue(str)) {
                     unrecognizedText = true;
                 }
@@ -612,6 +616,12 @@ function inspectEventSensitivity(
             }
             if (k === "tree2_budget_schema") {
                 if (parentKey !== "cplm" || readTree2BudgetSchema(str) === null || !isSafeStructuralStringValue(str)) {
+                    unrecognizedText = true;
+                }
+                return;
+            }
+            if (k === "tree2_lazy_schema") {
+                if (parentKey !== "cplm" || readTree2LazySchema(str) === null || !isSafeStructuralStringValue(str)) {
                     unrecognizedText = true;
                 }
                 return;
@@ -718,6 +728,27 @@ function inspectEventSensitivity(
             unrecognizedText = true;
         }
         if (
+            !unrecognizedText &&
+            !flaggedKnownTextOrTool &&
+            inAttributesTree &&
+            k === "tree2_lazy_active" &&
+            !isRedacted(v) &&
+            (parentKey !== "cplm" || typeof v !== "boolean")
+        ) {
+            unrecognizedText = true;
+        }
+        if (
+            !flaggedKnownTextOrTool &&
+            inAttributesTree &&
+            k === "lazy_tree2" &&
+            !isRedacted(v)
+        ) {
+            if (parseLazyTree2Diagnostics(v) !== null) {
+                return;
+            }
+            unrecognizedText = true;
+        }
+        if (
             !flaggedKnownTextOrTool &&
             inAttributesTree &&
             k === "kv_rotation" &&
@@ -774,6 +805,17 @@ function inspectEventSensitivity(
             !isRedacted(v)
         ) {
             if (parsePrepackerStatus(v) !== null) {
+                return;
+            }
+            unrecognizedText = true;
+        }
+        if (
+            !flaggedKnownTextOrTool &&
+            inAttributesTree &&
+            k === "acceleration_status" &&
+            !isRedacted(v)
+        ) {
+            if (parseAccelerationStatus(v) !== null) {
                 return;
             }
             unrecognizedText = true;
@@ -852,6 +894,12 @@ function inspectEventSensitivity(
         }
         if (e.event_type === "runtime.prepacker.status" && inAttributesRoot && depth === 0) {
             if (parsePrepackerStatusEnvelope(value) !== null) {
+                return;
+            }
+            unrecognizedText = true;
+        }
+        if (e.event_type === "runtime.acceleration.status" && inAttributesRoot && depth === 0) {
+            if (parseAccelerationStatusEnvelope(value) !== null) {
                 return;
             }
             unrecognizedText = true;

@@ -9,7 +9,8 @@
  * `Object.defineProperty`, and scan + serialize solely from the frozen copy.
  */
 import { MAX_ATTRIBUTE_DEPTH, type ObservatoryEvent } from "../protocol/events";
-import type { ReportInput } from "./report";
+import { isOrdered, markOrdered } from "../replay/lookup";
+import { buildReportAt, type Report, type ReportInput } from "./report";
 
 const MAX_EXPORT_SNAPSHOT_DEPTH = Math.max(MAX_ATTRIBUTE_DEPTH, 16) + 16;
 
@@ -208,4 +209,19 @@ export function snapshotAndValidateExportInput(input: ReportInput): ReportInput 
         ...(rawSharedPrefixStream !== undefined ? { sharedPrefixStream: rawSharedPrefixStream } : {}),
     };
     return Object.freeze(out);
+}
+
+/**
+ * Produces a validated, detached export `Report` scoped to the first `cursorCount`
+ * events via `buildReportAt` (bookmark folds with `detachMetrics = true`).
+ * Preserves ordering metadata on the frozen snapshot so the bookmark index path
+ * engages instead of falling back to unindexed `buildReport`.
+ */
+export function buildExportReportAt(input: ReportInput, cursorCount?: number): Report {
+    const ordered = isOrdered(input.events);
+    const snapshot = snapshotAndValidateExportInput(input);
+    if (ordered) {
+        markOrdered(snapshot.events);
+    }
+    return buildReportAt(snapshot, cursorCount);
 }

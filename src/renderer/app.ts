@@ -206,7 +206,7 @@ export class ObservatoryApp {
             // Connection status and health updates arrive at the producers' rate.
             onQueueRender: () => this.liveRenders.request(),
             onConnectedUrlsChange: (urls) => this.connectionPanel?.setConnectedUrls(urls),
-            onTeardownDiagnostic: (diag) => this.producersPanel?.setTeardownCategory(diag.category),
+            onTeardownDiagnostic: (diag) => this.producersPanel?.setTeardownCategory(diag.category, diag.generation),
         });
         this.loader = new RecordingLoader({
             afterLiveStopped: (load, declined, started) =>
@@ -240,6 +240,7 @@ export class ObservatoryApp {
             getTheme: () => this.theme,
             getDesignTokens: () => this.designTokens,
             runThemeContrastCheck: () => this.runThemeContrastCheck(),
+            getRenderDiagnostics: () => this.developerRenderDiagnostics,
             healthByInstance: () => this.live.healthByInstance(),
             nodeByInstance: () => this.live.nodeByInstance(),
             setHighlighted: (ids) => {
@@ -286,6 +287,8 @@ export class ObservatoryApp {
             onEdit: (id) => this.live.editProducer(id),
             onRemove: (id) => void this.live.removeProducer(id),
         });
+        const initialTeardown = this.live.teardownStatus;
+        this.producersPanel.setTeardownCategory(initialTeardown.category, initialTeardown.generation);
         this.onboarding = new Onboarding({
             onConnect: (url) => this.live.addProducer({ url }),
             onOpenRecording: () => byId("file-open").click(),
@@ -316,12 +319,14 @@ export class ObservatoryApp {
                 stopDirect(): Promise<unknown>;
                 directStatus(): unknown;
                 coalescerDiagnostics(): unknown;
+                teardownStatus(): unknown;
             };
         }).__observatoryLiveDiag = {
             startDirect: (url: string) => this.live.startDirectDiagnosticSession({ url }),
             stopDirect: () => this.live.stopDirectDiagnosticSession(),
             directStatus: () => this.live.directDiagnosticStatus,
             coalescerDiagnostics: () => this.live.coalescerDiagnostics(),
+            teardownStatus: () => this.live.teardownStatus,
         };
         this.viewTabs.mountTopology();
         this.timelineView = new TimelineView(byId("timeline"), ({ rel, event }) => {

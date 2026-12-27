@@ -16,7 +16,7 @@ import { type ReportInput } from "./report";
 import { buildReportForExportRender } from "./reportSelection";
 import { saveText, suggestedFileName, type ExportFormat, type SaveOptions, type SaveResult } from "./save";
 import { assessExportSensitivity, SensitiveExportError, type ExportSensitivity } from "./sensitivity";
-import { snapshotAndValidateExportInput } from "./snapshot";
+import { buildExportReportAt, snapshotAndValidateExportInput } from "./snapshot";
 import { renderSobs } from "./sobs";
 
 export * from "./filter";
@@ -30,7 +30,7 @@ export { renderHtml, REPORT_CSP } from "./html";
 export { renderJson, toJsonExportObject, type JsonExport } from "./json";
 export { renderMarkdown, mdEscape, type MarkdownOptions } from "./markdown";
 export { renderSobs, type SobsExportOptions } from "./sobs";
-export { InvalidExportInputError, snapshotAndValidateExportInput, snapshotExportableSession } from "./snapshot";
+export { InvalidExportInputError, buildExportReportAt, snapshotAndValidateExportInput, snapshotExportableSession } from "./snapshot";
 export { renderTimelineSvg, renderTopologySvg, resolveColor } from "./svg";
 export { metricRows } from "./summary";
 
@@ -41,7 +41,7 @@ export interface RenderedExport {
 }
 
 /** Renders one export format for the given events / range. */
-export function renderExport(format: ExportFormat, input: ReportInput): RenderedExport {
+export function renderExport(format: ExportFormat, input: ReportInput, cursorCount?: number): RenderedExport {
     const rawAt = input.generatedAt;
     const at = rawAt instanceof Date && Number.isFinite(rawAt.getTime()) ? rawAt : new Date();
     const withStamp = { ...input, generatedAt: at };
@@ -50,7 +50,7 @@ export function renderExport(format: ExportFormat, input: ReportInput): Rendered
     if (format === "sobs") {
         return { format, fileName, content: renderSobs(input.events, input.range, at) };
     }
-    const report = buildReportForExportRender(withStamp);
+    const report = cursorCount !== undefined ? buildExportReportAt(withStamp, cursorCount) : buildReportForExportRender(withStamp);
     const content = format === "html" ? renderHtml(report) : format === "markdown" ? renderMarkdown(report) : renderJson(report);
     return { format, fileName, content };
 }
@@ -62,6 +62,8 @@ export interface ExportOptions extends SaveOptions {
      * with full text capture or unredacted tool payloads is not written.
      */
     acknowledgeSensitive?: boolean;
+    /** Optional replay cursor event count to export a detached cursor-scoped report via `buildReportAt`. */
+    cursorCount?: number;
 }
 
 /**
@@ -124,7 +126,7 @@ export async function exportSession(format: ExportFormat, input: ReportInput, op
     if (assessment.sensitive && options.acknowledgeSensitive !== true) {
         throw new SensitiveExportError(assessment);
     }
-    const out = renderExport(format, snapshot);
+    const out = renderExport(format, snapshot, options.cursorCount);
     return saveText(out.fileName, out.content, format, options);
 }
 
@@ -140,7 +142,7 @@ export async function exportWithConfirmation(
     format: ExportFormat,
     input: ReportInput,
     confirm: (assessment: ExportSensitivity) => Promise<boolean>,
-    options: SaveOptions = {},
+    options: Pick<ExportOptions, keyof SaveOptions | "cursorCount"> = {},
 ): Promise<SaveResult | null> {
     const snapshot1 = snapshotAndValidateExportInput(input);
     if (snapshot1.events.length === 0) {
@@ -163,6 +165,6 @@ export async function exportWithConfirmation(
         }
         finalSnapshot = snapshot2;
     }
-    const out = renderExport(format, finalSnapshot);
+    const out = renderExport(format, finalSnapshot, options.cursorCount);
     return saveText(out.fileName, out.content, format, options);
 }

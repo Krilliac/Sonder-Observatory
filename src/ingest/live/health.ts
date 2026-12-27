@@ -20,28 +20,37 @@
  *   and failures are silent.
  */
 import {
+    ACCELERATION_STATUS_SCHEMA,
     IGPU_SCHEDULE_PLAN_PROTOCOL,
     MOE_ROUTING_TELEMETRY_SCHEMA,
     TASK_SCHEDULE_SUMMARY_SCHEMA,
     TREE2_BUDGET_SCHEMA,
     TREE2_DRAFT_SCHEMA,
+    TREE2_LAZY_PREGATE_SCHEMA,
     isLowerSha256Hex,
+    parseAccelerationStatus,
+    parseAccelerationStatusEnvelope,
     parseIgpuSchedulePlan,
     parseKvRotation,
     parseLastPrefixCheckpointEvent,
+    parseLazyTree2Diagnostics,
     parseTaskScheduleSummary,
     readDevicePolicy,
     readRichgateSchema,
     readTree2BudgetSchema,
     readTree2DraftSchema,
+    readTree2LazySchema,
     type DevicePolicy,
+    type HealthLazyTree2Counters,
     type IgpuSchedulePlan,
     type KvRotationDiagnostics,
     type LastPrefixCheckpointEvent,
     type RichgateSchema,
+    type RuntimeAccelerationStatus,
     type TaskScheduleSummary,
     type Tree2BudgetSchema,
     type Tree2DraftSchema,
+    type Tree2LazySchema,
 } from "./diagnosticsSchemas";
 import { readBoundedText } from "./discovery";
 import { endpointPolicyViolation } from "./endpoint";
@@ -55,21 +64,28 @@ import {
 import { NO_CREDENTIALS, NO_REDIRECTS, isRedirect, type FetchLike } from "./transports";
 
 export {
+    ACCELERATION_STATUS_SCHEMA,
     IGPU_SCHEDULE_PLAN_PROTOCOL,
     MOE_ROUTING_TELEMETRY_SCHEMA,
     TASK_SCHEDULE_SUMMARY_SCHEMA,
     TREE2_BUDGET_SCHEMA,
     TREE2_DRAFT_SCHEMA,
+    TREE2_LAZY_PREGATE_SCHEMA,
+    parseAccelerationStatus,
+    parseAccelerationStatusEnvelope,
     parseIgpuSchedulePlan,
     parseKvRotation,
     parseLastPrefixCheckpointEvent,
+    parseLazyTree2Diagnostics,
     parseNpuWarmup,
     parseTaskScheduleSummary,
     readDevicePolicy,
     readRichgateSchema,
     readTree2BudgetSchema,
     readTree2DraftSchema,
+    readTree2LazySchema,
     type DevicePolicy,
+    type HealthLazyTree2Counters,
     type HealthNpuWarmup,
     type IgpuSchedulePlan,
     type KvRotationDiagnostics,
@@ -78,9 +94,11 @@ export {
     type NpuWarmupState,
     type NpuWarmupTarget,
     type RichgateSchema,
+    type RuntimeAccelerationStatus,
     type TaskScheduleSummary,
     type Tree2BudgetSchema,
     type Tree2DraftSchema,
+    type Tree2LazySchema,
 };
 
 export interface HealthCplmDiagnostics {
@@ -100,6 +118,10 @@ export interface HealthCplmDiagnostics {
     tree2BudgetSchema?: Tree2BudgetSchema | null;
     /** Validated strict un-trimmed 64-char lowercase hex SHA-256 digest of the TREE2 budget controller. */
     tree2BudgetSha256?: string | null;
+    tree2LazyActive?: boolean | null;
+    tree2LazySchema?: Tree2LazySchema | null;
+    /** Validated strict un-trimmed 64-char lowercase hex SHA-256 digest of the TREE2 lazy pre-gate. */
+    tree2LazySha256?: string | null;
 }
 
 export interface HealthMoeTopExpert {
@@ -275,6 +297,7 @@ export interface HealthBackendDiagnostics {
     kvRotation?: KvRotationDiagnostics;
     lastPrefixCheckpointEvent?: LastPrefixCheckpointEvent;
     speculativeDistribution?: HealthSpeculativeDistribution;
+    lazyTree2?: HealthLazyTree2Counters;
 }
 
 export interface HealthBackendRuntime {
@@ -375,6 +398,8 @@ export interface ProducerHealth {
     igpuSchedulePlan?: IgpuSchedulePlan;
     /** Optional read-only device health snapshot from `DeviceHealthTracker.GetDeviceState`. */
     deviceHealth?: HealthDeviceHealthSnapshot;
+    /** Optional content-free `sonder.runtime.acceleration_status/1` diagnostic report. */
+    accelerationStatus?: RuntimeAccelerationStatus;
 }
 
 export interface ProducerNode {
@@ -402,6 +427,8 @@ export interface ProducerNode {
     igpuSchedulePlan?: IgpuSchedulePlan;
     /** Optional read-only device health snapshot from `DeviceHealthTracker.GetDeviceState`. */
     deviceHealth?: HealthDeviceHealthSnapshot;
+    /** Optional content-free `sonder.runtime.acceleration_status/1` diagnostic report. */
+    accelerationStatus?: RuntimeAccelerationStatus;
 }
 
 export const MAX_HEALTH_BYTES = 64 * 1024;
@@ -738,9 +765,13 @@ export function parseW2RepackDiagnostics(value: unknown): HealthW2RepackDiagnost
     if (!isObject(value)) {
         return undefined;
     }
-    const keys = Object.keys(value);
+    const keys = Reflect.ownKeys(value);
     for (const key of keys) {
-        if (!W2_REPACK_ALLOWED_KEYS.has(key)) {
+        if (
+            typeof key !== "string" ||
+            !W2_REPACK_ALLOWED_KEYS.has(key) ||
+            !Object.prototype.propertyIsEnumerable.call(value, key)
+        ) {
             return undefined;
         }
     }
@@ -898,6 +929,10 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
         const tree2BudgetSchema = readTree2BudgetSchema(ownProp(rawCplm, "tree2_budget_schema"));
         const rawTree2BudgetSha = ownProp(rawCplm, "tree2_budget_sha256");
         const tree2BudgetSha256 = isLowerSha256Hex(rawTree2BudgetSha) ? rawTree2BudgetSha : null;
+        const tree2LazyActive = optBool(ownProp(rawCplm, "tree2_lazy_active"));
+        const tree2LazySchema = readTree2LazySchema(ownProp(rawCplm, "tree2_lazy_schema"));
+        const rawTree2LazySha = ownProp(rawCplm, "tree2_lazy_sha256");
+        const tree2LazySha256 = isLowerSha256Hex(rawTree2LazySha) ? rawTree2LazySha : null;
         if (
             lexReceiptSha256 !== null ||
             totalTouchedVocab !== null ||
@@ -911,7 +946,10 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
             tree2DraftSha256 !== null ||
             tree2BudgetActive !== null ||
             tree2BudgetSchema !== null ||
-            tree2BudgetSha256 !== null
+            tree2BudgetSha256 !== null ||
+            tree2LazyActive !== null ||
+            tree2LazySchema !== null ||
+            tree2LazySha256 !== null
         ) {
             diagnostics.cplm = {
                 lexReceiptSha256,
@@ -927,8 +965,39 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
                 ...(tree2BudgetActive !== null ? { tree2BudgetActive } : {}),
                 ...(tree2BudgetSchema !== null ? { tree2BudgetSchema } : {}),
                 ...(tree2BudgetSha256 !== null ? { tree2BudgetSha256 } : {}),
+                ...(tree2LazyActive !== null ? { tree2LazyActive } : {}),
+                ...(tree2LazySchema !== null ? { tree2LazySchema } : {}),
+                ...(tree2LazySha256 !== null ? { tree2LazySha256 } : {}),
             };
             hasAny = true;
+        }
+    }
+
+    const hasDiagLazy = Object.hasOwn(raw, "lazy_tree2");
+    const hasCplmLazy = isObject(rawCplm) && Object.hasOwn(rawCplm, "lazy_tree2");
+    if (hasDiagLazy || hasCplmLazy) {
+        const diagLazy = hasDiagLazy ? parseLazyTree2Diagnostics(ownProp(raw, "lazy_tree2")) : null;
+        const cplmLazy = hasCplmLazy ? parseLazyTree2Diagnostics(ownProp(rawCplm, "lazy_tree2")) : null;
+        if (hasDiagLazy && hasCplmLazy) {
+            if (
+                diagLazy !== null &&
+                cplmLazy !== null &&
+                diagLazy.calls === cplmLazy.calls &&
+                diagLazy.ordinaryB1 === cplmLazy.ordinaryB1 &&
+                diagLazy.rootB2 === cplmLazy.rootB2 &&
+                diagLazy.previewEvals === cplmLazy.previewEvals &&
+                diagLazy.greedyFixedB3Plus === cplmLazy.greedyFixedB3Plus &&
+                diagLazy.fallbackUncalibrated === cplmLazy.fallbackUncalibrated
+            ) {
+                diagnostics.lazyTree2 = diagLazy;
+                hasAny = true;
+            }
+        } else {
+            const single = hasDiagLazy ? diagLazy : cplmLazy;
+            if (single !== null) {
+                diagnostics.lazyTree2 = single;
+                hasAny = true;
+            }
         }
     }
 
@@ -1270,6 +1339,10 @@ export function parseHealth(value: unknown): ProducerHealth | null {
     if (deviceHealth !== null) {
         out.deviceHealth = deviceHealth;
     }
+    const accelerationStatus = parseAccelerationStatus(ownProp(value, "acceleration_status"));
+    if (accelerationStatus !== null) {
+        out.accelerationStatus = accelerationStatus;
+    }
     return out;
 }
 
@@ -1314,6 +1387,7 @@ export function parseNode(value: unknown): ProducerNode | null {
     const taskScheduleSummary = parseTaskScheduleSummary(ownProp(value, "task_schedule_summary"));
     const igpuSchedulePlan = parseIgpuSchedulePlan(ownProp(value, "igpu_schedule_plan"));
     const deviceHealth = parseDeviceHealthSnapshot(ownProp(value, "device_health"));
+    const accelerationStatus = parseAccelerationStatus(ownProp(value, "acceleration_status"));
     return {
         schema,
         nodeId: boundedText(value.node_id),
@@ -1333,6 +1407,7 @@ export function parseNode(value: unknown): ProducerNode | null {
         ...(taskScheduleSummary !== null ? { taskScheduleSummary } : {}),
         ...(igpuSchedulePlan !== null ? { igpuSchedulePlan } : {}),
         ...(deviceHealth !== null ? { deviceHealth } : {}),
+        ...(accelerationStatus !== null ? { accelerationStatus } : {}),
     };
 }
 

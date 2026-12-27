@@ -9,6 +9,7 @@ import {
     activeEventSharedPrefix,
     eventCplmExtendedTelemetry,
     eventCplmTelemetry,
+    eventNovelLexAlpha,
     fmtCompactBytes,
     formatCopyGateText,
     formatCplmLexFormatText,
@@ -277,16 +278,17 @@ export function renderInspector(
                 ),
             );
         }
-        if (cplm.novelLexAlpha !== null) {
-            const pct = cplm.novelLexAlpha * 100;
+        const novelLexAlpha = eventNovelLexAlpha(event) ?? cplm.novelLexAlpha;
+        if (novelLexAlpha !== null) {
+            const pct = novelLexAlpha * 100;
             cplmItems.push(
                 h("dt", { "data-testid": "token-novel-lex-alpha-label", text: "cplm_novel_lex_alpha" }),
                 h(
                     "dd",
                     { class: "cplm-dd", "data-testid": "token-novel-lex-alpha-row" },
-                    h("span", { class: "mono cplm-val", text: cplm.novelLexAlpha.toFixed(3) }),
+                    h("span", { class: "mono cplm-val", "data-testid": "inspector-cplm-alpha", text: novelLexAlpha.toFixed(3) }),
                     cplmMeter(pct, "CPLM novel lexical memory blend percentage", "cplm-meter-lex"),
-                    h("span", { class: "cplm-detail muted", text: formatNovelLexAlphaText(cplm.novelLexAlpha) }),
+                    h("span", { class: "cplm-detail muted", text: formatNovelLexAlphaText(novelLexAlpha) }),
                 ),
             );
         }
