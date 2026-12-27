@@ -352,6 +352,17 @@ export interface HealthW2RepackDiagnostics {
     lastElapsedUs: number;
 }
 
+/** Closed read-only snapshot from SI `concurrent_spec_cost_gate` diagnostics (Wave-16A). */
+export interface HealthConcurrentSpecCostGateDiagnostics {
+    plainMsPerTokEma: number;
+    specMsPerTokEma: number;
+    plainSamples: number;
+    specSamples: number;
+    regressionTrips: number;
+    cooldownRemaining: number;
+    regressed: boolean;
+}
+
 export interface HealthBackendDiagnostics {
     cplm?: HealthCplmDiagnostics;
     batchPlanner?: HealthBatchPlannerDiagnostics;
@@ -363,6 +374,7 @@ export interface HealthBackendDiagnostics {
     moeRoutingTelemetry?: HealthMoeRoutingTelemetry;
     preemption?: HealthBackendPreemptionDiagnostics;
     suffixCost?: HealthSuffixCostDiagnostics;
+    concurrentSpecCostGate?: HealthConcurrentSpecCostGateDiagnostics;
     kvRotation?: KvRotationDiagnostics;
     lastPrefixCheckpointEvent?: LastPrefixCheckpointEvent;
     speculativeDistribution?: HealthSpeculativeDistribution;
@@ -561,6 +573,10 @@ function nonNegInt(v: unknown): number | null {
     return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? (v === 0 ? 0 : v) : null;
 }
 
+function nonNegUint32(v: unknown): number | null {
+    return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= 0xffff_ffff ? (v === 0 ? 0 : v) : null;
+}
+
 /** Strict positive safe-integer token context guard (`1..MAX_MODEL_CONTEXT_TOKENS`). */
 export function positiveCtxInt(value: unknown): number | null {
     return typeof value === "number" &&
@@ -707,6 +723,40 @@ export function parseSuffixCostDiagnostics(value: unknown): HealthSuffixCostDiag
         suffixSamples,
         regressionCount,
         costPaused,
+    };
+}
+
+/** Parses closed 7-key `concurrent_spec_cost_gate` snapshot from SI backend runtime diagnostics. */
+export function parseConcurrentSpecCostGateDiagnostics(value: unknown): HealthConcurrentSpecCostGateDiagnostics | null {
+    if (!isObject(value)) {
+        return null;
+    }
+    const plainMsPerTokEma = finiteNonNeg(ownProp(value, "plain_ms_per_tok_ema"));
+    const specMsPerTokEma = finiteNonNeg(ownProp(value, "spec_ms_per_tok_ema"));
+    const plainSamples = nonNegUint32(ownProp(value, "plain_samples"));
+    const specSamples = nonNegUint32(ownProp(value, "spec_samples"));
+    const regressionTrips = nonNegUint32(ownProp(value, "regression_trips"));
+    const cooldownRemaining = nonNegUint32(ownProp(value, "cooldown_remaining"));
+    const regressed = optBool(ownProp(value, "regressed"));
+    if (
+        plainMsPerTokEma === null ||
+        specMsPerTokEma === null ||
+        plainSamples === null ||
+        specSamples === null ||
+        regressionTrips === null ||
+        cooldownRemaining === null ||
+        regressed === null
+    ) {
+        return null;
+    }
+    return {
+        plainMsPerTokEma,
+        specMsPerTokEma,
+        plainSamples,
+        specSamples,
+        regressionTrips,
+        cooldownRemaining,
+        regressed,
     };
 }
 
@@ -1153,6 +1203,12 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
         hasAny = true;
     }
 
+    const concurrentSpecCostGate = parseConcurrentSpecCostGateDiagnostics(ownProp(raw, "concurrent_spec_cost_gate"));
+    if (concurrentSpecCostGate !== null) {
+        diagnostics.concurrentSpecCostGate = concurrentSpecCostGate;
+        hasAny = true;
+    }
+
     const kvRotation = parseKvRotation(ownProp(raw, "kv_rotation"));
     if (kvRotation !== null) {
         diagnostics.kvRotation = kvRotation;
@@ -1364,13 +1420,17 @@ function copyModelSummary(m: HealthModelSummary): HealthModelSummary {
     return {
         id: m.id,
         backend: m.backend,
-        ...(m.footprint !== undefined ? { footprint: { ram: m.footprint.ram, vram: m.footprint.vram } } : {}),
+        ...(m.footprint != null
+            ? { footprint: { ram: m.footprint.ram, vram: m.footprint.vram } }
+            : m.footprint !== undefined
+              ? { footprint: m.footprint }
+              : {}),
         ...(m.resident !== undefined ? { resident: m.resident } : {}),
         ...(m.contextLength !== undefined ? { contextLength: m.contextLength } : {}),
         ...(m.configuredCtx !== undefined ? { configuredCtx: m.configuredCtx } : {}),
         ...(m.fittedCtx !== undefined ? { fittedCtx: m.fittedCtx } : {}),
         ...(m.promptInjectedToolsReady !== undefined ? { promptInjectedToolsReady: m.promptInjectedToolsReady } : {}),
-        ...(m.toolCallingPosture !== undefined
+        ...(m.toolCallingPosture != null
             ? {
                   toolCallingPosture: {
                       mode: m.toolCallingPosture.mode,
@@ -1409,8 +1469,10 @@ export function mergeModelsCatalog(
             backend: base.backend !== null ? base.backend : cat.backend,
         };
         const footprint = base.footprint ?? cat.footprint;
-        if (footprint !== undefined) {
-            merged.footprint = { ...footprint };
+        if (footprint != null) {
+            merged.footprint = { ram: footprint.ram, vram: footprint.vram };
+        } else if (base.footprint !== undefined || cat.footprint !== undefined) {
+            (merged as { footprint: HealthModelFootprint | null }).footprint = null;
         }
         const resident = cat.resident ?? base.resident;
         if (resident !== undefined) {

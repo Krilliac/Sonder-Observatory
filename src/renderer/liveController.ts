@@ -733,6 +733,9 @@ export class LiveController {
                               d.suffixCost
                                   ? `sc:${d.suffixCost.baselineMsPerTok ?? ""}/${d.suffixCost.suffixMsPerTok ?? ""}/${d.suffixCost.baselineSamples}/${d.suffixCost.suffixSamples}/${d.suffixCost.regressionCount}/${d.suffixCost.costPaused}`
                                   : "",
+                              d.concurrentSpecCostGate
+                                  ? `csg:${d.concurrentSpecCostGate.plainMsPerTokEma}/${d.concurrentSpecCostGate.specMsPerTokEma}/${d.concurrentSpecCostGate.plainSamples}/${d.concurrentSpecCostGate.specSamples}/${d.concurrentSpecCostGate.regressionTrips}/${d.concurrentSpecCostGate.cooldownRemaining}/${d.concurrentSpecCostGate.regressed}`
+                                  : "",
                               d.preemption
                                   ? `pr:${d.preemption.activePreemptions ?? ""}/${d.preemption.preemptionSpills ?? ""}/${d.preemption.preemptionRecomputes ?? ""}/${d.preemption.completedPreemptions ?? ""}/${d.preemption.preemptionBudgetExceeded ?? ""}/${d.preemption.preemptionRequeueLimitHits ?? ""}/${d.preemption.preemptionProtectedBypasses ?? ""}/${d.preemption.lastPreemptionUsedSpill ?? ""}/${d.preemption.lastPreemptionSpillCostUs ?? ""}/${d.preemption.lastPreemptionRecomputeCostUs ?? ""}`
                                   : "",

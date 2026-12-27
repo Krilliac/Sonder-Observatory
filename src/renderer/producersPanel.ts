@@ -988,6 +988,18 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
                 pushRow(`${prefix}suffix cost`, parts.join(" · "));
             }
         }
+        const specGate = d.concurrentSpecCostGate;
+        if (specGate) {
+            const fmtMs = (n: number): string => String(Math.round(n * 100) / 100);
+            const parts: string[] = [
+                specGate.regressed ? "regressed" : "ok",
+                `plain ${fmtMs(specGate.plainMsPerTokEma)}ms/tok (n=${specGate.plainSamples})`,
+                `spec ${fmtMs(specGate.specMsPerTokEma)}ms/tok (n=${specGate.specSamples})`,
+                `${specGate.regressionTrips} trips`,
+                `cooldown ${specGate.cooldownRemaining}`,
+            ];
+            pushRow(`${prefix}spec cost gate`, parts.join(" · "));
+        }
         const pre = d.preemption;
         if (pre) {
             const parts: string[] = [];
@@ -1126,12 +1138,12 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
         } else if (ctxLen !== null) {
             ctxLabel = `${ctxLen.toLocaleString("en-US")} ctx`;
         }
-        if (ctxLabel !== null || m.toolCallingPosture !== undefined) {
+        if (ctxLabel !== null || m.toolCallingPosture != null) {
             const parts: string[] = [];
             if (ctxLabel !== null) {
                 parts.push(ctxLabel);
             }
-            if (m.toolCallingPosture !== undefined) {
+            if (m.toolCallingPosture != null) {
                 const grammarSuffix =
                     m.toolCallingPosture.structuredGrammar === true
                         ? " + grammar"
@@ -1209,6 +1221,8 @@ export interface ProducerDiagnosticsSummaryEntry {
     fittedCtx?: number;
     configuredCtx?: number;
     toolCallingPosture?: HealthModelToolCallingPosture;
+    concurrentSpecRegressed?: boolean;
+    concurrentSpecTrips?: number;
 }
 
 function isNonNegativeSafeInt(value: unknown): value is number {
@@ -1243,6 +1257,9 @@ export function buildProducerDiagnosticsSummary(
         let hasCplmResidentPayloadBytes = false;
         let fusedQ4ExecutedCount = 0;
         let hasFusedQ4ExecutedCount = false;
+        let concurrentSpecRegressed = false;
+        let concurrentSpecTrips = 0;
+        let hasConcurrentSpecGate = false;
         for (const b of conn.health?.backends ?? []) {
             const d = b.runtime?.diagnostics;
             if (!d) {
@@ -1262,6 +1279,20 @@ export function buildProducerDiagnosticsSummary(
                 if (Number.isSafeInteger(next)) {
                     fusedQ4ExecutedCount = next;
                     hasFusedQ4ExecutedCount = true;
+                }
+            }
+            const specGate = d.concurrentSpecCostGate;
+            if (specGate) {
+                const trips = specGate.regressionTrips;
+                if (isNonNegativeSafeInt(trips) && typeof specGate.regressed === "boolean") {
+                    const next = concurrentSpecTrips + (trips === 0 ? 0 : trips);
+                    if (Number.isSafeInteger(next)) {
+                        concurrentSpecTrips = next;
+                    }
+                    if (specGate.regressed) {
+                        concurrentSpecRegressed = true;
+                    }
+                    hasConcurrentSpecGate = true;
                 }
             }
         }
@@ -1301,7 +1332,7 @@ export function buildProducerDiagnosticsSummary(
         }
         let toolCallingPosture: HealthModelToolCallingPosture | undefined;
         for (const m of conn.health?.models ?? []) {
-            if (m.toolCallingPosture !== undefined) {
+            if (m.toolCallingPosture != null) {
                 toolCallingPosture = {
                     mode: m.toolCallingPosture.mode,
                     structuredGrammar: m.toolCallingPosture.structuredGrammar,
@@ -1317,6 +1348,7 @@ export function buildProducerDiagnosticsSummary(
             ...(fittedCtx !== undefined ? { fittedCtx } : {}),
             ...(configuredCtx !== undefined ? { configuredCtx } : {}),
             ...(toolCallingPosture !== undefined ? { toolCallingPosture } : {}),
+            ...(hasConcurrentSpecGate ? { concurrentSpecRegressed, concurrentSpecTrips } : {}),
         });
     }
     return out;

@@ -217,6 +217,7 @@ export class ViewTabsController {
         exportSessionOk: boolean;
         prefillDecodeOk: boolean;
         xrayHistoryOk: boolean;
+        fixtures3dOk: boolean;
     } | null = null;
     private builtinSelfCheckError: string | null = null;
     private builtinSelfCheckRevision = 0;
@@ -930,9 +931,16 @@ export class ViewTabsController {
             this.renderDiagnostics();
             void (async () => {
                 try {
-                    const [{ DIAGNOSTIC_CASES }, { exportSession }] = await Promise.all([
+                    const [
+                        { DIAGNOSTIC_CASES },
+                        { exportSession },
+                        { ollamaPoolFixture, deepSyntheticFixture, tokenRidgeFixture },
+                        { derivePipeline },
+                    ] = await Promise.all([
                         import("../diagnostics/fixtures"),
                         import("../export"),
+                        import("../inference3d/fixtures"),
+                        import("../inference3d/derive"),
                     ]);
                     let passed = 0;
                     for (const c of DIAGNOSTIC_CASES) {
@@ -1066,12 +1074,27 @@ export class ViewTabsController {
                         xrayInc.rows.length === xrayFresh.rows.length &&
                         JSON.stringify(xrayInc.rows) === JSON.stringify(xrayFresh.rows);
 
+                    const poolEvents = ollamaPoolFixture({ synthetic: true });
+                    const deepEvents = deepSyntheticFixture(2, 1);
+                    const ridgeEvents = tokenRidgeFixture(4, 1);
+                    const poolModel = derivePipeline(poolEvents);
+                    const deepModel = derivePipeline(deepEvents);
+                    const ridgeModel = derivePipeline(ridgeEvents);
+                    const fixtures3dOk =
+                        poolEvents.length > 0 &&
+                        deepEvents.length > 0 &&
+                        ridgeEvents.length > 0 &&
+                        poolModel.requests.length > 0 &&
+                        deepModel.requests.length > 0 &&
+                        ridgeModel.requests.length > 0;
+
                     this.builtinSelfCheckStatus = { passed, total: DIAGNOSTIC_CASES.length };
                     this.builtinSelfCheckParity = {
-                        ok: exportSessionOk && prefillDecodeOk && xrayHistoryOk,
+                        ok: exportSessionOk && prefillDecodeOk && xrayHistoryOk && fixtures3dOk,
                         exportSessionOk,
                         prefillDecodeOk,
                         xrayHistoryOk,
+                        fixtures3dOk,
                     };
                     this.builtinSelfCheckError = null;
                 } catch {
@@ -1123,7 +1146,8 @@ export class ViewTabsController {
                         "data-export-session": String(p.exportSessionOk),
                         "data-prefill-decode": String(p.prefillDecodeOk),
                         "data-xray-history": String(p.xrayHistoryOk),
-                        text: `Self-check parity: export=${p.exportSessionOk ? "ok" : "fail"} · prefill=${p.prefillDecodeOk ? "ok" : "fail"} · xrayHistory=${p.xrayHistoryOk ? "ok" : "fail"}`,
+                        "data-fixtures-3d": String(p.fixtures3dOk),
+                        text: `Self-check parity: export=${p.exportSessionOk ? "ok" : "fail"} · prefill=${p.prefillDecodeOk ? "ok" : "fail"} · xrayHistory=${p.xrayHistoryOk ? "ok" : "fail"} · fixtures3d=${p.fixtures3dOk ? "ok" : "fail"}`,
                     }),
                 );
             }

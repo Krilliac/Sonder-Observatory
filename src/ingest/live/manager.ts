@@ -520,9 +520,7 @@ function cloneModelSummary(m: HealthModelSummary): HealthModelSummary {
                       structuredGrammar: m.toolCallingPosture.structuredGrammar,
                   },
               }
-            : m.toolCallingPosture !== undefined
-              ? { toolCallingPosture: m.toolCallingPosture }
-              : {}),
+            : {}),
     };
 }
 
@@ -600,6 +598,9 @@ export function cloneBackend(b: HealthBackend): HealthBackend {
                           ...(diag.moeRoutingTelemetry ? { moeRoutingTelemetry: cloneMoeRoutingTelemetry(diag.moeRoutingTelemetry) } : {}),
                           ...(diag.preemption ? { preemption: { ...diag.preemption } } : {}),
                           ...(diag.suffixCost ? { suffixCost: { ...diag.suffixCost } } : {}),
+                          ...(diag.concurrentSpecCostGate
+                              ? { concurrentSpecCostGate: { ...diag.concurrentSpecCostGate } }
+                              : {}),
                           ...(diag.kvRotation ? { kvRotation: { ...diag.kvRotation } } : {}),
                           ...(diag.lastPrefixCheckpointEvent
                               ? {
