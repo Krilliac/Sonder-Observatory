@@ -29,6 +29,72 @@ export type DevicePolicy = "auto" | "dgpu-preferred" | "igpu-only" | "cpu-only";
 export const MOE_ROUTING_TELEMETRY_SCHEMA = "sonder.inference.moe_routing_telemetry/1";
 export const TASK_SCHEDULE_SUMMARY_SCHEMA = "sonder.task-schedule-summary.v1";
 
+/** Closed TREE2 draft gate schema version (Wave-15J / SI sidecar diagnostics). */
+export const TREE2_DRAFT_SCHEMA = "cplm_tree2_draft_gate_2x16_v1";
+export type Tree2DraftSchema = typeof TREE2_DRAFT_SCHEMA;
+
+/** Closed tier vocabulary allowed under `session.started` `provider_bindings` (`text_capture === "none"`). */
+export const PROVIDER_BINDING_TIERS: ReadonlySet<string> = new Set([
+    "code",
+    "fast",
+    "general",
+    "default",
+    "reasoning",
+    "vision",
+    "security",
+    "creative",
+    "draft",
+    "local",
+    "planner",
+    "verifier",
+    "fallback",
+]);
+
+/** Closed canonical provider IDs allowed as `fallbacks` keys under `session.started` `provider_bindings`. */
+export const PROVIDER_BINDING_IDS: ReadonlySet<string> = new Set([
+    "sonder_inference",
+    "openai_compatible",
+    "openrouter",
+    "anthropic",
+    "ollama",
+    "local",
+    "local_q8",
+    "llamacpp",
+    "vllm",
+]);
+
+/** Safe bounded provider identifier token for `provider_bindings` values. */
+export const PROVIDER_BINDING_TOKEN_RE = /^[a-z0-9_.:-]{1,64}$/i;
+
+/** SI's 12 typed numeric `prefix_checkpoint.*` fields (`StatsToFields`). */
+export const PREFIX_CHECKPOINT_KEYS: ReadonlySet<string> = new Set([
+    "prefix_checkpoint.checkpoints_planned",
+    "prefix_checkpoint.checkpoints_captured",
+    "prefix_checkpoint.captured_bytes",
+    "prefix_checkpoint.slot_hits",
+    "prefix_checkpoint.host_hits",
+    "prefix_checkpoint.misses",
+    "prefix_checkpoint.restored_tokens",
+    "prefix_checkpoint.host_puts",
+    "prefix_checkpoint.host_evictions",
+    "prefix_checkpoint.host_rejected",
+    "prefix_checkpoint.host_bytes",
+    "prefix_checkpoint.host_entries",
+]);
+
+/** Strict validator for a typed numeric `prefix_checkpoint.*` field value. */
+export function isValidPrefixCheckpointFieldValue(value: unknown): value is number {
+    return typeof value === "number" && Number.isFinite(value) && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** Strict closed validator for CPLM `tree2_draft_schema`. */
+export function readTree2DraftSchema(value: unknown): Tree2DraftSchema | null {
+    if (typeof value !== "string") {
+        return null;
+    }
+    return value.trim() === TREE2_DRAFT_SCHEMA ? TREE2_DRAFT_SCHEMA : null;
+}
+
 export const TASK_SCHEDULE_SUMMARY_KEYS: ReadonlySet<string> = new Set([
     "schema",
     "ready_count",

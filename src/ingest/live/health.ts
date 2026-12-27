@@ -22,12 +22,15 @@
 import {
     MOE_ROUTING_TELEMETRY_SCHEMA,
     TASK_SCHEDULE_SUMMARY_SCHEMA,
+    TREE2_DRAFT_SCHEMA,
     parseTaskScheduleSummary,
     readDevicePolicy,
     readRichgateSchema,
+    readTree2DraftSchema,
     type DevicePolicy,
     type RichgateSchema,
     type TaskScheduleSummary,
+    type Tree2DraftSchema,
 } from "./diagnosticsSchemas";
 import { readBoundedText } from "./discovery";
 import { endpointPolicyViolation } from "./endpoint";
@@ -43,10 +46,12 @@ import { NO_CREDENTIALS, NO_REDIRECTS, isRedirect, type FetchLike } from "./tran
 export {
     MOE_ROUTING_TELEMETRY_SCHEMA,
     TASK_SCHEDULE_SUMMARY_SCHEMA,
+    TREE2_DRAFT_SCHEMA,
     parseNpuWarmup,
     parseTaskScheduleSummary,
     readDevicePolicy,
     readRichgateSchema,
+    readTree2DraftSchema,
     type DevicePolicy,
     type HealthNpuWarmup,
     type NpuWarmupErrorCategory,
@@ -54,6 +59,7 @@ export {
     type NpuWarmupTarget,
     type RichgateSchema,
     type TaskScheduleSummary,
+    type Tree2DraftSchema,
 };
 
 export interface HealthCplmDiagnostics {
@@ -63,6 +69,8 @@ export interface HealthCplmDiagnostics {
     lastTouchedVocab: number | null;
     richgateActive?: boolean | null;
     richgateSchema?: RichgateSchema | null;
+    tree2DraftActive?: boolean | null;
+    tree2DraftSchema?: Tree2DraftSchema | null;
 }
 
 export interface HealthMoeTopExpert {
@@ -520,13 +528,17 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
         const lastTouchedVocab = nonNegInt(ownProp(rawCplm, "last_touched_vocab"));
         const richgateActive = optBool(ownProp(rawCplm, "richgate_active"));
         const richgateSchema = readRichgateSchema(ownProp(rawCplm, "richgate_schema"));
+        const tree2DraftActive = optBool(ownProp(rawCplm, "tree2_draft_active"));
+        const tree2DraftSchema = readTree2DraftSchema(ownProp(rawCplm, "tree2_draft_schema"));
         if (
             lexReceiptSha256 !== null ||
             totalTouchedVocab !== null ||
             maxTouchedVocab !== null ||
             lastTouchedVocab !== null ||
             richgateActive !== null ||
-            richgateSchema !== null
+            richgateSchema !== null ||
+            tree2DraftActive !== null ||
+            tree2DraftSchema !== null
         ) {
             diagnostics.cplm = {
                 lexReceiptSha256,
@@ -535,6 +547,8 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
                 lastTouchedVocab,
                 ...(richgateActive !== null ? { richgateActive } : {}),
                 ...(richgateSchema !== null ? { richgateSchema } : {}),
+                ...(tree2DraftActive !== null ? { tree2DraftActive } : {}),
+                ...(tree2DraftSchema !== null ? { tree2DraftSchema } : {}),
             };
             hasAny = true;
         }

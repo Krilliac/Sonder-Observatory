@@ -4,7 +4,9 @@ import { renderInspector, selectRequestLifecycleForEvent } from "../inspector/in
 import { DIRTY_OVERVIEW_CARDS } from "../ingest/live/frameCoalescer";
 import type { ProducerEndpointInput } from "../ingest/live/manager";
 import type { ObservatoryEvent } from "../protocol/events";
-import { classifyEvent, eventSearchText, isErrorEvent, type EventClass } from "../query/classify";
+import { classifyEvent, eventSearchText, isErrorEvent } from "../query/classify";
+import type { EventFilterClass } from "../query/eventFilterIndex";
+import { isPrefillDecodeEvent } from "../query/prefillDecode";
 import { executionRouteAt } from "../query/executionRouteIndex";
 import type { Metrics } from "../query/metrics";
 import { metricsAt } from "../query/metricsIndex";
@@ -112,7 +114,7 @@ export class ObservatoryApp {
     private lastFrame = 0;
     private selectedId: string | null = null;
     private filterText = "";
-    private filterClass: EventClass | "all" = "all";
+    private filterClass: EventFilterClass = "all";
     private renderQueued = false;
     /**
      * Bumped when a session replacement proceeds (Close, or an open after its discard prompt). A replacement
@@ -784,7 +786,9 @@ export class ObservatoryApp {
         const match = this.eventTable
             ? this.eventTable.findNextMatch(this.cursor.events, this.cursor.visibleCount(), cls, text)
             : this.cursor.nextMatching(
-                  (e) => (cls === "all" || classifyEvent(e) === cls) && (text === "" || eventSearchText(e).includes(text)),
+                  (e) =>
+                      (cls === "all" || (cls === "prefill_decode" ? isPrefillDecodeEvent(e) : classifyEvent(e) === cls)) &&
+                      (text === "" || eventSearchText(e).includes(text)),
               );
         if (match) {
             this.seekTo(match);

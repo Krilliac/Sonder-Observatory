@@ -1,4 +1,15 @@
-export { composeAdapters, identityAdapter, type EventAdapter } from "./adapter";
+export {
+    MAX_ADAPTER_FANOUT,
+    NORMALIZED_ADAPTER_PROFILE,
+    capAdapterFanout,
+    composeAdapters,
+    createNormalizedLiveAdapter,
+    dropHeartbeatControlFrames,
+    identityAdapter,
+    normalizeLegacyEnvelopeFields,
+    selectLiveAdapterForProfile,
+    type EventAdapter,
+} from "./adapter";
 export { Backoff, type BackoffOptions } from "./backoff";
 export { BoundedBuffer, type OverflowPolicy } from "./buffer";
 export {

@@ -5,8 +5,9 @@
  * "export the whole session" use the same code path.
  */
 import type { ObservatoryEvent } from "../protocol/events";
-import { classifyEvent, eventSearchText, type EventClass } from "../query/classify";
-import { EventFilterIndex } from "../query/eventFilterIndex";
+import { classifyEvent, eventSearchText } from "../query/classify";
+import { EventFilterIndex, type EventFilterClass } from "../query/eventFilterIndex";
+import { isPrefillDecodeEvent } from "../query/prefillDecode";
 import { onSessionReset } from "../replay/lookup";
 import { snapshotBacking } from "../replay/session";
 
@@ -28,8 +29,8 @@ export function hasExportFilterCache(): boolean {
 }
 
 export interface ExportRange {
-    /** Event class, or "all" (default). */
-    cls?: EventClass | "all";
+    /** Event class, `"all"` (default), or `"prefill_decode"` (`isPrefillDecodeEvent`). */
+    cls?: EventFilterClass;
     /** Case-insensitive substring over event type, id, request id, run id, agent id and producer name. */
     text?: string;
     /** Inclusive lower bound, producer mono_ns. */
@@ -73,7 +74,7 @@ export function filterEvents(events: readonly ObservatoryEvent[], range: ExportR
             Number.isFinite(e.mono_ns) &&
             e.mono_ns >= from &&
             e.mono_ns <= to &&
-            (cls === "all" || classifyEvent(e) === cls) &&
+            (cls === "all" || (cls === "prefill_decode" ? isPrefillDecodeEvent(e) : classifyEvent(e) === cls)) &&
             (text === "" || eventSearchText(e).includes(text)),
     );
 }

@@ -12,7 +12,9 @@
  * still selects the row the press started on.
  */
 import type { ObservatoryEvent } from "../protocol/events";
-import { classifyEvent, eventSearchText, type EventClass } from "../query/classify";
+import { classifyEvent, eventSearchText } from "../query/classify";
+import type { EventFilterClass } from "../query/eventFilterIndex";
+import { isPrefillDecodeEvent } from "../query/prefillDecode";
 import { h } from "./dom";
 import "./eventTable.css";
 import { fmtRelNs, summarizeAttributes } from "./format";
@@ -26,7 +28,7 @@ export interface EventTableState {
     events: readonly ObservatoryEvent[];
     /** Events at or before the replay cursor (prefix length of `events`). */
     visibleCount: number;
-    filterClass: EventClass | "all";
+    filterClass: EventFilterClass;
     filterText: string;
     selectedId: string | null;
     highlighted: ReadonlySet<string>;
@@ -117,7 +119,7 @@ export class EventTable {
     findNextMatch(
         events: readonly ObservatoryEvent[],
         visibleCount: number,
-        filterClass: EventClass | "all",
+        filterClass: EventFilterClass,
         filterText: string,
     ): ObservatoryEvent | undefined {
         const state = this.state;
@@ -129,7 +131,8 @@ export class EventTable {
         for (let i = visibleCount; i < events.length; i += 1) {
             const event = events[i]!;
             if (
-                (filterClass === "all" || classifyEvent(event) === filterClass) &&
+                (filterClass === "all" ||
+                    (filterClass === "prefill_decode" ? isPrefillDecodeEvent(event) : classifyEvent(event) === filterClass)) &&
                 (filterText === "" || eventSearchText(event).includes(filterText))
             ) {
                 return event;

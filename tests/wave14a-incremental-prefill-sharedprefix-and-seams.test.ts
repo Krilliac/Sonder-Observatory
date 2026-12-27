@@ -10,7 +10,8 @@
  * 4. Wave-13 `lane04` Rank 9 (active tensor keyframe seq) & Rank 10 (qualified
  *    producer KV sharing capability note vs independent cell-sum overlap warning).
  */
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as attributesMod from "../src/query/attributes";
 import type { ObservatoryEvent } from "../src/protocol/events";
 import { sequenceOwnerText } from "../src/inference3d/panelEntities";
 import { renderInspector } from "../src/inspector/inspector";
@@ -584,22 +585,34 @@ describe("Wave-14A differential Object.is suite (prefillDecode + sharedPrefix)",
             s.append([add("request.started", "p", { prompt_tokens: 9 })]);
             check(s.events, "before-fault");
             let armed = false;
-            const trap = add("inference.decode.completed", "p", {});
-            const payload = { backend_eval_ms: 2.25, completion_tokens: 8, kv_bytes_saved: 6 };
-            Object.defineProperty(trap, "attributes", {
-                enumerable: true,
-                get() {
-                    if (armed) {
-                        throw new Error("injected read failure");
-                    }
-                    return payload;
-                },
+            const trap = add("inference.decode.completed", "p", { backend_eval_ms: 2.25, completion_tokens: 8, kv_bytes_saved: 6 });
+            const origEval = attributesMod.backendEvalMs;
+            const evalSpy = vi.spyOn(attributesMod, "backendEvalMs").mockImplementation((ev) => {
+                if (armed && ev.event_id === trap.event_id) {
+                    throw new Error("injected read failure");
+                }
+                return origEval(ev);
+            });
+            const origNote = SharedPrefixStreamState.prototype.note;
+            const spSpy = vi.spyOn(SharedPrefixStreamState.prototype, "note").mockImplementation(function (
+                this: SharedPrefixStreamState,
+                ev,
+            ) {
+                if (armed && ev.event_id === trap.event_id) {
+                    throw new Error("injected read failure");
+                }
+                return origNote.call(this, ev);
             });
             s.append([add("inference.decode.completed", "p", { kv_bytes_saved: 14 }), trap]);
             armed = true;
-            expect(() => prefillDecodeAt(s.events)).toThrow(/injected read failure/);
-            expect(() => deriveSharedPrefixSummary(s.events)).toThrow(/injected read failure/);
-            armed = false;
+            try {
+                expect(() => prefillDecodeAt(s.events)).toThrow(/injected read failure/);
+                expect(() => deriveSharedPrefixSummary(s.events)).toThrow(/injected read failure/);
+            } finally {
+                armed = false;
+                evalSpy.mockRestore();
+                spSpy.mockRestore();
+            }
             if (mode === "transfer") {
                 s.append([add("request.completed", "p", {})]);
             }

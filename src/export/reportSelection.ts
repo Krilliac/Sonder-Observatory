@@ -1,5 +1,6 @@
 import type { ObservatoryEvent } from "../protocol/events";
 import { classifyEvent, eventSearchText } from "../query/classify";
+import { isPrefillDecodeEvent } from "../query/prefillDecode";
 import { upperBound } from "../replay/controller";
 import { isPureExtension, onPrefixExtended, onSessionReset } from "../replay/lookup";
 import { SessionStore, snapshotBacking } from "../replay/session";
@@ -56,7 +57,7 @@ export function buildReportForExportRender(input: ReportInput): Report {
             for (let i = start; i < end; i++) {
                 const event = source.backing[i]!;
                 if (Number.isFinite(event.mono_ns) && event.mono_ns >= from &&
-                    (cls === "all" || classifyEvent(event) === cls) &&
+                    (cls === "all" || (cls === "prefill_decode" ? isPrefillDecodeEvent(event) : classifyEvent(event) === cls)) &&
                     (text === "" || eventSearchText(event).includes(text))) {
                     batch.push(event);
                 }

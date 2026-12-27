@@ -22,7 +22,7 @@ import { boundRejectedLine, estimateEventBytes } from "../../protocol/size";
 import { formatIssues, isLimitViolation, validateEvent } from "../../protocol/validate";
 import type { RejectedLine } from "../../recording/ndjson";
 import type { WebSocketFactory, WebSocketLike } from "../../transport/live";
-import { normalizeAdapted, type EventAdapter } from "./adapter";
+import { normalizeAdapted, selectLiveAdapterForProfile, type EventAdapter } from "./adapter";
 import { Backoff, type BackoffOptions } from "./backoff";
 import { BoundedBuffer, type OverflowPolicy } from "./buffer";
 import { classifyProducerUrl, fetchDiscovery, selectStream } from "./discovery";
@@ -95,6 +95,8 @@ export interface LiveIngestOptions {
     transport?: TransportPreference;
     /** Maps producer-specific shapes before validation (Inference adapter hook). */
     adapter?: EventAdapter;
+    /** Opt-in named adapter profile (e.g. "normalized-v1"); ignored when `adapter` is provided. */
+    adapterProfile?: string;
     /** Max events held between flushes. Default 20000. */
     bufferCapacity?: number;
     /** Max estimated bytes held between flushes. Default DEFAULT_BUFFER_MAX_BYTES (16 MiB). */
@@ -273,6 +275,7 @@ function checkedEndpoint(options: LiveIngestOptions): LiveEndpoint {
 
 export class LiveIngestClient {
     private readonly options: LiveIngestOptions;
+    private readonly resolvedAdapter?: EventAdapter;
     private readonly buffer: BoundedBuffer<ObservatoryEvent>;
     private readonly backoff: Backoff;
     private readonly batchSize: number;
@@ -333,6 +336,7 @@ export class LiveIngestClient {
 
     constructor(options: LiveIngestOptions) {
         this.options = options;
+        this.resolvedAdapter = options.adapter ?? selectLiveAdapterForProfile(options.adapterProfile);
         this.boundSinkGeneration = readSinkGeneration(options.sink);
         const capacity = options.bufferCapacity ?? 20_000;
         const maxBytes = options.bufferMaxBytes ?? DEFAULT_BUFFER_MAX_BYTES;
@@ -752,7 +756,7 @@ export class LiveIngestClient {
     // --- decoding --------------------------------------------------------------
 
     private *decodeLine(raw: string): Generator<{ event: ObservatoryEvent; rawChars: number } | { cursor: string | null; stream: string }> {
-        const adapter = this.options.adapter;
+        const adapter = this.resolvedAdapter;
         const line = ++this.lineCounter;
         let value: unknown;
         try {

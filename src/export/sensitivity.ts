@@ -7,12 +7,18 @@
  */
 import {
     MOE_ROUTING_TELEMETRY_SCHEMA,
+    PREFIX_CHECKPOINT_KEYS,
+    PROVIDER_BINDING_IDS,
+    PROVIDER_BINDING_TIERS,
+    PROVIDER_BINDING_TOKEN_RE,
     TASK_SCHEDULE_SUMMARY_KEYS,
     TASK_SCHEDULE_SUMMARY_SCHEMA,
     isLowerSha256Hex,
+    isValidPrefixCheckpointFieldValue,
     parseTaskScheduleSummary,
     readDevicePolicy,
     readRichgateSchema,
+    readTree2DraftSchema,
 } from "../ingest/live/diagnosticsSchemas";
 import {
     isAllowedNpuWarmupErrorCategory,
@@ -32,7 +38,7 @@ import { readEffectiveSpecMethod } from "../query/attributes";
 import { createHistoryBookmarkQuery, type HistoryBookmarkIndex, type HistoryBookmarkStats } from "../query/historyBookmark";
 import { registerIndexStatsGetter } from "../query/indexStatsRegistry";
 import { readCplmLexFormat } from "../query/sharedPrefix";
-import { isOrdered } from "../replay/lookup";
+import { getHistoryListenerCount, isOrdered } from "../replay/lookup";
 import { filterEvents, isFullRange, type ExportRange } from "./filter";
 import { stripUnsafeControls } from "./svg";
 
@@ -47,12 +53,16 @@ export interface ExportSensitivity {
     secrets: boolean;
     /** True when any payload exceeded the scan depth or node budget (fail-closed). */
     unverifiedPayloads?: boolean;
+    /** Number of exported events that exceeded the scan depth or node budget. */
+    unverifiedPayloadEvents?: number;
     /** True when events carry unrecognized free-form/textual attributes outside the content-free allowlist. */
     unrecognizedText?: boolean;
     /** Number of exported events carrying unrecognized free-form/textual attributes. */
     unrecognizedTextEvents?: number;
     /** Declared capture policy of the source session(s); "unspecified" if absent. */
     capturePolicy: string;
+    /** Number of exported events carrying plaintext prompt/output text. */
+    fullTextEvents: number;
     /** Number of exported tool events with an unredacted payload. */
     toolPayloadEvents: number;
     /** Number of exported events with detected secret keys or values. */
@@ -396,6 +406,81 @@ function isSafeStructuralStringValue(value: string): boolean {
     return value.length <= MAX_STRUCTURAL_STRING_LENGTH && !/[\r\n]/.test(value);
 }
 
+const MAX_PROVIDER_FALLBACKS_PER_TIER = 8;
+
+function isValidProviderBindingToken(value: unknown): boolean {
+    if (isRedacted(value)) {
+        return true;
+    }
+    return (
+        typeof value === "string" &&
+        PROVIDER_BINDING_TOKEN_RE.test(value) &&
+        isSafeStructuralStringValue(value) &&
+        !containsSecretValue(value)
+    );
+}
+
+/**
+ * Validates `session.started` (`text_capture === "none"`) root `provider_bindings`
+ * against both Sonder-Runtime's nested shape (`default_generation_provider`,
+ * `embedding_provider`, `tier_providers`, `fallbacks`) and flat tier maps.
+ */
+function isValidProviderBindingsObject(value: unknown): boolean {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+        return false;
+    }
+    for (const [rawKey, entryVal] of Object.entries(value as Record<string, unknown>)) {
+        const k = normalizeKey(rawKey);
+        if (k === "default_generation_provider" || k === "embedding_provider") {
+            if (!isValidProviderBindingToken(entryVal)) {
+                return false;
+            }
+            continue;
+        }
+        if (k === "tier_providers") {
+            if (entryVal === null || typeof entryVal !== "object" || Array.isArray(entryVal)) {
+                return false;
+            }
+            for (const [tierKey, tierVal] of Object.entries(entryVal as Record<string, unknown>)) {
+                if (!PROVIDER_BINDING_TIERS.has(normalizeKey(tierKey)) || !isValidProviderBindingToken(tierVal)) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if (k === "fallbacks") {
+            if (entryVal === null || typeof entryVal !== "object" || Array.isArray(entryVal)) {
+                return false;
+            }
+            for (const [fbKey, fbVal] of Object.entries(entryVal as Record<string, unknown>)) {
+                const normFbKey = normalizeKey(fbKey);
+                if (!PROVIDER_BINDING_TIERS.has(normFbKey) && !PROVIDER_BINDING_IDS.has(normFbKey)) {
+                    return false;
+                }
+                if (Array.isArray(fbVal)) {
+                    if (
+                        fbVal.length > MAX_PROVIDER_FALLBACKS_PER_TIER ||
+                        !fbVal.every((item) => isValidProviderBindingToken(item))
+                    ) {
+                        return false;
+                    }
+                } else if (!isValidProviderBindingToken(fbVal)) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if (PROVIDER_BINDING_TIERS.has(k)) {
+            if (!isValidProviderBindingToken(entryVal)) {
+                return false;
+            }
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
 function inspectEventSensitivity(
     e: ObservatoryEvent,
     strictCaptureOff: boolean,
@@ -487,6 +572,21 @@ function inspectEventSensitivity(
                 }
                 return;
             }
+            if (parentKey === "provider_bindings") {
+                // Valid root provider_bindings subtrees return early in checkEntry; any string reaching here is unauthorized.
+                unrecognizedText = true;
+                return;
+            }
+            if (PREFIX_CHECKPOINT_KEYS.has(k)) {
+                unrecognizedText = true;
+                return;
+            }
+            if (k === "tree2_draft_schema") {
+                if (readTree2DraftSchema(str) === null || !isSafeStructuralStringValue(str)) {
+                    unrecognizedText = true;
+                }
+                return;
+            }
             if (k === "richgate_schema") {
                 if (readRichgateSchema(str) === null || !isSafeStructuralStringValue(str)) {
                     unrecognizedText = true;
@@ -561,6 +661,43 @@ function inspectEventSensitivity(
         }
         if (!unrecognizedText && !flaggedKnownTextOrTool && typeof v === "string") {
             checkStringUnderKey(k, v, inAttributesTree, parentKey);
+        }
+        if (
+            !unrecognizedText &&
+            !flaggedKnownTextOrTool &&
+            inAttributesTree &&
+            PREFIX_CHECKPOINT_KEYS.has(k) &&
+            !isRedacted(v) &&
+            !isValidPrefixCheckpointFieldValue(v)
+        ) {
+            unrecognizedText = true;
+        }
+        if (
+            !unrecognizedText &&
+            !flaggedKnownTextOrTool &&
+            inAttributesTree &&
+            k === "tree2_draft_active" &&
+            !isRedacted(v) &&
+            typeof v !== "boolean"
+        ) {
+            unrecognizedText = true;
+        }
+        const enteringRootProviderBindings = inAttributesRoot && depth === 0 && k === "provider_bindings";
+        if (
+            !flaggedKnownTextOrTool &&
+            inAttributesTree &&
+            k === "provider_bindings" &&
+            !isRedacted(v)
+        ) {
+            if (
+                enteringRootProviderBindings &&
+                e.event_type === "session.started" &&
+                e.attributes.text_capture === "none" &&
+                isValidProviderBindingsObject(v)
+            ) {
+                return;
+            }
+            unrecognizedText = true;
         }
         if (
             !unrecognizedText &&
@@ -711,11 +848,13 @@ function buildExportSensitivity(
     const policyParts = capturePolicy.split(",").map((p) => p.trim().toLowerCase());
     const strictCaptureOff = policyParts.some((p) => CAPTURE_OFF_POLICIES.has(p));
     const counts = strictCaptureOff ? strictCounts : lenientCounts;
-    const fullText = policyParts.some((p) => FULL_TEXT_POLICIES.has(p)) || counts[0] > 0;
+    const fullTextEvents = counts[0];
+    const fullText = policyParts.some((p) => FULL_TEXT_POLICIES.has(p)) || fullTextEvents > 0;
     const toolPayloadEvents = counts[1];
     const secretEvents = counts[2];
     const unrecognizedTextEvents = counts[3];
-    const unverifiedPayloads = counts[4] > 0;
+    const unverifiedPayloadEvents = counts[4];
+    const unverifiedPayloads = unverifiedPayloadEvents > 0;
     const toolPayloads = toolPayloadEvents > 0;
     const secrets = secretEvents > 0;
     const unrecognizedText = unrecognizedTextEvents > 0;
@@ -725,8 +864,9 @@ function buildExportSensitivity(
         toolPayloads,
         secrets,
         ...(unrecognizedText ? { unrecognizedText: true, unrecognizedTextEvents } : {}),
-        ...(unverifiedPayloads ? { unverifiedPayloads: true } : {}),
+        ...(unverifiedPayloads ? { unverifiedPayloads: true, unverifiedPayloadEvents } : {}),
         capturePolicy,
+        fullTextEvents,
         toolPayloadEvents,
         secretEvents,
     };
@@ -813,7 +953,8 @@ function clipSensitivityCount(length: number, count: number | undefined): number
  * penalizing unrelated live stores via a global `onSessionReset` listener.
  */
 export function clearExportSensitivityCache(): void {
-    const prev = sensitivityIndexQuery.stats;
+    const prevQuery = sensitivityIndexQuery;
+    const prev = prevQuery.stats;
     sensitivityStatsOffset.builds += prev.builds;
     sensitivityStatsOffset.reads += prev.reads;
     sensitivityStatsOffset.events += prev.events;
@@ -824,9 +965,69 @@ export function clearExportSensitivityCache(): void {
     if (prev.reads > 0) {
         sensitivityStatsOffset.lastDelta = prev.lastDelta;
     }
+    prevQuery.dispose();
     sensitivityIndexQuery = createHistoryBookmarkQuery<void, ExportSensitivity, SensitivityIndex>(
         () => new SensitivityIndex(),
     );
+}
+
+export interface ExportSensitivityParityCheck {
+    ok: boolean;
+    cached: ExportSensitivity;
+    rebuilt: ExportSensitivity;
+    statsDelta: HistoryBookmarkStats;
+    listenerDelta: number;
+}
+
+function sameSensitivity(a: ExportSensitivity, b: ExportSensitivity): boolean {
+    return (
+        a.sensitive === b.sensitive &&
+        a.fullText === b.fullText &&
+        a.toolPayloads === b.toolPayloads &&
+        a.secrets === b.secrets &&
+        (a.unrecognizedText ?? false) === (b.unrecognizedText ?? false) &&
+        (a.unrecognizedTextEvents ?? 0) === (b.unrecognizedTextEvents ?? 0) &&
+        (a.unverifiedPayloads ?? false) === (b.unverifiedPayloads ?? false) &&
+        (a.unverifiedPayloadEvents ?? 0) === (b.unverifiedPayloadEvents ?? 0) &&
+        a.capturePolicy === b.capturePolicy &&
+        a.fullTextEvents === b.fullTextEvents &&
+        a.toolPayloadEvents === b.toolPayloadEvents &&
+        a.secretEvents === b.secretEvents
+    );
+}
+
+/**
+ * Read-only developer diagnostic (Wave-6 Orphan #16): compares a cached
+ * `assessExportSensitivityAt` result against a forced cold rebuild after
+ * `clearExportSensitivityCache()`, verifying exact verdict agreement,
+ * bounded build-count increment, and zero leaked history listeners.
+ * Never writes any file or mutates event payloads.
+ */
+export function verifyExportSensitivityCacheParity(
+    events: readonly ObservatoryEvent[],
+    range: ExportRange = {},
+): ExportSensitivityParityCheck {
+    const frozen = isOrdered(events) ? events : Object.freeze(events.slice());
+    const listenerBefore = getHistoryListenerCount();
+    const cached = assessExportSensitivityAt(frozen, range);
+    const beforeClear = exportSensitivityIndexStats();
+    clearExportSensitivityCache();
+    const rebuilt = assessExportSensitivityAt(frozen, range);
+    const afterRebuild = exportSensitivityIndexStats();
+    const listenerAfter = getHistoryListenerCount();
+    const statsDelta: HistoryBookmarkStats = {
+        builds: afterRebuild.builds - beforeClear.builds,
+        reads: afterRebuild.reads - beforeClear.reads,
+        events: afterRebuild.events - beforeClear.events,
+        transfers: afterRebuild.transfers - beforeClear.transfers,
+        declined: afterRebuild.declined - beforeClear.declined,
+        rewinds: afterRebuild.rewinds - beforeClear.rewinds,
+        faults: afterRebuild.faults - beforeClear.faults,
+        lastDelta: afterRebuild.lastDelta,
+    };
+    const listenerDelta = listenerAfter - listenerBefore;
+    const ok = sameSensitivity(cached, rebuilt) && listenerDelta === 0;
+    return { ok, cached, rebuilt, statsDelta, listenerDelta };
 }
 
 /**
@@ -877,14 +1078,16 @@ export function assessExportSensitivity(events: readonly ObservatoryEvent[], ran
     const strictCaptureOff = policyParts.some((p) => CAPTURE_OFF_POLICIES.has(p));
     const selected = filterEvents(events, range);
     let fullText = policyParts.some((p) => FULL_TEXT_POLICIES.has(p));
+    let fullTextEvents = 0;
     let toolPayloadEvents = 0;
     let secretEvents = 0;
     let unrecognizedTextEvents = 0;
-    let unverifiedPayloads = false;
+    let unverifiedPayloadEvents = 0;
     for (const e of selected) {
         const hit = inspectEventSensitivity(e, strictCaptureOff);
-        if (!fullText && hit.text) {
+        if (hit.text) {
             fullText = true;
+            fullTextEvents += 1;
         }
         if (hit.toolPayload) {
             toolPayloadEvents += 1;
@@ -896,20 +1099,22 @@ export function assessExportSensitivity(events: readonly ObservatoryEvent[], ran
             unrecognizedTextEvents += 1;
         }
         if (hit.truncated) {
-            unverifiedPayloads = true;
+            unverifiedPayloadEvents += 1;
         }
     }
     const toolPayloads = toolPayloadEvents > 0;
     const secrets = secretEvents > 0;
     const unrecognizedText = unrecognizedTextEvents > 0;
+    const unverifiedPayloads = unverifiedPayloadEvents > 0;
     return {
         sensitive: fullText || toolPayloads || secrets || unrecognizedText || unverifiedPayloads,
         fullText,
         toolPayloads,
         secrets,
         ...(unrecognizedText ? { unrecognizedText: true, unrecognizedTextEvents } : {}),
-        ...(unverifiedPayloads ? { unverifiedPayloads: true } : {}),
+        ...(unverifiedPayloads ? { unverifiedPayloads: true, unverifiedPayloadEvents } : {}),
         capturePolicy,
+        fullTextEvents,
         toolPayloadEvents,
         secretEvents,
     };

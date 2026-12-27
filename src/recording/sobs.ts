@@ -169,6 +169,89 @@ function isManifestRecord(value: Record<string, unknown>): boolean {
     return value.format === RECORDING_FORMAT;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isStringArray(value: unknown): value is string[] {
+    return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function isValidManifestProducer(value: unknown): boolean {
+    if (!isPlainRecord(value)) {
+        return false;
+    }
+    return (
+        typeof value.name === "string" &&
+        typeof value.version === "string" &&
+        typeof value.node_id === "string" &&
+        (value.role === undefined || value.role === null || typeof value.role === "string") &&
+        typeof value.synthetic === "boolean"
+    );
+}
+
+/**
+ * Strictly validates a `.sobs` manifest record before trusting its fields
+ * (Seam 8a: rejects non-boolean `complete` such as `"false"` so UI chrome
+ * never misinterprets truthy strings as complete).
+ */
+export function validateRecordingManifest(
+    value: unknown,
+): { ok: true; manifest: RecordingManifest } | { ok: false; reason: string } {
+    if (!isPlainRecord(value)) {
+        return { ok: false, reason: "invalid recording manifest: expected object" };
+    }
+    if (value.format !== RECORDING_FORMAT) {
+        return { ok: false, reason: `invalid recording manifest: expected format ${RECORDING_FORMAT}` };
+    }
+    if (typeof value.complete !== "boolean") {
+        return { ok: false, reason: "invalid recording manifest: complete must be a boolean" };
+    }
+    if (typeof value.created_at !== "string" || value.created_at.trim() === "") {
+        return { ok: false, reason: "invalid recording manifest: created_at must be a non-empty string" };
+    }
+    if (
+        !isPlainRecord(value.recorder) ||
+        typeof value.recorder.name !== "string" ||
+        typeof value.recorder.version !== "string"
+    ) {
+        return { ok: false, reason: "invalid recording manifest: recorder must include string name and version" };
+    }
+    if (typeof value.event_count !== "number" || !Number.isSafeInteger(value.event_count) || value.event_count < 0) {
+        return { ok: false, reason: "invalid recording manifest: event_count must be a non-negative integer" };
+    }
+    if (!isStringArray(value.schema_versions)) {
+        return { ok: false, reason: "invalid recording manifest: schema_versions must be a string array" };
+    }
+    if (!Array.isArray(value.producers) || !value.producers.every(isValidManifestProducer)) {
+        return { ok: false, reason: "invalid recording manifest: producers entries are malformed" };
+    }
+    if (!isStringArray(value.session_ids) || !isStringArray(value.run_ids) || !isStringArray(value.sampling_levels)) {
+        return { ok: false, reason: "invalid recording manifest: session_ids, run_ids, and sampling_levels must be string arrays" };
+    }
+    if (typeof value.capture_policy !== "string") {
+        return { ok: false, reason: "invalid recording manifest: capture_policy must be a string" };
+    }
+    if (typeof value.dropped_events !== "number" || !Number.isFinite(value.dropped_events) || value.dropped_events < 0) {
+        return { ok: false, reason: "invalid recording manifest: dropped_events must be a finite non-negative number" };
+    }
+    if (value.time_origin !== null) {
+        if (
+            !isPlainRecord(value.time_origin) ||
+            typeof value.time_origin.wall_time !== "string" ||
+            typeof value.time_origin.mono_ns !== "number" ||
+            !Number.isFinite(value.time_origin.mono_ns) ||
+            value.time_origin.mono_ns < 0
+        ) {
+            return { ok: false, reason: "invalid recording manifest: time_origin must be null or { wall_time, mono_ns }" };
+        }
+    }
+    if (typeof value.synthetic !== "boolean") {
+        return { ok: false, reason: "invalid recording manifest: synthetic must be a boolean" };
+    }
+    return { ok: true, manifest: value as unknown as RecordingManifest };
+}
+
 /**
  * Loads a `.sobs` recording or a bare NDJSON/JSONL event log (no manifest),
  * stopping cleanly with `truncated` before exceeding event-count or heap
@@ -190,22 +273,42 @@ export function loadRecording(text: string, options: LoadRecordingOptions = {}):
             rejectedOmitted: 0,
         };
     }
+    const maxRejected = options.maxRejected ?? MAX_REJECTED_KEPT;
     const parsed = parseNdjson(text, {
         isRecord: isManifestRecord,
         maxEvents: options.maxEvents ?? MAX_RECORDING_EVENTS,
         maxHeapBytes: options.maxHeapBytes ?? MAX_RECORDING_HEAP_BYTES,
         maxLineChars: options.maxLineChars ?? MAX_RECORDING_LINE_CHARS,
-        maxRejected: options.maxRejected ?? MAX_REJECTED_KEPT,
+        maxRejected,
     });
-    const manifest = parsed.records[0]
-        ? (parsed.records[0].value as unknown as RecordingManifest)
-        : null;
+    let manifest: RecordingManifest | null = null;
+    const rejected = parsed.rejected;
+    let rejectedTotal = parsed.rejectedCount;
+    let rejectedOmitted = parsed.rejectedOmitted;
+    const rawManifest = parsed.records[0];
+    if (rawManifest) {
+        const checked = validateRecordingManifest(rawManifest.value);
+        if (checked.ok) {
+            manifest = checked.manifest;
+        } else {
+            rejectedTotal += 1;
+            if (rejected.length < maxRejected) {
+                rejected.unshift({
+                    line: rawManifest.line,
+                    reason: checked.reason,
+                    raw: "",
+                });
+            } else {
+                rejectedOmitted += 1;
+            }
+        }
+    }
     return {
         manifest,
         events: parsed.events,
-        rejected: parsed.rejected,
-        rejectedTotal: parsed.rejectedCount,
-        rejectedOmitted: parsed.rejectedOmitted,
+        rejected,
+        rejectedTotal,
+        rejectedOmitted,
         ...(parsed.truncated ? { truncated: parsed.truncated } : {}),
     };
 }

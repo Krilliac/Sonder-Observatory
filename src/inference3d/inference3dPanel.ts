@@ -12,7 +12,7 @@ import { FocusRow } from "../focus/focusRow";
 import { FOCUS_CLEARED, focusWords, otherInstanceNote, type FocusWords } from "../focus/words";
 import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
-import { derivePipeline } from "./derive";
+import { derivePipelineAt } from "./derive";
 import { requestLabelsAt } from "./labels";
 import type { HealthBackend, HealthScheduler, PipelineCore, PipelineModel, TokenRidgeRow } from "./model";
 import {
@@ -669,7 +669,7 @@ export class Inference3DPanel {
 
     private render(input: Inference3DInput): void {
         this.indexEvents(input.all);
-        const model = derivePipeline(input.visible, { nowNs: input.nowNs, health: input.health, declaredLevels: input.declaredLevels, schedulers: input.schedulers, followLive: input.visible.length === input.all.length && input.follow !== false });
+        const model = derivePipelineAt(input.all, input.visible.length, { nowNs: input.nowNs, health: input.health, declaredLevels: input.declaredLevels, schedulers: input.schedulers, followLive: input.visible.length === input.all.length && input.follow !== false });
         this.model = model;
         this.visible = input.visible;
         this.rows = buildEntityRows(model, input.visible, input.relativeTime);

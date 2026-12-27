@@ -79,19 +79,39 @@ export function notifySessionReset(): void {
     }
 }
 
+/** Returns the number of currently registered history listeners (diagnostic). */
+export function getHistoryListenerCount(): number {
+    return historyListeners.length;
+}
+
 /**
  * Called on every store history change. The name is historical: it used to
  * fire only when `next` started with every event of `previous`; listeners now
  * read `change` (see `isPureExtension`) to tell that case from a tail merge or
- * a retention drop.
+ * a retention drop. Returns an idempotent unsubscribe function.
  */
-export function onPrefixExtended(listener: HistoryListener): void {
-    historyListeners.push(listener);
+export function onPrefixExtended(listener: HistoryListener): () => void {
+    const entry: HistoryListener = (previous, next, change) => {
+        listener(previous, next, change);
+    };
+    historyListeners.push(entry);
+    let active = true;
+    return () => {
+        if (!active) {
+            return;
+        }
+        active = false;
+        const idx = historyListeners.indexOf(entry);
+        if (idx !== -1) {
+            historyListeners.splice(idx, 1);
+        }
+    };
 }
 
 export function notifyPrefixExtended(previous: Events, next: Events, change?: HistoryChange): void {
     const what = change ?? { previousLength: previous.length, dropped: 0, stable: previous.length };
-    for (const listener of historyListeners) {
+    const snapshot = historyListeners.slice();
+    for (const listener of snapshot) {
         listener(previous, next, what);
     }
 }
@@ -119,11 +139,16 @@ export function notifyPrefixExtended(previous: Events, next: Events, change?: Hi
  * Ownership: the cache holds indexes weakly, per array. Main thread only.
  */
 export class HistoryIndexCache<T extends object> {
-    private readonly byArray = new WeakMap<Events, { index: T; epoch: number }>();
-    private readonly epochs = new WeakMap<T, number>();
+    private byArray = new WeakMap<Events, { index: T; epoch: number }>();
+    private epochs = new WeakMap<T, number>();
+    private unsubscribe: (() => void) | null;
+    private disposed = false;
 
     constructor(rebase: (index: T, next: Events, change: HistoryChange) => boolean) {
-        onPrefixExtended((previous, next, change) => {
+        this.unsubscribe = onPrefixExtended((previous, next, change) => {
+            if (this.disposed) {
+                return;
+            }
             const index = this.get(previous);
             if (index === undefined) {
                 return;
@@ -145,12 +170,31 @@ export class HistoryIndexCache<T extends object> {
         });
     }
 
+    /** Idempotently unsubscribes from history notifications and releases retained index references. */
+    dispose(): void {
+        if (this.disposed) {
+            return;
+        }
+        this.disposed = true;
+        const unsub = this.unsubscribe;
+        this.unsubscribe = null;
+        unsub?.();
+        this.byArray = new WeakMap();
+        this.epochs = new WeakMap();
+    }
+
     get(events: Events): T | undefined {
+        if (this.disposed) {
+            return undefined;
+        }
         const entry = this.byArray.get(events);
         return entry !== undefined && this.epochs.get(entry.index) === entry.epoch ? entry.index : undefined;
     }
 
     set(events: Events, index: T): void {
+        if (this.disposed) {
+            return;
+        }
         const epoch = this.epochs.get(index) ?? 0;
         this.epochs.set(index, epoch);
         this.byArray.set(events, { index, epoch });

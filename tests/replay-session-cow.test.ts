@@ -70,15 +70,17 @@ describe("SessionStore append-only snapshot view (no O(N) clone on pure append)"
         expect(store.historyCopies).toBe(0);
         expect(store.snapshotDetaches).toBe(2);
 
-        // Held s1 must never expose e2/e3 via any read surface.
+        // Held s1 must never expose e2/e3 via any read surface (and events are cloned & frozen for OBS-01).
         expect(s1).toHaveLength(2);
-        expect(s1[0]).toBe(e0);
-        expect(s1[1]).toBe(e1);
+        expect(s1[0]).toEqual(e0);
+        expect(s1[1]).toEqual(e1);
+        expect(Object.isFrozen(s1[0])).toBe(true);
+        expect(Object.isFrozen(s1[1])).toBe(true);
         expect(s1[2]).toBeUndefined();
         expect(2 in s1).toBe(false);
         expect(1 in s1).toBe(true);
         expect("01" in s1).toBe(false);
-        expect(s1.at(-1)).toBe(e1);
+        expect(s1.at(-1)).toEqual(e1);
         expect(Object.keys(s1)).toEqual(["0", "1"]);
         expect(s1.map((e) => e.event_id)).toEqual(["e0", "e1"]);
         expect([...s1]).toEqual([e0, e1]);
@@ -190,7 +192,7 @@ describe("SessionStore append-only snapshot view (no O(N) clone on pure append)"
         byteStore.append([ev("huge", 1, 2000, "p0", { attributes: { payload: "x".repeat(2000) } })]);
         expect(byteStore.events).toHaveLength(0);
         expect(heldSmall).toHaveLength(1);
-        expect(heldSmall[0]).toBe(small);
+        expect(heldSmall[0]).toEqual(small);
 
         // 5. Reset clears store without disturbing any held snapshot.
         store.reset("live", "cow-reset");
@@ -402,8 +404,8 @@ describe("SessionStore append-only snapshot view (no O(N) clone on pure append)"
         // Prototype inheritance through Object.create(snap) still resolves the target's SnapshotBox.
         const child = Object.create(s1) as ObservatoryEvent[];
         expect(child.length).toBe(2);
-        expect(child[0]).toBe(e0);
-        expect(child[1]).toBe(e1);
+        expect(child[0]).toEqual(e0);
+        expect(child[1]).toEqual(e1);
         expect(child[2]).toBeUndefined();
         expect("1" in child).toBe(true);
         expect("2" in child).toBe(false);

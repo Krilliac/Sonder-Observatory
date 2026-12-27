@@ -298,20 +298,21 @@ describe("Wave-15H 1: assessExportSensitivityAt incremental bookmark & hygiene w
         expect(readRegisteredIndexStats("sensitivity")).toEqual(exportSensitivityIndexStats());
         expect(readRegisteredIndexStats("sensitivity").reads).toBeGreaterThan(beforeExport.reads);
 
-        // exportSession uses assessExportSensitivityAt and throws SensitiveExportError before writing
+        // Wave-15J OBS-01: exportSession and exportWithConfirmation MUST use the pure uncached
+        // write-boundary assessExportSensitivity() scan (never trusting the bookmark cache).
         const beforeSession = exportSensitivityIndexStats();
         await expect(exportSession("json", { events: store.events, range: {} })).rejects.toBeInstanceOf(SensitiveExportError);
-        expect(exportSensitivityIndexStats().reads).toBe(beforeSession.reads + 1);
+        expect(exportSensitivityIndexStats().reads).toBe(beforeSession.reads);
 
-        // exportWithConfirmation uses assessExportSensitivityAt and honours declined confirmation
         const confirm = vi.fn(async () => false);
         const beforeConfirm = exportSensitivityIndexStats();
         const res = await exportWithConfirmation("json", { events: store.events, range: {} }, confirm);
         expect(res).toBeNull();
         expect(confirm).toHaveBeenCalledTimes(1);
-        expect(exportSensitivityIndexStats().reads).toBe(beforeConfirm.reads + 1);
+        expect(exportSensitivityIndexStats().reads).toBe(beforeConfirm.reads);
 
-        // Still preserve wave15b invariant: filterEvents(events, {}) DOES clear sharedExportFilterIndex
+        // Still preserve wave15b invariant: filterEvents(events, {}) clears sharedExportFilterIndex
+        expect(filterEvents(store.events, { cls: "error" })).toHaveLength(1);
         expect(hasExportFilterCache()).toBe(true);
         expect(filterEvents(store.events, {})).toBe(store.events);
         expect(hasExportFilterCache()).toBe(false);

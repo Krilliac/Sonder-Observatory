@@ -12,7 +12,13 @@
  * follow-up; see docs/integration/perf.md.
  */
 import { parseNdjson, type RejectedLine } from "../recording/ndjson";
-import { loadRecording, RECORDING_FORMAT, type LoadedRecording, type RecordingManifest } from "../recording/sobs";
+import {
+    loadRecording,
+    RECORDING_FORMAT,
+    validateRecordingManifest,
+    type LoadedRecording,
+    type RecordingManifest,
+} from "../recording/sobs";
 import type { ObservatoryEvent } from "../protocol/events";
 import { estimateRejectedLineBytes } from "../protocol/size";
 import {
@@ -103,6 +109,7 @@ class SliceParser {
     readonly events: ObservatoryEvent[] = [];
     private readonly rejected: RejectedLine[] = [];
     private manifest: RecordingManifest | null = null;
+    private sawManifest = false;
     private readonly maxEvents: number;
     private readonly maxHeapBytes: number;
     private readonly maxLineChars: number;
@@ -153,7 +160,7 @@ class SliceParser {
             initialBytes: this.estimatedBytes,
             initialRejected: this.totalRejected,
             lineOffset: this.lineOffset,
-            hasRecord: this.manifest !== null,
+            hasRecord: this.sawManifest,
         });
         for (const e of parsed.events) {
             this.events.push(e);
@@ -163,8 +170,27 @@ class SliceParser {
             this.rejected.push(r);
         }
         this.totalRejected += parsed.rejectedCount;
-        if (parsed.records.length > 0 && this.manifest === null) {
-            this.manifest = parsed.records[0]!.value as unknown as RecordingManifest;
+        if (parsed.records.length > 0 && !this.sawManifest) {
+            this.sawManifest = true;
+            const rawManifest = parsed.records[0]!;
+            const checked = validateRecordingManifest(rawManifest.value);
+            if (checked.ok) {
+                this.manifest = checked.manifest;
+            } else {
+                this.totalRejected += 1;
+                if (this.rejected.length < this.maxRejected) {
+                    const entry: RejectedLine = {
+                        line: rawManifest.line,
+                        reason: checked.reason,
+                        raw: "",
+                    };
+                    if (rawManifest.line === 1) {
+                        this.rejected.unshift(entry);
+                    } else {
+                        this.rejected.push(entry);
+                    }
+                }
+            }
         }
         if (parsed.truncated) {
             this.truncated = parsed.truncated;

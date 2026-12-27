@@ -15,8 +15,8 @@
  * the existing positions instead of refiltering the whole session.
  */
 import type { ObservatoryEvent } from "../protocol/events";
-import { eventSearchText, type EventClass } from "../query/classify";
-import { EventFilterIndex } from "../query/eventFilterIndex";
+import { eventSearchText } from "../query/classify";
+import { EventFilterIndex, type EventFilterClass } from "../query/eventFilterIndex";
 import { isPureExtension, onPrefixExtended } from "../replay/lookup";
 
 export const MAX_SCROLL_HEIGHT = 8_000_000;
@@ -122,7 +122,7 @@ export function scrollTopForRow(row: number, input: Omit<WindowInput, "scrollTop
 }
 
 export interface RowFilter {
-    cls: EventClass | "all";
+    cls: EventFilterClass;
     /** Lower-case substring; empty means no text filter. */
     text: string;
 }

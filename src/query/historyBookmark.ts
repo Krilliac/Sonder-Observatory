@@ -41,6 +41,7 @@ interface BookmarkState<TIndex> {
 
 export interface HistoryBookmarkQuery<TOption, TResult> {
     read(events: readonly ObservatoryEvent[], count: number | undefined, option: TOption): TResult;
+    dispose(): void;
     readonly stats: HistoryBookmarkStats;
 }
 
@@ -60,15 +61,20 @@ export function createHistoryBookmarkQuery<
         lastDelta: 0,
     };
 
+    let disposed = false;
+
     const cache = new HistoryIndexCache<BookmarkState<TIndex>>((state, next, change) => {
         if (
+            disposed ||
             state.bad ||
             state.busy ||
             !isPureExtension(change) ||
             state.processed > change.previousLength ||
             next.length < change.previousLength
         ) {
-            stats.declined += 1;
+            if (!disposed) {
+                stats.declined += 1;
+            }
             return false;
         }
         stats.transfers += 1;
@@ -77,7 +83,17 @@ export function createHistoryBookmarkQuery<
 
     return {
         stats,
+        dispose() {
+            if (disposed) {
+                return;
+            }
+            disposed = true;
+            cache.dispose();
+        },
         read(events, count, option) {
+            if (disposed) {
+                throw new Error("HistoryBookmarkQuery is disposed");
+            }
             const box = isOrdered(events) ? snapshotBacking(events) : null;
             const len = box !== null ? box.len : events.length;
             const limit =

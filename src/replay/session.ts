@@ -1,4 +1,4 @@
-import type { ObservatoryEvent } from "../protocol/events";
+import { MAX_ATTRIBUTE_DEPTH, type ObservatoryEvent } from "../protocol/events";
 import { boundRejectedLine, estimateEventBytes, formatByteBudget } from "../protocol/size";
 import {
     MAX_RECORDING_EVENTS,
@@ -373,6 +373,63 @@ function createSnapshotProxy(box: SnapshotBox): ObservatoryEvent[] {
     return proxy;
 }
 
+/** Maximum recursion depth when defensively cloning/freezing ingested event records. */
+const MAX_INGEST_CLONE_DEPTH = Math.max(MAX_ATTRIBUTE_DEPTH, 16) + 16;
+
+function isPlainRecord(value: object): value is Record<string, unknown> {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+}
+
+function cloneAndFreezeValue<T>(value: T, depth: number, seen: WeakMap<object, unknown>): T {
+    if (value === null || typeof value !== "object") {
+        return value;
+    }
+    if (value instanceof Date) {
+        return new Date(value.getTime()) as T;
+    }
+    const existing = seen.get(value);
+    if (existing !== undefined) {
+        return existing as T;
+    }
+    if (depth > MAX_INGEST_CLONE_DEPTH) {
+        // Never freeze or retain the caller's live mutable reference beyond the depth cap.
+        return Object.freeze(Array.isArray(value) ? [] : Object.create(null)) as T;
+    }
+    if (Array.isArray(value)) {
+        const len = value.length;
+        const copy = new Array<unknown>(len);
+        seen.set(value, copy);
+        for (let i = 0; i < len; i += 1) {
+            if (i in value) {
+                copy[i] = cloneAndFreezeValue(value[i], depth + 1, seen);
+            }
+        }
+        return Object.freeze(copy) as T;
+    }
+    if (isPlainRecord(value)) {
+        const proto = Object.getPrototypeOf(value);
+        const copy: Record<string, unknown> = proto === null ? Object.create(null) : {};
+        seen.set(value, copy);
+        const keys = Object.keys(value);
+        for (let i = 0; i < keys.length; i += 1) {
+            const k = keys[i]!;
+            copy[k] = cloneAndFreezeValue(value[k], depth + 1, seen);
+        }
+        return Object.freeze(copy) as T;
+    }
+    return value;
+}
+
+/**
+ * Defensively deep-clones and recursively freezes an event record at ingestion
+ * so post-`append()` mutations to caller objects cannot alter stored history
+ * or poison incremental bookmark caches (Wave-22 Daybreak OBS-01).
+ */
+function cloneAndFreezeEvent(event: ObservatoryEvent): ObservatoryEvent {
+    return cloneAndFreezeValue(event, 0, new WeakMap<object, unknown>());
+}
+
 /**
  * Holds the events of the currently viewed session (from a fixture, a
  * recording file or a live connection) in replay order.
@@ -393,8 +450,9 @@ function createSnapshotProxy(box: SnapshotBox): ObservatoryEvent[] {
  * changes without creating a snapshot, and every change is reported through
  * replay/lookup.ts with the prefix it left alone.
  *
- * Ownership: the store owns its backing history and per-event sizes; events
- * are shared by reference with the caller of append(). Main thread only.
+ * Ownership: the store owns its backing history, per-event sizes, and deeply
+ * cloned/frozen event records; caller mutations after append() cannot affect
+ * stored history or cached indexes. Main thread only.
  */
 export class SessionStore {
     source: SourceKind = "none";
@@ -659,14 +717,15 @@ export class SessionStore {
                         break;
                     }
                 }
-                this.seen.add(e.event_id);
-                fresh.push(e);
+                const owned = cloneAndFreezeEvent(e);
+                this.seen.add(owned.event_id);
+                fresh.push(owned);
                 freshSizes.push(size);
                 freshBytes += size;
-                if (this.syntheticKnown === false && isSyntheticProducer(e.producer)) {
+                if (this.syntheticKnown === false && isSyntheticProducer(owned.producer)) {
                     this.syntheticKnown = true;
                 }
-                if (!freshPolicy && declaresCapturePolicy(e)) {
+                if (!freshPolicy && declaresCapturePolicy(owned)) {
                     freshPolicy = true;
                 }
             }

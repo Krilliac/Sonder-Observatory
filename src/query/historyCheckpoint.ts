@@ -1,0 +1,130 @@
+/** Forkable store index with bounded prefix replay and an independent live watermark. */
+import type { ObservatoryEvent } from "../protocol/events";
+import { HistoryIndexCache, isOrdered, isPureExtension } from "../replay/lookup";
+import { snapshotBacking } from "../replay/session";
+import { createIdentityKeys } from "./identity";
+import type { HistoryBookmarkIndex, HistoryBookmarkStats } from "./historyBookmark";
+
+export interface HistoryCheckpointStats extends HistoryBookmarkStats {
+    checkpoints: number;
+    restores: number;
+    stride: number;
+    lastGap: number;
+}
+
+interface CheckpointState<TIndex> {
+    index: TIndex;
+    processed: number;
+    checkpoints: { count: number; index: TIndex }[];
+    stride: number;
+    bad: boolean;
+    busy: boolean;
+}
+
+export function createHistoryCheckpointQuery<
+    TOption,
+    TResult,
+    TIndex extends HistoryBookmarkIndex<TOption, TResult> & { fork(): TIndex },
+>(createIndex: () => TIndex, options: { stride?: number; maxCheckpoints?: number } = {}) {
+    const stride = Math.max(1, Math.floor(options.stride ?? 1024));
+    const maxCheckpoints = Math.max(2, Math.floor(options.maxCheckpoints ?? 256));
+    const stats: HistoryCheckpointStats = {
+        builds: 0, reads: 0, events: 0, transfers: 0, declined: 0, rewinds: 0,
+        faults: 0, lastDelta: 0, checkpoints: 0, restores: 0, stride, lastGap: 0,
+    };
+    let disposed = false;
+    const cache = new HistoryIndexCache<CheckpointState<TIndex>>((state, next, change) => {
+        if (disposed || state.bad || state.busy || !isPureExtension(change) ||
+            state.processed > change.previousLength || next.length < change.previousLength) {
+            if (!disposed) {
+                stats.declined += 1;
+            }
+            return false;
+        }
+        stats.transfers += 1;
+        return true;
+    });
+    return {
+        stats,
+        dispose(): void {
+            if (disposed) {
+                return;
+            }
+            disposed = true;
+            cache.dispose();
+        },
+        read(events: readonly ObservatoryEvent[], count: number | undefined, option: TOption): TResult {
+            if (disposed) {
+                throw new Error("HistoryCheckpointQuery is disposed");
+            }
+            const box = isOrdered(events) ? snapshotBacking(events) : null;
+            const len = box?.len ?? events.length;
+            const limit = count === undefined ? len : Number.isNaN(count) ? 0 : Math.max(0, Math.min(len, Math.floor(count)));
+            const data = box?.backing ?? events;
+            let state = isOrdered(events) ? cache.get(events) : undefined;
+            if (state?.busy) {
+                throw new Error("Reentrant checkpoint history read");
+            }
+            if (state === undefined || state.bad) {
+                const index = createIndex();
+                state = { index, processed: 0, checkpoints: [{ count: 0, index: index.fork() }], stride, bad: false, busy: false };
+                stats.builds += 1;
+                if (isOrdered(events)) {
+                    cache.set(events, state);
+                }
+            }
+            state.busy = true;
+            try {
+                const rewind = limit < state.processed;
+                let index = state.index;
+                let processed = state.processed;
+                if (rewind) {
+                    let lo = 0;
+                    let hi = state.checkpoints.length;
+                    while (lo + 1 < hi) {
+                        const mid = (lo + hi) >>> 1;
+                        if (state.checkpoints[mid]!.count <= limit) lo = mid;
+                        else hi = mid;
+                    }
+                    const checkpoint = state.checkpoints[lo]!;
+                    index = checkpoint.index.fork();
+                    processed = checkpoint.count;
+                    stats.rewinds += 1;
+                    stats.restores += 1;
+                }
+                const start = processed;
+                const keys = createIdentityKeys();
+                while (processed < limit) {
+                    index.apply(data[processed]!, keys);
+                    processed += 1;
+                    if (!rewind && processed % state.stride === 0) {
+                        index.flush?.();
+                        state.checkpoints.push({ count: processed, index: index.fork() });
+                        if (state.checkpoints.length > maxCheckpoints) {
+                            state.stride *= 2;
+                            state.checkpoints = state.checkpoints.filter((c) => c.count % state!.stride === 0);
+                        }
+                    }
+                }
+                index.flush?.();
+                const result = index.report(option);
+                if (!rewind) {
+                    state.processed = limit;
+                }
+                stats.reads += 1;
+                stats.events += limit - start;
+                stats.lastDelta = limit - start;
+                stats.lastGap = limit - start;
+                stats.checkpoints = state.checkpoints.length;
+                stats.stride = state.stride;
+                return result;
+            } catch (error) {
+                state.bad = true;
+                stats.faults += 1;
+                throw error;
+            } finally {
+                state.busy = false;
+            }
+        },
+    };
+}

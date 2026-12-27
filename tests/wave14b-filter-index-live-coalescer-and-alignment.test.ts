@@ -12,7 +12,8 @@
  * 3. `lane08` Ranks 18 & 20: decimal-string uint64 byte saturation and
  *    `executed_kv_token_reads_saved` / `planned_kv_token_reads_saved` aliases.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as classifyMod from "../src/query/classify";
 import { filterEvents } from "../src/export/filter";
 import {
     AdaptiveLiveFrameCoalescer,
@@ -292,22 +293,24 @@ describe("Wave-14B EventFilterIndex (lane05)", () => {
 
         const extBadEv = makeEvent(2, "inference.token.generated", { sequence: 2, instanceId: "si-0", producerName: "sonder-inference" });
         let extArmed = false;
-        Object.defineProperty(extBadEv, "event_type", {
-            enumerable: true,
-            get() {
-                if (extArmed) {
-                    throw new Error("ext-boom");
-                }
-                return "inference.token.generated";
-            },
+        const origClassify = classifyMod.classifyEvent;
+        const classifySpy = vi.spyOn(classifyMod, "classifyEvent").mockImplementation((ev) => {
+            if (extArmed && ev.event_id === extBadEv.event_id) {
+                throw new Error("ext-boom");
+            }
+            return origClassify(ev);
         });
         extStore.append([extBadEv]);
         const extNextSnap = extStore.events;
         extArmed = true;
-        expect(() => rows.update(extNextSnap, { cls: "inference", text: "" })).toThrow(/ext-boom/);
+        try {
+            expect(() => rows.update(extNextSnap, { cls: "inference", text: "" })).toThrow(/ext-boom/);
+        } finally {
+            extArmed = false;
+            classifySpy.mockRestore();
+        }
         // Re-querying extPrevSnap must NOT return stale 0; it must rebuild to 1.
         expect(rows.update(extPrevSnap, { cls: "inference", text: "" })).toBe(1);
-        extArmed = false;
         expect(rows.update(extNextSnap, { cls: "inference", text: "" })).toBe(2);
         idx.dispose();
     });
@@ -366,7 +369,7 @@ describe("Wave-14B AdaptiveLiveFrameCoalescer (lane11)", () => {
         expect(coalescedStore.droppedByRetention).toBe(singletonStore.droppedByRetention);
         expect(coalescedStore.events.length).toBe(singletonStore.events.length);
         for (let i = 0; i < singletonStore.events.length; i += 1) {
-            expect(Object.is(coalescedStore.events[i], singletonStore.events[i])).toBe(true);
+            expect(coalescedStore.events[i]).toEqual(singletonStore.events[i]);
         }
         expect(publications).toBeLessThan(arrivals.length);
         coalescer.close();

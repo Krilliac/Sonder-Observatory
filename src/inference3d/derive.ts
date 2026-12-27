@@ -10,6 +10,8 @@
  * stage activity but never move a request backwards. A request moves back to
  * the queue only on `scheduler.preempted`.
  */
+import { createHistoryCheckpointQuery } from "../query/historyCheckpoint";
+import { isOrdered } from "../replay/lookup";
 import type { ObservatoryEvent } from "../protocol/events";
 import { outputTokenCount, producerInstance } from "../query/attributes";
 import { eventCopyGate, isSharedPrefixEventType, SharedPrefixStreamState } from "../query/sharedPrefix";
@@ -337,25 +339,95 @@ function modelFor(
     return { model: "unknown model", source: "unknown" };
 }
 
-export function derivePipeline(events: readonly ObservatoryEvent[], options: DeriveOptions = {}): PipelineModel {
-    const last = events[events.length - 1];
-    const nowNs = options.nowNs ?? last?.mono_ns ?? null;
-    const windowStart = nowNs === null ? 0 : nowNs - RATE_WINDOW_MS * 1e6;
 
+const RATE_PAGE = 128;
+interface RateTimes { pages: number[][]; length: number; ordered: boolean; }
+
+interface PipelineAccumulatorState {
+    facts: Map<string, StreamFacts>;
+    requests: Map<string, RequestWork>;
+    latestRequestByBase: Map<string, { id: string; generation: number }>;
+    sessionModel: Map<string,string>;
+    instanceModel: Map<string,string>;
+    streamPolicy: Map<string,string>;
+    stageEvents: Map<StageId, { count: number; recent: number; evidence: string[] }>;
+    kv: Map<string,KvPool>;
+    physStates: Map<string,PhysicalPoolState>;
+    sharedPrefixStates: Map<string,SharedPrefixStreamState>;
+    layers: Map<string,LayerEntity>;
+    omittedLayerIds: Map<string,OmittedLayer>;
+    omittedLayerOverflow: boolean;
+    omittedStructureLayers: number;
+    operators: Map<string,OperatorEntity>;
+    omittedOperatorIds: Set<string>;
+    omittedOperatorOverflow: boolean;
+    chunkRing: (ChunkEntity | undefined)[];
+    chunkHead: number;
+    chunkCount: number;
+    tokenRing: (TokenCandidates | undefined)[];
+    tokenKeyRing: (string | undefined)[];
+    tokenHead: number;
+    tokenCount: number;
+    synthetic: boolean;
+    tokenByKey: Map<string,TokenCandidates>;
+    ridgeGroups: Map<string,RidgeGroup>;
+    newestRidgeKey: string | null;
+    ridgeFacts: Map<string,TokenRidgeFacts>;
+    layerOwner: Map<string,LoadedModel>;
+    nameKeyed: Set<LoadedModel>;
+    loaded: ReturnType<ReturnType<typeof createLoadedModels>["checkpoint"]>;
+    memory: ReturnType<ReturnType<typeof createMemoryLinks>["checkpoint"]>;
+    rateTimes: Map<object, RateTimes>;
+    lastNs: number | null;
+}
+
+/** Clone graph values while retaining prototypes, Map order and internal aliases. */
+function copyPipelineValue<T>(value: T, seen = new Map<object, unknown>()): T {
+    if (value === null || typeof value !== "object") return value;
+    const known = seen.get(value);
+    if (known !== undefined) return known as T;
+    if (value instanceof Map) {
+        const out = new Map();
+        seen.set(value, out);
+        for (const [key, item] of value) out.set(copyPipelineValue(key, seen), copyPipelineValue(item, seen));
+        return out as T;
+    }
+    if (value instanceof Set) {
+        const out = new Set();
+        seen.set(value, out);
+        for (const item of value) out.add(copyPipelineValue(item, seen));
+        return out as T;
+    }
+    if (Array.isArray(value)) {
+        const out = new Array(value.length);
+        seen.set(value, out);
+        for (let i = 0; i < value.length; i += 1) {
+            if (i in value) out[i] = copyPipelineValue(value[i], seen);
+        }
+        return out as T;
+    }
+    const out = Object.create(Object.getPrototypeOf(value));
+    seen.set(value, out);
+    for (const key of Object.keys(value)) out[key] = copyPipelineValue((value as Record<string, unknown>)[key], seen);
+    return out;
+}
+
+function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumulatorState) {
+    let lastNs = held?.lastNs ?? null;
     const identityKeys = createIdentityKeys();
-    const facts = new Map<string, StreamFacts>();
+    let facts = held ? held.facts : new Map<string, StreamFacts>();
     /** All request entities by canonical entity id (including distinct generations of a reused request_id). */
-    const requests = new Map<string, RequestWork>();
+    const requests = held ? held.requests : new Map<string, RequestWork>();
     /** Latest entity id for each canonical (stream, request_id) base key. */
-    const latestRequestByBase = new Map<string, { id: string; generation: number }>();
-    const sessionModel = new Map<string, string>();
-    const instanceModel = new Map<string, string>();
+    const latestRequestByBase = held ? held.latestRequestByBase : new Map<string, { id: string; generation: number }>();
+    const sessionModel = held ? held.sessionModel : new Map<string, string>();
+    const instanceModel = held ? held.instanceModel : new Map<string, string>();
     /** Text capture policy per producer stream and session (a policy never crosses streams). */
-    const streamPolicy = new Map<string, string>();
-    const stageEvents = new Map<StageId, { count: number; recent: number; evidence: string[] }>();
-    const kv = new Map<string, KvPool>();
-    const physStates = new Map<string, PhysicalPoolState>();
-    const sharedPrefixStates = new Map<string, SharedPrefixStreamState>();
+    const streamPolicy = held ? held.streamPolicy : new Map<string, string>();
+    const stageEvents = held ? held.stageEvents : new Map<StageId, { count: number; recent: number; evidence: string[] }>();
+    let kv = held ? held.kv : new Map<string, KvPool>();
+    const physStates = held ? held.physStates : new Map<string, PhysicalPoolState>();
+    const sharedPrefixStates = held ? held.sharedPrefixStates : new Map<string, SharedPrefixStreamState>();
     const sharedPrefixStateFor = (stream: string): SharedPrefixStreamState => {
         let state = sharedPrefixStates.get(stream);
         if (!state) {
@@ -369,20 +441,20 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     const maxLayers = Math.max(0, Math.floor(options.maxLayers ?? MAX_REPORTED_LAYERS));
     const maxOperators = Math.max(0, Math.floor(options.maxOperators ?? MAX_OPERATORS));
     const maxLanes = Math.max(0, Math.floor(options.maxLanes ?? MAX_LANES));
-    const layers = new Map<string, LayerEntity>();
+    let layers = held ? held.layers : new Map<string, LayerEntity>();
     /** Reported planes that are currently left out, by the id the plane would have. Never holds the id of a drawn plane. */
-    const omittedLayerIds = new Map<string, OmittedLayer>();
+    let omittedLayerIds = held ? held.omittedLayerIds : new Map<string, OmittedLayer>();
     /** True once a left-out plane could not be remembered (MAX_OMITTED_ID_TRACK): the count is a lower bound from then on. */
-    let omittedLayerOverflow = false;
+    let omittedLayerOverflow = held ? held.omittedLayerOverflow : false;
     /** Structure planes left out (whole models), less those already counted as reported planes. */
-    let omittedStructureLayers = 0;
-    const operators = new Map<string, OperatorEntity>();
-    const omittedOperatorIds = new Set<string>();
+    let omittedStructureLayers = held ? held.omittedStructureLayers : 0;
+    let operators = held ? held.operators : new Map<string, OperatorEntity>();
+    const omittedOperatorIds = held ? held.omittedOperatorIds : new Set<string>();
     /** True once a left-out operator could not be remembered (MAX_OMITTED_ID_TRACK): the count is a lower bound from then on. */
-    let omittedOperatorOverflow = false;
-    const chunkRing = new Array<ChunkEntity | undefined>(MAX_CHUNKS);
-    let chunkHead = 0;
-    let chunkCount = 0;
+    let omittedOperatorOverflow = held ? held.omittedOperatorOverflow : false;
+    const chunkRing = held ? held.chunkRing : new Array<ChunkEntity | undefined>(MAX_CHUNKS);
+    let chunkHead = held ? held.chunkHead : 0;
+    let chunkCount = held ? held.chunkCount : 0;
     const pushChunk = (chunk: ChunkEntity): void => {
         if (chunkCount < MAX_CHUNKS) {
             chunkRing[(chunkHead + chunkCount) % MAX_CHUNKS] = chunk;
@@ -394,13 +466,13 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     };
 
     const TOKEN_RING_CAP = MAX_TOKENS * 2 + 1;
-    const tokenRing = new Array<TokenCandidates | undefined>(TOKEN_RING_CAP);
-    const tokenKeyRing = new Array<string | undefined>(TOKEN_RING_CAP);
-    let tokenHead = 0;
-    let tokenCount = 0;
-    let synthetic = false;
+    const tokenRing = held ? held.tokenRing : new Array<TokenCandidates | undefined>(TOKEN_RING_CAP);
+    const tokenKeyRing = held ? held.tokenKeyRing : new Array<string | undefined>(TOKEN_RING_CAP);
+    let tokenHead = held ? held.tokenHead : 0;
+    let tokenCount = held ? held.tokenCount : 0;
+    let synthetic = held ? held.synthetic : false;
     /** Token candidates by request and generated-token index, so a token event and its candidates event meet. */
-    const tokenByKey = new Map<string, TokenCandidates>();
+    const tokenByKey = held ? held.tokenByKey : new Map<string, TokenCandidates>();
     const tokenFor = (e: ObservatoryEvent, reqKey: string | null, requestEntityId: string | null): TokenCandidates => {
         const index = int(e.attributes.index);
         // Keep legacy requestless session/suffix equivalence, in a disjoint
@@ -451,9 +523,9 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
      * Kept apart from `tokens`, which is bounded across all requests: interleaved requests would otherwise push
      * each other's tokens out before a request has TOKEN_RIDGE_ROWS of its own.
      */
-    const ridgeGroups = new Map<string, RidgeGroup>();
+    const ridgeGroups = held ? held.ridgeGroups : new Map<string, RidgeGroup>();
     /** Key of the group that got the newest candidates event. (Cast: it is assigned in `ridgeAdd`, which flow analysis does not see.) */
-    let newestRidgeKey = null as string | null;
+    let newestRidgeKey = held ? held.newestRidgeKey : null as string | null;
     /**
      * Ridge group of an event: its request, else its stream and session, so the requestless candidates of two
      * streams are grouped apart. That does not keep their token data apart: the requestless token of `tokenFor`
@@ -468,9 +540,10 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
      * and of a request whose rows are no longer kept. One small object per request or requestless session that
      * has output or candidates events.
      */
-    const ridgeFacts = new Map<string, TokenRidgeFacts>();
+    const ridgeFacts = held ? held.ridgeFacts : new Map<string, TokenRidgeFacts>();
     const ridgeFactsFor = (key: string): TokenRidgeFacts => {
         let known = ridgeFacts.get(key);
+        if (known) { known = { ...known }; ridgeFacts.set(key, known); }
         if (!known) {
             known = { events: 0, readable: 0, newestOutputIndex: null, outputEventsAfter: 0 };
             ridgeFacts.set(key, known);
@@ -515,16 +588,16 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         newestRidgeKey = key;
     };
 
-    for (const s of STAGES) {
+    for (const s of held ? [] : STAGES) {
         stageEvents.set(s.id, { count: 0, recent: 0, evidence: [] });
     }
 
     // ----- loaded models, the model files 3D Memory links to them, and which loaded model owns a layer plane
-    const loaded = createLoadedModels();
-    const memory = createMemoryLinks();
-    const layerOwner = new Map<string, LoadedModel>();
+    const loaded = createLoadedModels(held?.loaded);
+    const memory = createMemoryLinks(held?.memory);
+    const layerOwner = held ? held.layerOwner : new Map<string, LoadedModel>();
     /** Models whose planes are keyed by the name, no model instance ID being known yet. */
-    const nameKeyed = new Set<LoadedModel>();
+    const nameKeyed = held ? held.nameKeyed : new Set<LoadedModel>();
     /**
      * A model that was unloaded takes its planes with it: the planes it owns and those of its model instance
      * ID, whether their events name the model or carry the ID alone. Timing of an unloaded instance draws
@@ -542,13 +615,15 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         for (const [id, owner] of layerOwner) {
             if (owner === gone) {
                 layerOwner.delete(id);
+                rateTimes.delete(layers.get(id)!);
                 layers.delete(id);
             }
         }
         if (goneId !== null) {
             for (const [id, l] of layers) {
                 if (l.stream === stream && l.modelInstanceId === goneId) {
-                    layers.delete(id);
+                    rateTimes.delete(layers.get(id)!);
+                layers.delete(id);
                     layerOwner.delete(id);
                 }
             }
@@ -571,17 +646,34 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         return f;
     };
 
-    for (const e of events) {
-        if (nowNs !== null && e.mono_ns > nowNs) {
-            break;
-        }
+    const rateTimes = held?.rateTimes ?? new Map<object, RateTimes>();
+    const ownedRequests = new Set<string>();
+    const noteRate = (entity: object, ns: number): void => {
+        let times = rateTimes.get(entity);
+        if (!times) { times = { pages: [], length: 0, ordered: true }; rateTimes.set(entity, times); }
+        let page = times.pages[times.pages.length - 1];
+        if (page && ns < page[page.length - 1]!) times.ordered = false;
+        if (!page || page.length === RATE_PAGE) { page = []; times.pages.push(page); }
+        page.push(ns);
+        times.length += 1;
+    };
+    const mutableRequest = (key: string): RequestWork | undefined => {
+        const old = requests.get(key);
+        if (!old) return undefined;
+        if (ownedRequests.has(key)) return old;
+        const next = copyPipelineValue(old);
+        requests.set(key, next);
+        ownedRequests.add(key);
+        return next;
+    };
+    const apply = (e: ObservatoryEvent): void => {
         const t = e.event_type;
         const stream = identityKeys.stream(e);
         const f = factsFor(e, stream);
         synthetic ||= f.synthetic;
         f.level = higherLevel(f.level, e.sampling?.level);
         const runtime = isRuntime(f.role, f.producer);
-        const recent = e.mono_ns > windowStart;
+
 
         if (t.startsWith("xray.")) {
             memory.note(e);
@@ -756,7 +848,11 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                             const newId = tupleKey("layer", stream, owner.modelInstanceId, String(old.layer));
                             layers.delete(oldId);
                             layerOwner.delete(oldId);
-                            layers.set(newId, { ...old, id: newId, modelInstanceId: owner.modelInstanceId });
+                            const renamed = { ...old, id: newId, modelInstanceId: owner.modelInstanceId };
+                            const times = rateTimes.get(old);
+                            rateTimes.delete(old);
+                            if (times) rateTimes.set(renamed, times);
+                            layers.set(newId, renamed);
                             layerOwner.set(newId, owner);
                             omittedLayerIds.delete(newId);
                         }
@@ -819,9 +915,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                     }
                     l.activationRms = num(e.attributes.activation_rms) ?? l.activationRms;
                     l.attentionEntropy = num(e.attributes.attention_entropy) ?? l.attentionEntropy;
-                    if (recent) {
-                        l.ratePerSec += 1;
-                    }
+                    noteRate(l, e.mono_ns);
                     pushEvidence(l.evidence, e.event_id);
                 }
             }
@@ -851,9 +945,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                     if (d !== null) {
                         o.totalDurationMs = (o.totalDurationMs ?? 0) + d;
                     }
-                    if (recent) {
-                        o.ratePerSec += 1;
-                    }
+                    noteRate(o, e.mono_ns);
                     pushEvidence(o.evidence, e.event_id);
                 }
             }
@@ -878,9 +970,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         if (staged) {
             const s = stageEvents.get(staged.stage)!;
             s.count += 1;
-            if (recent) {
-                s.recent += 1;
-            }
+            noteRate(s, e.mono_ns);
             pushEvidence(s.evidence, e.event_id);
         }
 
@@ -892,7 +982,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             const baseKey = identityKeys.request(stream, rid);
             const latest = latestRequestByBase.get(baseKey);
             let activeKey = latest ? latest.id : baseKey;
-            let w = requests.get(activeKey);
+            let w = mutableRequest(activeKey);
             const startsFresh =
                 (t === "request.started" || t === "request.queued" || t === "scheduler.enqueued") &&
                 w !== undefined &&
@@ -1041,7 +1131,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                   latestRequestByBase.get(identityKeys.request(stream, rid))?.id ??
                   identityKeys.request(stream, rid))
                 : null;
-            const req = rid ? (rw ?? (reqKey ? requests.get(reqKey) : undefined)) : undefined;
+            const req = rid ? (rw ?? (reqKey ? mutableRequest(reqKey) : undefined)) : undefined;
             if (req) {
                 req.entity.outputEvents += 1;
             }
@@ -1124,7 +1214,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 candidatesFacts.readable += 1;
                 f.alternativeEvents += 1;
                 const reqKey = candidatesReqKey;
-                const req = rid ? (rw ?? (reqKey ? requests.get(reqKey) : undefined)) : undefined;
+                const req = rid ? (rw ?? (reqKey ? mutableRequest(reqKey) : undefined)) : undefined;
                 if (req) {
                     req.alternativeEvents += 1;
                 }
@@ -1146,8 +1236,40 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
                 ridgeAdd(ridgeKey, rid ?? "", e, token, policy ?? null);
             }
         }
-    }
-
+    };
+    const report = (options: DeriveOptions): PipelineModel => {
+    const nowNs = options.nowNs ?? lastNs;
+    const windowStart = nowNs === null ? 0 : nowNs - RATE_WINDOW_MS * 1e6;
+    const saved = { facts, layers, operators, kv, omittedLayerIds, omittedStructureLayers };
+    // The cold renderer updates these containers while building its result.
+    // Keep those updates in publication-owned copies.
+    const owners = new Map<object, unknown>(loaded.list().map((model) => [model, model]));
+    const copies = copyPipelineValue({ facts, layers, operators, kv, omittedLayerIds }, owners);
+    facts = copies.facts;
+    layers = copies.layers;
+    operators = copies.operators;
+    kv = copies.kv;
+    omittedLayerIds = copies.omittedLayerIds;
+    const rate = (entity: object): number => {
+        if (Number.isNaN(windowStart)) return 0;
+        const times = rateTimes.get(entity);
+        if (!times) return 0;
+        if (!times.ordered) {
+            let recent = 0;
+            for (const page of times.pages) for (const ns of page) if (ns > windowStart) recent += 1;
+            return recent / (RATE_WINDOW_MS / 1000);
+        }
+        let lo = 0, hi = times.length;
+        while (lo < hi) {
+            const mid = lo + ((hi - lo) >>> 1);
+            if (times.pages[Math.floor(mid / RATE_PAGE)]![mid % RATE_PAGE]! <= windowStart) lo = mid + 1;
+            else hi = mid;
+        }
+        return (times.length - lo) / (RATE_WINDOW_MS / 1000);
+    };
+    for (const [id, layer] of layers) layer.ratePerSec = rate(saved.layers.get(id)!) * (RATE_WINDOW_MS / 1000);
+    for (const [id, operator] of operators) operator.ratePerSec = rate(saved.operators.get(id)!) * (RATE_WINDOW_MS / 1000);
+    try {
     // ----- lanes (node x model), resolved after the pass so late route/model facts apply
     const laneMap = new Map<string, Lane>();
     const laneStats = new Map<string, { active: number; lastNs: number }>();
@@ -1182,8 +1304,11 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         if (w.deviceId && !lane.deviceIds.includes(w.deviceId)) {
             lane.deviceIds.push(w.deviceId);
         }
-        w.entity.laneKey = key;
-        w.entity.model = model;
+        if (w.entity.laneKey !== key || w.entity.model !== model) {
+            const next = mutableRequest(w.entity.id)!;
+            next.entity.laneKey = key;
+            next.entity.model = model;
+        }
     }
     const allLanes = [...laneMap.values()];
     let omittedLanes = 0;
@@ -1235,7 +1360,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     const requestList = allRequests.filter((r) => keepActive.has(r) || keepFinished.has(r));
     const chunks: ChunkEntity[] = new Array(chunkCount);
     for (let i = 0; i < chunkCount; i += 1) {
-        const c = chunkRing[(chunkHead + i) % MAX_CHUNKS]!;
+        const c = { ...chunkRing[(chunkHead + i) % MAX_CHUNKS]! };
         if (c.requestEntityId) {
             c.laneKey = requests.get(c.requestEntityId)?.entity.laneKey ?? null;
         }
@@ -1366,7 +1491,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
             requests: inStage.get(s.id) ?? 0,
             ...(s.id === "output" && cancelledTotal > 0 ? { cancelledRequests: cancelledTotal } : {}),
             events: ev.count,
-            ratePerSec: ev.recent / (RATE_WINDOW_MS / 1000),
+            ratePerSec: rate(ev),
             evidence: ev.evidence,
         };
     });
@@ -1452,7 +1577,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     }
     const defaultKey = defaultRidge?.key ?? newestRidgeKey;
     const defaultSource = defaultKey !== null ? tokenRidgeSources.get(defaultKey) : undefined;
-    const tokenRidge: TokenRidgeRow[] = defaultSource ? tokenRidgeRows(defaultSource) : [];
+    const tokenRidge: TokenRidgeRow[] = [];
 
     const capabilities = [...facts.values()]
         .sort((a, b) => a.nodeId.localeCompare(b.nodeId) || a.producer.localeCompare(b.producer) || a.stream.localeCompare(b.stream))
@@ -1483,7 +1608,7 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
     const omittedLayers = omittedLayerIds.size + omittedStructureLayers;
     const omittedOperators = omittedOperatorIds.size;
 
-    return {
+    const publication = copyPipelineValue<PipelineModel>({
         nowNs,
         stages,
         hasLayers,
@@ -1511,12 +1636,151 @@ export function derivePipeline(events: readonly ObservatoryEvent[], options: Der
         tokenRidge,
         tokenRidgeKey: defaultSource ? defaultKey : null,
         tokenRidgeSources,
-        tokenRidgeFacts: ridgeFacts,
+        tokenRidgeFacts: undefined as unknown as Map<string, TokenRidgeFacts>,
         links,
         capabilities,
         synthetic,
         windowMs: RATE_WINDOW_MS,
+    });
+    const detachedDefaultSource = defaultSource !== undefined && defaultKey !== null ? publication.tokenRidgeSources.get(defaultKey) : undefined;
+    publication.tokenRidge = detachedDefaultSource ? tokenRidgeRows(detachedDefaultSource) : [];
+    const detachedFacts = new Map<string, TokenRidgeFacts>();
+    for (const [key, facts] of ridgeFacts) detachedFacts.set(key, { ...facts });
+    publication.tokenRidgeFacts = detachedFacts;
+    return publication;
+    } finally {
+        facts = saved.facts;
+        layers = saved.layers;
+        operators = saved.operators;
+        kv = saved.kv;
+        omittedLayerIds = saved.omittedLayerIds;
+        omittedStructureLayers = saved.omittedStructureLayers;
+    }
     };
+    const checkpoint = (): PipelineAccumulatorState => {
+        const sharedRequests = new Map(requests);
+        ownedRequests.clear();
+        const sharedFacts = new Map(ridgeFacts);
+        const memoryState = memory.checkpoint();
+        const memoryEntries = new Map(memoryState.states);
+        const sharedPages = new Map<object, unknown>();
+        for (const times of rateTimes.values()) {
+            for (const page of times.pages) {
+                if (page.length === RATE_PAGE) sharedPages.set(page, page);
+            }
+        }
+        const rest = copyPipelineValue({
+            facts,
+            latestRequestByBase,
+            sessionModel,
+            instanceModel,
+            streamPolicy,
+            stageEvents,
+            kv,
+            physStates,
+            sharedPrefixStates,
+            layers,
+            omittedLayerIds,
+            omittedLayerOverflow,
+            omittedStructureLayers,
+            operators,
+            omittedOperatorIds,
+            omittedOperatorOverflow,
+            chunkRing,
+            chunkHead,
+            chunkCount,
+            tokenRing,
+            tokenKeyRing,
+            tokenHead,
+            tokenCount,
+            synthetic,
+            tokenByKey,
+            ridgeGroups,
+            newestRidgeKey,
+            layerOwner,
+            nameKeyed,
+            loaded: loaded.checkpoint(),
+            memory: { ...memoryState, states: new Map() as typeof memoryState.states },
+            rateTimes,
+            lastNs,
+        }, sharedPages);
+        rest.memory.states = memoryEntries;
+        return { ...rest, requests: sharedRequests, ridgeFacts: sharedFacts };
+    };
+    return {
+        apply(event: ObservatoryEvent): void { apply(event); lastNs = event.mono_ns; },
+        report,
+        checkpoint,
+    };
+}
+
+export class Inference3dPipelineIndex {
+    private readonly accumulator;
+    private readonly options: DeriveOptions;
+    constructor(options: DeriveOptions = {}, held?: PipelineAccumulatorState) {
+        this.options = { maxFinished: options.maxFinished, maxActive: options.maxActive,
+            maxLayers: options.maxLayers, maxOperators: options.maxOperators, maxLanes: options.maxLanes };
+        this.accumulator = createPipelineAccumulator(this.options, held);
+    }
+    apply(event: ObservatoryEvent): void { this.accumulator.apply(event); }
+    report(options: DeriveOptions = {}): PipelineModel { return this.accumulator.report(options); }
+    fork(): Inference3dPipelineIndex { return new Inference3dPipelineIndex(this.options, this.accumulator.checkpoint()); }
+}
+
+/** Cold reduction retained for callers holding ordinary event arrays. */
+export function derivePipeline(events: readonly ObservatoryEvent[], options: DeriveOptions = {}): PipelineModel {
+    const index = new Inference3dPipelineIndex(options);
+    const nowNs = options.nowNs ?? events[events.length - 1]?.mono_ns ?? null;
+    for (const event of events) {
+        if (nowNs !== null && event.mono_ns > nowNs) break;
+        index.apply(event);
+    }
+    return index.report({ ...options, nowNs });
+}
+
+const pipelineQueries = new Map<string, ReturnType<typeof createHistoryCheckpointQuery<DeriveOptions, PipelineModel, Inference3dPipelineIndex>>>();
+let lastPipelineQuery: ReturnType<typeof createHistoryCheckpointQuery<DeriveOptions, PipelineModel, Inference3dPipelineIndex>> | undefined;
+
+export function pipelineIndexStats() {
+    return lastPipelineQuery ? { ...lastPipelineQuery.stats } : null;
+}
+
+/** Store-aware incremental fold with bounded-gap historical checkpoints. */
+export function derivePipelineAt(events: readonly ObservatoryEvent[], count?: number, options: DeriveOptions = {}): PipelineModel {
+    const len = count === undefined ? events.length : Number.isNaN(count) ? 0 : Math.max(0, Math.min(events.length, Math.floor(count)));
+    if (!isOrdered(events)) {
+        lastPipelineQuery = undefined;
+        return derivePipeline(events.slice(0, len), options);
+    }
+    const key = JSON.stringify([options.maxFinished ?? MAX_FINISHED, options.maxActive ?? MAX_ACTIVE_REQUESTS,
+        options.maxLayers ?? MAX_REPORTED_LAYERS, options.maxOperators ?? MAX_OPERATORS, options.maxLanes ?? MAX_LANES].map(String));
+    let query = pipelineQueries.get(key);
+    if (!query) {
+        const limits = { maxFinished: options.maxFinished, maxActive: options.maxActive,
+            maxLayers: options.maxLayers, maxOperators: options.maxOperators, maxLanes: options.maxLanes };
+        query = createHistoryCheckpointQuery(() => new Inference3dPipelineIndex(limits), { stride: 1024, maxCheckpoints: 256 });
+        pipelineQueries.set(key, query);
+        if (pipelineQueries.size > 4) {
+            const oldestKey = pipelineQueries.keys().next().value;
+            if (oldestKey !== undefined) {
+                pipelineQueries.get(oldestKey)?.dispose();
+                pipelineQueries.delete(oldestKey);
+            }
+        }
+    }
+    // A caller may supply a cursor earlier than the requested prefix.
+    let limit = len;
+    if (options.nowNs !== undefined && options.nowNs !== null && !Number.isNaN(options.nowNs)) {
+        let lo = 0, hi = len;
+        while (lo < hi) {
+            const mid = lo + ((hi - lo) >>> 1);
+            if (events[mid]!.mono_ns <= options.nowNs) lo = mid + 1;
+            else hi = mid;
+        }
+        limit = lo;
+    }
+    lastPipelineQuery = query;
+    return query.read(events, limit, options);
 }
 
 /** Numeric SI model_id, or null for a non-numeric / absent id (sorts last, never supersedes). */

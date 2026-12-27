@@ -13,8 +13,11 @@ import { runDiagnostics, type Finding } from "../diagnostics";
 import { diagnosticsAt } from "../diagnostics/indexed";
 import type { ObservatoryEvent } from "../protocol/events";
 import { outputTokenCount } from "../query/attributes";
-import { isErrorEvent } from "../query/classify";
-import { createHistoryBookmarkQuery, type HistoryBookmarkIndex, type HistoryBookmarkStats } from "../query/historyBookmark";
+import { classifyEvent, isErrorEvent } from "../query/classify";
+import { type EventFilterRange } from "../query/eventFilterIndex";
+import { isPrefillDecodeEvent } from "../query/prefillDecode";
+import { type HistoryBookmarkIndex, type HistoryBookmarkStats } from "../query/historyBookmark";
+import { createHistoryCheckpointQuery } from "../query/historyCheckpoint";
 import { createIdentityKeys, tupleKey, type IdentityKeys } from "../query/identity";
 import { registerIndexStatsGetter } from "../query/indexStatsRegistry";
 import { deriveMetrics, type DecodeWindow } from "../query/metrics";
@@ -22,7 +25,7 @@ import { cachedMetrics } from "../query/metricsIndex";
 import { isSyntheticProducer } from "../recording/sobs";
 import { isOrdered, markOrdered } from "../replay/lookup";
 import { compareEvents } from "../replay/order";
-import { deriveTopology, isTopologyEvent, type TopologyGraph } from "../topology";
+import { deriveTopology, topologyAt, type TopologyGraph } from "../topology";
 import {
     budgetPressureFraction,
     cacheLookup,
@@ -506,6 +509,164 @@ export function requestFacts(events: readonly ObservatoryEvent[]): RequestFacts[
     return buildRequestFacts(events).requests;
 }
 
+export interface RangeRequestFactRow extends RequestFacts {
+    streamKey: string;
+    producerName: string;
+    nodeId: string;
+    incomplete: boolean;
+}
+
+export interface RangeRequestFactsReport {
+    rows: RangeRequestFactRow[];
+    totalMatching: number;
+    truncated: boolean;
+    maxRows: number;
+}
+
+export interface BuildRangeRequestFactsOptions {
+    /** Maximum rows returned. Default 500. */
+    maxRows?: number;
+}
+
+const DEFAULT_RANGE_REQUEST_FACTS_MAX_ROWS = 500;
+
+function finiteRangeBound(value: number | null | undefined): number | null {
+    return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Bounded standalone range request-metrics projection backed directly by
+ * `requestFacts` (Wave-6 Orphan #13). Preserves producer-stream scoping when
+ * two producers share a `request_id`, includes complete lifecycles overlapping
+ * `[fromNs, toNs]`, marks open/incomplete lifecycles explicitly, and caps
+ * returned rows.
+ */
+export function buildRangeRequestFacts(
+    events: readonly ObservatoryEvent[],
+    range: EventFilterRange = {},
+    options: BuildRangeRequestFactsOptions = {},
+): RangeRequestFactsReport {
+    const rawCap = options.maxRows ?? DEFAULT_RANGE_REQUEST_FACTS_MAX_ROWS;
+    const maxRows = Number.isFinite(rawCap) ? Math.max(0, Math.floor(rawCap)) : DEFAULT_RANGE_REQUEST_FACTS_MAX_ROWS;
+    const ordered = orderForAnalysis(events);
+    if (ordered.length === 0) {
+        return { rows: [], totalMatching: 0, truncated: false, maxRows };
+    }
+    const from = finiteRangeBound(range.fromNs) ?? Number.NEGATIVE_INFINITY;
+    const to = finiteRangeBound(range.toNs) ?? Number.POSITIVE_INFINITY;
+    const cls = range.cls ?? "all";
+    const text = (range.text ?? "").trim().toLowerCase();
+    const hasFilter = cls !== "all" || text.length > 0 || from !== Number.NEGATIVE_INFINITY || to !== Number.POSITIVE_INFINITY;
+
+    const idKeys = createIdentityKeys();
+    const overlappingKeys = new Set<string>();
+    for (let i = 0; i < ordered.length; i += 1) {
+        const e = ordered[i]!;
+        const rid = str(e.request_id);
+        if (rid === null) {
+            continue;
+        }
+        const streamKey = idKeys.stream(e);
+        const scopedKey = idKeys.request(streamKey, rid);
+        if (!hasFilter) {
+            overlappingKeys.add(scopedKey);
+            continue;
+        }
+        if (
+            Number.isFinite(e.mono_ns) &&
+            e.mono_ns >= from &&
+            e.mono_ns <= to &&
+            (cls === "all" || (cls === "prefill_decode" ? isPrefillDecodeEvent(e) : classifyEvent(e) === cls)) &&
+            (text === "" ||
+                `${e.event_type} ${e.event_id} ${e.request_id ?? ""} ${e.run_id ?? ""} ${e.agent_id ?? ""} ${e.producer.name}`
+                    .toLowerCase()
+                    .includes(text))
+        ) {
+            overlappingKeys.add(scopedKey);
+        }
+    }
+    if (overlappingKeys.size === 0) {
+        return { rows: [], totalMatching: 0, truncated: false, maxRows };
+    }
+    const scopedEvents = hasFilter
+        ? ordered.filter((e) => {
+              const rid = str(e.request_id);
+              return rid !== null && overlappingKeys.has(idKeys.request(idKeys.stream(e), rid));
+          })
+        : ordered;
+
+    // Partition by streamKey so colliding request_ids across two producers keep
+    // exact producer-stream attribution while delegating metric computation to `requestFacts`.
+    const eventsByStream = new Map<string, ObservatoryEvent[]>();
+    const streamMeta = new Map<string, { producerName: string; nodeId: string; instanceId: string | null }>();
+    for (let i = 0; i < scopedEvents.length; i += 1) {
+        const e = scopedEvents[i]!;
+        const streamKey = idKeys.stream(e);
+        let list = eventsByStream.get(streamKey);
+        if (list === undefined) {
+            list = [];
+            eventsByStream.set(streamKey, list);
+            streamMeta.set(streamKey, {
+                producerName: e.producer.name,
+                nodeId: e.producer.node_id,
+                instanceId: str(e.producer.instance_id),
+            });
+        }
+        list.push(e);
+    }
+
+    const allRows: RangeRequestFactRow[] = [];
+    const instanceByStream = new Map<string, string | null>();
+    const idCount = new Map<string, number>();
+    for (const [streamKey, list] of eventsByStream) {
+        const meta = streamMeta.get(streamKey)!;
+        instanceByStream.set(streamKey, meta.instanceId);
+        const facts = requestFacts(list);
+        for (let i = 0; i < facts.length; i += 1) {
+            const fact = facts[i]!;
+            idCount.set(fact.requestId, (idCount.get(fact.requestId) ?? 0) + 1);
+            allRows.push({
+                ...fact,
+                streamKey,
+                producerName: meta.producerName,
+                nodeId: meta.nodeId,
+                incomplete: fact.outcome === "open",
+            });
+        }
+    }
+    // Disambiguate colliding request_ids across producers cleanly in start order.
+    allRows.sort((a, b) => {
+        if (a.startNs !== b.startNs) {
+            return a.startNs < b.startNs ? -1 : 1;
+        }
+        if (a.requestId !== b.requestId) {
+            return a.requestId < b.requestId ? -1 : 1;
+        }
+        return a.streamKey === b.streamKey ? 0 : a.streamKey < b.streamKey ? -1 : 1;
+    });
+    const occByProd = new Map<string, number>();
+    for (let i = 0; i < allRows.length; i += 1) {
+        const row = allRows[i]!;
+        if ((idCount.get(row.requestId) ?? 0) <= 1) {
+            continue;
+        }
+        const instanceId = instanceByStream.get(row.streamKey) ?? null;
+        const prodTag = instanceId !== null ? `${row.producerName}@${row.nodeId}/${instanceId}` : `${row.producerName}@${row.nodeId}`;
+        const slot = tupleKey("req-range", prodTag, row.requestId);
+        const n = occByProd.get(slot) ?? 0;
+        occByProd.set(slot, n + 1);
+        row.label = `${row.requestId} (${prodTag}${n === 0 ? "" : ` #${n + 1}`})`;
+    }
+    const totalMatching = allRows.length;
+    const truncated = totalMatching > maxRows;
+    return {
+        rows: truncated ? allRows.slice(0, maxRows) : allRows,
+        totalMatching,
+        truncated,
+        maxRows,
+    };
+}
+
 /**
  * Deduplicates by event_id (first occurrence wins) and sorts into replay order
  * without paying for findSequenceGaps (unused by SessionAnalysis).
@@ -776,6 +937,7 @@ interface AttributionBuckets {
 }
 
 interface RequestBucket extends AttributionBuckets {
+    slot: number;
     stream: string;
     requestId: string;
     producer: ObservatoryEvent["producer"];
@@ -869,7 +1031,7 @@ function addToSubBucket(map: Map<string | null, EventBucket>, key: string | null
  * rerun `buildRequestFacts` on changed request buckets while preserving exact
  * cross-stream labeling, attribution fallback, tie-breaking, and `-0`/`+0` parity.
  */
-class SessionAnalysisIndex implements HistoryBookmarkIndex<void, SessionAnalysis> {
+class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAnalysis, "topology">> {
     private count = 0;
     private synthetic = false;
     private budget: number | null = null;
@@ -880,9 +1042,33 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, SessionAnalysis
     private readonly dirty = new Set<RequestBucket>();
     private readonly loose: AttributionBuckets = { events: createEventBucket(), runs: new Map(), turns: new Map() };
     private readonly totals = createEventBucket();
-    private readonly topologyEvents: ObservatoryEvent[] = [];
-    private topology: TopologyGraph | null = null;
-    private topologyDirty = true;
+    private readonly owned = new Set<RequestBucket>();
+
+    fork(): SessionAnalysisIndex {
+        this.flush();
+        const copy = new SessionAnalysisIndex();
+        copy.count = this.count;
+        copy.synthetic = this.synthetic;
+        copy.budget = this.budget;
+        copy.anyTurn = this.anyTurn;
+        for (const id of this.sessionIds) copy.sessionIds.add(id);
+        for (const [key, requests] of this.streams) copy.streams.set(key, new Map(requests));
+        for (const request of this.requests) copy.requests.push(request);
+        Object.assign(copy.loose.events, this.loose.events);
+        for (const [key, value] of this.loose.runs) copy.loose.runs.set(key, { ...value });
+        for (const [key, value] of this.loose.turns) copy.loose.turns.set(key, { ...value });
+        Object.assign(copy.totals, this.totals);
+        this.owned.clear();
+        return copy;
+    }
+
+    flush(): void {
+        for (const bucket of this.dirty) {
+            markOrdered(bucket.input);
+            bucket.fact = buildRequestFacts(bucket.input).requests[0] ?? null;
+        }
+        this.dirty.clear();
+    }
 
     apply(event: ObservatoryEvent, keys: IdentityKeys): void {
         const index = this.count;
@@ -916,6 +1102,7 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, SessionAnalysis
             let reqBucket = streamMap.get(requestId);
             if (!reqBucket) {
                 reqBucket = {
+                    slot: this.requests.length,
                     stream,
                     requestId,
                     producer: event.producer,
@@ -927,6 +1114,18 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, SessionAnalysis
                 };
                 streamMap.set(requestId, reqBucket);
                 this.requests.push(reqBucket);
+                this.owned.add(reqBucket);
+            } else if (!this.owned.has(reqBucket)) {
+                reqBucket = {
+                    ...reqBucket,
+                    input: reqBucket.input.slice(),
+                    events: { ...reqBucket.events },
+                    runs: new Map([...reqBucket.runs].map(([key, value]) => [key, { ...value }])),
+                    turns: new Map([...reqBucket.turns].map(([key, value]) => [key, { ...value }])),
+                };
+                streamMap.set(requestId, reqBucket);
+                this.requests[reqBucket.slot] = reqBucket;
+                this.owned.add(reqBucket);
             }
             reqBucket.input.push(event);
             this.dirty.add(reqBucket);
@@ -935,18 +1134,10 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, SessionAnalysis
         addEventToBucket(bucket.events, event.mono_ns, index, values);
         addToSubBucket(bucket.runs, str(event.run_id), event.mono_ns, index, values);
         addToSubBucket(bucket.turns, turn, event.mono_ns, index, values);
-        if (isTopologyEvent(event.event_type)) {
-            this.topologyEvents.push(event);
-            this.topologyDirty = true;
-        }
     }
 
-    report(): SessionAnalysis {
-        for (const bucket of this.dirty) {
-            markOrdered(bucket.input);
-            bucket.fact = buildRequestFacts(bucket.input).requests[0] ?? null;
-        }
-        this.dirty.clear();
+    report(): Omit<SessionAnalysis, "topology"> {
+        this.flush();
 
         const buckets = this.requests.filter((bucket) => bucket.fact !== null);
         buckets.sort((a, b) => {
@@ -1058,11 +1249,6 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, SessionAnalysis
 
         const totals = finalizeUnit("session", "Session", totalsAccumulator);
         totals.costBudgetFraction = this.budget !== null && totals.costUsd !== null ? totals.costUsd / this.budget : null;
-        if (this.topologyDirty) {
-            markOrdered(this.topologyEvents);
-            this.topology = deriveTopology(this.topologyEvents);
-            this.topologyDirty = false;
-        }
         const runUnits: UnitStats[] = [];
         for (const [key, acc] of runs) {
             runUnits.push(finalizeUnit(key, key, acc));
@@ -1084,7 +1270,6 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, SessionAnalysis
                 turn: { mode: "turn", keySource: turnSource, units: sortUnitsIfNeeded(turnUnits), unattributedEvents: turnUnattributed },
             },
             findings: [],
-            topology: cloneTopologyGraph(this.topology!, this.count),
         };
     }
 }
@@ -1176,7 +1361,7 @@ function cloneSessionAnalysis(analysis: SessionAnalysis): SessionAnalysis {
     };
 }
 
-const analysisIndexQuery = createHistoryBookmarkQuery<void, SessionAnalysis, SessionAnalysisIndex>(() => new SessionAnalysisIndex());
+const analysisIndexQuery = createHistoryCheckpointQuery<void, Omit<SessionAnalysis, "topology">, SessionAnalysisIndex>(() => new SessionAnalysisIndex(), { stride: 4096, maxCheckpoints: 128 });
 const analysisMemo = new WeakMap<readonly ObservatoryEvent[], { limit: number; result: SessionAnalysis }>();
 
 function clipCount(length: number, count: number | null | undefined): number {
@@ -1208,7 +1393,7 @@ export function analyzeSessionAt(events: readonly ObservatoryEvent[], count?: nu
         result = analyzeSession(limit === events.length ? events : events.slice(0, limit));
     } else {
         const analysis = analysisIndexQuery.read(events, limit, undefined);
-        result = { ...analysis, findings: diagnosticsAt(events, limit) };
+        result = { ...analysis, findings: diagnosticsAt(events, limit), topology: topologyAt(events, limit) };
     }
     if (ordered) {
         analysisMemo.set(events, { limit, result });

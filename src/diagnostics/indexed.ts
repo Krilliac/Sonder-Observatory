@@ -13,10 +13,10 @@ import { isRequestScopedLoadReport } from "../query/attributes";
 import { isFailureEvent } from "../query/classify";
 import { gpuMemorySample, isGpuBackendIndexEvent } from "../query/gpuMemory";
 import {
-    createHistoryBookmarkQuery,
     type HistoryBookmarkIndex,
     type HistoryBookmarkStats,
 } from "../query/historyBookmark";
+import { createHistoryCheckpointQuery } from "../query/historyCheckpoint";
 import { registerIndexStatsGetter } from "../query/indexStatsRegistry";
 import { isOrdered } from "../replay/lookup";
 import { DETECTORS, compareFindings, runDiagnostics, type RunOptions } from "./index";
@@ -180,7 +180,8 @@ function clippedCount(length: number, count: number | undefined): number {
 /** Bookmark-backed projections of the ten production diagnostics detectors. */
 export class DiagnosticIndex implements HistoryBookmarkIndex<RunOptions | undefined, Finding[]> {
     private readonly byKind: Record<FindingKind, DetectorState>;
-    private readonly evidence = new Set<string>();
+    private evidence = new Map<string, number>();
+    private count = 0;
     private readonly nonSpillEvents: ObservatoryEvent[] = [];
     private possibleSpill = false;
 
@@ -192,7 +193,32 @@ export class DiagnosticIndex implements HistoryBookmarkIndex<RunOptions | undefi
         this.byKind = Object.fromEntries(entries) as Record<FindingKind, DetectorState>;
     }
 
+    flush(): void {
+        // Resource episodes emit on the first over-threshold row. An empty
+        // prefix plus an empty suffix therefore remains empty for this config.
+        this.report({ kinds: ["resource-pressure"] });
+    }
+
+    fork(): DiagnosticIndex {
+        const copy = new DiagnosticIndex();
+        copy.evidence = this.evidence;
+        copy.count = this.count;
+        copy.possibleSpill = this.possibleSpill;
+        for (const event of this.nonSpillEvents) copy.nonSpillEvents.push(event);
+        for (const kind of FINDING_KINDS) {
+            const state = this.byKind[kind];
+            const events = state.events.slice();
+            copy.byKind[kind] = {
+                ...state,
+                events,
+                input: state.input === state.events ? events : state.input === this.nonSpillEvents ? copy.nonSpillEvents : undefined,
+            };
+        }
+        return copy;
+    }
+
     apply(event: ObservatoryEvent): void {
+        const position = this.count++;
         const type = event.event_type;
         let retained = false;
         const push = (kind: FindingKind): void => {
@@ -248,7 +274,9 @@ export class DiagnosticIndex implements HistoryBookmarkIndex<RunOptions | undefi
             }
         }
         if (retained) {
-            this.evidence.add(event.event_id);
+            if (!this.evidence.has(event.event_id)) {
+                this.evidence.set(event.event_id, position);
+            }
         }
     }
 
@@ -266,7 +294,11 @@ export class DiagnosticIndex implements HistoryBookmarkIndex<RunOptions | undefi
                 state.processed !== input.length ||
                 !sameConfig(state.config, configSlice)
             ) {
-                state.findings = DETECTORS[kind](input, cfg);
+                const emptyResourceExtension = kind === "resource-pressure" && !this.possibleSpill &&
+                    state.input === input && state.processed >= 0 && state.processed <= input.length &&
+                    state.findings.length === 0 && sameConfig(state.config, configSlice);
+                const suffix = emptyResourceExtension ? DETECTORS[kind](input.slice(state.processed), cfg) : null;
+                state.findings = suffix !== null && suffix.length === 0 ? [] : DETECTORS[kind](input, cfg);
                 state.input = input;
                 state.processed = input.length;
                 state.config = copyConfig(configSlice);
@@ -274,7 +306,7 @@ export class DiagnosticIndex implements HistoryBookmarkIndex<RunOptions | undefi
             for (const finding of state.findings) {
                 if (
                     finding.evidenceEventIds.length === 0 ||
-                    !finding.evidenceEventIds.every((id) => this.evidence.has(id))
+                    !finding.evidenceEventIds.every((id) => (this.evidence.get(id) ?? Infinity) < this.count)
                 ) {
                     continue;
                 }
@@ -285,11 +317,11 @@ export class DiagnosticIndex implements HistoryBookmarkIndex<RunOptions | undefi
     }
 }
 
-const diagnosticsQuery = createHistoryBookmarkQuery<
+const diagnosticsQuery = createHistoryCheckpointQuery<
     RunOptions | undefined,
     Finding[],
     DiagnosticIndex
->(() => new DiagnosticIndex());
+>(() => new DiagnosticIndex(), { stride: 4096, maxCheckpoints: 128 });
 
 /**
  * Equal to `runDiagnostics(events.slice(0, count), options)`.

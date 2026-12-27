@@ -305,6 +305,7 @@ export function buildAppLayout(deps: AppLayoutDeps): HTMLElement {
                                                 { id: "filter-class", "aria-label": "Event class" },
                                                 h("option", { value: "all", text: "all classes" }),
                                                 ...EVENT_CLASSES.map((c) => h("option", { value: c, text: c })),
+                                                h("option", { value: "prefill_decode", text: "prefill_decode" }),
                                             ),
                                             h("span", { id: "table-count", class: "muted" }),
                                         ),

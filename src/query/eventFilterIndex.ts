@@ -18,15 +18,21 @@
  */
 import type { ObservatoryEvent } from "../protocol/events";
 import { EVENT_CLASSES, classifyEvent, eventSearchText, type EventClass } from "./classify";
+import { isPrefillDecodeEvent } from "./prefillDecode";
 import { onPrefixExtended, type HistoryChange } from "../replay/lookup";
 import { snapshotBacking } from "../replay/session";
+
+/** Filter class accepted by replay/export event filtering (`prefill_decode` is a non-exclusive category backed by `isPrefillDecodeEvent`). */
+export type EventFilterClass = EventClass | "all" | "prefill_decode";
 
 const PAGE_SHIFT = 11;
 const PAGE_SIZE = 1 << PAGE_SHIFT; // 2048
 const PAGE_WORDS = PAGE_SIZE >>> 5; // 64
 const BLOCK_COUNT = PAGE_SIZE >>> 6; // 32
 const TRIGRAM_BINS = 1024;
-const ALL_CLASS = EVENT_CLASSES.length; // 9
+const PREFILL_DECODE_CHANNEL = EVENT_CLASSES.length; // 9
+const ALL_CLASS = EVENT_CLASSES.length + 1; // 10
+const CHANNEL_COUNT = ALL_CLASS + 1; // 11
 const DICT_LIMIT = 128;
 const MAX_PAIR_KEYS = 64;
 
@@ -183,7 +189,7 @@ export interface EventFilterSearchWork {
 }
 
 class FilterPage {
-    readonly prefix = new Uint32Array(ALL_CLASS + 1);
+    readonly prefix = new Uint32Array(CHANNEL_COUNT);
     n = 0;
     min = Number.POSITIVE_INFINITY;
     max = Number.NEGATIVE_INFINITY;
@@ -191,8 +197,8 @@ class FilterPage {
     readonly blockMin = new Float64Array(BLOCK_COUNT).fill(Number.POSITIVE_INFINITY);
     readonly blockMax = new Float64Array(BLOCK_COUNT).fill(Number.NEGATIVE_INFINITY);
     readonly times: Float64Array;
-    readonly classes: Uint32Array[] = Array.from({ length: ALL_CLASS + 1 }, () => new Uint32Array(PAGE_WORDS));
-    readonly totals = new Uint16Array(ALL_CLASS + 1);
+    readonly classes: Uint32Array[] = Array.from({ length: CHANNEL_COUNT }, () => new Uint32Array(PAGE_WORDS));
+    readonly totals = new Uint16Array(CHANNEL_COUNT);
     readonly finite = new Uint32Array(PAGE_WORDS);
     readonly lo: Uint32Array;
     readonly hi: Uint32Array;
@@ -230,6 +236,10 @@ class FilterPage {
         this.classes[ALL_CLASS]![w] = this.classes[ALL_CLASS]![w]! | bit;
         this.totals[cls] = this.totals[cls]! + 1;
         this.totals[ALL_CLASS] = this.totals[ALL_CLASS]! + 1;
+        if (isPrefillDecodeEvent(event)) {
+            this.classes[PREFILL_DECODE_CHANNEL]![w] = this.classes[PREFILL_DECODE_CHANNEL]![w]! | bit;
+            this.totals[PREFILL_DECODE_CHANNEL] = this.totals[PREFILL_DECODE_CHANNEL]! + 1;
+        }
 
         const t = event.mono_ns;
         this.times[i] = t;
@@ -478,7 +488,7 @@ class FilterPage {
 }
 
 interface FilterSpec {
-    cls: EventClass | "all";
+    cls: EventFilterClass;
     text: string;
     finite: boolean;
     from: number;
@@ -486,7 +496,7 @@ interface FilterSpec {
 }
 
 export interface EventFilterRange {
-    cls?: EventClass | "all";
+    cls?: EventFilterClass;
     text?: string;
     fromNs?: number | null;
     toNs?: number | null;
@@ -646,7 +656,7 @@ export class EventFilterIndex {
     }
 
     /** Renderer semantics: `filter.text` is already lowercased/prepared by the caller. */
-    update(events: readonly ObservatoryEvent[], filter: { cls: EventClass | "all"; text: string }): number {
+    update(events: readonly ObservatoryEvent[], filter: { cls: EventFilterClass; text: string }): number {
         return this.apply(events, {
             cls: filter.cls,
             text: filter.text,
@@ -693,7 +703,7 @@ export class EventFilterIndex {
                 prev.cls === spec.cls &&
                 prev.from === spec.from &&
                 prev.to === spec.to &&
-                (spec.cls === "all" || CLASS_TO_ID.has(spec.cls));
+                (spec.cls === "all" || spec.cls === "prefill_decode" || CLASS_TO_ID.has(spec.cls));
 
             this.stats.lastDelta = n - old;
             this.stats.lastPages = 0;
@@ -716,11 +726,16 @@ export class EventFilterIndex {
                     this.ordered = false;
                 }
                 this.lastTime = ev.mono_ns;
-                const clsId = CLASS_TO_ID.get(classifyEvent(ev)) ?? ALL_CLASS - 1;
+                const clsId = CLASS_TO_ID.get(classifyEvent(ev)) ?? EVENT_CLASSES.length - 1;
                 page.add(ev, clsId, eventSearchText(ev), this.dictionary);
             }
 
-            const rawCls = spec.cls === "all" ? ALL_CLASS : (CLASS_TO_ID.get(spec.cls) ?? -1);
+            const rawCls =
+                spec.cls === "all"
+                    ? ALL_CLASS
+                    : spec.cls === "prefill_decode"
+                      ? PREFILL_DECODE_CHANNEL
+                      : (CLASS_TO_ID.get(spec.cls) ?? -1);
             const want = !spec.finite && rawCls < 0 ? ALL_CLASS : rawCls;
             this.all = want === ALL_CLASS && spec.text.length === 0 && !spec.finite;
             const wasDirect = this.direct >= 0;

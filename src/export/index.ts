@@ -15,7 +15,7 @@ import { renderMarkdown } from "./markdown";
 import { type ReportInput } from "./report";
 import { buildReportForExportRender } from "./reportSelection";
 import { saveText, suggestedFileName, type ExportFormat, type SaveOptions, type SaveResult } from "./save";
-import { assessExportSensitivityAt, SensitiveExportError, type ExportSensitivity } from "./sensitivity";
+import { assessExportSensitivity, SensitiveExportError, type ExportSensitivity } from "./sensitivity";
 import { renderSobs } from "./sobs";
 
 export * from "./filter";
@@ -63,15 +63,60 @@ export interface ExportOptions extends SaveOptions {
 }
 
 /**
+ * Returns true if a post-confirm re-scan introduces any newly flagged sensitive
+ * category/reason (or elevates an affected-event count) not covered by `initial`.
+ */
+function hasNewSensitivityCategory(initial: ExportSensitivity, recheck: ExportSensitivity): boolean {
+    if (!initial.sensitive && recheck.sensitive) {
+        return true;
+    }
+    if (recheck.capturePolicy !== initial.capturePolicy) {
+        return true;
+    }
+    if (recheck.fullText && !initial.fullText) {
+        return true;
+    }
+    if (recheck.toolPayloads && !initial.toolPayloads) {
+        return true;
+    }
+    if (recheck.secrets && !initial.secrets) {
+        return true;
+    }
+    if (recheck.unrecognizedText === true && initial.unrecognizedText !== true) {
+        return true;
+    }
+    if (recheck.unverifiedPayloads === true && initial.unverifiedPayloads !== true) {
+        return true;
+    }
+    if (recheck.fullTextEvents > initial.fullTextEvents) {
+        return true;
+    }
+    if (recheck.toolPayloadEvents > initial.toolPayloadEvents) {
+        return true;
+    }
+    if (recheck.secretEvents > initial.secretEvents) {
+        return true;
+    }
+    if ((recheck.unrecognizedTextEvents ?? 0) > (initial.unrecognizedTextEvents ?? 0)) {
+        return true;
+    }
+    if ((recheck.unverifiedPayloadEvents ?? 0) > (initial.unverifiedPayloadEvents ?? 0)) {
+        return true;
+    }
+    return false;
+}
+
+/**
  * Renders and saves (native dialog on desktop, download in a browser). Null if
  * cancelled or nothing to export. Throws SensitiveExportError, before
  * rendering or writing anything, for a sensitive export that was not acknowledged.
+ * Always runs a pure uncached sensitivity scan at the write boundary (OBS-01).
  */
 export async function exportSession(format: ExportFormat, input: ReportInput, options: ExportOptions = {}): Promise<SaveResult | null> {
     if (input.events.length === 0) {
         return null;
     }
-    const assessment = assessExportSensitivityAt(input.events, input.range);
+    const assessment = assessExportSensitivity(input.events, input.range);
     if (assessment.sensitive && options.acknowledgeSensitive !== true) {
         throw new SensitiveExportError(assessment);
     }
@@ -82,7 +127,9 @@ export async function exportSession(format: ExportFormat, input: ReportInput, op
 /**
  * exportSession() with the warning step: when the export is sensitive,
  * `confirm` is awaited (e.g. confirmSensitiveExport) and nothing is written
- * unless it resolves true. Returns null when declined, cancelled or empty.
+ * unless it resolves true. Immediately after `await confirm(...)`, re-scans
+ * synchronously with zero awaits before rendering; returns null if newly
+ * sensitive data or categories appeared during confirmation (OBS-01).
  */
 export async function exportWithConfirmation(
     format: ExportFormat,
@@ -93,9 +140,16 @@ export async function exportWithConfirmation(
     if (input.events.length === 0) {
         return null;
     }
-    const assessment = assessExportSensitivityAt(input.events, input.range);
-    if (assessment.sensitive && !(await confirm(assessment))) {
-        return null;
+    const initial = assessExportSensitivity(input.events, input.range);
+    if (initial.sensitive) {
+        const accepted = await confirm(initial);
+        if (!accepted) {
+            return null;
+        }
+        const recheck = assessExportSensitivity(input.events, input.range);
+        if (hasNewSensitivityCategory(initial, recheck)) {
+            return null;
+        }
     }
     const out = renderExport(format, input);
     return saveText(out.fileName, out.content, format, options);
