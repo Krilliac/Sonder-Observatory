@@ -446,8 +446,31 @@ export function producerBackendDiagnostics(c: ProducerConnection): [string, stri
             `${cursorDiag} · cursor:${hasCursor ? "present" : "absent"} · resume:${c.status.resumeRequested ? "yes" : "no"}`,
         ]);
     }
+    const appendPredictionRepromptRows = (pr: NonNullable<ProducerConnection["node"]>["predictionRepromptStatus"]): void => {
+        if (!pr) {
+            return;
+        }
+        const scopeLabel = pr.authorizedScopeOk ? "scope ok" : "scope masked";
+        const hitLabel = pr.prediction.hitRate !== null ? `${(pr.prediction.hitRate * 100).toFixed(1)}% hit` : "hit —";
+        const p4Label = pr.prediction.p4Armed
+            ? pr.prediction.p4WilsonLcb !== null
+                ? `P4 armed ${(pr.prediction.p4WilsonLcb * 100).toFixed(1)}%`
+                : "P4 armed"
+            : `P4 ${pr.prediction.status}${pr.prediction.p4WilsonLcb !== null ? ` ${(pr.prediction.p4WilsonLcb * 100).toFixed(1)}%` : ""}`;
+        const kvLabel = `KV gen ${pr.kvPrefixHook.activeGeneration} (${pr.kvPrefixHook.revocationsHttp200}/${pr.kvPrefixHook.revocationsEmitted} HTTP 200)`;
+        const rh = pr.repromptHooks;
+        const hookLabel = `${rh.activeWatches}w/${rh.pendingWakeups}p/${rh.deliveredWakeups}d/${rh.recipeCount}r`;
+        rows.push(["prediction_reprompt", `${scopeLabel} · ${hitLabel} · ${p4Label} · ${kvLabel} · ${hookLabel}`]);
+        if (pr.w2Bundle) {
+            const b = pr.w2Bundle;
+            const fmt = b.format ?? "—";
+            const tier = b.executionTier ?? "—";
+            rows.push(["w2_bundle", `${b.status} · ${fmt} · ${b.had32Groups} groups · ${b.wireBytes} B · ${tier}`]);
+        }
+    };
     const health = c.health;
     if (!health) {
+        appendPredictionRepromptRows(c.node?.predictionRepromptStatus);
         return rows.length > 0 ? rows : undefined;
     }
     for (const b of health.backends) {
@@ -792,6 +815,7 @@ export function producerBackendDiagnostics(c: ProducerConnection): [string, stri
         const prepackLabel = `prepack ${pp.status} ${Math.round(pp.cleanReuseRatio * 100)}% clean (${pp.dirtyBlocks}/${pp.blockCount} dirty)`;
         rows.push(["acceleration", `${scopeLabel} · ${p4Label} · ${routeLabel} · ${prepackLabel}`]);
     }
+    appendPredictionRepromptRows(health.predictionRepromptStatus ?? c.node?.predictionRepromptStatus);
     const modelFootprints: string[] = [];
     for (const m of health.models) {
         const fp = m.footprint;
@@ -1327,13 +1351,19 @@ export class ProducersPanel {
                 const isW2 = label === "w2_repack" || label.endsWith(" w2_repack");
                 const isTree2Lazy = label === "TREE2 lazy" || label.endsWith(" TREE2 lazy");
                 const isAccel = label === "acceleration";
+                const isPredReprompt = label === "prediction_reprompt";
+                const isW2Bundle = label === "w2_bundle";
                 const testId = isW2
                     ? "producer-w2-repack"
                     : isTree2Lazy
                       ? "producer-tree2-lazy"
                       : isAccel
                         ? "producer-acceleration-status"
-                        : undefined;
+                        : isPredReprompt
+                          ? "producer-prediction-reprompt"
+                          : isW2Bundle
+                            ? "producer-w2-bundle"
+                            : undefined;
                 return h(
                     "div",
                     { class: "producer-diag-item" },

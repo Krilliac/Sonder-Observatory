@@ -5,6 +5,7 @@
 import type { ComparePanel } from "../compare/panel";
 import { findingsSignature, FindingsController, renderFindingsPanel, sanitizeDiagnosticIndexStat, type DiagnosticIndexCounters, type DiagnosticIndexStat } from "../diagnostics";
 import { diagnosticsAt } from "../diagnostics/indexed";
+import type { ExportSensitivityParityCheck } from "../export/sensitivity";
 import { FocusLink, type Focus } from "../focus/focus";
 import type { Inference3DPanel } from "../inference3d/inference3dPanel";
 import type { HealthBackend, HealthScheduler, ProducerNode } from "../ingest/live/health";
@@ -20,6 +21,7 @@ import { VIEWS, type ViewId } from "./appLayout";
 import { byId, h } from "./dom";
 import { fmtRelNs } from "./format";
 import type { ObservatoryPanel, PanelContext } from "./panels";
+import type { ActiveRequestsSnapshot } from "./activeRequests";
 import { LazyPanel, paintLazyState } from "./lazyPanel";
 import { LIVE_PANEL_REFRESH_MS, refreshDue } from "./renderPolicy";
 import {
@@ -48,6 +50,8 @@ export interface ViewTabsHooks {
     getDesignTokens?(): object | null;
     runThemeContrastCheck?(): ThemeContrastReport | null;
     getRenderDiagnostics?(): { readonly generation: number; readonly timelineMode: string };
+    getActiveRequestsSnapshot?(): ActiveRequestsSnapshot;
+    runExportSensitivityParityCheck?(): Promise<ExportSensitivityParityCheck> | ExportSensitivityParityCheck;
     healthByInstance(): { map: Map<string, readonly HealthBackend[]>; levels: Map<string, string>; schedulers?: Map<string, HealthScheduler>; stamp: string };
     /** Optional instance-keyed `/v1/sonder/node` lookup rejecting stale node documents on rollover. */
     nodeByInstance?(): { map: Map<string, ProducerNode>; stamp: string };
@@ -112,6 +116,9 @@ export class ViewTabsController {
     private topologyActionSeq = 0;
     private topologySnapshotStatusEl: HTMLElement | null = null;
     private lastContrastDiagnostics: FormattedContrastDiagnostics | null = null;
+    private lastSensitivityParity: ExportSensitivityParityCheck | null = null;
+    private sensitivityParityError: string | null = null;
+    private sensitivityParityRevision = 0;
     /**
      * Session comparison tab (src/compare); the current session feeds it,
      * throttled while live. Loaded on first use (it and src/export are split
@@ -525,6 +532,78 @@ export class ViewTabsController {
         this.runContrastCheck();
     }
 
+    /** Stores an on-demand export sensitivity cache parity check result and refreshes Diagnostics if visible. */
+    setExportSensitivityParityResult(report: ExportSensitivityParityCheck): void {
+        this.lastSensitivityParity = report;
+        this.sensitivityParityError = null;
+        this.sensitivityParityRevision += 1;
+        this.diagStamp = "";
+        this.renderDiagnostics();
+    }
+
+    private renderSensitivityParitySection(): HTMLElement | null {
+        const runParity = this.hooks.runExportSensitivityParityCheck;
+        if (!runParity) {
+            return null;
+        }
+        const button = h("button", {
+            type: "button",
+            class: "small",
+            text: "Verify sensitivity cache parity",
+            "data-focus-key": "sensitivity-parity-check",
+            "data-testid": "sensitivity-parity-check-btn",
+        });
+        button.addEventListener("click", () => {
+            void Promise.resolve()
+                .then(() => runParity())
+                .then((report) => {
+                    if (this.lastSensitivityParity !== report || this.sensitivityParityError !== null) {
+                        this.setExportSensitivityParityResult(report);
+                    }
+                })
+                .catch(() => {
+                    this.lastSensitivityParity = null;
+                    this.sensitivityParityError = "Parity: unavailable (check failed)";
+                    this.sensitivityParityRevision += 1;
+                    this.diagStamp = "";
+                    this.renderDiagnostics();
+                });
+        });
+        const section = h(
+            "section",
+            {
+                id: "diagnostics-sensitivity-parity",
+                class: "panel diagnostics-sensitivity-parity-panel",
+                "data-testid": "diagnostics-sensitivity-parity",
+                "aria-label": "Export sensitivity cache parity diagnostics",
+            },
+            h("div", { class: "panel-head" }, h("h3", { text: "Sensitivity cache parity" }), button),
+        );
+        const result = this.lastSensitivityParity;
+        if (result !== null) {
+            section.append(
+                h("p", {
+                    class: "muted small mono",
+                    role: "status",
+                    "data-testid": "sensitivity-parity-result",
+                    "data-ok": String(result.ok),
+                    text: `Parity: ${result.ok ? "ok" : "mismatch"} · builds +${result.statsDelta.builds} · listenerDelta ${result.listenerDelta}`,
+                }),
+            );
+        } else if (this.sensitivityParityError !== null) {
+            section.append(
+                h("p", {
+                    class: "muted small mono",
+                    role: "status",
+                    "data-testid": "sensitivity-parity-result",
+                    "data-ok": "false",
+                    text: this.sensitivityParityError,
+                }),
+            );
+        }
+        return section;
+    }
+
     private renderContrastDiagnosticsSection(): HTMLElement | null {
         const theme = this.hooks.getTheme?.() ?? null;
         const tokens = this.hooks.getDesignTokens?.() ?? null;
@@ -707,11 +786,19 @@ export class ViewTabsController {
         ];
         const renderDiag = this.hooks.getRenderDiagnostics?.() ?? null;
         const renderDiagStamp = renderDiag ? `${renderDiag.generation}:${renderDiag.timelineMode}` : "";
+        const activeReq = this.hooks.getActiveRequestsSnapshot?.() ?? null;
+        const activeReqProducers = activeReq ? new Set(activeReq.items.map((item) => item.producer)).size : 0;
+        const activeReqMaxGen = activeReq
+            ? activeReq.items.reduce((max, item) => (item.restartGeneration > max ? item.restartGeneration : max), 0)
+            : 0;
+        const activeReqStamp = activeReq
+            ? `${activeReq.storeGeneration}:${activeReq.totalActive}:${activeReqProducers}:${activeReqMaxGen}`
+            : "";
         const cursor = this.hooks.getCursor();
         const statsStamp = this.diagIndexStats
             .map((s) => `${s.id}:${s.builds}/${s.transfers}/${s.reads}/${s.events}/${s.rewinds}`)
             .join(",");
-        const stamp = `${this.findingsVersion}|${this.diag.revision}|${store.synthetic}|${cursor.originNs}|${statsStamp}|${renderDiagStamp}`;
+        const stamp = `${this.findingsVersion}|${this.diag.revision}|${store.synthetic}|${cursor.originNs}|${statsStamp}|${renderDiagStamp}|${activeReqStamp}|${this.sensitivityParityRevision}`;
         if (stamp === this.diagStamp) {
             return;
         }
@@ -740,7 +827,28 @@ export class ViewTabsController {
                   ),
               )
             : null;
+        const activeRequestsSection = activeReq
+            ? h(
+                  "section",
+                  {
+                      id: "diagnostics-active-requests",
+                      class: "panel diagnostics-active-requests-panel",
+                      "data-testid": "diagnostics-active-requests",
+                      "data-active-count": String(activeReq.totalActive),
+                      "data-producer-count": String(activeReqProducers),
+                      "data-store-generation": String(activeReq.storeGeneration),
+                      "data-max-restart-generation": String(activeReqMaxGen),
+                      "aria-label": "Active in-flight requests diagnostics",
+                  },
+                  h("p", {
+                      class: "muted small mono",
+                      role: "status",
+                      text: `Active requests: ${activeReq.totalActive} in-flight · ${activeReqProducers} producer${activeReqProducers === 1 ? "" : "s"} · gen ${activeReq.storeGeneration}${activeReqMaxGen > 0 ? ` · restart #${activeReqMaxGen}` : ""}`,
+                  }),
+              )
+            : null;
         const contrastSection = this.renderContrastDiagnosticsSection();
+        const sensitivityParitySection = this.renderSensitivityParitySection();
         container.replaceChildren(
             ...renderFindingsPanel(this.diag, {
                 relativeTime: (ns) => fmtRelNs(ns - origin),
@@ -750,7 +858,9 @@ export class ViewTabsController {
                 getEvents: () => this.hooks.getStore().events,
             }),
             ...(renderModeSection ? [renderModeSection] : []),
+            ...(activeRequestsSection ? [activeRequestsSection] : []),
             ...(contrastSection ? [contrastSection] : []),
+            ...(sensitivityParitySection ? [sensitivityParitySection] : []),
         );
         this.diagRevision = this.diag.revision;
         if (focused) {

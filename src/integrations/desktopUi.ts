@@ -70,6 +70,8 @@ export class DesktopIntegration {
     private recent: HTMLSelectElement | null = null;
     private recentItems = new Map<string, RecentRecording>();
     private previewEpoch = 0;
+    private passivePreviewEpoch = 0;
+    private openInFlight = 0;
     private recentRequestSerial = 0;
 
     constructor(
@@ -105,9 +107,39 @@ export class DesktopIntegration {
     }
 
     /** Reads a bounded manifest preview for a granted session folder without opening the full event stream. */
-    async previewManifest(grant: RecordingGrant): Promise<RecordingManifestPreview | null> {
+    async previewManifest(
+        grant: RecordingGrant,
+        options?: { passive?: boolean },
+    ): Promise<RecordingManifestPreview | null> {
         if (!this.api.previewRecordingManifest) {
             return null;
+        }
+        if (options?.passive === true) {
+            if (this.openInFlight > 0) {
+                return null;
+            }
+            const baseOpenEpoch = this.previewEpoch;
+            const passiveEpoch = ++this.passivePreviewEpoch;
+            try {
+                const preview = await this.api.previewRecordingManifest(grant);
+                if (
+                    this.openInFlight === 0 &&
+                    baseOpenEpoch === this.previewEpoch &&
+                    passiveEpoch === this.passivePreviewEpoch
+                ) {
+                    this.applyManifestPreview(preview);
+                }
+                return preview;
+            } catch (err) {
+                if (
+                    this.openInFlight === 0 &&
+                    baseOpenEpoch === this.previewEpoch &&
+                    passiveEpoch === this.passivePreviewEpoch
+                ) {
+                    this.setStatus(`manifest preview unavailable: ${errorText(err)}`);
+                }
+                return null;
+            }
         }
         const epoch = ++this.previewEpoch;
         try {
@@ -124,49 +156,28 @@ export class DesktopIntegration {
         }
     }
 
+    /** Previews an available recent folder grant without committing an open or touching open-flow epochs. */
+    async previewRecentFolder(id: string): Promise<RecordingManifestPreview | null> {
+        if (this.openInFlight > 0) {
+            return null;
+        }
+        const item = this.recentItems.get(id);
+        if (!item || item.kind !== "folder" || !item.available) {
+            return null;
+        }
+        return this.previewManifest({ id: item.id, name: item.name, kind: "folder" }, { passive: true });
+    }
+
     /** Load a recording through the native dialog (desktop only). */
     async openNative(folder = false): Promise<void> {
         const epoch = ++this.previewEpoch;
-        if (folder) {
-            this.setStatus("");
-            await this.run(
-                () =>
-                    this.api.openRecordingNative(true, {
-                        onPreview: (p) => {
-                            if (epoch === this.previewEpoch) {
-                                this.applyManifestPreview(p);
-                            }
-                        },
-                    }),
-                false,
-                epoch,
-            );
-            return;
-        }
-        await this.run(() => this.api.openRecordingNative(), true, epoch);
-    }
-
-    async openRecent(id: string): Promise<void> {
-        const epoch = ++this.previewEpoch;
-        if (id === RECENT_CLEAR) {
-            await this.run(
-                async () => {
-                    await this.api.clearRecentRecordings();
-                    return null;
-                },
-                true,
-                epoch,
-            );
-            return;
-        }
-        if (id !== RECENT_PLACEHOLDER) {
-            if (this.recentItems.get(id)?.kind === "file") {
-                await this.run(() => this.api.openRecentRecordingText(id), true, epoch);
-            } else {
+        this.openInFlight += 1;
+        try {
+            if (folder) {
                 this.setStatus("");
                 await this.run(
                     () =>
-                        this.api.openRecentRecordingText(id, {
+                        this.api.openRecordingNative(true, {
                             onPreview: (p) => {
                                 if (epoch === this.previewEpoch) {
                                     this.applyManifestPreview(p);
@@ -176,7 +187,50 @@ export class DesktopIntegration {
                     false,
                     epoch,
                 );
+                return;
             }
+            await this.run(() => this.api.openRecordingNative(), true, epoch);
+        } finally {
+            this.openInFlight -= 1;
+        }
+    }
+
+    async openRecent(id: string): Promise<void> {
+        const epoch = ++this.previewEpoch;
+        this.openInFlight += 1;
+        try {
+            if (id === RECENT_CLEAR) {
+                await this.run(
+                    async () => {
+                        await this.api.clearRecentRecordings();
+                        return null;
+                    },
+                    true,
+                    epoch,
+                );
+                return;
+            }
+            if (id !== RECENT_PLACEHOLDER) {
+                if (this.recentItems.get(id)?.kind === "file") {
+                    await this.run(() => this.api.openRecentRecordingText(id), true, epoch);
+                } else {
+                    this.setStatus("");
+                    await this.run(
+                        () =>
+                            this.api.openRecentRecordingText(id, {
+                                onPreview: (p) => {
+                                    if (epoch === this.previewEpoch) {
+                                        this.applyManifestPreview(p);
+                                    }
+                                },
+                            }),
+                        false,
+                        epoch,
+                    );
+                }
+            }
+        } finally {
+            this.openInFlight -= 1;
         }
     }
 
@@ -224,25 +278,30 @@ export class DesktopIntegration {
             const producers = launchProducers(info);
             if (open) {
                 const epoch = ++this.previewEpoch;
-                if (producers.length > 0) {
-                    // One source at a time: the recording wins over --connect.
-                    this.setStatus([...info.warnings, "--open and --connect both given; opened the recording"].join(" · "));
-                }
-                if (open.kind === "folder") {
-                    await this.run(
-                        () =>
-                            this.api.readGrantText(open, {
-                                onPreview: (p) => {
-                                    if (epoch === this.previewEpoch) {
-                                        this.applyManifestPreview(p);
-                                    }
-                                },
-                            }),
-                        false,
-                        epoch,
-                    );
-                } else {
-                    await this.run(() => this.api.readGrantText(open), false, epoch);
+                this.openInFlight += 1;
+                try {
+                    if (producers.length > 0) {
+                        // One source at a time: the recording wins over --connect.
+                        this.setStatus([...info.warnings, "--open and --connect both given; opened the recording"].join(" · "));
+                    }
+                    if (open.kind === "folder") {
+                        await this.run(
+                            () =>
+                                this.api.readGrantText(open, {
+                                    onPreview: (p) => {
+                                        if (epoch === this.previewEpoch) {
+                                            this.applyManifestPreview(p);
+                                        }
+                                    },
+                                }),
+                            false,
+                            epoch,
+                        );
+                    } else {
+                        await this.run(() => this.api.readGrantText(open), false, epoch);
+                    }
+                } finally {
+                    this.openInFlight -= 1;
                 }
             } else if (producers.length > 0) {
                 this.connectLaunchProducers(producers, info.warnings);
@@ -352,6 +411,14 @@ export class DesktopIntegration {
             recent.value = RECENT_PLACEHOLDER;
             void this.openRecent(id);
         });
+        const previewFocusedRecent = () => {
+            const candidateId = recent.value || recent.dataset.previewRecent || "";
+            if (candidateId && candidateId !== RECENT_PLACEHOLDER && candidateId !== RECENT_CLEAR) {
+                void this.previewRecentFolder(candidateId);
+            }
+        };
+        recent.addEventListener("focus", previewFocusedRecent);
+        recent.addEventListener("pointerenter", previewFocusedRecent);
         this.recent = recent;
 
         const status = this.doc.createElement("span");

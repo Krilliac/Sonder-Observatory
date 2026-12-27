@@ -1,5 +1,6 @@
 import fixtureText from "../../fixtures/synthetic-session.ndjson?raw";
 import { clearExportFilterCache } from "../export/filter";
+import type { ExportSensitivityParityCheck } from "../export/sensitivity";
 import { renderInspector, selectRequestLifecycleForEvent } from "../inspector/inspector";
 import { DIRTY_OVERVIEW_CARDS } from "../ingest/live/frameCoalescer";
 import type { ProducerEndpointInput } from "../ingest/live/manager";
@@ -241,6 +242,8 @@ export class ObservatoryApp {
             getDesignTokens: () => this.designTokens,
             runThemeContrastCheck: () => this.runThemeContrastCheck(),
             getRenderDiagnostics: () => this.developerRenderDiagnostics,
+            getActiveRequestsSnapshot: () => this.activeRequestsSnapshot,
+            runExportSensitivityParityCheck: () => this.runExportSensitivityParityCheck(),
             healthByInstance: () => this.live.healthByInstance(),
             nodeByInstance: () => this.live.nodeByInstance(),
             setHighlighted: (ids) => {
@@ -396,6 +399,14 @@ export class ObservatoryApp {
             return null;
         }
         return this.viewTabs.runContrastCheck();
+    }
+
+    /** Explicit on-demand export sensitivity cache parity check (never called inside hot append/render loops). */
+    async runExportSensitivityParityCheck(): Promise<ExportSensitivityParityCheck> {
+        const { verifyExportSensitivityCacheParity } = await import("../export");
+        const report = verifyExportSensitivityCacheParity(this.store.events);
+        this.viewTabs.setExportSensitivityParityResult(report);
+        return report;
     }
 
     /** Loads recording text as a file source (desktop native open and recent menu). */

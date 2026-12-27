@@ -23,6 +23,8 @@ import {
     parseKvRotation,
     parseLastPrefixCheckpointEvent,
     parseLazyTree2Diagnostics,
+    parsePredictionRepromptEnvelope,
+    parsePredictionRepromptStatus,
     parsePrepackerStatus,
     parsePrepackerStatusEnvelope,
     parseTaskScheduleSummary,
@@ -821,6 +823,17 @@ function inspectEventSensitivity(
             unrecognizedText = true;
         }
         if (
+            !flaggedKnownTextOrTool &&
+            inAttributesTree &&
+            k === "prediction_reprompt_status" &&
+            !isRedacted(v)
+        ) {
+            if (parsePredictionRepromptStatus(v) !== null) {
+                return;
+            }
+            unrecognizedText = true;
+        }
+        if (
             !unrecognizedText &&
             !flaggedKnownTextOrTool &&
             inAttributesTree &&
@@ -900,6 +913,12 @@ function inspectEventSensitivity(
         }
         if (e.event_type === "runtime.acceleration.status" && inAttributesRoot && depth === 0) {
             if (parseAccelerationStatusEnvelope(value) !== null) {
+                return;
+            }
+            unrecognizedText = true;
+        }
+        if (e.event_type === "runtime.prediction_reprompt.status" && inAttributesRoot && depth === 0) {
+            if (parsePredictionRepromptEnvelope(value) !== null) {
                 return;
             }
             unrecognizedText = true;

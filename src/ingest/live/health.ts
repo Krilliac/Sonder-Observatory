@@ -23,10 +23,12 @@ import {
     ACCELERATION_STATUS_SCHEMA,
     IGPU_SCHEDULE_PLAN_PROTOCOL,
     MOE_ROUTING_TELEMETRY_SCHEMA,
+    PREDICTION_REPROMPT_STATUS_SCHEMA,
     TASK_SCHEDULE_SUMMARY_SCHEMA,
     TREE2_BUDGET_SCHEMA,
     TREE2_DRAFT_SCHEMA,
     TREE2_LAZY_PREGATE_SCHEMA,
+    W2_REPACK_BUNDLE_LINK_SCHEMA,
     isLowerSha256Hex,
     parseAccelerationStatus,
     parseAccelerationStatusEnvelope,
@@ -34,7 +36,10 @@ import {
     parseKvRotation,
     parseLastPrefixCheckpointEvent,
     parseLazyTree2Diagnostics,
+    parsePredictionRepromptEnvelope,
+    parsePredictionRepromptStatus,
     parseTaskScheduleSummary,
+    parseW2RepackBundleStatus,
     readDevicePolicy,
     readRichgateSchema,
     readTree2BudgetSchema,
@@ -45,12 +50,14 @@ import {
     type IgpuSchedulePlan,
     type KvRotationDiagnostics,
     type LastPrefixCheckpointEvent,
+    type PredictionRepromptStatus,
     type RichgateSchema,
     type RuntimeAccelerationStatus,
     type TaskScheduleSummary,
     type Tree2BudgetSchema,
     type Tree2DraftSchema,
     type Tree2LazySchema,
+    type W2RepackBundleStatus,
 } from "./diagnosticsSchemas";
 import { readBoundedText } from "./discovery";
 import { endpointPolicyViolation } from "./endpoint";
@@ -67,10 +74,12 @@ export {
     ACCELERATION_STATUS_SCHEMA,
     IGPU_SCHEDULE_PLAN_PROTOCOL,
     MOE_ROUTING_TELEMETRY_SCHEMA,
+    PREDICTION_REPROMPT_STATUS_SCHEMA,
     TASK_SCHEDULE_SUMMARY_SCHEMA,
     TREE2_BUDGET_SCHEMA,
     TREE2_DRAFT_SCHEMA,
     TREE2_LAZY_PREGATE_SCHEMA,
+    W2_REPACK_BUNDLE_LINK_SCHEMA,
     parseAccelerationStatus,
     parseAccelerationStatusEnvelope,
     parseIgpuSchedulePlan,
@@ -78,7 +87,10 @@ export {
     parseLastPrefixCheckpointEvent,
     parseLazyTree2Diagnostics,
     parseNpuWarmup,
+    parsePredictionRepromptEnvelope,
+    parsePredictionRepromptStatus,
     parseTaskScheduleSummary,
+    parseW2RepackBundleStatus,
     readDevicePolicy,
     readRichgateSchema,
     readTree2BudgetSchema,
@@ -93,12 +105,14 @@ export {
     type NpuWarmupErrorCategory,
     type NpuWarmupState,
     type NpuWarmupTarget,
+    type PredictionRepromptStatus,
     type RichgateSchema,
     type RuntimeAccelerationStatus,
     type TaskScheduleSummary,
     type Tree2BudgetSchema,
     type Tree2DraftSchema,
     type Tree2LazySchema,
+    type W2RepackBundleStatus,
 };
 
 export interface HealthCplmDiagnostics {
@@ -400,6 +414,8 @@ export interface ProducerHealth {
     deviceHealth?: HealthDeviceHealthSnapshot;
     /** Optional content-free `sonder.runtime.acceleration_status/1` diagnostic report. */
     accelerationStatus?: RuntimeAccelerationStatus;
+    /** Optional content-free `sonder.runtime.prediction_reprompt_status/1` diagnostic report. */
+    predictionRepromptStatus?: PredictionRepromptStatus;
 }
 
 export interface ProducerNode {
@@ -429,6 +445,8 @@ export interface ProducerNode {
     deviceHealth?: HealthDeviceHealthSnapshot;
     /** Optional content-free `sonder.runtime.acceleration_status/1` diagnostic report. */
     accelerationStatus?: RuntimeAccelerationStatus;
+    /** Optional content-free `sonder.runtime.prediction_reprompt_status/1` diagnostic report. */
+    predictionRepromptStatus?: PredictionRepromptStatus;
 }
 
 export const MAX_HEALTH_BYTES = 64 * 1024;
@@ -1343,6 +1361,10 @@ export function parseHealth(value: unknown): ProducerHealth | null {
     if (accelerationStatus !== null) {
         out.accelerationStatus = accelerationStatus;
     }
+    const predictionRepromptStatus = parsePredictionRepromptStatus(ownProp(value, "prediction_reprompt_status"));
+    if (predictionRepromptStatus !== null) {
+        out.predictionRepromptStatus = predictionRepromptStatus;
+    }
     return out;
 }
 
@@ -1388,6 +1410,7 @@ export function parseNode(value: unknown): ProducerNode | null {
     const igpuSchedulePlan = parseIgpuSchedulePlan(ownProp(value, "igpu_schedule_plan"));
     const deviceHealth = parseDeviceHealthSnapshot(ownProp(value, "device_health"));
     const accelerationStatus = parseAccelerationStatus(ownProp(value, "acceleration_status"));
+    const predictionRepromptStatus = parsePredictionRepromptStatus(ownProp(value, "prediction_reprompt_status"));
     return {
         schema,
         nodeId: boundedText(value.node_id),
@@ -1408,6 +1431,7 @@ export function parseNode(value: unknown): ProducerNode | null {
         ...(igpuSchedulePlan !== null ? { igpuSchedulePlan } : {}),
         ...(deviceHealth !== null ? { deviceHealth } : {}),
         ...(accelerationStatus !== null ? { accelerationStatus } : {}),
+        ...(predictionRepromptStatus !== null ? { predictionRepromptStatus } : {}),
     };
 }
 

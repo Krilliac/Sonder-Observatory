@@ -244,7 +244,7 @@ export function eventCplmTelemetry(event: Pick<ObservatoryEvent, "event_type" | 
     }
     const copyGate = readCopyGate(ownProp(event.attributes, "cplm_copy_gate"));
     const novelLexAlpha = eventNovelLexAlpha(event);
-    const supportTilt = readSupportTilt(ownProp(event.attributes, "cplm_support_tilt"));
+    const supportTilt = eventSupportTilt(event);
     if (copyGate === null && novelLexAlpha === null && supportTilt === null) {
         return null;
     }

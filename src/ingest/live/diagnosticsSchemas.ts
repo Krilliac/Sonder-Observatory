@@ -1458,3 +1458,491 @@ export function parseAccelerationStatusEnvelope(value: unknown): RuntimeAccelera
     }
     return parseAccelerationStatus(value);
 }
+
+/** Closed `sonder.runtime.prediction_reprompt_status/1` diagnostic schema (Wave-15Q). */
+export const PREDICTION_REPROMPT_STATUS_SCHEMA = "sonder.runtime.prediction_reprompt_status/1";
+
+/** Closed `orrery_w2_repack_bundle_link_v1` bundle link schema (Wave-15Q). */
+export const W2_REPACK_BUNDLE_LINK_SCHEMA = "orrery_w2_repack_bundle_link_v1";
+
+export const PREDICTION_REPROMPT_STATUS_KEYS: ReadonlySet<string> = new Set([
+    "schema",
+    "headline",
+    "authorized_scope_ok",
+    "prediction",
+    "kv_prefix_hook",
+    "reprompt_hooks",
+    "w2_bundle",
+]);
+
+const PREDICTION_REPROMPT_PREDICTION_KEYS: ReadonlySet<string> = new Set([
+    "status",
+    "authorized",
+    "p6_passive_enabled",
+    "total_observations",
+    "top1_hits",
+    "top1_misses",
+    "stale_revokes",
+    "hit_rate",
+    "p4_armed",
+    "p4_wilson_lcb",
+]);
+
+const PREDICTION_REPROMPT_PREDICTION_STATUS_VALUES = new Set([
+    "ok",
+    "unauthorized_scope",
+    "unbound",
+    "disabled",
+] as const);
+export type PredictionRepromptPredictionStatus =
+    | "ok"
+    | "unauthorized_scope"
+    | "unbound"
+    | "disabled";
+
+const PREDICTION_REPROMPT_KV_KEYS: ReadonlySet<string> = new Set([
+    "status",
+    "lease_state",
+    "active_generation",
+    "revocations_emitted",
+    "revocations_http_200",
+    "revocations_failed",
+    "last_revoke_generation",
+    "fdr_upper_bound",
+    "scope_sha256_prefix",
+]);
+
+const PREDICTION_REPROMPT_KV_STATUS_VALUES = new Set([
+    "ok",
+    "unauthorized_scope",
+    "unbound",
+    "owner_thread_unavailable",
+] as const);
+export type PredictionRepromptKvStatus =
+    | "ok"
+    | "unauthorized_scope"
+    | "unbound"
+    | "owner_thread_unavailable";
+
+const PREDICTION_REPROMPT_KV_LEASE_STATES = new Set([
+    "pinned",
+    "idle",
+    "revoked",
+    "masked",
+] as const);
+export type PredictionRepromptKvLeaseState = "pinned" | "idle" | "revoked" | "masked";
+
+const PREDICTION_REPROMPT_HOOKS_KEYS: ReadonlySet<string> = new Set([
+    "status",
+    "active_watches",
+    "pending_wakeups",
+    "delivered_wakeups",
+    "expired_watches",
+    "task_dag_nodes",
+    "recipe_count",
+    "dispatched_hooks",
+]);
+
+const PREDICTION_REPROMPT_HOOKS_STATUS_VALUES = new Set([
+    "ok",
+    "unauthorized_scope",
+    "unbound",
+] as const);
+export type PredictionRepromptHooksStatus = "ok" | "unauthorized_scope" | "unbound";
+
+const W2_REPACK_BUNDLE_KEYS: ReadonlySet<string> = new Set([
+    "status",
+    "schema",
+    "format",
+    "blocks",
+    "had32_groups",
+    "wire_bytes",
+    "execution_tier",
+]);
+
+const W2_REPACK_BUNDLE_STATUS_VALUES = new Set([
+    "verified",
+    "unlinked",
+    "invalid",
+    "unconfigured",
+] as const);
+export type W2RepackBundleStatusValue = "verified" | "unlinked" | "invalid" | "unconfigured";
+
+const W2_REPACK_BUNDLE_FORMATS = new Set(["pq2_0", "q4_0"] as const);
+export type W2RepackBundleFormat = "pq2_0" | "q4_0";
+
+const W2_REPACK_BUNDLE_EXECUTION_TIERS = new Set(["CPU_CCD1_AVX2", "IGPU_RDNA2_AUX"] as const);
+export type W2RepackBundleExecutionTier = "CPU_CCD1_AVX2" | "IGPU_RDNA2_AUX";
+
+const MAX_REPROMPT_WATCHES = 64;
+const W2_BUNDLE_IGPU_GROUP_FLOOR = 2048;
+
+export interface W2RepackBundleStatus {
+    status: W2RepackBundleStatusValue;
+    schema: typeof W2_REPACK_BUNDLE_LINK_SCHEMA | null;
+    format: W2RepackBundleFormat | null;
+    blocks: number;
+    had32Groups: number;
+    wireBytes: number;
+    executionTier: W2RepackBundleExecutionTier | null;
+}
+
+export interface PredictionRepromptPredictionView {
+    status: PredictionRepromptPredictionStatus;
+    authorized: boolean;
+    p6PassiveEnabled: boolean;
+    totalObservations: number;
+    top1Hits: number;
+    top1Misses: number;
+    staleRevokes: number;
+    hitRate: number | null;
+    p4Armed: boolean;
+    p4WilsonLcb: number | null;
+}
+
+export interface PredictionRepromptKvHookView {
+    status: PredictionRepromptKvStatus;
+    leaseState: PredictionRepromptKvLeaseState;
+    activeGeneration: number;
+    revocationsEmitted: number;
+    revocationsHttp200: number;
+    revocationsFailed: number;
+    lastRevokeGeneration: number;
+    fdrUpperBound: number | null;
+    scopeSha256Prefix: string | null;
+}
+
+export interface PredictionRepromptHooksView {
+    status: PredictionRepromptHooksStatus;
+    activeWatches: number;
+    pendingWakeups: number;
+    deliveredWakeups: number;
+    expiredWatches: number;
+    taskDagNodes: number;
+    recipeCount: number;
+    dispatchedHooks: number;
+}
+
+export interface PredictionRepromptStatus {
+    schema: typeof PREDICTION_REPROMPT_STATUS_SCHEMA;
+    headline: string;
+    authorizedScopeOk: boolean;
+    prediction: PredictionRepromptPredictionView;
+    kvPrefixHook: PredictionRepromptKvHookView;
+    repromptHooks: PredictionRepromptHooksView;
+    w2Bundle: W2RepackBundleStatus | null;
+}
+
+/**
+ * Closed 7-key validator for deployable `orrery_w2_repack_bundle_link_v1` status.
+ * Rejects Symbol own keys, non-enumerable own keys, missing/extra keys, mismatched
+ * `pq2_0`/`q4_0` group/wire-byte arithmetic, and `IGPU_RDNA2_AUX` below 2,048 groups.
+ */
+export function parseW2RepackBundleStatus(value: unknown): W2RepackBundleStatus | null {
+    if (!isObj(value) || !hasExactClosedEnumerableKeys(value, W2_REPACK_BUNDLE_KEYS)) {
+        return null;
+    }
+    const status = own(value, "status");
+    const rawSchema = own(value, "schema");
+    const rawFormat = own(value, "format");
+    const blocks = nonNegSafeInt(own(value, "blocks"));
+    const had32Groups = nonNegSafeInt(own(value, "had32_groups"));
+    const wireBytes = nonNegSafeInt(own(value, "wire_bytes"));
+    const rawTier = own(value, "execution_tier");
+
+    if (
+        typeof status !== "string" ||
+        !W2_REPACK_BUNDLE_STATUS_VALUES.has(status as W2RepackBundleStatusValue) ||
+        blocks === null ||
+        had32Groups === null ||
+        wireBytes === null
+    ) {
+        return null;
+    }
+    let schema: typeof W2_REPACK_BUNDLE_LINK_SCHEMA | null = null;
+    if (rawSchema !== null) {
+        if (rawSchema !== W2_REPACK_BUNDLE_LINK_SCHEMA) {
+            return null;
+        }
+        schema = W2_REPACK_BUNDLE_LINK_SCHEMA;
+    }
+    let format: W2RepackBundleFormat | null = null;
+    if (rawFormat !== null) {
+        if (typeof rawFormat !== "string" || !W2_REPACK_BUNDLE_FORMATS.has(rawFormat as W2RepackBundleFormat)) {
+            return null;
+        }
+        format = rawFormat as W2RepackBundleFormat;
+    }
+    let executionTier: W2RepackBundleExecutionTier | null = null;
+    if (rawTier !== null) {
+        if (typeof rawTier !== "string" || !W2_REPACK_BUNDLE_EXECUTION_TIERS.has(rawTier as W2RepackBundleExecutionTier)) {
+            return null;
+        }
+        executionTier = rawTier as W2RepackBundleExecutionTier;
+    }
+
+    if (status === "verified") {
+        if (schema !== W2_REPACK_BUNDLE_LINK_SCHEMA || format === null || executionTier === null) {
+            return null;
+        }
+        const expectedGroups = format === "pq2_0" ? blocks * 4 : blocks;
+        const expectedBytes = format === "pq2_0" ? blocks * 34 : blocks * 18;
+        if (
+            !Number.isSafeInteger(expectedGroups) ||
+            !Number.isSafeInteger(expectedBytes) ||
+            had32Groups !== expectedGroups ||
+            wireBytes !== expectedBytes
+        ) {
+            return null;
+        }
+        if (had32Groups < W2_BUNDLE_IGPU_GROUP_FLOOR && executionTier !== "CPU_CCD1_AVX2") {
+            return null;
+        }
+    } else if (had32Groups < W2_BUNDLE_IGPU_GROUP_FLOOR && executionTier === "IGPU_RDNA2_AUX") {
+        return null;
+    }
+
+    return {
+        status: status as W2RepackBundleStatusValue,
+        schema,
+        format,
+        blocks,
+        had32Groups,
+        wireBytes,
+        executionTier,
+    };
+}
+
+/**
+ * Closed validator for content-free `sonder.runtime.prediction_reprompt_status/1` payloads.
+ * Uses `Reflect.ownKeys` + enumerable checks at every object level so Symbol keys,
+ * non-enumerable own keys, missing keys, and extra keys are rejected fail-closed.
+ */
+export function parsePredictionRepromptStatus(value: unknown): PredictionRepromptStatus | null {
+    if (!isObj(value) || !hasExactClosedEnumerableKeys(value, PREDICTION_REPROMPT_STATUS_KEYS)) {
+        return null;
+    }
+    if (own(value, "schema") !== PREDICTION_REPROMPT_STATUS_SCHEMA) {
+        return null;
+    }
+    const headline = own(value, "headline");
+    const authorizedScopeOk = own(value, "authorized_scope_ok");
+    if (!isScrubbedSafeText(headline, MAX_ACCEL_HEADLINE_LEN) || typeof authorizedScopeOk !== "boolean") {
+        return null;
+    }
+
+    const rawPrediction = own(value, "prediction");
+    if (!isObj(rawPrediction) || !hasExactClosedEnumerableKeys(rawPrediction, PREDICTION_REPROMPT_PREDICTION_KEYS)) {
+        return null;
+    }
+    const predStatus = own(rawPrediction, "status");
+    const predAuthorized = own(rawPrediction, "authorized");
+    const predP6Enabled = own(rawPrediction, "p6_passive_enabled");
+    const predTotal = nonNegSafeInt(own(rawPrediction, "total_observations"));
+    const predHits = nonNegSafeInt(own(rawPrediction, "top1_hits"));
+    const predMisses = nonNegSafeInt(own(rawPrediction, "top1_misses"));
+    const predStaleRevokes = nonNegSafeInt(own(rawPrediction, "stale_revokes"));
+    const predHitRate = unitFloatOrNull(own(rawPrediction, "hit_rate"));
+    const predP4Armed = own(rawPrediction, "p4_armed");
+    const predWilsonLcb = unitFloatOrNull(own(rawPrediction, "p4_wilson_lcb"));
+    if (
+        typeof predStatus !== "string" ||
+        !PREDICTION_REPROMPT_PREDICTION_STATUS_VALUES.has(predStatus as PredictionRepromptPredictionStatus) ||
+        typeof predAuthorized !== "boolean" ||
+        predAuthorized !== authorizedScopeOk ||
+        typeof predP6Enabled !== "boolean" ||
+        predTotal === null ||
+        predHits === null ||
+        predMisses === null ||
+        predStaleRevokes === null ||
+        predHits > predTotal ||
+        predMisses > predTotal - predHits ||
+        !predHitRate.ok ||
+        typeof predP4Armed !== "boolean" ||
+        !predWilsonLcb.ok
+    ) {
+        return null;
+    }
+    if (predTotal === 0 ? predHitRate.value !== null : predHitRate.value === null) {
+        return null;
+    }
+
+    const rawKv = own(value, "kv_prefix_hook");
+    if (!isObj(rawKv) || !hasExactClosedEnumerableKeys(rawKv, PREDICTION_REPROMPT_KV_KEYS)) {
+        return null;
+    }
+    const kvStatus = own(rawKv, "status");
+    const kvLeaseState = own(rawKv, "lease_state");
+    const kvActiveGen = nonNegSafeInt(own(rawKv, "active_generation"));
+    const kvEmitted = nonNegSafeInt(own(rawKv, "revocations_emitted"));
+    const kvHttp200 = nonNegSafeInt(own(rawKv, "revocations_http_200"));
+    const kvFailed = nonNegSafeInt(own(rawKv, "revocations_failed"));
+    const kvLastRevokeGen = nonNegSafeInt(own(rawKv, "last_revoke_generation"));
+    const kvFdr = unitFloatOrNull(own(rawKv, "fdr_upper_bound"));
+    const rawScopePrefix = own(rawKv, "scope_sha256_prefix");
+    if (
+        typeof kvStatus !== "string" ||
+        !PREDICTION_REPROMPT_KV_STATUS_VALUES.has(kvStatus as PredictionRepromptKvStatus) ||
+        typeof kvLeaseState !== "string" ||
+        !PREDICTION_REPROMPT_KV_LEASE_STATES.has(kvLeaseState as PredictionRepromptKvLeaseState) ||
+        (authorizedScopeOk ? kvLeaseState === "masked" : kvLeaseState !== "masked") ||
+        kvActiveGen === null ||
+        kvEmitted === null ||
+        kvHttp200 === null ||
+        kvFailed === null ||
+        kvLastRevokeGen === null ||
+        kvHttp200 > kvEmitted ||
+        kvFailed > kvEmitted - kvHttp200 ||
+        (kvEmitted === 0 ? kvLastRevokeGen !== 0 : kvLastRevokeGen < 1) ||
+        !kvFdr.ok
+    ) {
+        return null;
+    }
+    if (rawScopePrefix !== null && (typeof rawScopePrefix !== "string" || !LOWER_HEX_12_RE.test(rawScopePrefix))) {
+        return null;
+    }
+    if (
+        predWilsonLcb.value !== null &&
+        kvFdr.value !== null &&
+        Math.abs(predWilsonLcb.value + kvFdr.value - 1) > 1e-6
+    ) {
+        return null;
+    }
+
+    const rawHooks = own(value, "reprompt_hooks");
+    if (!isObj(rawHooks) || !hasExactClosedEnumerableKeys(rawHooks, PREDICTION_REPROMPT_HOOKS_KEYS)) {
+        return null;
+    }
+    const rhStatus = own(rawHooks, "status");
+    const rhActiveWatches = nonNegSafeInt(own(rawHooks, "active_watches"));
+    const rhPendingWakeups = nonNegSafeInt(own(rawHooks, "pending_wakeups"));
+    const rhDeliveredWakeups = nonNegSafeInt(own(rawHooks, "delivered_wakeups"));
+    const rhExpiredWatches = nonNegSafeInt(own(rawHooks, "expired_watches"));
+    const rhTaskDagNodes = nonNegSafeInt(own(rawHooks, "task_dag_nodes"));
+    const rhRecipeCount = nonNegSafeInt(own(rawHooks, "recipe_count"));
+    const rhDispatchedHooks = nonNegSafeInt(own(rawHooks, "dispatched_hooks"));
+    if (
+        typeof rhStatus !== "string" ||
+        !PREDICTION_REPROMPT_HOOKS_STATUS_VALUES.has(rhStatus as PredictionRepromptHooksStatus) ||
+        rhActiveWatches === null ||
+        rhActiveWatches > MAX_REPROMPT_WATCHES ||
+        rhPendingWakeups === null ||
+        rhPendingWakeups > MAX_REPROMPT_WATCHES ||
+        rhDeliveredWakeups === null ||
+        rhExpiredWatches === null ||
+        rhTaskDagNodes === null ||
+        rhRecipeCount === null ||
+        rhDispatchedHooks === null
+    ) {
+        return null;
+    }
+
+    if (authorizedScopeOk) {
+        if (
+            predStatus === "unauthorized_scope" ||
+            kvStatus === "unauthorized_scope" ||
+            rhStatus === "unauthorized_scope"
+        ) {
+            return null;
+        }
+    } else {
+        if (
+            predStatus !== "unauthorized_scope" ||
+            predP6Enabled !== false ||
+            predTotal !== 0 ||
+            predHits !== 0 ||
+            predMisses !== 0 ||
+            predStaleRevokes !== 0 ||
+            predHitRate.value !== null ||
+            predP4Armed !== false ||
+            predWilsonLcb.value !== null ||
+            kvStatus !== "unauthorized_scope" ||
+            kvLeaseState !== "masked" ||
+            kvActiveGen !== 0 ||
+            kvEmitted !== 0 ||
+            kvHttp200 !== 0 ||
+            kvFailed !== 0 ||
+            kvLastRevokeGen !== 0 ||
+            kvFdr.value !== null ||
+            rawScopePrefix !== null ||
+            rhStatus !== "unauthorized_scope" ||
+            rhActiveWatches !== 0 ||
+            rhPendingWakeups !== 0 ||
+            rhDeliveredWakeups !== 0 ||
+            rhExpiredWatches !== 0 ||
+            rhTaskDagNodes !== 0 ||
+            rhRecipeCount !== 0 ||
+            rhDispatchedHooks !== 0
+        ) {
+            return null;
+        }
+    }
+
+    const rawW2Bundle = own(value, "w2_bundle");
+    let w2Bundle: W2RepackBundleStatus | null = null;
+    if (rawW2Bundle !== null) {
+        w2Bundle = parseW2RepackBundleStatus(rawW2Bundle);
+        if (w2Bundle === null) {
+            return null;
+        }
+    }
+
+    return {
+        schema: PREDICTION_REPROMPT_STATUS_SCHEMA,
+        headline,
+        authorizedScopeOk,
+        prediction: {
+            status: predStatus as PredictionRepromptPredictionStatus,
+            authorized: predAuthorized,
+            p6PassiveEnabled: predP6Enabled,
+            totalObservations: predTotal,
+            top1Hits: predHits,
+            top1Misses: predMisses,
+            staleRevokes: predStaleRevokes,
+            hitRate: predHitRate.value,
+            p4Armed: predP4Armed,
+            p4WilsonLcb: predWilsonLcb.value,
+        },
+        kvPrefixHook: {
+            status: kvStatus as PredictionRepromptKvStatus,
+            leaseState: kvLeaseState as PredictionRepromptKvLeaseState,
+            activeGeneration: kvActiveGen,
+            revocationsEmitted: kvEmitted,
+            revocationsHttp200: kvHttp200,
+            revocationsFailed: kvFailed,
+            lastRevokeGeneration: kvLastRevokeGen,
+            fdrUpperBound: kvFdr.value,
+            scopeSha256Prefix: rawScopePrefix,
+        },
+        repromptHooks: {
+            status: rhStatus as PredictionRepromptHooksStatus,
+            activeWatches: rhActiveWatches,
+            pendingWakeups: rhPendingWakeups,
+            deliveredWakeups: rhDeliveredWakeups,
+            expiredWatches: rhExpiredWatches,
+            taskDagNodes: rhTaskDagNodes,
+            recipeCount: rhRecipeCount,
+            dispatchedHooks: rhDispatchedHooks,
+        },
+        w2Bundle,
+    };
+}
+
+/**
+ * Validates `runtime.prediction_reprompt.status` attributes in either wrapped form
+ * (`{ prediction_reprompt_status: {...7 fields...} }`) or flat 7-field attributes.
+ */
+export function parsePredictionRepromptEnvelope(value: unknown): PredictionRepromptStatus | null {
+    if (!isObj(value)) {
+        return null;
+    }
+    const keys = Reflect.ownKeys(value);
+    if (
+        keys.length === 1 &&
+        keys[0] === "prediction_reprompt_status" &&
+        Object.prototype.propertyIsEnumerable.call(value, "prediction_reprompt_status")
+    ) {
+        return parsePredictionRepromptStatus(own(value, "prediction_reprompt_status"));
+    }
+    return parsePredictionRepromptStatus(value);
+}

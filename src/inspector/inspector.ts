@@ -10,6 +10,7 @@ import {
     eventCplmExtendedTelemetry,
     eventCplmTelemetry,
     eventNovelLexAlpha,
+    eventSupportTilt,
     fmtCompactBytes,
     formatCopyGateText,
     formatCplmLexFormatText,
@@ -292,16 +293,17 @@ export function renderInspector(
                 ),
             );
         }
-        if (cplm.supportTilt !== null) {
-            const norm = normalizeTilt(cplm.supportTilt);
+        const supportTilt = eventSupportTilt(event) ?? cplm.supportTilt;
+        if (supportTilt !== null) {
+            const norm = normalizeTilt(supportTilt);
             cplmItems.push(
                 h("dt", { "data-testid": "token-support-tilt-label", text: "cplm_support_tilt" }),
                 h(
                     "dd",
                     { class: "cplm-dd", "data-testid": "token-support-tilt-row" },
-                    h("span", { class: "mono cplm-val", text: norm.signed }),
-                    cplmTiltMeter(cplm.supportTilt),
-                    h("span", { class: "cplm-detail muted", text: formatSupportTiltText(cplm.supportTilt) }),
+                    h("span", { class: "mono cplm-val", "data-testid": "inspector-cplm-tilt", text: norm.signed }),
+                    cplmTiltMeter(supportTilt),
+                    h("span", { class: "cplm-detail muted", text: formatSupportTiltText(supportTilt) }),
                 ),
             );
         }

@@ -30,6 +30,8 @@ import {
     parseAccelerationStatusEnvelope,
     parseIgpuSchedulePlan,
     parseIgpuSchedulePlanEnvelope,
+    parsePredictionRepromptEnvelope,
+    parsePredictionRepromptStatus,
     parsePrepackerStatus,
     parsePrepackerStatusEnvelope,
     parseTaskScheduleSummary,
@@ -843,6 +845,17 @@ export class LiveIngestClient {
             }
             if (Object.hasOwn(ev.attributes, "acceleration_status") && parseAccelerationStatus(ev.attributes.acceleration_status) === null) {
                 this.reject({ line, reason: "invalid acceleration_status attribute (closed schema required)", raw });
+                continue;
+            }
+            if (ev.event_type === "runtime.prediction_reprompt.status" && parsePredictionRepromptEnvelope(ev.attributes) === null) {
+                this.reject({ line, reason: "invalid runtime.prediction_reprompt.status attributes (closed schema required)", raw });
+                continue;
+            }
+            if (
+                Object.hasOwn(ev.attributes, "prediction_reprompt_status") &&
+                parsePredictionRepromptStatus(ev.attributes.prediction_reprompt_status) === null
+            ) {
+                this.reject({ line, reason: "invalid prediction_reprompt_status attribute (closed schema required)", raw });
                 continue;
             }
             yield { event: ev, rawChars: !adapter && values.length === 1 ? raw.length : 0 };
