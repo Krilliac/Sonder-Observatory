@@ -1,5 +1,5 @@
 import fixtureText from "../../fixtures/synthetic-session.ndjson?raw";
-import { clearExportFilterCache } from "../export/filter";
+import { clearExportFilterCache, hasExportFilterCache } from "../export/filter";
 import type { ExportSensitivityParityCheck } from "../export/sensitivity";
 import { renderInspector, selectRequestLifecycleForEvent } from "../inspector/inspector";
 import { DIRTY_OVERVIEW_CARDS } from "../ingest/live/frameCoalescer";
@@ -10,7 +10,8 @@ import type { EventFilterClass } from "../query/eventFilterIndex";
 import { isPrefillDecodeEvent } from "../query/prefillDecode";
 import { executionRouteAt } from "../query/executionRouteIndex";
 import type { Metrics } from "../query/metrics";
-import { metricsAt } from "../query/metricsIndex";
+import { metricsAt, verifyTokenMetricsParity, type TokenMetricsParityResult } from "../query/metricsIndex";
+import { xray3dPreparationStats } from "../query/xray3dScrubIndex";
 import { prefillDecodeCardAt } from "../query/prefillDecodeIndex";
 import { stripSeries } from "../query/series";
 import { ReplayCursor } from "../replay/controller";
@@ -243,7 +244,10 @@ export class ObservatoryApp {
             runThemeContrastCheck: () => this.runThemeContrastCheck(),
             getRenderDiagnostics: () => this.developerRenderDiagnostics,
             getActiveRequestsSnapshot: () => this.activeRequestsSnapshot,
+            getXray3dPrepStats: () => this.developerXray3dPrepStats,
+            getExportFilterCacheWarm: () => this.exportFilterCacheWarm,
             runExportSensitivityParityCheck: () => this.runExportSensitivityParityCheck(),
+            runTokenMetricsParityCheck: () => this.runTokenMetricsParityCheck(),
             healthByInstance: () => this.live.healthByInstance(),
             nodeByInstance: () => this.live.nodeByInstance(),
             setHighlighted: (ids) => {
@@ -393,6 +397,16 @@ export class ObservatoryApp {
         return this.activeRequestsState;
     }
 
+    /** True while the shared export filter cache holds a warm backing array or snapshot. */
+    get exportFilterCacheWarm(): boolean {
+        return hasExportFilterCache();
+    }
+
+    /** Read-only snapshot of 3D Memory scrub preparation counters. */
+    get developerXray3dPrepStats(): Readonly<typeof xray3dPreparationStats> {
+        return { ...xray3dPreparationStats };
+    }
+
     /** Explicit on-demand WCAG contrast check for the active theme (never called inside hot render loops). */
     runThemeContrastCheck(): ThemeContrastReport | null {
         if (!this.theme || !this.designTokens) {
@@ -406,6 +420,13 @@ export class ObservatoryApp {
         const { verifyExportSensitivityCacheParity } = await import("../export");
         const report = verifyExportSensitivityCacheParity(this.store.events);
         this.viewTabs.setExportSensitivityParityResult(report);
+        return report;
+    }
+
+    /** Explicit on-demand token metrics parity check (never called inside hot append/render loops). */
+    runTokenMetricsParityCheck(): TokenMetricsParityResult {
+        const report = verifyTokenMetricsParity(this.store.events);
+        this.viewTabs.setTokenMetricsParityResult(report);
         return report;
     }
 

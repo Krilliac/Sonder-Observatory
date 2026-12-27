@@ -959,6 +959,12 @@ export class SharedPrefixStreamState {
     }
 
     resetModelById(attributes: unknown): void {
+        if (!isPlainRecord(attributes)) {
+            return;
+        }
+        if (this.modelIdOf(attributes) === null && this.modelNameOf(attributes) === null) {
+            return;
+        }
         this.configureModel(attributes);
     }
 
@@ -984,6 +990,12 @@ export class SharedPrefixStreamState {
     /** Ingests one event; returns true when active shared-prefix telemetry was observed. */
     note(event: ObservatoryEvent): boolean {
         const t = event.event_type;
+        if (t === "model.unloaded" || t === "kv.model.reset") {
+            if (isPlainRecord(event.attributes)) {
+                this.resetModelById(event.attributes);
+            }
+            return false;
+        }
         if (!isSharedPrefixEventType(t) || !isPlainRecord(event.attributes)) {
             return false;
         }
@@ -1384,7 +1396,7 @@ class SharedPrefixSummaryIndex {
         const isKv = isSharedPrefixEventType(t);
         const token = eventCplmTelemetry(event);
         const extended = eventCplmExtendedTelemetry(event);
-        if (!isKv && token === null && extended === null && t !== "model.unload") {
+        if (!isKv && token === null && extended === null && t !== "model.unload" && t !== "model.unloaded") {
             return;
         }
         const key = keys.stream(event);
@@ -1392,6 +1404,12 @@ class SharedPrefixSummaryIndex {
         if (t === "model.unload") {
             const rawModel = isPlainRecord(event.attributes) ? ownProp(event.attributes, "model") : undefined;
             entry?.state?.unloadModelByName(typeof rawModel === "string" && rawModel.length > 0 ? rawModel : null);
+            return;
+        }
+        if (t === "model.unloaded" || t === "kv.model.reset") {
+            if (isPlainRecord(event.attributes)) {
+                entry?.state?.resetModelById(event.attributes);
+            }
             return;
         }
         if (entry === undefined) {

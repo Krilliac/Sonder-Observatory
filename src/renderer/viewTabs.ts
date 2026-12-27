@@ -12,6 +12,7 @@ import type { HealthBackend, HealthScheduler, ProducerNode } from "../ingest/liv
 import type { ObservatoryEvent } from "../protocol/events";
 import { readRegisteredIndexStats } from "../query/indexStatsRegistry";
 import { prefillDecodeIndexStats } from "../query/prefillDecodeIndex";
+import type { TokenMetricsParityResult } from "../query/metricsIndex";
 import { sharedPrefixIndexStats } from "../query/sharedPrefix";
 import type { ReplayCursor } from "../replay/controller";
 import type { SessionStore } from "../replay/session";
@@ -51,7 +52,15 @@ export interface ViewTabsHooks {
     runThemeContrastCheck?(): ThemeContrastReport | null;
     getRenderDiagnostics?(): { readonly generation: number; readonly timelineMode: string };
     getActiveRequestsSnapshot?(): ActiveRequestsSnapshot;
+    getXray3dPrepStats?(): {
+        readonly preparedViews: number;
+        readonly readyHits: number;
+        readonly sparseBuilds: number;
+        readonly cappedHistories: number;
+    };
+    getExportFilterCacheWarm?(): boolean;
     runExportSensitivityParityCheck?(): Promise<ExportSensitivityParityCheck> | ExportSensitivityParityCheck;
+    runTokenMetricsParityCheck?(): Promise<TokenMetricsParityResult> | TokenMetricsParityResult;
     healthByInstance(): { map: Map<string, readonly HealthBackend[]>; levels: Map<string, string>; schedulers?: Map<string, HealthScheduler>; stamp: string };
     /** Optional instance-keyed `/v1/sonder/node` lookup rejecting stale node documents on rollover. */
     nodeByInstance?(): { map: Map<string, ProducerNode>; stamp: string };
@@ -119,6 +128,9 @@ export class ViewTabsController {
     private lastSensitivityParity: ExportSensitivityParityCheck | null = null;
     private sensitivityParityError: string | null = null;
     private sensitivityParityRevision = 0;
+    private lastTokenMetricsParity: TokenMetricsParityResult | null = null;
+    private tokenMetricsParityError: string | null = null;
+    private tokenMetricsParityRevision = 0;
     /**
      * Session comparison tab (src/compare); the current session feeds it,
      * throttled while live. Loaded on first use (it and src/export are split
@@ -541,6 +553,80 @@ export class ViewTabsController {
         this.renderDiagnostics();
     }
 
+    /** Stores an on-demand token metrics parity check result and refreshes Diagnostics if visible. */
+    setTokenMetricsParityResult(report: TokenMetricsParityResult): void {
+        this.lastTokenMetricsParity = report;
+        this.tokenMetricsParityError = null;
+        this.tokenMetricsParityRevision += 1;
+        this.diagStamp = "";
+        this.renderDiagnostics();
+    }
+
+    private renderTokenMetricsParitySection(): HTMLElement | null {
+        const runParity = this.hooks.runTokenMetricsParityCheck;
+        if (!runParity) {
+            return null;
+        }
+        const button = h("button", {
+            type: "button",
+            class: "small",
+            text: "Verify token metrics parity",
+            "data-focus-key": "token-metrics-parity-check",
+            "data-testid": "token-metrics-parity-check-btn",
+        });
+        button.addEventListener("click", () => {
+            void Promise.resolve()
+                .then(() => runParity())
+                .then((report) => {
+                    if (this.lastTokenMetricsParity !== report || this.tokenMetricsParityError !== null) {
+                        this.setTokenMetricsParityResult(report);
+                    }
+                })
+                .catch(() => {
+                    this.lastTokenMetricsParity = null;
+                    this.tokenMetricsParityError = "Token parity: unavailable (check failed)";
+                    this.tokenMetricsParityRevision += 1;
+                    this.diagStamp = "";
+                    this.renderDiagnostics();
+                });
+        });
+        const section = h(
+            "section",
+            {
+                id: "diagnostics-token-metrics-parity",
+                class: "panel diagnostics-token-metrics-parity-panel",
+                "data-testid": "diagnostics-token-metrics-parity",
+                "aria-label": "Token metrics parity diagnostics",
+            },
+            h("div", { class: "panel-head" }, h("h3", { text: "Token metrics parity" }), button),
+        );
+        const result = this.lastTokenMetricsParity;
+        if (result !== null) {
+            const mismatchText =
+                result.mismatchedFields.length > 0 ? ` · mismatched: ${result.mismatchedFields.join(",")}` : "";
+            section.append(
+                h("p", {
+                    class: "muted small mono",
+                    role: "status",
+                    "data-testid": "token-metrics-parity-result",
+                    "data-ok": String(result.ok),
+                    text: `Token parity: ${result.ok ? "ok" : "mismatch"} · ${result.eventCount} events${mismatchText}`,
+                }),
+            );
+        } else if (this.tokenMetricsParityError !== null) {
+            section.append(
+                h("p", {
+                    class: "muted small mono",
+                    role: "status",
+                    "data-testid": "token-metrics-parity-result",
+                    "data-ok": "false",
+                    text: this.tokenMetricsParityError,
+                }),
+            );
+        }
+        return section;
+    }
+
     private renderSensitivityParitySection(): HTMLElement | null {
         const runParity = this.hooks.runExportSensitivityParityCheck;
         if (!runParity) {
@@ -794,11 +880,17 @@ export class ViewTabsController {
         const activeReqStamp = activeReq
             ? `${activeReq.storeGeneration}:${activeReq.totalActive}:${activeReqProducers}:${activeReqMaxGen}`
             : "";
+        const xray3dPrep = this.hooks.getXray3dPrepStats?.() ?? null;
+        const xray3dPrepStamp = xray3dPrep
+            ? `${xray3dPrep.preparedViews}:${xray3dPrep.readyHits}:${xray3dPrep.sparseBuilds}:${xray3dPrep.cappedHistories}`
+            : "";
+        const exportCacheWarm = this.hooks.getExportFilterCacheWarm?.() ?? null;
+        const exportCacheStamp = exportCacheWarm === null ? "" : String(exportCacheWarm);
         const cursor = this.hooks.getCursor();
         const statsStamp = this.diagIndexStats
             .map((s) => `${s.id}:${s.builds}/${s.transfers}/${s.reads}/${s.events}/${s.rewinds}`)
             .join(",");
-        const stamp = `${this.findingsVersion}|${this.diag.revision}|${store.synthetic}|${cursor.originNs}|${statsStamp}|${renderDiagStamp}|${activeReqStamp}|${this.sensitivityParityRevision}`;
+        const stamp = `${this.findingsVersion}|${this.diag.revision}|${store.synthetic}|${cursor.originNs}|${statsStamp}|${renderDiagStamp}|${activeReqStamp}|${xray3dPrepStamp}|${exportCacheStamp}|${this.sensitivityParityRevision}|${this.tokenMetricsParityRevision}`;
         if (stamp === this.diagStamp) {
             return;
         }
@@ -849,6 +941,28 @@ export class ViewTabsController {
             : null;
         const contrastSection = this.renderContrastDiagnosticsSection();
         const sensitivityParitySection = this.renderSensitivityParitySection();
+        const tokenMetricsParitySection = this.renderTokenMetricsParitySection();
+        const xray3dPrepSection = xray3dPrep
+            ? h(
+                  "section",
+                  {
+                      id: "diagnostics-xray3d-prep",
+                      class: "panel diagnostics-xray3d-prep-panel",
+                      "data-testid": "diagnostics-xray3d-prep",
+                      "data-prepared-views": String(xray3dPrep.preparedViews),
+                      "data-ready-hits": String(xray3dPrep.readyHits),
+                      "data-sparse-builds": String(xray3dPrep.sparseBuilds),
+                      "data-capped-histories": String(xray3dPrep.cappedHistories),
+                      ...(exportCacheWarm !== null ? { "data-export-filter-cache-warm": String(exportCacheWarm) } : {}),
+                      "aria-label": "3D Memory scrub preparation diagnostics",
+                  },
+                  h("p", {
+                      class: "muted small mono",
+                      role: "status",
+                      text: `3D Memory prep: ${xray3dPrep.preparedViews} prepared · ${xray3dPrep.readyHits} hits · ${xray3dPrep.sparseBuilds} sparse · ${xray3dPrep.cappedHistories} capped${exportCacheWarm !== null ? ` · export cache ${exportCacheWarm ? "warm" : "cold"}` : ""}`,
+                  }),
+              )
+            : null;
         container.replaceChildren(
             ...renderFindingsPanel(this.diag, {
                 relativeTime: (ns) => fmtRelNs(ns - origin),
@@ -859,8 +973,10 @@ export class ViewTabsController {
             }),
             ...(renderModeSection ? [renderModeSection] : []),
             ...(activeRequestsSection ? [activeRequestsSection] : []),
+            ...(xray3dPrepSection ? [xray3dPrepSection] : []),
             ...(contrastSection ? [contrastSection] : []),
             ...(sensitivityParitySection ? [sensitivityParitySection] : []),
+            ...(tokenMetricsParitySection ? [tokenMetricsParitySection] : []),
         );
         this.diagRevision = this.diag.revision;
         if (focused) {

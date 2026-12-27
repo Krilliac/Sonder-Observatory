@@ -30,12 +30,16 @@ import {
     parseAccelerationStatusEnvelope,
     parseIgpuSchedulePlan,
     parseIgpuSchedulePlanEnvelope,
+    parseKvHintInspectReceipt,
+    parseKvHintInspectReceiptEnvelope,
     parsePredictionRepromptEnvelope,
     parsePredictionRepromptStatus,
     parsePrepackerStatus,
     parsePrepackerStatusEnvelope,
     parseTaskScheduleSummary,
     parseTaskScheduleSummaryEnvelope,
+    parseW2RepackPlanReceipt,
+    parseW2RepackPlanReceiptEnvelope,
 } from "./diagnosticsSchemas";
 import { classifyProducerUrl, fetchDiscovery, selectStream } from "./discovery";
 import { resolveEndpoint, type LiveEndpoint, type TransportKind, type TransportPreference } from "./endpoint";
@@ -856,6 +860,30 @@ export class LiveIngestClient {
                 parsePredictionRepromptStatus(ev.attributes.prediction_reprompt_status) === null
             ) {
                 this.reject({ line, reason: "invalid prediction_reprompt_status attribute (closed schema required)", raw });
+                continue;
+            }
+            if (ev.event_type === "kv.prefix.inspect" && parseKvHintInspectReceiptEnvelope(ev.attributes) === null) {
+                this.reject({ line, reason: "invalid kv.prefix.inspect attributes (closed schema required)", raw });
+                continue;
+            }
+            if (
+                ev.event_type !== "runtime.prediction_reprompt.status" &&
+                Object.hasOwn(ev.attributes, "kv_hint_inspect") &&
+                parseKvHintInspectReceipt(ev.attributes.kv_hint_inspect) === null
+            ) {
+                this.reject({ line, reason: "invalid kv_hint_inspect attribute (closed schema required)", raw });
+                continue;
+            }
+            if (ev.event_type === "w2.repack.plan" && parseW2RepackPlanReceiptEnvelope(ev.attributes) === null) {
+                this.reject({ line, reason: "invalid w2.repack.plan attributes (closed schema required)", raw });
+                continue;
+            }
+            if (
+                ev.event_type !== "runtime.prediction_reprompt.status" &&
+                Object.hasOwn(ev.attributes, "w2_tier_plan") &&
+                parseW2RepackPlanReceipt(ev.attributes.w2_tier_plan) === null
+            ) {
+                this.reject({ line, reason: "invalid w2_tier_plan attribute (closed schema required)", raw });
                 continue;
             }
             yield { event: ev, rawChars: !adapter && values.length === 1 ? raw.length : 0 };

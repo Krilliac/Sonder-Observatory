@@ -218,6 +218,22 @@ function hasExactClosedEnumerableKeys(value: Record<string, unknown>, allowed: R
     return true;
 }
 
+function hasClosedEnumerableKeysWithOptional(
+    value: Record<string, unknown>,
+    required: ReadonlySet<string>,
+    allowed: ReadonlySet<string>,
+): boolean {
+    if (!hasOnlyClosedEnumerableKeys(value, allowed)) {
+        return false;
+    }
+    for (const key of required) {
+        if (!Object.hasOwn(value, key)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /**
  * Closed-key validator for SI `lazy_tree2` conservation-sum counters.
  * Rejects Symbol keys, non-enumerable own keys, unknown keys, negative or
@@ -881,6 +897,12 @@ const ACCEL_SI_KEYS: ReadonlySet<string> = new Set([
     "speculative_distribution",
 ]);
 
+const ACCEL_SI_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+    ...ACCEL_SI_KEYS,
+    "kv_hint_inspect",
+    "w2_tier_plan",
+]);
+
 const ACCEL_SI_W2_REPACK_KEYS: ReadonlySet<string> = new Set([
     "calls",
     "pq2_groups",
@@ -915,16 +937,17 @@ const RAW_URL_RE = /\b(?:https?|ftp|file|ssh|ws|wss):\/\//i;
 const WINDOWS_DRIVE_PATH_RE = /[A-Za-z]:[\\/]/;
 const POSIX_THREE_SEG_PATH_RE = /(?:^|[^A-Za-z0-9_])\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+/;
 const ACCEL_SECRET_PATTERNS: readonly RegExp[] = [
-    /\bBearer\s+(?!\[redacted\])[A-Za-z0-9._~+/=-]{8,}/i,
-    /\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}\b/,
+    /(?<![A-Za-z0-9])Bearer\s+(?!\[redacted\])[A-Za-z0-9._~+/=-]{8,}/i,
+    /(?<![A-Za-z0-9])Basic\s+[A-Za-z0-9+/]{12,}={0,2}/,
     /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
-    /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b/,
-    /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/,
-    /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
-    /\bAIza[0-9A-Za-z_-]{30,}\b/,
-    /\bAKIA[0-9A-Z]{16}\b/,
-    /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/,
-    /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
+    /(?<![A-Za-z0-9])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}/i,
+    /(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/i,
+    /(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}/i,
+    /(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{20,}/i,
+    /(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{30,}/i,
+    /(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}/i,
+    /(?<![A-Za-z0-9])xox[baprs]-[0-9A-Za-z-]{10,}/i,
+    /(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
 ];
 // eslint-disable-next-line no-control-regex
 const UNSAFE_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
@@ -1052,6 +1075,8 @@ export interface AccelerationSonderInferenceStatus {
     w2Repack: AccelerationSiW2Repack | null;
     cplm: AccelerationSiCplm | null;
     speculativeDistribution: AccelerationSiSpeculativeDistribution | null;
+    kvHintInspect: KvHintInspectReceipt | null;
+    w2TierPlan: W2RepackPlanReceipt | null;
 }
 
 export interface RuntimeAccelerationStatus {
@@ -1362,7 +1387,7 @@ export function parseAccelerationStatus(value: unknown): RuntimeAccelerationStat
     }
 
     const rawSi = own(value, "sonder_inference");
-    if (!isObj(rawSi) || !hasExactClosedEnumerableKeys(rawSi, ACCEL_SI_KEYS)) {
+    if (!isObj(rawSi) || !hasClosedEnumerableKeysWithOptional(rawSi, ACCEL_SI_KEYS, ACCEL_SI_ALLOWED_KEYS)) {
         return null;
     }
     const siAvailable = own(rawSi, "available");
@@ -1391,6 +1416,29 @@ export function parseAccelerationStatus(value: unknown): RuntimeAccelerationStat
         siSpec = parseAccelSiSpecDist(rawSiSpec);
         if (siSpec === null) {
             return null;
+        }
+    }
+    let siKvHintInspect: KvHintInspectReceipt | null = null;
+    if (Object.hasOwn(rawSi, "kv_hint_inspect")) {
+        const rawKvHint = own(rawSi, "kv_hint_inspect");
+        if (rawKvHint !== null) {
+            if (!pwAuth) {
+                return null;
+            }
+            siKvHintInspect = parseKvHintInspectReceipt(rawKvHint);
+            if (siKvHintInspect === null) {
+                return null;
+            }
+        }
+    }
+    let siW2TierPlan: W2RepackPlanReceipt | null = null;
+    if (Object.hasOwn(rawSi, "w2_tier_plan")) {
+        const rawW2Plan = own(rawSi, "w2_tier_plan");
+        if (rawW2Plan !== null) {
+            siW2TierPlan = parseW2RepackPlanReceipt(rawW2Plan);
+            if (siW2TierPlan === null) {
+                return null;
+            }
         }
     }
 
@@ -1434,6 +1482,8 @@ export function parseAccelerationStatus(value: unknown): RuntimeAccelerationStat
             w2Repack: siW2,
             cplm: siCplm,
             speculativeDistribution: siSpec,
+            kvHintInspect: siKvHintInspect,
+            w2TierPlan: siW2TierPlan,
         },
         npuDiagnostics,
         poolCapabilities,
@@ -1473,6 +1523,12 @@ export const PREDICTION_REPROMPT_STATUS_KEYS: ReadonlySet<string> = new Set([
     "kv_prefix_hook",
     "reprompt_hooks",
     "w2_bundle",
+]);
+
+const PREDICTION_REPROMPT_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+    ...PREDICTION_REPROMPT_STATUS_KEYS,
+    "kv_hint_inspect",
+    "w2_tier_plan",
 ]);
 
 const PREDICTION_REPROMPT_PREDICTION_KEYS: ReadonlySet<string> = new Set([
@@ -1623,6 +1679,270 @@ export interface PredictionRepromptHooksView {
     dispatchedHooks: number;
 }
 
+/** Closed `sonder.inference.kv_prefix_inspect_receipt/1` diagnostic schema (Wave-15R). */
+export const KV_PREFIX_INSPECT_RECEIPT_SCHEMA = "sonder.inference.kv_prefix_inspect_receipt/1";
+
+/** Closed `sonder.inference.w2_repack_plan_receipt/1` diagnostic schema (Wave-15R). */
+export const W2_REPACK_PLAN_RECEIPT_SCHEMA = "sonder.inference.w2_repack_plan_receipt/1";
+
+const KV_PREFIX_INSPECT_REQUIRED_KEYS: ReadonlySet<string> = new Set([
+    "schema",
+    "found",
+    "payload_bytes",
+    "dft_state_blob_bytes",
+    "mtp_pending_h_len",
+    "token_count",
+    "reuse_count",
+    "soft_lease_active",
+    "pin_count",
+    "pinned_entries",
+]);
+
+const KV_PREFIX_INSPECT_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+    ...KV_PREFIX_INSPECT_REQUIRED_KEYS,
+    "ok",
+]);
+
+const W2_REPACK_PLAN_REQUIRED_KEYS: ReadonlySet<string> = new Set([
+    "schema",
+    "format",
+    "blocks",
+    "had32_groups",
+    "execution_tier",
+    "meets_2048_floor",
+    "igpu_isolated_verified",
+    "training_active",
+    "estimated_ccd1_us",
+    "estimated_igpu_us",
+    "reason",
+]);
+
+const W2_REPACK_PLAN_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+    ...W2_REPACK_PLAN_REQUIRED_KEYS,
+    "ok",
+]);
+
+const MAX_DFT_STATE_BLOB_BYTES = 8 * 1024 * 1024;
+const MAX_MTP_PENDING_H_LEN = 65536;
+const MAX_W2_PLAN_BLOCKS = 16_777_216;
+const W2_PLAN_REASON_RE = /^[a-z0-9_]{1,64}$/;
+
+export interface KvHintInspectReceipt {
+    schema: typeof KV_PREFIX_INSPECT_RECEIPT_SCHEMA;
+    found: boolean;
+    payloadBytes: number;
+    dftStateBlobBytes: number;
+    mtpPendingHLen: number;
+    tokenCount: number;
+    reuseCount: number;
+    softLeaseActive: boolean;
+    pinCount: number;
+    pinnedEntries: number;
+    ok?: true;
+}
+
+export interface W2RepackPlanReceipt {
+    schema: typeof W2_REPACK_PLAN_RECEIPT_SCHEMA;
+    format: W2RepackBundleFormat;
+    blocks: number;
+    had32Groups: number;
+    executionTier: W2RepackBundleExecutionTier;
+    meets2048Floor: boolean;
+    igpuIsolatedVerified: boolean;
+    trainingActive: boolean;
+    estimatedCcd1Us: number;
+    estimatedIgpuUs: number;
+    reason: string;
+    ok?: true;
+}
+
+/**
+ * Closed-key validator for `sonder.inference.kv_prefix_inspect_receipt/1` payloads.
+ * Uses `Reflect.ownKeys` + enumerable checks so Symbol keys, non-enumerable own
+ * keys, unknown keys, and prototype-pollution keys are rejected fail-closed.
+ * Permits optional `"ok": true` (any other `"ok"` value fails closed).
+ */
+export function parseKvHintInspectReceipt(value: unknown): KvHintInspectReceipt | null {
+    if (!isObj(value) || !hasClosedEnumerableKeysWithOptional(value, KV_PREFIX_INSPECT_REQUIRED_KEYS, KV_PREFIX_INSPECT_ALLOWED_KEYS)) {
+        return null;
+    }
+    if (own(value, "schema") !== KV_PREFIX_INSPECT_RECEIPT_SCHEMA) {
+        return null;
+    }
+    const hasOk = Object.hasOwn(value, "ok");
+    if (hasOk && own(value, "ok") !== true) {
+        return null;
+    }
+    const found = own(value, "found");
+    const softLeaseActive = own(value, "soft_lease_active");
+    const payloadBytes = nonNegSafeInt(own(value, "payload_bytes"));
+    const dftStateBlobBytes = nonNegSafeInt(own(value, "dft_state_blob_bytes"));
+    const mtpPendingHLen = nonNegSafeInt(own(value, "mtp_pending_h_len"));
+    const tokenCount = nonNegSafeInt(own(value, "token_count"));
+    const reuseCount = nonNegSafeInt(own(value, "reuse_count"));
+    const pinCount = nonNegSafeInt(own(value, "pin_count"));
+    const pinnedEntries = nonNegSafeInt(own(value, "pinned_entries"));
+    if (
+        typeof found !== "boolean" ||
+        typeof softLeaseActive !== "boolean" ||
+        payloadBytes === null ||
+        dftStateBlobBytes === null ||
+        mtpPendingHLen === null ||
+        tokenCount === null ||
+        reuseCount === null ||
+        pinCount === null ||
+        pinnedEntries === null
+    ) {
+        return null;
+    }
+    if (dftStateBlobBytes > MAX_DFT_STATE_BLOB_BYTES || mtpPendingHLen > MAX_MTP_PENDING_H_LEN) {
+        return null;
+    }
+    const combinedStateBytes = dftStateBlobBytes + mtpPendingHLen * 4;
+    if (!Number.isSafeInteger(combinedStateBytes) || combinedStateBytes > payloadBytes) {
+        return null;
+    }
+    if (
+        !found &&
+        (payloadBytes !== 0 ||
+            dftStateBlobBytes !== 0 ||
+            mtpPendingHLen !== 0 ||
+            tokenCount !== 0 ||
+            reuseCount !== 0 ||
+            pinCount !== 0 ||
+            softLeaseActive !== false)
+    ) {
+        return null;
+    }
+    return {
+        schema: KV_PREFIX_INSPECT_RECEIPT_SCHEMA,
+        found,
+        payloadBytes,
+        dftStateBlobBytes,
+        mtpPendingHLen,
+        tokenCount,
+        reuseCount,
+        softLeaseActive,
+        pinCount,
+        pinnedEntries,
+        ...(hasOk ? { ok: true as const } : {}),
+    };
+}
+
+/**
+ * Validates `kv.prefix.inspect` event attributes in either wrapped form
+ * (`{ kv_hint_inspect: {...} }`) or flat receipt attributes.
+ */
+export function parseKvHintInspectReceiptEnvelope(value: unknown): KvHintInspectReceipt | null {
+    if (!isObj(value)) {
+        return null;
+    }
+    const keys = Reflect.ownKeys(value);
+    if (
+        keys.length === 1 &&
+        keys[0] === "kv_hint_inspect" &&
+        Object.prototype.propertyIsEnumerable.call(value, "kv_hint_inspect")
+    ) {
+        return parseKvHintInspectReceipt(own(value, "kv_hint_inspect"));
+    }
+    return parseKvHintInspectReceipt(value);
+}
+
+/**
+ * Closed-key validator for `sonder.inference.w2_repack_plan_receipt/1` payloads.
+ * Uses `Reflect.ownKeys` + enumerable checks so Symbol keys, non-enumerable own
+ * keys, unknown keys, and prototype-pollution keys are rejected fail-closed.
+ * Permits optional `"ok": true` (any other `"ok"` value fails closed).
+ */
+export function parseW2RepackPlanReceipt(value: unknown): W2RepackPlanReceipt | null {
+    if (!isObj(value) || !hasClosedEnumerableKeysWithOptional(value, W2_REPACK_PLAN_REQUIRED_KEYS, W2_REPACK_PLAN_ALLOWED_KEYS)) {
+        return null;
+    }
+    if (own(value, "schema") !== W2_REPACK_PLAN_RECEIPT_SCHEMA) {
+        return null;
+    }
+    const hasOk = Object.hasOwn(value, "ok");
+    if (hasOk && own(value, "ok") !== true) {
+        return null;
+    }
+    const format = own(value, "format");
+    const blocks = nonNegSafeInt(own(value, "blocks"));
+    const had32Groups = nonNegSafeInt(own(value, "had32_groups"));
+    const executionTier = own(value, "execution_tier");
+    const meets2048Floor = own(value, "meets_2048_floor");
+    const igpuIsolatedVerified = own(value, "igpu_isolated_verified");
+    const trainingActive = own(value, "training_active");
+    const rawCcd1Us = own(value, "estimated_ccd1_us");
+    const rawIgpuUs = own(value, "estimated_igpu_us");
+    const reason = own(value, "reason");
+    if (
+        typeof format !== "string" ||
+        !W2_REPACK_BUNDLE_FORMATS.has(format as W2RepackBundleFormat) ||
+        blocks === null ||
+        blocks > MAX_W2_PLAN_BLOCKS ||
+        had32Groups === null ||
+        typeof executionTier !== "string" ||
+        !W2_REPACK_BUNDLE_EXECUTION_TIERS.has(executionTier as W2RepackBundleExecutionTier) ||
+        typeof meets2048Floor !== "boolean" ||
+        typeof igpuIsolatedVerified !== "boolean" ||
+        typeof trainingActive !== "boolean" ||
+        typeof rawCcd1Us !== "number" ||
+        !Number.isFinite(rawCcd1Us) ||
+        rawCcd1Us < 0 ||
+        typeof rawIgpuUs !== "number" ||
+        !Number.isFinite(rawIgpuUs) ||
+        rawIgpuUs < 0 ||
+        typeof reason !== "string" ||
+        !W2_PLAN_REASON_RE.test(reason) ||
+        !isScrubbedSafeText(reason, 64)
+    ) {
+        return null;
+    }
+    const expectedGroups = format === "pq2_0" ? blocks * 4 : blocks;
+    if (!Number.isSafeInteger(expectedGroups) || had32Groups !== expectedGroups) {
+        return null;
+    }
+    if (meets2048Floor !== (had32Groups >= W2_BUNDLE_IGPU_GROUP_FLOOR)) {
+        return null;
+    }
+    if ((trainingActive || !meets2048Floor || !igpuIsolatedVerified) && executionTier !== "CPU_CCD1_AVX2") {
+        return null;
+    }
+    return {
+        schema: W2_REPACK_PLAN_RECEIPT_SCHEMA,
+        format: format as W2RepackBundleFormat,
+        blocks,
+        had32Groups,
+        executionTier: executionTier as W2RepackBundleExecutionTier,
+        meets2048Floor,
+        igpuIsolatedVerified,
+        trainingActive,
+        estimatedCcd1Us: rawCcd1Us === 0 ? 0 : rawCcd1Us,
+        estimatedIgpuUs: rawIgpuUs === 0 ? 0 : rawIgpuUs,
+        reason,
+        ...(hasOk ? { ok: true as const } : {}),
+    };
+}
+
+/**
+ * Validates `w2.repack.plan` event attributes in either wrapped form
+ * (`{ w2_tier_plan: {...} }`) or flat receipt attributes.
+ */
+export function parseW2RepackPlanReceiptEnvelope(value: unknown): W2RepackPlanReceipt | null {
+    if (!isObj(value)) {
+        return null;
+    }
+    const keys = Reflect.ownKeys(value);
+    if (
+        keys.length === 1 &&
+        keys[0] === "w2_tier_plan" &&
+        Object.prototype.propertyIsEnumerable.call(value, "w2_tier_plan")
+    ) {
+        return parseW2RepackPlanReceipt(own(value, "w2_tier_plan"));
+    }
+    return parseW2RepackPlanReceipt(value);
+}
+
 export interface PredictionRepromptStatus {
     schema: typeof PREDICTION_REPROMPT_STATUS_SCHEMA;
     headline: string;
@@ -1631,6 +1951,8 @@ export interface PredictionRepromptStatus {
     kvPrefixHook: PredictionRepromptKvHookView;
     repromptHooks: PredictionRepromptHooksView;
     w2Bundle: W2RepackBundleStatus | null;
+    kvHintInspect: KvHintInspectReceipt | null;
+    w2TierPlan: W2RepackPlanReceipt | null;
 }
 
 /**
@@ -1719,7 +2041,7 @@ export function parseW2RepackBundleStatus(value: unknown): W2RepackBundleStatus 
  * non-enumerable own keys, missing keys, and extra keys are rejected fail-closed.
  */
 export function parsePredictionRepromptStatus(value: unknown): PredictionRepromptStatus | null {
-    if (!isObj(value) || !hasExactClosedEnumerableKeys(value, PREDICTION_REPROMPT_STATUS_KEYS)) {
+    if (!isObj(value) || !hasClosedEnumerableKeysWithOptional(value, PREDICTION_REPROMPT_STATUS_KEYS, PREDICTION_REPROMPT_ALLOWED_KEYS)) {
         return null;
     }
     if (own(value, "schema") !== PREDICTION_REPROMPT_STATUS_SCHEMA) {
@@ -1887,6 +2209,31 @@ export function parsePredictionRepromptStatus(value: unknown): PredictionRepromp
         }
     }
 
+    let kvHintInspect: KvHintInspectReceipt | null = null;
+    if (Object.hasOwn(value, "kv_hint_inspect")) {
+        const rawKvHint = own(value, "kv_hint_inspect");
+        if (rawKvHint !== null) {
+            if (!authorizedScopeOk) {
+                return null;
+            }
+            kvHintInspect = parseKvHintInspectReceipt(rawKvHint);
+            if (kvHintInspect === null) {
+                return null;
+            }
+        }
+    }
+
+    let w2TierPlan: W2RepackPlanReceipt | null = null;
+    if (Object.hasOwn(value, "w2_tier_plan")) {
+        const rawW2TierPlan = own(value, "w2_tier_plan");
+        if (rawW2TierPlan !== null) {
+            w2TierPlan = parseW2RepackPlanReceipt(rawW2TierPlan);
+            if (w2TierPlan === null) {
+                return null;
+            }
+        }
+    }
+
     return {
         schema: PREDICTION_REPROMPT_STATUS_SCHEMA,
         headline,
@@ -1925,6 +2272,8 @@ export function parsePredictionRepromptStatus(value: unknown): PredictionRepromp
             dispatchedHooks: rhDispatchedHooks,
         },
         w2Bundle,
+        kvHintInspect,
+        w2TierPlan,
     };
 }
 

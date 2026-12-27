@@ -468,9 +468,29 @@ export function producerBackendDiagnostics(c: ProducerConnection): [string, stri
             rows.push(["w2_bundle", `${b.status} · ${fmt} · ${b.had32Groups} groups · ${b.wireBytes} B · ${tier}`]);
         }
     };
+    const appendKvHintAndW2TierRows = (
+        pr: NonNullable<ProducerConnection["node"]>["predictionRepromptStatus"],
+        accel: NonNullable<ProducerConnection["node"]>["accelerationStatus"],
+    ): void => {
+        const kv = c.health?.kvHintInspect ?? c.node?.kvHintInspect ?? pr?.kvHintInspect ?? accel?.sonderInference.kvHintInspect ?? null;
+        if (kv) {
+            const summary = kv.found
+                ? `hit · ${kv.tokenCount} tok · ${kv.payloadBytes} B · DFT ${kv.dftStateBlobBytes} B · MTP ${kv.mtpPendingHLen} · reuse ${kv.reuseCount} · ${kv.softLeaseActive ? "lease active" : "no lease"} · pins ${kv.pinCount}/${kv.pinnedEntries}`
+                : `miss · ${kv.pinnedEntries} pinned`;
+            rows.push(["kv_hint_inspect", summary]);
+        }
+        const tp = c.health?.w2TierPlan ?? c.node?.w2TierPlan ?? pr?.w2TierPlan ?? accel?.sonderInference.w2TierPlan ?? null;
+        if (tp) {
+            rows.push([
+                "w2_tier_plan",
+                `${tp.executionTier} · ${tp.format} · ${tp.had32Groups} groups · ${tp.reason} · CCD1 ${tp.estimatedCcd1Us}µs / iGPU ${tp.estimatedIgpuUs}µs${tp.trainingActive ? " · training" : ""}`,
+            ]);
+        }
+    };
     const health = c.health;
     if (!health) {
         appendPredictionRepromptRows(c.node?.predictionRepromptStatus);
+        appendKvHintAndW2TierRows(c.node?.predictionRepromptStatus, c.node?.accelerationStatus);
         return rows.length > 0 ? rows : undefined;
     }
     for (const b of health.backends) {
@@ -815,7 +835,9 @@ export function producerBackendDiagnostics(c: ProducerConnection): [string, stri
         const prepackLabel = `prepack ${pp.status} ${Math.round(pp.cleanReuseRatio * 100)}% clean (${pp.dirtyBlocks}/${pp.blockCount} dirty)`;
         rows.push(["acceleration", `${scopeLabel} · ${p4Label} · ${routeLabel} · ${prepackLabel}`]);
     }
-    appendPredictionRepromptRows(health.predictionRepromptStatus ?? c.node?.predictionRepromptStatus);
+    const predReprompt = health.predictionRepromptStatus ?? c.node?.predictionRepromptStatus;
+    appendPredictionRepromptRows(predReprompt);
+    appendKvHintAndW2TierRows(predReprompt, accel);
     const modelFootprints: string[] = [];
     for (const m of health.models) {
         const fp = m.footprint;
@@ -1353,6 +1375,8 @@ export class ProducersPanel {
                 const isAccel = label === "acceleration";
                 const isPredReprompt = label === "prediction_reprompt";
                 const isW2Bundle = label === "w2_bundle";
+                const isKvHintInspect = label === "kv_hint_inspect";
+                const isW2TierPlan = label === "w2_tier_plan";
                 const testId = isW2
                     ? "producer-w2-repack"
                     : isTree2Lazy
@@ -1363,7 +1387,11 @@ export class ProducersPanel {
                           ? "producer-prediction-reprompt"
                           : isW2Bundle
                             ? "producer-w2-bundle"
-                            : undefined;
+                            : isKvHintInspect
+                              ? "producer-kv-hint-inspect"
+                              : isW2TierPlan
+                                ? "producer-w2-tier-plan"
+                                : undefined;
                 return h(
                     "div",
                     { class: "producer-diag-item" },

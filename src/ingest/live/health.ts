@@ -22,6 +22,7 @@
 import {
     ACCELERATION_STATUS_SCHEMA,
     IGPU_SCHEDULE_PLAN_PROTOCOL,
+    KV_PREFIX_INSPECT_RECEIPT_SCHEMA,
     MOE_ROUTING_TELEMETRY_SCHEMA,
     PREDICTION_REPROMPT_STATUS_SCHEMA,
     TASK_SCHEDULE_SUMMARY_SCHEMA,
@@ -29,10 +30,13 @@ import {
     TREE2_DRAFT_SCHEMA,
     TREE2_LAZY_PREGATE_SCHEMA,
     W2_REPACK_BUNDLE_LINK_SCHEMA,
+    W2_REPACK_PLAN_RECEIPT_SCHEMA,
     isLowerSha256Hex,
     parseAccelerationStatus,
     parseAccelerationStatusEnvelope,
     parseIgpuSchedulePlan,
+    parseKvHintInspectReceipt,
+    parseKvHintInspectReceiptEnvelope,
     parseKvRotation,
     parseLastPrefixCheckpointEvent,
     parseLazyTree2Diagnostics,
@@ -40,6 +44,8 @@ import {
     parsePredictionRepromptStatus,
     parseTaskScheduleSummary,
     parseW2RepackBundleStatus,
+    parseW2RepackPlanReceipt,
+    parseW2RepackPlanReceiptEnvelope,
     readDevicePolicy,
     readRichgateSchema,
     readTree2BudgetSchema,
@@ -48,6 +54,7 @@ import {
     type DevicePolicy,
     type HealthLazyTree2Counters,
     type IgpuSchedulePlan,
+    type KvHintInspectReceipt,
     type KvRotationDiagnostics,
     type LastPrefixCheckpointEvent,
     type PredictionRepromptStatus,
@@ -58,6 +65,7 @@ import {
     type Tree2DraftSchema,
     type Tree2LazySchema,
     type W2RepackBundleStatus,
+    type W2RepackPlanReceipt,
 } from "./diagnosticsSchemas";
 import { readBoundedText } from "./discovery";
 import { endpointPolicyViolation } from "./endpoint";
@@ -73,6 +81,7 @@ import { NO_CREDENTIALS, NO_REDIRECTS, isRedirect, type FetchLike } from "./tran
 export {
     ACCELERATION_STATUS_SCHEMA,
     IGPU_SCHEDULE_PLAN_PROTOCOL,
+    KV_PREFIX_INSPECT_RECEIPT_SCHEMA,
     MOE_ROUTING_TELEMETRY_SCHEMA,
     PREDICTION_REPROMPT_STATUS_SCHEMA,
     TASK_SCHEDULE_SUMMARY_SCHEMA,
@@ -80,9 +89,12 @@ export {
     TREE2_DRAFT_SCHEMA,
     TREE2_LAZY_PREGATE_SCHEMA,
     W2_REPACK_BUNDLE_LINK_SCHEMA,
+    W2_REPACK_PLAN_RECEIPT_SCHEMA,
     parseAccelerationStatus,
     parseAccelerationStatusEnvelope,
     parseIgpuSchedulePlan,
+    parseKvHintInspectReceipt,
+    parseKvHintInspectReceiptEnvelope,
     parseKvRotation,
     parseLastPrefixCheckpointEvent,
     parseLazyTree2Diagnostics,
@@ -91,6 +103,8 @@ export {
     parsePredictionRepromptStatus,
     parseTaskScheduleSummary,
     parseW2RepackBundleStatus,
+    parseW2RepackPlanReceipt,
+    parseW2RepackPlanReceiptEnvelope,
     readDevicePolicy,
     readRichgateSchema,
     readTree2BudgetSchema,
@@ -100,6 +114,7 @@ export {
     type HealthLazyTree2Counters,
     type HealthNpuWarmup,
     type IgpuSchedulePlan,
+    type KvHintInspectReceipt,
     type KvRotationDiagnostics,
     type LastPrefixCheckpointEvent,
     type NpuWarmupErrorCategory,
@@ -113,6 +128,7 @@ export {
     type Tree2DraftSchema,
     type Tree2LazySchema,
     type W2RepackBundleStatus,
+    type W2RepackPlanReceipt,
 };
 
 export interface HealthCplmDiagnostics {
@@ -416,6 +432,10 @@ export interface ProducerHealth {
     accelerationStatus?: RuntimeAccelerationStatus;
     /** Optional content-free `sonder.runtime.prediction_reprompt_status/1` diagnostic report. */
     predictionRepromptStatus?: PredictionRepromptStatus;
+    /** Optional content-free `sonder.inference.kv_prefix_inspect_receipt/1` snapshot. */
+    kvHintInspect?: KvHintInspectReceipt;
+    /** Optional content-free `sonder.inference.w2_repack_plan_receipt/1` snapshot. */
+    w2TierPlan?: W2RepackPlanReceipt;
 }
 
 export interface ProducerNode {
@@ -447,6 +467,10 @@ export interface ProducerNode {
     accelerationStatus?: RuntimeAccelerationStatus;
     /** Optional content-free `sonder.runtime.prediction_reprompt_status/1` diagnostic report. */
     predictionRepromptStatus?: PredictionRepromptStatus;
+    /** Optional content-free `sonder.inference.kv_prefix_inspect_receipt/1` snapshot. */
+    kvHintInspect?: KvHintInspectReceipt;
+    /** Optional content-free `sonder.inference.w2_repack_plan_receipt/1` snapshot. */
+    w2TierPlan?: W2RepackPlanReceipt;
 }
 
 export const MAX_HEALTH_BYTES = 64 * 1024;
@@ -1365,6 +1389,14 @@ export function parseHealth(value: unknown): ProducerHealth | null {
     if (predictionRepromptStatus !== null) {
         out.predictionRepromptStatus = predictionRepromptStatus;
     }
+    const kvHintInspect = parseKvHintInspectReceipt(ownProp(value, "kv_hint_inspect"));
+    if (kvHintInspect !== null) {
+        out.kvHintInspect = kvHintInspect;
+    }
+    const w2TierPlan = parseW2RepackPlanReceipt(ownProp(value, "w2_tier_plan"));
+    if (w2TierPlan !== null) {
+        out.w2TierPlan = w2TierPlan;
+    }
     return out;
 }
 
@@ -1411,6 +1443,8 @@ export function parseNode(value: unknown): ProducerNode | null {
     const deviceHealth = parseDeviceHealthSnapshot(ownProp(value, "device_health"));
     const accelerationStatus = parseAccelerationStatus(ownProp(value, "acceleration_status"));
     const predictionRepromptStatus = parsePredictionRepromptStatus(ownProp(value, "prediction_reprompt_status"));
+    const kvHintInspect = parseKvHintInspectReceipt(ownProp(value, "kv_hint_inspect"));
+    const w2TierPlan = parseW2RepackPlanReceipt(ownProp(value, "w2_tier_plan"));
     return {
         schema,
         nodeId: boundedText(value.node_id),
@@ -1432,6 +1466,8 @@ export function parseNode(value: unknown): ProducerNode | null {
         ...(deviceHealth !== null ? { deviceHealth } : {}),
         ...(accelerationStatus !== null ? { accelerationStatus } : {}),
         ...(predictionRepromptStatus !== null ? { predictionRepromptStatus } : {}),
+        ...(kvHintInspect !== null ? { kvHintInspect } : {}),
+        ...(w2TierPlan !== null ? { w2TierPlan } : {}),
     };
 }
 

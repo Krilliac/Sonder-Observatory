@@ -20,6 +20,8 @@ import {
     parseAccelerationStatusEnvelope,
     parseIgpuSchedulePlan,
     parseIgpuSchedulePlanEnvelope,
+    parseKvHintInspectReceipt,
+    parseKvHintInspectReceiptEnvelope,
     parseKvRotation,
     parseLastPrefixCheckpointEvent,
     parseLazyTree2Diagnostics,
@@ -29,6 +31,8 @@ import {
     parsePrepackerStatusEnvelope,
     parseTaskScheduleSummary,
     parseTaskScheduleSummaryEnvelope,
+    parseW2RepackPlanReceipt,
+    parseW2RepackPlanReceiptEnvelope,
     readDevicePolicy,
     readRichgateSchema,
     readTree2BudgetSchema,
@@ -834,6 +838,28 @@ function inspectEventSensitivity(
             unrecognizedText = true;
         }
         if (
+            !flaggedKnownTextOrTool &&
+            inAttributesTree &&
+            k === "kv_hint_inspect" &&
+            !isRedacted(v)
+        ) {
+            if (parseKvHintInspectReceipt(v) !== null) {
+                return;
+            }
+            unrecognizedText = true;
+        }
+        if (
+            !flaggedKnownTextOrTool &&
+            inAttributesTree &&
+            k === "w2_tier_plan" &&
+            !isRedacted(v)
+        ) {
+            if (parseW2RepackPlanReceipt(v) !== null) {
+                return;
+            }
+            unrecognizedText = true;
+        }
+        if (
             !unrecognizedText &&
             !flaggedKnownTextOrTool &&
             inAttributesTree &&
@@ -919,6 +945,18 @@ function inspectEventSensitivity(
         }
         if (e.event_type === "runtime.prediction_reprompt.status" && inAttributesRoot && depth === 0) {
             if (parsePredictionRepromptEnvelope(value) !== null) {
+                return;
+            }
+            unrecognizedText = true;
+        }
+        if (e.event_type === "kv.prefix.inspect" && inAttributesRoot && depth === 0) {
+            if (parseKvHintInspectReceiptEnvelope(value) !== null) {
+                return;
+            }
+            unrecognizedText = true;
+        }
+        if (e.event_type === "w2.repack.plan" && inAttributesRoot && depth === 0) {
+            if (parseW2RepackPlanReceiptEnvelope(value) !== null) {
                 return;
             }
             unrecognizedText = true;

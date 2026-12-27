@@ -8,6 +8,7 @@
  * Native modal <dialog>: focus moves to the first format, Esc or Cancel
  * closes it, and focus returns to the control that opened it.
  */
+import { hasExportFilterCache } from "../export/filter";
 import { EXPORT_FORMAT_IDS, EXPORT_FORMATS, type ExportFormat } from "../export/save";
 import type { ObservatoryEvent } from "../protocol/events";
 import { EventFilterIndex, type EventFilterRange } from "../query/eventFilterIndex";
@@ -132,6 +133,11 @@ export class ExportDialog {
         return this.submittedPreviewGeneration;
     }
 
+    /** True while the shared export filter index holds a warm snapshot/backing reference. */
+    get filterCacheWarm(): boolean {
+        return hasExportFilterCache();
+    }
+
     /** Computes the selected export count without materializing an event array. */
     previewCount(events: readonly ObservatoryEvent[], range: EventFilterRange = {}, generation?: number): number {
         const index = (this.previewIndex ??= new EventFilterIndex());
@@ -147,6 +153,7 @@ export class ExportDialog {
         const count = this.previewCount(preview.events, preview.range, preview.generation);
         this.viewHint.textContent = `${viewDescription} (${count} matching event${count === 1 ? "" : "s"}).`;
         this.element.setAttribute("data-preview-count", String(count));
+        this.element.setAttribute("data-filter-cache-warm", String(hasExportFilterCache()));
         if (this.lastPreviewGeneration !== null) {
             this.element.setAttribute("data-preview-generation", String(this.lastPreviewGeneration));
         } else {
@@ -167,6 +174,7 @@ export class ExportDialog {
             this.lastPreviewGeneration = null;
             this.element.removeAttribute("data-preview-count");
             this.element.removeAttribute("data-preview-generation");
+            this.element.setAttribute("data-filter-cache-warm", String(hasExportFilterCache()));
             this.viewHint.textContent = viewDescription;
             this.options.onPreviewChange?.(null);
         }
@@ -197,6 +205,7 @@ export class ExportDialog {
         this.lastPreviewGeneration = null;
         this.element.removeAttribute("data-preview-count");
         this.element.removeAttribute("data-preview-generation");
+        this.element.setAttribute("data-filter-cache-warm", String(hasExportFilterCache()));
         this.options.onPreviewChange?.(null);
     }
 
