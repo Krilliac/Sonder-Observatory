@@ -44,7 +44,7 @@ import {
 } from "./health";
 import { NO_CREDENTIALS, NO_REDIRECTS, describeHttpFailure, isRedirect, type FetchLike } from "./transports";
 import { createCoalescedLiveSink, type CoalescedLiveSinkHandle } from "./session";
-import type { AdaptiveLiveFrameCoalescerOptions } from "./frameCoalescer";
+import { DIRTY_ALL, decodeDirtyPaintMask, type AdaptiveLiveFrameCoalescerOptions } from "./frameCoalescer";
 
 export type { FetchLike } from "./transports";
 
@@ -623,6 +623,36 @@ export class LiveConnectionManager {
     /** Active frame coalescer when `coalesceFrames` is enabled, or null in direct-append mode. */
     get frameCoalescer(): CoalescedLiveSinkHandle["coalescer"] | null {
         return this.coalescedSink?.coalescer ?? null;
+    }
+
+    /**
+     * Reads a non-scheduling diagnostics snapshot from the owned frame coalescer,
+     * decoding `currentPaintMask` against mounted subsystem panel bits alongside
+     * pending event count and frame generation.
+     */
+    coalescerDiagnostics(): {
+        paintMask: number;
+        mountedMask: number;
+        dirtyPanels: string[];
+        pendingCount: number;
+        generation: number;
+    } | null {
+        const coalescer = this.coalescedSink?.coalescer ?? null;
+        if (coalescer === null) {
+            return null;
+        }
+        let mountedMask = 0;
+        for (const bit of this.mountedPanels.keys()) {
+            mountedMask |= bit & DIRTY_ALL;
+        }
+        const paintMask = coalescer.currentPaintMask & mountedMask;
+        return {
+            paintMask,
+            mountedMask,
+            dirtyPanels: decodeDirtyPaintMask(paintMask),
+            pendingCount: coalescer.pendingCount,
+            generation: coalescer.generation,
+        };
     }
 
     /** Registers a live panel repaint callback for one dirty-subsystem bit. */

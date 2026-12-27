@@ -2,11 +2,11 @@
  * Session comparison: A (baseline) vs B (candidate).
  */
 import type { ObservatoryEvent } from "../protocol/events";
-import { AlignmentCursor, alignUnits, type AlignedPair, type Alignment } from "./align";
+import { AlignmentCursor, alignmentDelta, alignUnits, type AlignedPair, type Alignment } from "./align";
 import { METRICS, deltas, type MetricDelta, type MetricKey } from "./delta";
 import { diffFindings, type FindingsDiff, type SubjectMap } from "./findings";
 import { GraphDiffCursor, diffGraphs, type GraphDiff } from "./graphDiff";
-import { analyzeSession, analyzeSessionAt, unitGroupDelta, type AlignMode, type SessionAnalysis, type UnitGroup, type UnitStats } from "./summary";
+import { analyzeSession, analyzeSessionAt, hasPagedUnitGroup, unitGroupMetricMask, unitGroupsShareKey, type AlignMode, type SessionAnalysis, type UnitStats } from "./summary";
 
 export interface AlignedRow {
     label: string;
@@ -32,11 +32,18 @@ export interface Comparison {
  * different request ids (requests aligned by position). Uses the request
  * alignment whatever the view's mode, so the findings diff does not depend on it.
  */
-function requestSubjectMap(a: SessionAnalysis, b: SessionAnalysis, requestAlignment?: Alignment): SubjectMap {
+function requestSubjectMap(a: SessionAnalysis, b: SessionAnalysis, requestAlignment?: () => Alignment): SubjectMap {
     if (b.findings.length === 0) {
         return (id) => id;
     }
-    const alignment = requestAlignment ?? alignUnits(a.groups.request, b.groups.request);
+    const left = a.groups.request;
+    const right = b.groups.request;
+    // Indexed request keys encode the bare id, so id alignment can only
+    // pair equal subjects.
+    if (hasPagedUnitGroup(left) && hasPagedUnitGroup(right) && unitGroupsShareKey(left, right)) {
+        return (id) => id;
+    }
+    const alignment = requestAlignment?.() ?? alignUnits(left, right);
     const map = new Map<string, string>();
     for (const p of alignment.pairs) {
         // Finding subjects carry bare request ids; unit keys are stream-scoped. Limitation: the
@@ -73,13 +80,13 @@ export function compareAnalyses(a: SessionAnalysis, b: SessionAnalysis, mode: Al
                 },
             };
         }),
-        findings: diffFindings(a.findings, b.findings, requestSubjectMap(a, b, mode === "request" ? alignment : undefined)),
+        findings: diffFindings(a.findings, b.findings, requestSubjectMap(a, b, mode === "request" ? () => alignment : undefined)),
         graph: diffGraphs(a.topology, b.topology),
     };
 }
 
 /** An ordinary mutable array whose entries are constructed when first observed. */
-function lazyArray<S, T>(source: readonly S[], project: (item: S) => T, onMutation?: () => void): T[] {
+function lazyArray<S, T>(source: readonly S[], project: (item: S, index: number) => T, onMutation?: () => void): T[] {
     const target = source.slice() as unknown as T[];
     const ready = new Uint8Array(source.length);
     const indexOf = (property: PropertyKey): number => {
@@ -90,7 +97,7 @@ function lazyArray<S, T>(source: readonly S[], project: (item: S) => T, onMutati
     const materialize = (index: number): void => {
         if (!ready[index]) {
             ready[index] = 1;
-            target[index] = project(source[index]!);
+            target[index] = project(source[index]!, index);
         }
     };
     return new Proxy(target, {
@@ -128,57 +135,27 @@ function lazyArray<S, T>(source: readonly S[], project: (item: S) => T, onMutati
     });
 }
 
+/** Metrics shown per aligned unit (the totals table shows all of METRICS). */
+export const ROW_METRICS: readonly MetricKey[] = [
+    "ttftMs",
+    "decodeTokPerSec",
+    "promptTokens",
+    "completionTokens",
+    "costUsd",
+    "retries",
+    "cacheHitRate",
+    "errors",
+];
+
 const presenceKeys = METRICS.map((metric) => metric.key);
+const rowPresenceKeys = presenceKeys.filter((key) => ROW_METRICS.includes(key));
 const presenceSlots = new Map(presenceKeys.map((key, index) => [key, index]));
-
-interface MetricPresence {
-    counts: Int32Array;
-    immutable: boolean;
-}
-
-class MetricPresenceCursor {
-    private group: UnitGroup | undefined;
-    private value: MetricPresence | undefined;
-
-    read(group: UnitGroup): MetricPresence {
-        if (group === this.group) return this.value!;
-        const delta = unitGroupDelta(group);
-        let counts: Int32Array;
-        let immutable = true;
-        if (delta !== undefined && delta.previous === this.group && !delta.orderChanged && this.value?.immutable) {
-            counts = this.value.counts.slice();
-            for (const index of delta.indices) {
-                const previous = this.group!.units[index];
-                const current = group.units[index];
-                if (previous) this.add(counts, previous, -1);
-                if (current) {
-                    this.add(counts, current, 1);
-                    immutable &&= Object.isFrozen(current);
-                }
-            }
-        } else {
-            counts = new Int32Array(presenceKeys.length);
-            for (const unit of group.units) {
-                this.add(counts, unit, 1);
-                immutable &&= Object.isFrozen(unit);
-            }
-        }
-        this.group = group;
-        return (this.value = { counts, immutable });
-    }
-
-    private add(counts: Int32Array, unit: UnitStats, direction: number): void {
-        for (let index = 0; index < presenceKeys.length; index += 1) {
-            if (unit[presenceKeys[index]!] !== null) counts[index] = counts[index]! + direction;
-        }
-    }
-}
 
 interface AlignedMetricPresence {
     alignment: Alignment;
     pairs: Alignment["pairs"];
     valid: boolean;
-    read: () => [MetricPresence, MetricPresence];
+    readMask: () => number | undefined;
 }
 
 const alignedMetricPresence = new WeakMap<Comparison, AlignedMetricPresence>();
@@ -188,8 +165,8 @@ export function hasAlignedMetric(comparison: Comparison, key: MetricKey): boolea
     const cached = alignedMetricPresence.get(comparison);
     const slot = presenceSlots.get(key);
     if (cached?.valid && slot !== undefined && comparison.alignment === cached.alignment && comparison.alignment.pairs === cached.pairs) {
-        const [a, b] = cached.read();
-        if (a.immutable && b.immutable) return a.counts[slot]! + b.counts[slot]! > 0;
+        const mask = cached.readMask();
+        if (mask !== undefined) return (mask & (1 << slot)) !== 0;
     }
     return comparison.alignment.pairs.some((pair) =>
         (pair.a !== null && pair.a[key] !== null) || (pair.b !== null && pair.b[key] !== null));
@@ -230,6 +207,69 @@ function frozenDeltas(a: UnitStats | null, b: UnitStats | null): readonly Metric
     return Object.freeze(values);
 }
 
+export interface ComparisonPanelRow {
+    readonly label: string;
+    readonly status: AlignedRow["status"];
+    readonly deltas: readonly MetricDelta[];
+}
+
+export interface ComparisonPanelWindow {
+    readonly rows: readonly ComparisonPanelRow[];
+    readonly shownMetrics: readonly MetricKey[];
+}
+
+const panelWindowReaders = new WeakMap<Comparison, (start: number, count: number) => ComparisonPanelWindow | undefined>();
+
+/** Reads the table's visible data and establishes the same lazy delta caches. */
+export function comparisonPanelWindow(comparison: Comparison, start = 0, count = 200): ComparisonPanelWindow {
+    const cached = panelWindowReaders.get(comparison)?.(start, count);
+    if (cached) return cached;
+    const shownMetrics = rowPresenceKeys.filter((key) => hasAlignedMetric(comparison, key));
+    return {
+        rows: comparison.rows.slice(start, start + count).map((row) => {
+            const values = shownMetrics.length ? alignedRowDeltas(row) : [];
+            return { label: row.label, status: row.status, deltas: values };
+        }),
+        shownMetrics,
+    };
+}
+
+/** Controller-owned immutable windows, reused until an aligned slot changes. */
+class PanelWindowCursor {
+    private alignment: Alignment | undefined;
+    private rows: readonly ComparisonPanelRow[] = [];
+    private readonly pairs = new WeakMap<AlignedPair, ComparisonPanelRow>();
+
+    read(alignment: Alignment): readonly ComparisonPanelRow[] {
+        if (alignment === this.alignment) return this.rows;
+        const end = Math.min(alignment.pairs.length, 200);
+        const delta = alignmentDelta(alignment);
+        let rows: ComparisonPanelRow[];
+        if (delta !== undefined && delta.previous.deref() === this.alignment && !delta.orderChanged) {
+            rows = this.rows.slice(0, end);
+            for (let index = rows.length; index < end; index += 1) {
+                rows.push(this.row(alignment.pairs[index]!));
+            }
+            for (const index of delta.indices) {
+                if (index >= 0 && index < end) rows[index] = this.row(alignment.pairs[index]!);
+            }
+        } else {
+            rows = alignment.pairs.slice(0, end).map((pair) => this.row(pair));
+        }
+        this.alignment = alignment;
+        return (this.rows = Object.freeze(rows));
+    }
+
+    private row(pair: AlignedPair): ComparisonPanelRow {
+        let row = this.pairs.get(pair);
+        if (row === undefined) {
+            row = Object.freeze({ label: pair.label, status: pair.status, deltas: frozenDeltas(pair.a, pair.b) });
+            this.pairs.set(pair, row);
+        }
+        return row;
+    }
+}
+
 /** Incremental private templates with detached, writable publications for callers. */
 export class ComparisonCursor {
     private readonly alignments = {
@@ -239,18 +279,25 @@ export class ComparisonCursor {
     };
     private readonly graphs = new GraphDiffCursor();
     private readonly rowDeltas = new WeakMap<AlignedPair, readonly MetricDelta[]>();
-    private readonly presence = {
-        run: { a: new MetricPresenceCursor(), b: new MetricPresenceCursor() },
-        request: { a: new MetricPresenceCursor(), b: new MetricPresenceCursor() },
-        turn: { a: new MetricPresenceCursor(), b: new MetricPresenceCursor() },
+    private readonly windows = {
+        run: new PanelWindowCursor(),
+        request: new PanelWindowCursor(),
+        turn: new PanelWindowCursor(),
     };
 
+
     read(a: SessionAnalysis, b: SessionAnalysis, mode: AlignMode): Comparison {
+        if (!hasPagedUnitGroup(a.groups[mode]) || !hasPagedUnitGroup(b.groups[mode])) {
+            return compareAnalyses(a, b, mode);
+        }
         const canonical = this.alignments[mode].read(a.groups[mode], b.groups[mode]);
-        const rowDeltaCache = this.rowDeltas;
+        const rowDeltas = this.rowDeltas;
+        const presenceState = { valid: true };
+        const invalidate = () => { presenceState.valid = false; };
+        let rowsEdited = false;
+        const invalidateRows = () => { rowsEdited = true; };
+        let readWindow: readonly ComparisonPanelRow[] | undefined;
         const visiblePairs = new WeakMap<AlignedPair, AlignedPair>();
-        let counts: [MetricPresence, MetricPresence] | undefined;
-        const cursors = this.presence[mode];
         const alignment: Alignment = {
             mode: canonical.mode,
             matchedBy: canonical.matchedBy,
@@ -261,36 +308,33 @@ export class ComparisonCursor {
             }, invalidate),
             inferred: canonical.inferred,
         };
-        const presence: AlignedMetricPresence = {
-            alignment,
-            pairs: alignment.pairs,
-            valid: true,
-            read: () => (counts ??= [cursors.a.read(a.groups[mode]), cursors.b.read(b.groups[mode])]),
-        };
-        function invalidate(): void {
-            presence.valid = false;
-        }
-        const rows = lazyArray(canonical.pairs, (pair): AlignedRow => {
+        const rows = lazyArray(canonical.pairs, (pair, index): AlignedRow => {
             let cached: MetricDelta[] | null = null;
             let template: readonly MetricDelta[] | undefined;
             const readTemplate = (): readonly MetricDelta[] => {
                 if (template === undefined) {
+                    const cachedRow = readWindow?.[index];
+                    if (cachedRow !== undefined) {
+                        template = cachedRow.deltas;
+                        return template;
+                    }
                     const visible = visiblePairs.get(pair) ?? pair;
                     const actualA = visible.a;
                     const actualB = visible.b;
                     if (actualA !== pair.a || actualB !== pair.b) {
                         template = frozenDeltas(actualA, actualB);
                     } else {
-                        template = rowDeltaCache.get(pair);
+                        template = rowDeltas.get(pair);
                         if (template === undefined) {
                             template = frozenDeltas(pair.a, pair.b);
-                            rowDeltaCache.set(pair, template);
+                            rowDeltas.set(pair, template);
                         }
                     }
                 }
                 return template;
             };
             const getter = (): MetricDelta[] => {
+                invalidateRows();
                 if (cached === null) cached = readTemplate().map((metric) => ({ ...metric }));
                 return cached;
             };
@@ -301,15 +345,29 @@ export class ComparisonCursor {
                     return getter();
                 },
             };
-            rowDeltaReaders.set(row, {
+            const visible = new Proxy(row, {
+                set(target, property, value) {
+                    invalidateRows();
+                    return Reflect.set(target, property, value);
+                },
+                defineProperty(target, property, descriptor) {
+                    invalidateRows();
+                    return Reflect.defineProperty(target, property, descriptor);
+                },
+                deleteProperty(target, property) {
+                    invalidateRows();
+                    return Reflect.deleteProperty(target, property);
+                },
+            });
+            rowDeltaReaders.set(visible, {
                 getter: Object.getOwnPropertyDescriptor(row, "deltas")!.get as () => MetricDelta[],
                 read: () => cached ?? readTemplate(),
             });
-            return row;
-        });
+            return visible;
+        }, invalidateRows);
         const requestAlignment = mode === "request"
-            ? canonical
-            : this.alignments.request.read(a.groups.request, b.groups.request);
+            ? () => canonical
+            : () => this.alignments.request.read(a.groups.request, b.groups.request);
         const comparison: Comparison = {
             mode,
             a,
@@ -320,7 +378,34 @@ export class ComparisonCursor {
             findings: diffFindings(a.findings, b.findings, requestSubjectMap(a, b, requestAlignment)),
             graph: this.graphs.read(a.topology, b.topology),
         };
+        let maskRead = false;
+        let metricMask: number | undefined;
+        const presence: AlignedMetricPresence = {
+            alignment,
+            pairs: alignment.pairs,
+            get valid(): boolean { return presenceState.valid; },
+            set valid(value: boolean) { presenceState.valid = value; },
+            readMask: () => {
+                if (!maskRead) {
+                    maskRead = true;
+                    const aMask = unitGroupMetricMask(a.groups[mode]);
+                    const bMask = unitGroupMetricMask(b.groups[mode]);
+                    if (aMask !== undefined && bMask !== undefined) metricMask = aMask | bMask;
+                }
+                return metricMask;
+            },
+        };
         alignedMetricPresence.set(comparison, presence);
+        const windowCursor = this.windows[mode];
+        let shownMetrics: readonly MetricKey[] | undefined;
+        panelWindowReaders.set(comparison, (start, count) => {
+            if (rowsEdited || !presence.valid || comparison.rows !== rows
+                || comparison.alignment !== alignment || comparison.alignment.pairs !== presence.pairs
+                || start !== 0 || count !== 200) return undefined;
+            const windowRows = readWindow ??= windowCursor.read(canonical);
+            shownMetrics ??= Object.freeze(rowPresenceKeys.filter((key) => hasAlignedMetric(comparison, key)));
+            return { rows: windowRows, shownMetrics };
+        });
         return comparison;
     }
 }

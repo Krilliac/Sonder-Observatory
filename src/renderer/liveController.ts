@@ -6,8 +6,9 @@
 import { isLoopbackHost, type TransportPreference } from "../ingest/live/endpoint";
 import type { HealthBackend, HealthGpuDevice, HealthGpuPool, HealthScheduler, ProducerNode } from "../ingest/live/health";
 import { LiveConnectionManager, connectedProducerUrls, freshScheduler, type ProducerConnection, type ProducerEndpointInput } from "../ingest/live/manager";
+import { connectLiveSession, type LiveSessionOptions } from "../ingest/live/session";
 import { producerState, type ProducerState } from "../ingest/live/status";
-import type { SessionStore } from "../replay/session";
+import { SessionStore } from "../replay/session";
 import { byId, h } from "./dom";
 import { redactUrlSecrets } from "./params";
 import { producerCardModel, sameCardModel, type ProducerCardModel } from "./producersPanel";
@@ -151,6 +152,27 @@ export interface LiveTeardownDiagnostic {
     readonly category: TeardownDiagnosticCategory;
 }
 
+export interface LiveCoalescerDiagnostic {
+    readonly paintMask: number;
+    readonly mountedMask: number;
+    readonly dirtyPanels: string[];
+    readonly pendingCount: number;
+    readonly generation: number;
+}
+
+export interface LiveDirectDiagnosticStatus {
+    readonly active: boolean;
+    readonly generation: number;
+    readonly appended: number;
+    readonly rejected: number;
+    readonly url: string | null;
+}
+
+export interface LiveDirectDiagnosticOptions extends Omit<LiveSessionOptions, "onAppend"> {
+    maxLiveEvents?: number;
+    maxLiveBytes?: number;
+}
+
 export interface LiveControllerHooks {
     onAppend(): void;
     onBeforeAddProducer(): void;
@@ -163,6 +185,8 @@ export interface LiveControllerHooks {
     onTeardownError?(message: string, error: unknown): void;
     /** Optional bounded generation-keyed teardown diagnostic (no raw transport text or connection IDs). */
     onTeardownDiagnostic?(diagnostic: LiveTeardownDiagnostic): void;
+    /** Optional non-scheduling coalescer paint-mask diagnostic callback. */
+    onCoalescerDiagnostic?(diagnostic: LiveCoalescerDiagnostic | null): void;
 }
 
 export class LiveController {
@@ -186,6 +210,20 @@ export class LiveController {
     private controllerGeneration = 0;
     private teardownOpSeq = 0;
     private teardownDiagnostic: LiveTeardownDiagnostic = { generation: 0, category: "none" };
+    private directDiagnosticSession: {
+        store: SessionStore;
+        client: ReturnType<typeof connectLiveSession>;
+        generation: number;
+        url: string;
+    } | null = null;
+    private directDiagnosticSeq = 0;
+    private directDiagnosticCounts: LiveDirectDiagnosticStatus = {
+        active: false,
+        generation: 0,
+        appended: 0,
+        rejected: 0,
+        url: null,
+    };
 
     constructor(store: SessionStore, hooks: LiveControllerHooks) {
         this.store = store;
@@ -196,28 +234,132 @@ export class LiveController {
         });
     }
 
+    /** Non-scheduling snapshot of the shared coalescer's `currentPaintMask` and pending counts. */
+    coalescerDiagnostics(): LiveCoalescerDiagnostic | null {
+        return this.manager.coalescerDiagnostics();
+    }
+
+    private emitCoalescerDiagnostic(): void {
+        this.hooks.onCoalescerDiagnostic?.(this.coalescerDiagnostics());
+    }
+
+    /**
+     * Explicit direct-ingest diagnostic session mode backed by an isolated
+     * `SessionStore` and `connectLiveSession` (Rank #8 orphan owner).
+     */
+    startDirectDiagnosticSession(options: LiveDirectDiagnosticOptions): LiveDirectDiagnosticStatus {
+        void this.stopDirectDiagnosticSession();
+        const mySeq = ++this.directDiagnosticSeq;
+        const { maxLiveEvents, maxLiveBytes, ...sessionOptions } = options;
+        const diagStore = new SessionStore({
+            ...(maxLiveEvents !== undefined ? { maxLiveEvents } : {}),
+            ...(maxLiveBytes !== undefined ? { maxLiveBytes } : {}),
+        });
+        const safeUrl = redactUrlSecrets(options.url);
+        let boundGeneration = -1;
+        const client = connectLiveSession(diagStore, {
+            ...sessionOptions,
+            onAppend: (store) => {
+                if (
+                    mySeq === this.directDiagnosticSeq &&
+                    this.directDiagnosticSession?.store === store &&
+                    (boundGeneration < 0 || store.generation === boundGeneration)
+                ) {
+                    const currentGen = store.generation;
+                    this.directDiagnosticCounts = {
+                        active: true,
+                        generation: currentGen,
+                        appended: store.eventCount,
+                        rejected: store.rejected.length,
+                        url: safeUrl,
+                    };
+                }
+            },
+        });
+        boundGeneration = diagStore.generation;
+        this.directDiagnosticSession = { store: diagStore, client, generation: boundGeneration, url: safeUrl };
+        this.directDiagnosticCounts = {
+            active: true,
+            generation: boundGeneration,
+            appended: diagStore.eventCount,
+            rejected: diagStore.rejected.length,
+            url: safeUrl,
+        };
+        return this.directDiagnosticStatus;
+    }
+
+    /** Stops any active direct-ingest diagnostic session and freezes its final bounded counters. */
+    async stopDirectDiagnosticSession(): Promise<LiveDirectDiagnosticStatus> {
+        const mySeq = this.directDiagnosticSeq;
+        const session = this.directDiagnosticSession;
+        this.directDiagnosticSession = null;
+        if (session) {
+            this.directDiagnosticCounts = {
+                active: false,
+                generation: session.generation,
+                appended: session.store.eventCount,
+                rejected: session.store.rejected.length,
+                url: session.url,
+            };
+            try {
+                await session.client.stop();
+            } finally {
+                if (mySeq === this.directDiagnosticSeq) {
+                    this.directDiagnosticCounts = {
+                        active: false,
+                        generation: session.generation,
+                        appended: session.store.eventCount,
+                        rejected: session.store.rejected.length,
+                        url: session.url,
+                    };
+                }
+            }
+        }
+        return this.directDiagnosticStatus;
+    }
+
+    /** Bounded read-only status counters for the direct-ingest diagnostic session. */
+    get directDiagnosticStatus(): LiveDirectDiagnosticStatus {
+        const session = this.directDiagnosticSession;
+        if (session) {
+            return {
+                active: true,
+                generation: session.generation,
+                appended: session.store.eventCount,
+                rejected: session.store.rejected.length,
+                url: session.url,
+            };
+        }
+        return this.directDiagnosticCounts;
+    }
+
     /** Registers a live panel repaint callback on the shared coalesced sink owner. */
     mountPanel(bit: number, paint: (now: number) => void): void {
         this.manager.mountPanel?.(bit, paint);
+        this.emitCoalescerDiagnostic();
     }
 
     /** Unregisters a live panel repaint callback so removed panels clear state and never fire post-unmount. */
     unmountPanel(bit: number): void {
         this.manager.unmountPanel?.(bit);
+        this.emitCoalescerDiagnostic();
     }
 
     /** Flushes any queued live coalescer events synchronously before cursor/export/state reads. */
     flushBeforeRead(): void {
         this.manager.flushBeforeRead?.();
+        this.emitCoalescerDiagnostic();
     }
 
     /** Awaits every owned live client's in-flight flush, then flushes the shared coalescer into the store. */
     async flushBeforeReadAsync(): Promise<void> {
         if (this.manager.flushBeforeReadAsync) {
             await this.manager.flushBeforeReadAsync();
+            this.emitCoalescerDiagnostic();
             return;
         }
         this.manager.flushBeforeRead?.();
+        this.emitCoalescerDiagnostic();
     }
 
     /** URLs of active connections that count as connected (neither failed nor closed). */
@@ -250,7 +392,9 @@ export class LiveController {
     resetTeardownDiagnostic(): void {
         this.controllerGeneration += 1;
         this.teardownError = null;
+        void this.stopDirectDiagnosticSession();
         this.publishTeardownDiagnostic(this.controllerGeneration, "none");
+        this.emitCoalescerDiagnostic();
     }
 
     private publishTeardownDiagnostic(generation: number, category: TeardownDiagnosticCategory): void {
@@ -469,6 +613,7 @@ export class LiveController {
         this.controllerGeneration += 1;
         this.teardownError = null;
         this.publishTeardownDiagnostic(this.controllerGeneration, "none");
+        void this.stopDirectDiagnosticSession();
         if (this.manager.list().length === 0 && !(this.manager.hasPendingShutdowns?.() ?? false)) {
             this.activeConnections = [];
             this.emitConnectedUrls();

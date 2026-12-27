@@ -25,6 +25,12 @@ import type { WebSocketFactory, WebSocketLike } from "../../transport/live";
 import { normalizeAdapted, selectLiveAdapterForProfile, type EventAdapter } from "./adapter";
 import { Backoff, type BackoffOptions } from "./backoff";
 import { BoundedBuffer, type OverflowPolicy } from "./buffer";
+import {
+    parseIgpuSchedulePlan,
+    parseIgpuSchedulePlanEnvelope,
+    parseTaskScheduleSummary,
+    parseTaskScheduleSummaryEnvelope,
+} from "./diagnosticsSchemas";
 import { classifyProducerUrl, fetchDiscovery, selectStream } from "./discovery";
 import { resolveEndpoint, type LiveEndpoint, type TransportKind, type TransportPreference } from "./endpoint";
 import {
@@ -799,7 +805,27 @@ export class LiveIngestClient {
                 }
                 continue;
             }
-            yield { event: result.event, rawChars: !adapter && values.length === 1 ? raw.length : 0 };
+            const ev = result.event;
+            if (ev.event_type === "task.schedule.summary" && parseTaskScheduleSummaryEnvelope(ev.attributes) === null) {
+                this.reject({ line, reason: "invalid task.schedule.summary attributes (closed schema required)", raw });
+                continue;
+            }
+            if (Object.hasOwn(ev.attributes, "task_schedule_summary") && parseTaskScheduleSummary(ev.attributes.task_schedule_summary) === null) {
+                this.reject({ line, reason: "invalid task_schedule_summary attribute (closed schema required)", raw });
+                continue;
+            }
+            if (
+                (ev.event_type === "igpu.schedule_plan" || ev.event_type === "igpu.schedule.plan") &&
+                parseIgpuSchedulePlanEnvelope(ev.attributes) === null
+            ) {
+                this.reject({ line, reason: "invalid igpu.schedule_plan attributes (closed schema required)", raw });
+                continue;
+            }
+            if (Object.hasOwn(ev.attributes, "igpu_schedule_plan") && parseIgpuSchedulePlan(ev.attributes.igpu_schedule_plan) === null) {
+                this.reject({ line, reason: "invalid igpu_schedule_plan attribute (closed schema required)", raw });
+                continue;
+            }
+            yield { event: ev, rawChars: !adapter && values.length === 1 ? raw.length : 0 };
         }
         // Reaching this marker means every output of this source line was consumed.
         yield { cursor, stream: cursorStream };

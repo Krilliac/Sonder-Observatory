@@ -149,8 +149,11 @@ describe("3D scene GPU churn: in-place update (3D-1)", () => {
         expect(first.objects.size).toBeGreaterThan(5);
         geometryDispose.mockClear();
         materialDispose.mockClear();
+        const { tokenRidgeSources: _sources, tokenRidgeFacts: _facts, ...cloneableCore } = model;
+        void _sources;
+        void _facts;
         for (let i = 0; i < 20; i++) {
-            h.scene.update(structuredClone(model), null);
+            h.scene.update(structuredClone(cloneableCore), null);
             vi.advanceTimersByTime(250);
         }
         const after = resources(h.root());

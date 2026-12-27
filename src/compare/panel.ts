@@ -10,24 +10,14 @@ import { RECORDING_EXTENSION } from "../recording/sobs";
 import { CHUNKED_LOAD_THRESHOLD_CHARS, loadRecordingChunked, loadRecordingStream } from "../renderer/chunkedLoad";
 import { h } from "../renderer/dom";
 import type { ObservatoryPanel, PanelContext } from "../renderer/panels";
-import { alignedRowDeltas, hasAlignedMetric, type Comparison } from "./compare";
+import { comparisonPanelWindow, type Comparison } from "./compare";
 import { CompareController, type CompareControllerOptions, type LoadResult, type SideId } from "./controller";
-import { METRICS, type MetricDelta, type MetricKey } from "./delta";
+import { METRICS, type MetricDelta } from "./delta";
 import { SEVERITY_TEXT, VERDICT_TEXT, describeAlignment, edgeText, formatDelta, formatValue, nodeText, presentDelta } from "./present";
 import { ALIGN_MODES, type AlignMode } from "./summary";
 import "./compare.css";
 
-/** Metrics shown per aligned unit (the totals table shows all of METRICS). */
-export const ROW_METRICS: readonly MetricKey[] = [
-    "ttftMs",
-    "decodeTokPerSec",
-    "promptTokens",
-    "completionTokens",
-    "costUsd",
-    "retries",
-    "cacheHitRate",
-    "errors",
-];
+export { ROW_METRICS } from "./compare";
 
 /** Aligned rows rendered at most (large sessions); the rest are summarized. */
 export const MAX_ROWS = 200;
@@ -523,12 +513,12 @@ function renderTotals(c: Comparison): HTMLElement[] {
 }
 
 function renderRows(c: Comparison): HTMLElement[] {
-    const defs = METRICS.map((m, index) => ({ m, index })).filter(({ m }) => ROW_METRICS.includes(m.key));
-    const shown = defs.filter(({ m }) => hasAlignedMetric(c, m.key));
-    const rows = c.rows.slice(0, MAX_ROWS);
+    const window = comparisonPanelWindow(c, 0, MAX_ROWS);
+    const shown = METRICS.map((m, index) => ({ m, index })).filter(({ m }) => window.shownMetrics.includes(m.key));
+    const rows = window.rows;
     const statusText = { matched: "matched", "only-a": "only in A", "only-b": "only in B" } as const;
     const body = rows.map((r) => {
-        const metricDeltas = shown.length > 0 ? alignedRowDeltas(r) : [];
+        const metricDeltas = shown.length > 0 ? r.deltas : [];
         return h(
             "tr",
             { "data-status": r.status },

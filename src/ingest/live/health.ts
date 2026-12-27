@@ -20,11 +20,13 @@
  *   and failures are silent.
  */
 import {
+    IGPU_SCHEDULE_PLAN_PROTOCOL,
     MOE_ROUTING_TELEMETRY_SCHEMA,
     TASK_SCHEDULE_SUMMARY_SCHEMA,
     TREE2_BUDGET_SCHEMA,
     TREE2_DRAFT_SCHEMA,
     isLowerSha256Hex,
+    parseIgpuSchedulePlan,
     parseKvRotation,
     parseLastPrefixCheckpointEvent,
     parseTaskScheduleSummary,
@@ -33,6 +35,7 @@ import {
     readTree2BudgetSchema,
     readTree2DraftSchema,
     type DevicePolicy,
+    type IgpuSchedulePlan,
     type KvRotationDiagnostics,
     type LastPrefixCheckpointEvent,
     type RichgateSchema,
@@ -52,10 +55,12 @@ import {
 import { NO_CREDENTIALS, NO_REDIRECTS, isRedirect, type FetchLike } from "./transports";
 
 export {
+    IGPU_SCHEDULE_PLAN_PROTOCOL,
     MOE_ROUTING_TELEMETRY_SCHEMA,
     TASK_SCHEDULE_SUMMARY_SCHEMA,
     TREE2_BUDGET_SCHEMA,
     TREE2_DRAFT_SCHEMA,
+    parseIgpuSchedulePlan,
     parseKvRotation,
     parseLastPrefixCheckpointEvent,
     parseNpuWarmup,
@@ -66,6 +71,7 @@ export {
     readTree2DraftSchema,
     type DevicePolicy,
     type HealthNpuWarmup,
+    type IgpuSchedulePlan,
     type KvRotationDiagnostics,
     type LastPrefixCheckpointEvent,
     type NpuWarmupErrorCategory,
@@ -214,10 +220,31 @@ export interface HealthFusedQ4CpuMoeDiagnostics {
     fallbackReason: string | null;
 }
 
+/** Optional fused Q8_0 `lm_head` logits-summary diagnostics (Wave-25 Seam 3). */
+export interface HealthFusedQ8LmHeadDiagnostics {
+    enabled: boolean | null;
+    calls: number | null;
+    hits: number | null;
+    fallbacks: number | null;
+}
+
+/** Bounded nonnegative RAM/VRAM byte footprint reported under `models[].footprint` (Wave-25 Seam 5). */
+export interface HealthModelFootprint {
+    ram: number | null;
+    vram: number | null;
+}
+
+export interface HealthModelSummary {
+    id: string;
+    backend: string | null;
+    footprint?: HealthModelFootprint;
+}
+
 export interface HealthBackendDiagnostics {
     cplm?: HealthCplmDiagnostics;
     batchPlanner?: HealthBatchPlannerDiagnostics;
     fusedQ4CpuMoeSwiglu?: HealthFusedQ4CpuMoeDiagnostics;
+    fusedQ8LmHead?: HealthFusedQ8LmHeadDiagnostics;
     swaRollback?: HealthSwaRollbackDiagnostics;
     moeRoutingTelemetry?: HealthMoeRoutingTelemetry;
     preemption?: HealthBackendPreemptionDiagnostics;
@@ -304,7 +331,7 @@ export interface ProducerHealth {
     scheduler?: HealthScheduler;
     /** Wall-clock arrival time (ms since epoch) of this document; set by the live manager, never by the parser. */
     receivedAtMs?: number;
-    models: { id: string; backend: string | null }[];
+    models: HealthModelSummary[];
     telemetryLevel: string | null;
     /** Optional GPU inventory reported on `/v1/sonder/health` (`gpus[]`). */
     gpus?: HealthGpuDevice[];
@@ -320,6 +347,8 @@ export interface ProducerHealth {
     devicePolicy?: DevicePolicy;
     /** Optional bounded count-only task schedule summary (`sonder.task-schedule-summary.v1`). */
     taskScheduleSummary?: TaskScheduleSummary;
+    /** Optional signed dry-run iGPU placement plan (`sonder.igpu.schedule_plan/1`). */
+    igpuSchedulePlan?: IgpuSchedulePlan;
     /** Optional read-only device health snapshot from `DeviceHealthTracker.GetDeviceState`. */
     deviceHealth?: HealthDeviceHealthSnapshot;
 }
@@ -336,7 +365,7 @@ export interface ProducerNode {
     gpuPool: HealthGpuPool | null;
     capabilities: Record<string, boolean>;
     backends: HealthBackend[];
-    models: { id: string; backend: string | null }[];
+    models: HealthModelSummary[];
     /** Optional NPU startup warmup status (`warmup` or `npu.warmup`). */
     warmup?: HealthNpuWarmup;
     /** Optional physical residency diagnostics (`residency.dynamic_kv_capacity`). */
@@ -345,6 +374,8 @@ export interface ProducerNode {
     devicePolicy?: DevicePolicy;
     /** Optional bounded count-only task schedule summary (`sonder.task-schedule-summary.v1`). */
     taskScheduleSummary?: TaskScheduleSummary;
+    /** Optional signed dry-run iGPU placement plan (`sonder.igpu.schedule_plan/1`). */
+    igpuSchedulePlan?: IgpuSchedulePlan;
     /** Optional read-only device health snapshot from `DeviceHealthTracker.GetDeviceState`. */
     deviceHealth?: HealthDeviceHealthSnapshot;
 }
@@ -626,6 +657,57 @@ export function parseDynamicKvCapacity(value: unknown): HealthDynamicKvCapacity 
     };
 }
 
+/** Parses optional fused Q8_0 `lm_head` logits-summary diagnostics (accepts SI `calls` and/or Runtime `attempts`). */
+export function parseFusedQ8LmHeadDiagnostics(value: unknown): HealthFusedQ8LmHeadDiagnostics | null {
+    if (!isObject(value)) {
+        return null;
+    }
+    const enabled = optBool(ownProp(value, "enabled"));
+    const hasCalls = ownProp(value, "calls") !== undefined && ownProp(value, "calls") !== null;
+    const hasAttempts = ownProp(value, "attempts") !== undefined && ownProp(value, "attempts") !== null;
+    const rawCalls = nonNegInt(ownProp(value, "calls"));
+    const rawAttempts = nonNegInt(ownProp(value, "attempts"));
+    if (hasCalls && rawCalls === null) {
+        return null;
+    }
+    if (hasAttempts && rawAttempts === null) {
+        return null;
+    }
+    if (rawCalls !== null && rawAttempts !== null && rawCalls !== rawAttempts) {
+        return null;
+    }
+    const calls = rawCalls ?? rawAttempts;
+    const rawHits = ownProp(value, "hits");
+    const rawFallbacks = ownProp(value, "fallbacks");
+    const hasHits = rawHits !== undefined && rawHits !== null;
+    const hasFallbacks = rawFallbacks !== undefined && rawFallbacks !== null;
+    const hits = nonNegInt(rawHits);
+    const fallbacks = nonNegInt(rawFallbacks);
+    if (hasHits && hits === null) {
+        return null;
+    }
+    if (hasFallbacks && fallbacks === null) {
+        return null;
+    }
+    if (enabled === null && calls === null && hits === null && fallbacks === null) {
+        return null;
+    }
+    return { enabled, calls, hits, fallbacks };
+}
+
+/** Parses optional bounded nonnegative `models[].footprint` byte counts. */
+export function parseModelFootprint(value: unknown): HealthModelFootprint | null {
+    if (!isObject(value)) {
+        return null;
+    }
+    const ram = nonNegInt(ownProp(value, "ram"));
+    const vram = nonNegInt(ownProp(value, "vram"));
+    if (ram === null && vram === null) {
+        return null;
+    }
+    return { ram, vram };
+}
+
 function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | undefined {
     if (!isObject(rawRuntime) || !isObject(rawRuntime.diagnostics)) {
         return undefined;
@@ -762,6 +844,12 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
         hasAny = true;
     }
 
+    const fusedQ8LmHead = parseFusedQ8LmHeadDiagnostics(ownProp(raw, "fused_q8_lm_head"));
+    if (fusedQ8LmHead !== null) {
+        diagnostics.fusedQ8LmHead = fusedQ8LmHead;
+        hasAny = true;
+    }
+
     return hasAny ? { diagnostics } : undefined;
 }
 
@@ -785,13 +873,23 @@ function parseBackends(value: unknown): HealthBackend[] {
     return backends;
 }
 
-function parseModels(value: unknown): { id: string; backend: string | null }[] {
+function parseModels(value: unknown): HealthModelSummary[] {
     if (!Array.isArray(value)) {
         return [];
     }
     return value
         .filter(isObject)
-        .flatMap((m) => (typeof m.id === "string" ? [{ id: m.id, backend: typeof m.backend === "string" ? m.backend : null }] : []));
+        .flatMap((m) => {
+            if (typeof m.id !== "string") {
+                return [];
+            }
+            const footprint = parseModelFootprint(ownProp(m, "footprint"));
+            return [{
+                id: m.id,
+                backend: typeof m.backend === "string" ? m.backend : null,
+                ...(footprint !== null ? { footprint } : {}),
+            }];
+        });
 }
 
 /** Parses `gpus[]` from `/v1/sonder/health` or `/v1/sonder/node` (`gpu_inventory_json`). */
@@ -988,6 +1086,10 @@ export function parseHealth(value: unknown): ProducerHealth | null {
     if (taskScheduleSummary !== null) {
         out.taskScheduleSummary = taskScheduleSummary;
     }
+    const igpuSchedulePlan = parseIgpuSchedulePlan(ownProp(value, "igpu_schedule_plan"));
+    if (igpuSchedulePlan !== null) {
+        out.igpuSchedulePlan = igpuSchedulePlan;
+    }
     const deviceHealth = parseDeviceHealthSnapshot(ownProp(value, "device_health"));
     if (deviceHealth !== null) {
         out.deviceHealth = deviceHealth;
@@ -1034,6 +1136,7 @@ export function parseNode(value: unknown): ProducerNode | null {
     const dynamicKvCapacity = isObject(rawResidency) ? parseDynamicKvCapacity(ownProp(rawResidency, "dynamic_kv_capacity")) : null;
     const devicePolicy = readDevicePolicy(ownProp(value, "device_policy"));
     const taskScheduleSummary = parseTaskScheduleSummary(ownProp(value, "task_schedule_summary"));
+    const igpuSchedulePlan = parseIgpuSchedulePlan(ownProp(value, "igpu_schedule_plan"));
     const deviceHealth = parseDeviceHealthSnapshot(ownProp(value, "device_health"));
     return {
         schema,
@@ -1052,6 +1155,7 @@ export function parseNode(value: unknown): ProducerNode | null {
         ...(dynamicKvCapacity !== null ? { residency: { dynamicKvCapacity } } : {}),
         ...(devicePolicy !== null ? { devicePolicy } : {}),
         ...(taskScheduleSummary !== null ? { taskScheduleSummary } : {}),
+        ...(igpuSchedulePlan !== null ? { igpuSchedulePlan } : {}),
         ...(deviceHealth !== null ? { deviceHealth } : {}),
     };
 }

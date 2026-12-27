@@ -21,7 +21,8 @@ export interface ExportChoice {
 }
 
 export interface ExportDialogOptions {
-    onExport: (choice: ExportChoice) => void;
+    onExport: (choice: ExportChoice, previewGeneration: number | null) => void;
+    onPreviewChange?: (count: number | null) => void;
 }
 
 const FORMAT_HELP: Record<ExportFormat, string> = {
@@ -34,6 +35,7 @@ const FORMAT_HELP: Record<ExportFormat, string> = {
 export interface ExportPreviewSource {
     events: readonly ObservatoryEvent[];
     range: EventFilterRange;
+    generation?: number;
 }
 
 export class ExportDialog {
@@ -43,6 +45,8 @@ export class ExportDialog {
     private readonly viewHint: HTMLElement;
     private previewIndex: EventFilterIndex | null = null;
     private lastPreviewCount: number | null = null;
+    private lastPreviewGeneration: number | null = null;
+    private submittedPreviewGeneration: number | null = null;
     private returnFocus: HTMLElement | null = null;
 
     constructor(doc: Document, private readonly options: ExportDialogOptions) {
@@ -85,8 +89,10 @@ export class ExportDialog {
         form.addEventListener("submit", (ev) => {
             ev.preventDefault();
             const choice = this.choice();
+            const previewGeneration = this.lastPreviewGeneration;
+            this.submittedPreviewGeneration = previewGeneration;
             this.close();
-            this.options.onExport(choice);
+            this.options.onExport(choice, previewGeneration);
         });
         this.element = h(
             "dialog",
@@ -116,11 +122,36 @@ export class ExportDialog {
         return this.lastPreviewCount;
     }
 
+    /** Session generation bound to the most recent preview count, or null when unavailable. */
+    get currentPreviewGeneration(): number | null {
+        return this.lastPreviewGeneration;
+    }
+
+    /** Session generation captured immediately before the most recent form submission. */
+    get lastSubmittedPreviewGeneration(): number | null {
+        return this.submittedPreviewGeneration;
+    }
+
     /** Computes the selected export count without materializing an event array. */
-    previewCount(events: readonly ObservatoryEvent[], range: EventFilterRange = {}): number {
+    previewCount(events: readonly ObservatoryEvent[], range: EventFilterRange = {}, generation?: number): number {
         const index = (this.previewIndex ??= new EventFilterIndex());
         const count = index.selectRange(events, range);
         this.lastPreviewCount = count;
+        this.lastPreviewGeneration = typeof generation === "number" ? generation : null;
+        this.options.onPreviewChange?.(count);
+        return count;
+    }
+
+    /** Refreshes the open dialog's preview count and accessible hint for the active range and session generation. */
+    refreshPreview(viewDescription: string, preview: ExportPreviewSource): number {
+        const count = this.previewCount(preview.events, preview.range, preview.generation);
+        this.viewHint.textContent = `${viewDescription} (${count} matching event${count === 1 ? "" : "s"}).`;
+        this.element.setAttribute("data-preview-count", String(count));
+        if (this.lastPreviewGeneration !== null) {
+            this.element.setAttribute("data-preview-generation", String(this.lastPreviewGeneration));
+        } else {
+            this.element.removeAttribute("data-preview-generation");
+        }
         return count;
     }
 
@@ -130,11 +161,14 @@ export class ExportDialog {
             return;
         }
         if (preview) {
-            const count = this.previewCount(preview.events, preview.range);
-            this.viewHint.textContent = `${viewDescription} (${count} matching event${count === 1 ? "" : "s"}).`;
+            this.refreshPreview(viewDescription, preview);
         } else {
             this.lastPreviewCount = null;
+            this.lastPreviewGeneration = null;
+            this.element.removeAttribute("data-preview-count");
+            this.element.removeAttribute("data-preview-generation");
             this.viewHint.textContent = viewDescription;
+            this.options.onPreviewChange?.(null);
         }
         const active = this.element.ownerDocument.activeElement;
         this.returnFocus = active instanceof HTMLElement ? active : null;
@@ -160,6 +194,10 @@ export class ExportDialog {
     private releasePreview(): void {
         this.previewIndex = null;
         this.lastPreviewCount = null;
+        this.lastPreviewGeneration = null;
+        this.element.removeAttribute("data-preview-count");
+        this.element.removeAttribute("data-preview-generation");
+        this.options.onPreviewChange?.(null);
     }
 
     choice(): ExportChoice {

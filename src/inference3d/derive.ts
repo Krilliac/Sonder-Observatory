@@ -382,6 +382,40 @@ function freezePipelineValue(value: unknown): void {
     Object.freeze(value);
 }
 
+
+/**
+ * Takes exclusive ownership of a detached publication map. The backing map must
+ * never be mutated after this call; values are frozen by the caller. Main-thread
+ * only, like the pipeline index. Read methods keep Map prototype and order while
+ * mutators (including borrowed Map mutators) cannot reach the hidden backing map.
+ */
+function readonlyPipelineMap<K, V>(backing: Map<K, V>): ReadonlyMap<K, V> {
+    const rejectMutation = (): never => { throw new TypeError("Published pipeline map is read-only"); };
+    const readers = {
+        get: backing.get.bind(backing),
+        has: backing.has.bind(backing),
+        entries: backing.entries.bind(backing),
+        keys: backing.keys.bind(backing),
+        values: backing.values.bind(backing),
+        forEach: (callback: (value: V, key: K, map: ReadonlyMap<K, V>) => void, thisArg?: unknown): void => {
+            backing.forEach((value, key) => callback.call(thisArg, value, key, view));
+        },
+    };
+    const view: ReadonlyMap<K, V> = new Proxy(backing, {
+        get(target, key) {
+            if (key === "set" || key === "delete" || key === "clear") return rejectMutation;
+            if (key === Symbol.iterator) return readers.entries;
+            if (key === "get" || key === "has" || key === "entries" || key === "keys" ||
+                key === "values" || key === "forEach") return readers[key];
+            return Reflect.get(target, key, target);
+        },
+        set: rejectMutation,
+        defineProperty: rejectMutation,
+        deleteProperty: rejectMutation,
+    });
+    return Object.freeze(view);
+}
+
 interface RequestContribution {
     work: RequestWork;
     entity: RequestEntity;
@@ -1528,8 +1562,8 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
             if (!group) continue;
             const entries = copyPipelineValue(group.entries);
             for (const entry of entries.values()) freezePipelineValue(entry);
-            ridgePublished.set(key, { requestId: group.requestId,
-                requestEntityId: requests.get(key)?.entity.id ?? null, entries });
+            ridgePublished.set(key, Object.freeze({ requestId: group.requestId,
+                requestEntityId: requests.get(key)?.entity.id ?? null, entries: readonlyPipelineMap(entries) }));
         }
         dirtyRidgeGroups.clear();
     };
@@ -1776,7 +1810,7 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
     for (const key of ridgeGroups.keys()) {
         const entity = requests.get(key)?.entity ?? null;
         const published = ridgePublished.get(key)!;
-        tokenRidgeSources.set(key, { ...published, entries: new Map(published.entries) });
+        tokenRidgeSources.set(key, published);
         if (entity && entity.state === "active") {
             const earlier =
                 defaultRidge === null ||
@@ -1865,8 +1899,8 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
     publication.requests = requestList;
     publication.tokens = tokens;
     publication.tokenRidge = tokenRidge;
-    publication.tokenRidgeFacts = detachedFacts;
-    publication.tokenRidgeSources = tokenRidgeSources;
+    publication.tokenRidgeFacts = readonlyPipelineMap(detachedFacts);
+    publication.tokenRidgeSources = readonlyPipelineMap(tokenRidgeSources);
     return publication;
     } finally {
         facts = saved.facts;

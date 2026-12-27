@@ -67,9 +67,11 @@ export {
     DIRTY_INSPECTOR_LIFECYCLE,
     DIRTY_OVERVIEW_CARDS,
     DIRTY_SEQ_GAP_CHROME,
+    DIRTY_SUBSYSTEM_LABELS,
     DIRTY_XRAY_3D,
     PartialCommitError,
     classifyLiveEvent,
+    decodeDirtyPaintMask,
     type AdaptiveLiveFrameCoalescerOptions,
     type FrameCommitResult,
 } from "./frameCoalescer";

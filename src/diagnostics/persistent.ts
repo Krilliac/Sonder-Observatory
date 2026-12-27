@@ -9,7 +9,6 @@ export class DiagnosticRows<T> {
         const copy = new DiagnosticRows<T>();
         copy.chunks = this.chunks.slice();
         copy.length = this.length;
-        copy.materialized = this.materialized;
         this.owned.clear();
         return copy;
     }
@@ -46,12 +45,15 @@ export class DiagnosticRows<T> {
 
 /** Small root directory with copy-on-write hash buckets for checkpoint state. */
 export class DiagnosticMap<T> {
-    private buckets: Map<string, T>[] = Array.from({ length: 64 }, () => new Map());
     private owned = new Set<number>();
 
+    constructor(
+        private readonly mask = 63,
+        private buckets = new Array<Map<string, T> | undefined>(mask + 1),
+    ) {}
+
     fork(): DiagnosticMap<T> {
-        const copy = new DiagnosticMap<T>();
-        copy.buckets = this.buckets.slice();
+        const copy = new DiagnosticMap<T>(this.mask, this.buckets.slice());
         this.owned.clear();
         return copy;
     }
@@ -59,11 +61,11 @@ export class DiagnosticMap<T> {
     private slot(key: string): number {
         let hash = 2166136261;
         for (let i = 0; i < key.length; i += 1) hash = Math.imul(hash ^ key.charCodeAt(i), 16777619);
-        return hash & 63;
+        return hash & this.mask;
     }
 
     get(key: string): T | undefined {
-        return this.buckets[this.slot(key)]!.get(key);
+        return this.buckets[this.slot(key)]?.get(key);
     }
 
     set(key: string, value: T): void {
@@ -77,7 +79,7 @@ export class DiagnosticMap<T> {
 
     delete(key: string): void {
         const slot = this.slot(key);
-        if (!this.buckets[slot]!.has(key)) return;
+        if (!this.buckets[slot]?.has(key)) return;
         if (!this.owned.has(slot)) {
             this.buckets[slot] = new Map(this.buckets[slot]);
             this.owned.add(slot);

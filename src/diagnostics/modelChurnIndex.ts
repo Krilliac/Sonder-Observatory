@@ -12,7 +12,8 @@ class ChurnBurst {
     loads = 0;
     ids = new DiagnosticRows<string>();
     models = new DiagnosticRows<string>();
-    seenIds = new DiagnosticMap<true>();
+    // Long churn episodes keep one entry per contributing event.
+    seenIds = new DiagnosticMap<true>(1023);
     seenModels = new DiagnosticMap<true>();
     finding: Finding | undefined;
 

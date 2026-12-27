@@ -3,7 +3,7 @@ import { analyzeSession, analyzeSessionAt, analysisIndexStats, CompareController
 import { analyzeSessionAtImmutable } from "../src/compare/summary";
 import { diagnosticsAt, diagnosticsIndexStats } from "../src/diagnostics/indexed";
 import { assessExportSensitivity } from "../src/export/sensitivity";
-import { derivePipeline, derivePipelineAt } from "../src/inference3d/derive";
+import { derivePipeline, derivePipelineAt, pipelineIndexStats } from "../src/inference3d/derive";
 import { LiveIngestClient } from "../src/ingest/live/client";
 import {
     MOE_ROUTING_TELEMETRY_SCHEMA,
@@ -562,6 +562,60 @@ describe("Wave 15K — Pillar A: Daybreak lane02 fixes + lane07 wire polish", ()
 });
 
 describe("Wave 15K — Pillar B: Pipeline CoW + lazy-built Segmented Compare", () => {
+    it("retains unchanged ridge memo identity and blocks mutation of published maps", () => {
+        const store = new SessionStore();
+        store.reset("live", "ridge-publication");
+        store.append(makeRichSessionEvents(3));
+        const first = derivePipelineAt(store.events);
+        const firstStats = pipelineIndexStats()!;
+        const key = first.tokenRidgeKey!;
+        const source = first.tokenRidgeSources.get(key)!;
+        const originalRows = JSON.stringify(first.tokenRidge);
+        expect(first.tokenRidge).toHaveLength(1);
+
+        store.append([makeEvent(4, "diagnostic.heartbeat", {}, { request_id: "r-1" })]);
+        const second = derivePipelineAt(store.events);
+        const secondStats = pipelineIndexStats()!;
+        expect(secondStats.builds).toBe(firstStats.builds);
+        expect(secondStats.transfers).toBeGreaterThan(firstStats.transfers);
+        expect(second.tokenRidge).toBe(first.tokenRidge);
+        expect(second.tokenRidgeSources.get(key)).toBe(source);
+
+        const assertReadOnly = (map: ReadonlyMap<string, unknown>): void => {
+            const writable = map as Map<string, unknown>;
+            const size = map.size;
+            expect(Object.getPrototypeOf(map)).toBe(Map.prototype);
+            expect(Object.isFrozen(map)).toBe(true);
+            expect(() => writable.set("mutation", {})).toThrow(TypeError);
+            expect(() => writable.delete("mutation")).toThrow(TypeError);
+            expect(() => writable.clear()).toThrow(TypeError);
+            expect(() => Map.prototype.set.call(map, "borrowed", {})).toThrow(TypeError);
+            map.forEach((value, entryKey, callbackMap) => {
+                expect(callbackMap).toBe(map);
+                expect(map.get(entryKey)).toBe(value);
+                expect(Object.isFrozen(value)).toBe(true);
+            });
+            expect(map.size).toBe(size);
+        };
+        for (const map of [first.tokenRidgeSources, second.tokenRidgeSources,
+            first.tokenRidgeFacts, second.tokenRidgeFacts, source.entries]) {
+            assertReadOnly(map);
+        }
+        expect(() => { source.requestId = "changed"; }).toThrow(TypeError);
+
+        store.append([makeEvent(5, "inference.sampling.candidates", {
+            index: 0,
+            probability_basis: "softmax",
+            candidates: [{ token_id: 1, probability: 0.6 }, { token_id: 2, probability: 0.4 }],
+        }, { request_id: "r-1" })]);
+        const changed = derivePipelineAt(store.events);
+        expect(changed.tokenRidgeSources.get(key)).not.toBe(source);
+        expect(changed.tokenRidge).not.toBe(first.tokenRidge);
+        expect(changed.tokenRidge[0]!.probabilities[0]).toBe(0.6);
+        expect(JSON.stringify(first.tokenRidge)).toBe(originalRows);
+        assertStrictParity(changed, derivePipeline(store.events));
+    });
+
     it("maintains strict Object.is, key-order, prototype, and Map-order parity across cold, +2, +80, scrub, rewind, eviction, and reset", () => {
         const store = new SessionStore({ maxLiveEvents: 1000 });
         store.reset("live", "live-test");

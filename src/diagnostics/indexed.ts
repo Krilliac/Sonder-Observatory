@@ -221,6 +221,7 @@ export class DiagnosticIndex implements HistoryBookmarkIndex<PublicationOptions 
     private count = 0;
     private nonSpillEvents = new DiagnosticRows<ObservatoryEvent>();
     private possibleSpill = false;
+    private immutableResult: Finding[] | undefined;
 
     constructor() {
         const entries = FINDING_KINDS.map((kind): [FindingKind, DetectorState] => [
@@ -241,6 +242,7 @@ export class DiagnosticIndex implements HistoryBookmarkIndex<PublicationOptions 
         copy.evidence = this.evidence;
         copy.count = this.count;
         copy.possibleSpill = this.possibleSpill;
+        copy.immutableResult = this.immutableResult;
         copy.nonSpillEvents = this.nonSpillEvents.fork();
         for (const kind of FINDING_KINDS) {
             const state = this.byKind[kind];
@@ -322,6 +324,16 @@ export class DiagnosticIndex implements HistoryBookmarkIndex<PublicationOptions 
     report(options?: PublicationOptions): Finding[] {
         const cfg = resolveConfig(options?.config);
         const kinds = options?.kinds ?? FINDING_KINDS;
+        const immutableDefault = options?.immutable === true && options.config === undefined && options.kinds === undefined;
+        if (immutableDefault && this.immutableResult !== undefined && FINDING_KINDS.every((kind) => {
+            const state = this.byKind[kind];
+            const input = kind === "resource-pressure" && !this.possibleSpill ? this.nonSpillEvents : state.events;
+            return state.input === input && state.processed === input.length &&
+                state.validated?.source === state.findings &&
+                sameConfig(state.config, cfg[CONFIG_KEY[kind]] as unknown as Record<string, unknown>);
+        })) {
+            return this.immutableResult;
+        }
         const result: Finding[] = [];
         for (const kind of kinds) {
             const state = this.byKind[kind];
@@ -333,6 +345,7 @@ export class DiagnosticIndex implements HistoryBookmarkIndex<PublicationOptions 
                 state.processed !== input.length ||
                 !sameConfig(state.config, configSlice)
             ) {
+                this.immutableResult = undefined;
                 const extendsPrevious = state.input === input && state.processed >= 0 &&
                     state.processed <= input.length && sameConfig(state.config, configSlice);
                 if (kind === "latency-outlier") {
@@ -360,10 +373,13 @@ export class DiagnosticIndex implements HistoryBookmarkIndex<PublicationOptions 
                 continue;
             }
             const validated: Finding[] = [];
+            // Both streaming detectors construct evidence only from rows
+            // already consumed by this prefix's own projection.
+            const prefixEvidence = kind === "model-churn" || kind === "latency-outlier";
             for (const finding of state.findings) {
                 if (
                     finding.evidenceEventIds.length === 0 ||
-                    !finding.evidenceEventIds.every((id) => (this.evidence.get(id) ?? Infinity) < this.count)
+                    (!prefixEvidence && !finding.evidenceEventIds.every((id) => (this.evidence.get(id) ?? Infinity) < this.count))
                 ) {
                     continue;
                 }
@@ -376,7 +392,12 @@ export class DiagnosticIndex implements HistoryBookmarkIndex<PublicationOptions 
             }
         }
         result.sort(compareFindings);
-        return options?.immutable ? Object.freeze(result) as Finding[] : result;
+        if (options?.immutable) {
+            const frozen = Object.freeze(result) as Finding[];
+            if (immutableDefault) this.immutableResult = frozen;
+            return frozen;
+        }
+        return result;
     }
 }
 
@@ -384,7 +405,10 @@ const diagnosticsQuery = createHistoryCheckpointQuery<
     PublicationOptions | undefined,
     Finding[],
     DiagnosticIndex
->(() => new DiagnosticIndex(), { stride: 2048, maxCheckpoints: 64, lazyCheckpoints: true });
+>(() => new DiagnosticIndex(), {
+    stride: 1024, maxCheckpoints: 256, lazyCheckpoints: true,
+    adoptLazyIndex: () => true,
+});
 
 /**
  * Equal to `runDiagnostics(events.slice(0, count), options)`.

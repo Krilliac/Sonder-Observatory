@@ -24,6 +24,28 @@ export const DIRTY_INSPECTOR_LIFECYCLE = 1 << 5;
 export const DIRTY_SEQ_GAP_CHROME = 1 << 6;
 export const DIRTY_ALL = (1 << 7) - 1;
 
+export const DIRTY_SUBSYSTEM_LABELS: ReadonlyArray<readonly [number, string]> = [
+    [DIRTY_OVERVIEW_CARDS, "overview"],
+    [DIRTY_EVENT_TABLE, "events"],
+    [DIRTY_GPU_MEMORY, "gpu-memory"],
+    [DIRTY_XRAY_3D, "xray-3d"],
+    [DIRTY_INFERENCE_3D, "inference-3d"],
+    [DIRTY_INSPECTOR_LIFECYCLE, "inspector"],
+    [DIRTY_SEQ_GAP_CHROME, "seq-gap"],
+];
+
+/** Decodes only exported subsystem bits from a `currentPaintMask` snapshot into stable panel labels. */
+export function decodeDirtyPaintMask(mask: number): string[] {
+    const labels: string[] = [];
+    const safeMask = mask & DIRTY_ALL;
+    for (const [bit, label] of DIRTY_SUBSYSTEM_LABELS) {
+        if ((safeMask & bit) !== 0) {
+            labels.push(label);
+        }
+    }
+    return labels;
+}
+
 const BASE = DIRTY_OVERVIEW_CARDS | DIRTY_EVENT_TABLE;
 const INFERENCE = DIRTY_INFERENCE_3D | DIRTY_INSPECTOR_LIFECYCLE;
 const GPU = DIRTY_GPU_MEMORY | DIRTY_INFERENCE_3D;

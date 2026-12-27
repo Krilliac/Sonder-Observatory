@@ -305,7 +305,23 @@ export class ObservatoryApp {
             enabled: readShortcutsEnabled(this.storage),
             onToggle: (enabled) => writeShortcutsEnabled(this.storage, enabled),
         });
-        this.exportDialog = new ExportDialog(document, { onExport: (choice) => void this.exportAs(choice) });
+        this.exportDialog = new ExportDialog(document, {
+            onExport: (choice, previewGeneration) => void this.exportAs(choice, previewGeneration),
+            onPreviewChange: () => this.syncExportActionState(),
+        });
+        (window as unknown as {
+            __observatoryLiveDiag?: {
+                startDirect(url: string): unknown;
+                stopDirect(): Promise<unknown>;
+                directStatus(): unknown;
+                coalescerDiagnostics(): unknown;
+            };
+        }).__observatoryLiveDiag = {
+            startDirect: (url: string) => this.live.startDirectDiagnosticSession({ url }),
+            stopDirect: () => this.live.stopDirectDiagnosticSession(),
+            directStatus: () => this.live.directDiagnosticStatus,
+            coalescerDiagnostics: () => this.live.coalescerDiagnostics(),
+        };
         this.viewTabs.mountTopology();
         this.timelineView = new TimelineView(byId("timeline"), ({ rel, event }) => {
             this.setFollow(false);
@@ -428,8 +444,10 @@ export class ObservatoryApp {
                     {
                         events: this.cursor.events,
                         range: buildViewRange(this.cursor, this.filterClass, this.filterText),
+                        generation: this.store.generation,
                     },
                 );
+                this.syncExportActionState();
             },
             openShortcuts: () => this.shortcuts?.open(),
             cancelLoad: () => this.loader.cancel(),
@@ -650,8 +668,57 @@ export class ObservatoryApp {
      * save mark to the count taken before the export started, so an event that
      * arrives while it runs still counts as unsaved.
      */
-    private async exportAs(choice: ExportChoice): Promise<boolean> {
+    private syncExportActionState(): void {
+        const exportBtn = document.getElementById("export-btn");
+        if (!exportBtn) {
+            return;
+        }
+        const count = this.exportDialog?.currentPreviewCount ?? null;
+        if (count === null) {
+            exportBtn.removeAttribute("data-preview-count");
+            exportBtn.removeAttribute("aria-description");
+            return;
+        }
+        exportBtn.dataset.previewCount = String(count);
+        exportBtn.setAttribute(
+            "aria-description",
+            `${count} matching event${count === 1 ? "" : "s"} in current export preview`,
+        );
+    }
+
+    private syncCoalescerDiagnosticState(): void {
+        const diag = this.live.coalescerDiagnostics();
+        const el = document.getElementById("warnings");
+        if (!el) {
+            return;
+        }
+        if (diag === null) {
+            el.removeAttribute("data-coalescer-paint-mask");
+            el.removeAttribute("data-coalescer-dirty");
+            el.removeAttribute("data-coalescer-pending");
+            return;
+        }
+        el.dataset.coalescerPaintMask = String(diag.paintMask);
+        el.dataset.coalescerDirty = diag.dirtyPanels.join(",");
+        el.dataset.coalescerPending = String(diag.pendingCount);
+    }
+
+    private async exportAs(choice: ExportChoice, previewGeneration: number | null = null): Promise<boolean> {
+        const startedGeneration = this.store.generation;
+        const previewGen = previewGeneration ?? this.exportDialog?.currentPreviewGeneration ?? null;
+        if (choice.scope === "view" && previewGen !== null && previewGen !== startedGeneration) {
+            this.exportNotice = "Export cancelled: session changed since preview; reopen Export to verify range.";
+            this.syncExportActionState();
+            this.render();
+            return false;
+        }
         await this.live.flushBeforeReadAsync();
+        if (this.store.generation !== startedGeneration) {
+            this.exportNotice = "Export cancelled: session changed before saving.";
+            this.syncExportActionState();
+            this.render();
+            return false;
+        }
         this.syncCursor();
         const ingested = this.store.events.length + this.store.droppedByRetention;
         const { notice, saved } = await executeConfirmedExport(choice, this.store.events, () => buildViewRange(this.cursor, this.filterClass, this.filterText));
@@ -662,6 +729,7 @@ export class ObservatoryApp {
             this.exportNotice = notice;
             this.render();
         }
+        this.syncExportActionState();
         return saved;
     }
 
@@ -933,6 +1001,8 @@ export class ObservatoryApp {
         });
         this.renderSources(status);
         this.live.renderConnectConfirm();
+        this.syncExportActionState();
+        this.syncCoalescerDiagnosticState();
         this.warningsText = renderWarningsRegion(
             {
                 store: this.store,

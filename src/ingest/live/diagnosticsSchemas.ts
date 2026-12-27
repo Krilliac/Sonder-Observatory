@@ -352,3 +352,197 @@ export function parseTaskScheduleSummary(value: unknown): TaskScheduleSummary | 
         scheduleDigest,
     };
 }
+
+/**
+ * Validates `task.schedule.summary` event attributes in either Runtime's
+ * canonical single-key wrapped envelope (`{ task_schedule_summary: {...6 fields...} }`)
+ * or flat 6-field attributes. Rejects extra keys or malformed inner fields.
+ */
+export function parseTaskScheduleSummaryEnvelope(attrs: unknown): TaskScheduleSummary | null {
+    if (!isObj(attrs)) {
+        return null;
+    }
+    const keys = Object.keys(attrs);
+    if (keys.length === 1 && keys[0] === "task_schedule_summary") {
+        return parseTaskScheduleSummary(own(attrs, "task_schedule_summary"));
+    }
+    return parseTaskScheduleSummary(attrs);
+}
+
+/** Closed `sonder.igpu.schedule_plan/1` protocol constants (Wave-25 lane08). */
+export const IGPU_SCHEDULE_PLAN_PROTOCOL = "sonder.igpu.schedule_plan/1";
+
+export const IGPU_SCHEDULE_WORKLOADS = new Set([
+    "W1",
+    "W2",
+    "W3",
+    "W4",
+    "W5",
+    "W6",
+] as const);
+export type IgpuScheduleWorkload = "W1" | "W2" | "W3" | "W4" | "W5" | "W6";
+
+export const IGPU_SCHEDULE_PLACEMENTS = new Set([
+    "CPU_CCD0_VCACHE",
+    "CPU_CCD1_BACKGROUND",
+    "IGPU_RDNA2_AUX",
+] as const);
+export type IgpuSchedulePlacement = "CPU_CCD0_VCACHE" | "CPU_CCD1_BACKGROUND" | "IGPU_RDNA2_AUX";
+
+export const IGPU_SCHEDULE_CPU_FALLBACKS = new Set([
+    "CPU_CCD0_VCACHE",
+    "CPU_CCD1_BACKGROUND",
+] as const);
+export type IgpuScheduleCpuFallback = "CPU_CCD0_VCACHE" | "CPU_CCD1_BACKGROUND";
+
+export const IGPU_SCHEDULE_REASONS = new Set([
+    "IGPU_CANDIDATE",
+    "TRAINING_ACTIVE_OR_UNKNOWN",
+    "LATENCY_CRITICAL",
+    "TICK_STALE_OR_REPLAYED",
+    "TELEMETRY_INVALID",
+    "DEVICE_UNHEALTHY",
+    "THERMAL_TRIP",
+    "LATENCY_TRIP",
+    "BREAKER_COOLDOWN",
+    "WDDM_HEADROOM_LOW_OR_UNKNOWN",
+    "UMA_PRESSURE_HIGH",
+    "BELOW_LAUNCH_FLOOR",
+    "MODEL_GAIN_INSUFFICIENT",
+    "LEASE_NOT_GRANTED",
+    "LEASE_UNVERIFIED",
+    "LEASE_UMA_BUDGET_EXCEEDED",
+] as const);
+export type IgpuScheduleReason =
+    | "IGPU_CANDIDATE"
+    | "TRAINING_ACTIVE_OR_UNKNOWN"
+    | "LATENCY_CRITICAL"
+    | "TICK_STALE_OR_REPLAYED"
+    | "TELEMETRY_INVALID"
+    | "DEVICE_UNHEALTHY"
+    | "THERMAL_TRIP"
+    | "LATENCY_TRIP"
+    | "BREAKER_COOLDOWN"
+    | "WDDM_HEADROOM_LOW_OR_UNKNOWN"
+    | "UMA_PRESSURE_HIGH"
+    | "BELOW_LAUNCH_FLOOR"
+    | "MODEL_GAIN_INSUFFICIENT"
+    | "LEASE_NOT_GRANTED"
+    | "LEASE_UNVERIFIED"
+    | "LEASE_UMA_BUDGET_EXCEEDED";
+
+export const IGPU_SCHEDULE_PLAN_KEYS: ReadonlySet<string> = new Set([
+    "protocol",
+    "tick_id",
+    "workload",
+    "placement",
+    "cpu_fallback",
+    "reason",
+    "breaker_open",
+    "dry_run",
+    "dispatch_authorized",
+    "mac",
+]);
+
+export interface IgpuSchedulePlan {
+    protocol: typeof IGPU_SCHEDULE_PLAN_PROTOCOL;
+    tickId: number;
+    workload: IgpuScheduleWorkload;
+    placement: IgpuSchedulePlacement;
+    cpuFallback: IgpuScheduleCpuFallback;
+    reason: IgpuScheduleReason;
+    breakerOpen: boolean;
+    dryRun: true;
+    dispatchAuthorized: false;
+    mac: string;
+}
+
+/**
+ * Closed validator for signed dry-run `sonder.igpu.schedule_plan/1` events.
+ * Requires the exact 10 canonical fields emitted by `igpu_aux_scheduler.py`,
+ * enforces `dry_run === true`, `dispatch_authorized === false`, workload-bound
+ * `cpu_fallback`, closed enums, and a strict lowercase 64-hex `mac`.
+ */
+export function parseIgpuSchedulePlan(value: unknown): IgpuSchedulePlan | null {
+    if (!isObj(value)) {
+        return null;
+    }
+    const keys = Object.keys(value);
+    if (keys.length !== IGPU_SCHEDULE_PLAN_KEYS.size) {
+        return null;
+    }
+    for (const key of keys) {
+        if (!IGPU_SCHEDULE_PLAN_KEYS.has(key)) {
+            return null;
+        }
+    }
+    if (own(value, "protocol") !== IGPU_SCHEDULE_PLAN_PROTOCOL) {
+        return null;
+    }
+    const tickId = nonNegSafeInt(own(value, "tick_id"));
+    const workload = own(value, "workload");
+    const placement = own(value, "placement");
+    const cpuFallback = own(value, "cpu_fallback");
+    const reason = own(value, "reason");
+    const breakerOpen = own(value, "breaker_open");
+    const dryRun = own(value, "dry_run");
+    const dispatchAuthorized = own(value, "dispatch_authorized");
+    const mac = own(value, "mac");
+    if (
+        tickId === null ||
+        typeof workload !== "string" ||
+        !IGPU_SCHEDULE_WORKLOADS.has(workload as IgpuScheduleWorkload) ||
+        typeof placement !== "string" ||
+        !IGPU_SCHEDULE_PLACEMENTS.has(placement as IgpuSchedulePlacement) ||
+        typeof cpuFallback !== "string" ||
+        !IGPU_SCHEDULE_CPU_FALLBACKS.has(cpuFallback as IgpuScheduleCpuFallback) ||
+        typeof reason !== "string" ||
+        !IGPU_SCHEDULE_REASONS.has(reason as IgpuScheduleReason) ||
+        typeof breakerOpen !== "boolean" ||
+        dryRun !== true ||
+        dispatchAuthorized !== false ||
+        !isLowerSha256Hex(mac)
+    ) {
+        return null;
+    }
+    const expectedFallback: IgpuScheduleCpuFallback =
+        workload === "W5" ? "CPU_CCD0_VCACHE" : "CPU_CCD1_BACKGROUND";
+    if (cpuFallback !== expectedFallback) {
+        return null;
+    }
+    if (placement === "IGPU_RDNA2_AUX") {
+        if (workload === "W5" || breakerOpen !== false || reason !== "IGPU_CANDIDATE") {
+            return null;
+        }
+    } else if (placement !== expectedFallback || reason === "IGPU_CANDIDATE") {
+        return null;
+    }
+    return {
+        protocol: IGPU_SCHEDULE_PLAN_PROTOCOL,
+        tickId,
+        workload: workload as IgpuScheduleWorkload,
+        placement: placement as IgpuSchedulePlacement,
+        cpuFallback: cpuFallback as IgpuScheduleCpuFallback,
+        reason: reason as IgpuScheduleReason,
+        breakerOpen,
+        dryRun: true,
+        dispatchAuthorized: false,
+        mac,
+    };
+}
+
+/**
+ * Validates `igpu.schedule_plan` event attributes in either Runtime's
+ * canonical single-key wrapped envelope (`{ igpu_schedule_plan: {...10 fields...} }`)
+ * or flat 10-field attributes. Rejects extra keys or malformed inner fields.
+ */
+export function parseIgpuSchedulePlanEnvelope(attrs: unknown): IgpuSchedulePlan | null {
+    if (!isObj(attrs)) {
+        return null;
+    }
+    const keys = Object.keys(attrs);
+    if (keys.length === 1 && keys[0] === "igpu_schedule_plan") {
+        return parseIgpuSchedulePlan(own(attrs, "igpu_schedule_plan"));
+    }
+    return parseIgpuSchedulePlan(attrs);
+}

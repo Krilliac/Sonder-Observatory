@@ -26,7 +26,13 @@ export function createHistoryCheckpointQuery<
     TOption,
     TResult,
     TIndex extends HistoryBookmarkIndex<TOption, TResult> & { fork(): TIndex },
->(createIndex: () => TIndex, options: { stride?: number; maxCheckpoints?: number; lazyCheckpoints?: boolean } = {}) {
+>(createIndex: () => TIndex, options: {
+    stride?: number;
+    maxCheckpoints?: number;
+    lazyCheckpoints?: boolean;
+    /** When both reductions agree, retain one live index after the lazy replay. */
+    adoptLazyIndex?: (live: TIndex, rebuilt: TIndex) => boolean;
+} = {}) {
     const stride = Math.max(1, Math.floor(options.stride ?? 1024));
     const maxCheckpoints = Math.max(2, Math.floor(options.maxCheckpoints ?? 256));
     const lazyCheckpoints = options.lazyCheckpoints === true;
@@ -104,6 +110,7 @@ export function createHistoryCheckpointQuery<
                             }
                         }
                     }
+                    if (options.adoptLazyIndex?.(state.index, builder)) state.index = builder;
                     state.checkpointsBuilt = true;
                 }
                 let index = state.index;

@@ -11,7 +11,7 @@
  * connection id, built once and patched in place, so buttons stay the same
  * elements (focus and a slow mouse click survive) while counters change.
  */
-import type { HealthGpuDevice, HealthNpuWarmup } from "../ingest/live/health";
+import type { HealthGpuDevice, HealthNpuWarmup, IgpuSchedulePlan } from "../ingest/live/health";
 import { describeStatus, producerState, type ProducerState, type StatusTone, type StatusView } from "../ingest/live/status";
 import type { ProducerConnection } from "../ingest/live/manager";
 import { connectionAdvice } from "./connectionPanel";
@@ -461,6 +461,25 @@ export function producerBackendDiagnostics(c: ProducerConnection): [string, stri
                       : "not executed";
             rows.push([`${prefix}fused Q4`, state]);
         }
+        const fusedQ8 = d.fusedQ8LmHead;
+        if (fusedQ8) {
+            const parts: string[] = [];
+            if (fusedQ8.enabled !== null) {
+                parts.push(fusedQ8.enabled ? "enabled" : "disabled");
+            }
+            if (fusedQ8.calls !== null) {
+                parts.push(`${fusedQ8.calls} calls`);
+            }
+            if (fusedQ8.hits !== null) {
+                parts.push(`${fusedQ8.hits} hits`);
+            }
+            if (fusedQ8.fallbacks !== null) {
+                parts.push(`${fusedQ8.fallbacks} fallback${fusedQ8.fallbacks === 1 ? "" : "s"}`);
+            }
+            if (parts.length > 0) {
+                rows.push([`${prefix}fused Q8 head`, parts.join(" · ")]);
+            }
+        }
         const swa = d.swaRollback;
         if (swa && (swa.rollbackChecks !== null || swa.rollbackRejections !== null)) {
             rows.push([
@@ -702,6 +721,28 @@ export function producerBackendDiagnostics(c: ProducerConnection): [string, stri
             `${sched.readyCount} ready · ${sched.blockedCount} blocked · ${sched.batchCount} batches · fanout ${sched.maxFanout} · ${sched.scheduleDigest.slice(0, 12)}…`,
         ]);
     }
+    const igpuPlan = health.igpuSchedulePlan ?? c.node?.igpuSchedulePlan;
+    if (igpuPlan) {
+        rows.push(["iGPU schedule", formatIgpuSchedulePlanBadge(igpuPlan)]);
+    }
+    const modelFootprints: string[] = [];
+    for (const m of health.models) {
+        const fp = m.footprint;
+        if (!fp || (fp.ram === null && fp.vram === null)) {
+            continue;
+        }
+        const parts: string[] = [];
+        if (fp.ram !== null) {
+            parts.push(`RAM ${fmtBytes(fp.ram)}`);
+        }
+        if (fp.vram !== null) {
+            parts.push(`VRAM ${fmtBytes(fp.vram)}`);
+        }
+        modelFootprints.push(`${m.id} (${parts.join(" · ")})`);
+    }
+    if (modelFootprints.length > 0) {
+        rows.push(["model footprint", modelFootprints.slice(0, 3).join(", ")]);
+    }
     const dh = health.deviceHealth ?? c.node?.deviceHealth;
     if (dh) {
         const parts: string[] = [`${dh.device} ${dh.healthy ? "healthy" : "unhealthy"}`];
@@ -733,6 +774,18 @@ export function producerBackendDiagnostics(c: ProducerConnection): [string, stri
         }
     }
     return rows.length > 0 ? rows : undefined;
+}
+
+/** Compact placement badge text for a signed dry-run `sonder.igpu.schedule_plan/1` event. */
+export function formatIgpuSchedulePlanBadge(plan: IgpuSchedulePlan): string {
+    const placementLabel =
+        plan.placement === "CPU_CCD0_VCACHE"
+            ? "CCD0 V-Cache"
+            : plan.placement === "CPU_CCD1_BACKGROUND"
+              ? "CCD1 Background"
+              : "iGPU Dry-Run";
+    const breakerLabel = plan.breakerOpen ? "breaker open" : "breaker closed";
+    return `${placementLabel} · ${breakerLabel} · ${plan.workload} · ${plan.reason}`;
 }
 
 const NPU_WARMUP_TONE: Record<HealthNpuWarmup["state"], StatusTone> = {

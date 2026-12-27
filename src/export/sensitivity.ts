@@ -17,9 +17,12 @@ import {
     isCanonicalU64DecimalString,
     isLowerSha256Hex,
     isValidPrefixCheckpointFieldValue,
+    parseIgpuSchedulePlan,
+    parseIgpuSchedulePlanEnvelope,
     parseKvRotation,
     parseLastPrefixCheckpointEvent,
     parseTaskScheduleSummary,
+    parseTaskScheduleSummaryEnvelope,
     readDevicePolicy,
     readRichgateSchema,
     readTree2DraftSchema,
@@ -752,6 +755,17 @@ function inspectEventSensitivity(
             unrecognizedText = true;
         }
         if (
+            !flaggedKnownTextOrTool &&
+            inAttributesTree &&
+            k === "igpu_schedule_plan" &&
+            !isRedacted(v)
+        ) {
+            if (parseIgpuSchedulePlan(v) !== null) {
+                return;
+            }
+            unrecognizedText = true;
+        }
+        if (
             !unrecognizedText &&
             !flaggedKnownTextOrTool &&
             inAttributesTree &&
@@ -807,6 +821,22 @@ function inspectEventSensitivity(
             return;
         }
 
+        if (e.event_type === "task.schedule.summary" && inAttributesRoot && depth === 0) {
+            if (parseTaskScheduleSummaryEnvelope(value) !== null) {
+                return;
+            }
+            unrecognizedText = true;
+        }
+        if (
+            (e.event_type === "igpu.schedule_plan" || e.event_type === "igpu.schedule.plan") &&
+            inAttributesRoot &&
+            depth === 0
+        ) {
+            if (parseIgpuSchedulePlanEnvelope(value) !== null) {
+                return;
+            }
+            unrecognizedText = true;
+        }
         for (const [rawKey, v] of Object.entries(value as Record<string, unknown>)) {
             checkEntry(rawKey, v, depth, inAttributesRoot, inAttributesTree, enclosingKey);
             if (allFlagged()) {

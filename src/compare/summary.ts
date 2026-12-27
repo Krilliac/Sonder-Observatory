@@ -14,7 +14,7 @@ import { diagnosticsAtImmutable } from "../diagnostics/indexed";
 import type { ObservatoryEvent } from "../protocol/events";
 import { outputTokenCount } from "../query/attributes";
 import { classifyEvent, isErrorEvent } from "../query/classify";
-import { type EventFilterRange } from "../query/eventFilterIndex";
+import type { EventFilterRange } from "../query/eventFilterIndex";
 import { isPrefillDecodeEvent } from "../query/prefillDecode";
 import { type HistoryBookmarkIndex, type HistoryBookmarkStats } from "../query/historyBookmark";
 import { createHistoryCheckpointQuery } from "../query/historyCheckpoint";
@@ -26,6 +26,8 @@ import { isSyntheticProducer } from "../recording/sobs";
 import { isOrdered, markOrdered } from "../replay/lookup";
 import { compareEvents } from "../replay/order";
 import { deriveTopology, topologyAt, type TopologyGraph } from "../topology";
+import { METRICS } from "./delta";
+import { OrderedPages, type OrderedRows } from "./orderedPages";
 import {
     budgetPressureFraction,
     cacheLookup,
@@ -115,13 +117,140 @@ export interface UnitGroupDelta {
     orderChanged: boolean;
 }
 
-const unitGroupDeltas = new WeakMap<UnitGroup, Omit<UnitGroupDelta, "previous"> & { previous: WeakRef<UnitGroup> }>();
+const publishedGroupRows = new WeakMap<UnitGroup, OrderedPages<UnitStats>>();
+const pageMetricMasks = new WeakMap<readonly UnitStats[], number>();
+const publishedMetricMasks = new WeakMap<UnitGroup, number>();
+const groupKeyTests = new WeakMap<UnitGroup, { keys: Set<string>; pages: WeakMap<readonly UnitStats[], boolean> }>();
 
-/** Internal publication metadata, kept outside the public result's own keys. */
-export function unitGroupDelta(group: UnitGroup): UnitGroupDelta | undefined {
-    const delta = unitGroupDeltas.get(group);
-    const previous = delta?.previous.deref();
-    return delta && previous ? { previous, indices: delta.indices, orderChanged: delta.orderChanged } : undefined;
+export function hasPagedUnitGroup(group: UnitGroup): boolean {
+    return publishedGroupRows.has(group);
+}
+
+export function unitGroupsShareKey(a: UnitGroup, b: UnitGroup): boolean {
+    const pages = publishedGroupRows.get(b);
+    let tests = groupKeyTests.get(a);
+    if (!tests) {
+        const keys = new Set<string>();
+        for (const unit of unitGroupRows(a)) keys.add(unit.key);
+        tests = { keys, pages: new WeakMap() };
+        if (hasPagedUnitGroup(a)) groupKeyTests.set(a, tests);
+    }
+    if (!tests.keys.size) return false;
+    if (!pages) {
+        for (const unit of unitGroupRows(b)) if (tests.keys.has(unit.key)) return true;
+        return false;
+    }
+    for (const page of pages.pages()) {
+        let hasShared = tests.pages.get(page);
+        if (hasShared === undefined) {
+            hasShared = page.some((unit) => tests.keys.has(unit.key));
+            tests.pages.set(page, hasShared);
+        }
+        if (hasShared) return true;
+    }
+    return false;
+}
+
+/** The controller reads the shared pages without materializing a public array. */
+export function unitGroupRows(group: UnitGroup): OrderedRows<UnitStats> {
+    const pages = publishedGroupRows.get(group);
+    if (pages) return pages;
+    const units = group.units;
+    return {
+        length: units.length,
+        get: (index) => units[index],
+        [Symbol.iterator]: () => units[Symbol.iterator](),
+    };
+}
+
+export function unitGroupMetricMask(group: UnitGroup): number | undefined {
+    const pages = publishedGroupRows.get(group);
+    if (!pages) return undefined;
+    let mask = publishedMetricMasks.get(group);
+    if (mask !== undefined) return mask;
+    mask = 0;
+    for (const page of pages.pages()) {
+        let pageMask = pageMetricMasks.get(page);
+        if (pageMask === undefined) {
+            pageMask = 0;
+            for (const unit of page) {
+                for (let i = 0; i < METRICS.length; i += 1) {
+                    if (unit[METRICS[i]!.key] !== null) pageMask |= 1 << i;
+                }
+            }
+            pageMetricMasks.set(page, pageMask);
+        }
+        mask |= pageMask;
+    }
+    publishedMetricMasks.set(group, mask);
+    return mask;
+}
+
+/** Compare any two publications, including independent checkpoint branches. */
+export function unitGroupChange(previous: UnitGroup, current: UnitGroup, limit?: number): UnitGroupDelta | undefined {
+    const before = publishedGroupRows.get(previous);
+    const after = publishedGroupRows.get(current);
+    if (!before || !after || previous.keySource !== current.keySource) return undefined;
+    const indices: number[] = [];
+    let orderChanged = false;
+    after.changedIndices(before, (index) => {
+        indices.push(index);
+        const a = before.get(index);
+        const b = after.get(index);
+        if (a && b && a.key !== b.key) orderChanged = true;
+    }, limit ?? Math.max(before.length, after.length));
+    return { previous, indices, orderChanged };
+}
+
+function publishGroup(
+    mode: AlignMode,
+    keySource: UnitGroup["keySource"],
+    pages: OrderedPages<UnitStats>,
+    unattributedEvents: number,
+): UnitGroup {
+    const snapshot = pages.fork();
+    const target: UnitGroup = { mode, keySource, units: [], unattributedEvents };
+    const materialize = (): void => {
+        if (!Object.isFrozen(target)) {
+            target.units = snapshot.toArray();
+            Object.freeze(target.units);
+            Object.freeze(target);
+        }
+    };
+    // The public shape is a frozen, plain record with a real frozen array.
+    // Reflection on that record takes the same materialization path as a read.
+    const group = new Proxy(target, {
+        get(record, key, receiver) {
+            if (key === "units") materialize();
+            return Reflect.get(record, key, receiver);
+        },
+        getOwnPropertyDescriptor(record, key) {
+            materialize();
+            return Reflect.getOwnPropertyDescriptor(record, key);
+        },
+        isExtensible(record) {
+            materialize();
+            return Reflect.isExtensible(record);
+        },
+        preventExtensions(record) {
+            materialize();
+            return Reflect.preventExtensions(record);
+        },
+        defineProperty(record, key, descriptor) {
+            materialize();
+            return Reflect.defineProperty(record, key, descriptor);
+        },
+        setPrototypeOf(record, prototype) {
+            materialize();
+            return Reflect.setPrototypeOf(record, prototype);
+        },
+        set: () => false,
+        deleteProperty(record, key) {
+            return !Object.hasOwn(record, key);
+        },
+    });
+    publishedGroupRows.set(group, snapshot);
+    return group;
 }
 
 export interface SessionAnalysis {
@@ -984,6 +1113,7 @@ function createIndexedAccumulator(): IndexedAccumulator {
     };
 }
 
+
 function addEventToBucket(bucket: EventBucket, monoNs: number, index: number, values: EventValues): void {
     if (bucket.events === 0) {
         bucket.firstNs = monoNs;
@@ -1035,23 +1165,23 @@ function addToSubBucket(map: Map<string | null, EventBucket>, key: string | null
 
 /** Segments are shared by checkpoints until their first write. */
 class SegmentedMap<K, V> {
-    private segments: Map<K, V>[];
+    private segments: (Map<K, V> | undefined)[];
     private owned = new Set<number>();
 
-    constructor(segments?: Map<K, V>[]) {
-        this.segments = segments ?? Array.from({ length: 32 }, () => new Map<K, V>());
+    constructor(segments?: (Map<K, V> | undefined)[]) {
+        this.segments = segments ?? new Array<Map<K, V> | undefined>(256);
     }
 
     private segment(key: K): number {
-        if (typeof key === "number") return key & 31;
+        if (typeof key === "number") return key & 255;
         const value = String(key);
         let hash = 2166136261;
         for (let i = 0; i < value.length; i += 1) hash = Math.imul(hash ^ value.charCodeAt(i), 16777619);
-        return hash & 31;
+        return hash & 255;
     }
 
     get(key: K): V | undefined {
-        return this.segments[this.segment(key)]!.get(key);
+        return this.segments[this.segment(key)]?.get(key);
     }
 
     set(key: K, value: V): void {
@@ -1063,25 +1193,17 @@ class SegmentedMap<K, V> {
         this.segments[index]!.set(key, value);
     }
 
-    delete(key: K): void {
-        const index = this.segment(key);
-        if (!this.segments[index]!.has(key)) return;
-        if (!this.owned.has(index)) {
-            this.segments[index] = new Map(this.segments[index]);
-            this.owned.add(index);
-        }
-        this.segments[index]!.delete(key);
-    }
-
     fork(): SegmentedMap<K, V> {
         this.owned.clear();
         return new SegmentedMap(this.segments.slice());
     }
 
     *entries(): IterableIterator<[K, V]> {
-        for (const segment of this.segments) yield* segment;
+        for (const segment of this.segments) if (segment) yield* segment;
     }
 }
+
+const emptyLooseBuckets = new SegmentedMap<string | null, EventBucket>();
 
 class RequestTable {
     private chunks: RequestBucket[][];
@@ -1180,6 +1302,17 @@ function combinedAccumulator(events: EventBucket | undefined, requests: IndexedA
 }
 
 /** Checkpointed request rows and report prefixes preserve the reducer's two fold orders. */
+function equalUnit(a: UnitStats, b: UnitStats): boolean {
+    return a.key === b.key && a.label === b.label && Object.is(a.firstNs, b.firstNs)
+        && a.events === b.events && a.requests === b.requests && a.failedRequests === b.failedRequests
+        && Object.is(a.ttftMs, b.ttftMs) && Object.is(a.ttftP95Ms, b.ttftP95Ms)
+        && Object.is(a.decodeTokPerSec, b.decodeTokPerSec) && Object.is(a.promptTokens, b.promptTokens)
+        && Object.is(a.completionTokens, b.completionTokens) && Object.is(a.costUsd, b.costUsd)
+        && Object.is(a.costBudgetFraction, b.costBudgetFraction) && Object.is(a.budgetPeakFraction, b.budgetPeakFraction)
+        && a.retries === b.retries && a.cacheHits === b.cacheHits && a.cacheMisses === b.cacheMisses
+        && Object.is(a.cacheHitRate, b.cacheHitRate) && a.errors === b.errors && a.requestId === b.requestId;
+}
+
 class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAnalysis, "topology">> {
     private count = 0;
     private synthetic = false;
@@ -1194,8 +1327,8 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
     private looseTurns = new SegmentedMap<string | null, EventBucket>();
     private totals = createEventBucket();
     private owned = new Set<number>();
-    private order: number[] = [];
-    private positions: number[] = [];
+    private order = new OrderedPages<number>();
+    private positions = new OrderedPages<number>();
     private ids = new SegmentedMap<string, readonly number[]>();
     private eventPrefix = emptyEventFold();
     private factPrefix = emptyFactFold();
@@ -1207,26 +1340,27 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
     private turnMemo = new SegmentedMap<string, UnitMemo>();
     private runDirty = new Set<string>();
     private turnDirty = new Set<string>();
-    private runUnits: UnitStats[] = [];
-    private turnUnits: UnitStats[] = [];
+    private runUnits = new OrderedPages<UnitStats>();
+    private turnUnits = new OrderedPages<UnitStats>();
     private groupsReset = false;
-    private reportedAt = -1;
-    private publishedRequests: RequestFacts[] = [];
-    private requestRows: UnitStats[] = [];
-    private sortedRequestRows: UnitStats[] = [];
+    private publishedRequests = new OrderedPages<RequestFacts>();
+    private requestRows = new OrderedPages<UnitStats>();
+    private sortedRequestRows = this.requestRows;
     private requestOrderSorted = true;
     private rowsStart = 0;
     private requestDirty = new Set<number>();
     private requestOrderChanged = false;
-    private previousGroups: Record<AlignMode, UnitGroup> | undefined;
-    private changedRunIndices: number[] = [];
-    private changedTurnIndices: number[] = [];
-    private runOrderChanged = false;
-    private turnOrderChanged = false;
+    private reportedAt = -1;
+    private startedInferred = false;
+
+    canAdoptReplay(): boolean {
+        return !this.startedInferred || !this.anyTurn;
+    }
 
     fork(): SessionAnalysisIndex {
         this.flush();
-        if (this.reportedAt !== this.count) this.report();
+        // Finish group projection once per lazily constructed checkpoint.
+        if (this.reportedAt !== this.count) this.update(false);
         const copy = new SessionAnalysisIndex();
         copy.count = this.count;
         copy.synthetic = this.synthetic;
@@ -1236,8 +1370,8 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
         copy.streams = this.streams.fork();
         copy.requests = this.requests.fork();
         copy.ids = this.ids.fork();
-        copy.order = this.order;
-        copy.positions = this.positions;
+        copy.order = this.order.fork();
+        copy.positions = this.positions.fork();
         copy.looseEvents = { ...this.looseEvents };
         copy.looseRuns = this.looseRuns.fork();
         copy.looseTurns = this.looseTurns.fork();
@@ -1250,19 +1384,15 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
         copy.factDirty = copy.order.length;
         copy.runMemo = this.runMemo.fork();
         copy.turnMemo = this.turnMemo.fork();
-        copy.runDirty = new Set(this.runDirty);
-        copy.turnDirty = new Set(this.turnDirty);
-        copy.runUnits = this.runUnits;
-        copy.turnUnits = this.turnUnits;
-        copy.groupsReset = this.groupsReset;
-        copy.reportedAt = this.reportedAt;
-        copy.publishedRequests = this.publishedRequests;
-        copy.requestRows = this.requestRows;
-        copy.sortedRequestRows = this.sortedRequestRows;
+        copy.runUnits = this.runUnits.fork();
+        copy.turnUnits = this.turnUnits.fork();
+        copy.publishedRequests = this.publishedRequests.fork();
+        copy.requestRows = this.requestRows.fork();
+        copy.sortedRequestRows = this.requestOrderSorted ? copy.requestRows : this.sortedRequestRows.fork();
         copy.requestOrderSorted = this.requestOrderSorted;
         copy.rowsStart = this.rowsStart;
-        copy.requestOrderChanged = true;
-        copy.previousGroups = this.previousGroups;
+        copy.startedInferred = this.startedInferred;
+        copy.reportedAt = this.reportedAt;
         this.owned.clear();
         return copy;
     }
@@ -1299,7 +1429,7 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
     flush(): void {
         if (this.dirty.size === 0) return;
         const affectedIds = new Set<string>();
-        let changedOrder = false;
+        let changedOrderAt = this.order.length;
         for (const slot of this.dirty) {
             const bucket = this.own(slot);
             const previous = bucket.fact;
@@ -1311,46 +1441,53 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
             const has = bucket.fact !== null;
             const moved = had !== has || (had && has && !Object.is(previous.startNs, bucket.fact!.startNs));
             if (moved) {
-                if (!changedOrder) this.order = this.order.slice();
-                changedOrder = true;
-                const old = this.order.indexOf(slot);
-                if (old >= 0) {
+                if (had) {
+                    let old = this.positions.get(slot)!;
+                    if (this.order.get(old) !== slot) {
+                        old = 0;
+                        while (old < this.order.length && this.order.get(old) !== slot) old += 1;
+                        if (old === this.order.length) throw new Error("Request slot missing from sort order");
+                    }
                     this.requestOrderChanged = true;
-                    this.order.splice(old, 1);
+                    this.order.remove(old);
+                    changedOrderAt = Math.min(changedOrderAt, old);
                     this.factDirty = Math.min(this.factDirty, old);
                     this.rowsStart = Math.min(this.rowsStart, old);
                 }
                 if (has) {
-                    let lo = 0;
-                    let hi = this.order.length;
-                    while (lo < hi) {
-                        const mid = (lo + hi) >>> 1;
-                        if (this.compareSlots(this.order[mid]!, slot) < 0) lo = mid + 1;
-                        else hi = mid;
+                    let lo = this.order.length;
+                    if (lo > 0 && this.compareSlots(this.order.get(lo - 1)!, slot) >= 0) {
+                        let hi = lo;
+                        lo = 0;
+                        while (lo < hi) {
+                            const mid = (lo + hi) >>> 1;
+                            if (this.compareSlots(this.order.get(mid)!, slot) < 0) lo = mid + 1;
+                            else hi = mid;
+                        }
                     }
                     if (lo !== this.order.length) this.requestOrderChanged = true;
-                    this.order.splice(lo, 0, slot);
+                    this.order.insert(lo, slot);
+                    changedOrderAt = Math.min(changedOrderAt, lo);
                     this.factDirty = Math.min(this.factDirty, lo);
                     this.rowsStart = Math.min(this.rowsStart, lo);
                     if (!had && !(this.ids.get(bucket.requestId) ?? []).includes(slot)) this.ids.set(bucket.requestId, [...(this.ids.get(bucket.requestId) ?? []), slot]);
                 }
             } else if (has) {
-                this.factDirty = Math.min(this.factDirty, this.positions[slot]!);
+                this.factDirty = Math.min(this.factDirty, this.positions.get(slot)!);
             }
         }
-        if (changedOrder) {
-            this.positions = [];
-            for (let i = 0; i < this.order.length; i += 1) this.positions[this.order[i]!] = i;
+        if (changedOrderAt < this.order.length) {
+            for (let i = changedOrderAt; i < this.order.length; i += 1) this.positions.set(this.order.get(i)!, i);
             // Inferred attribution keys incorporate the request's sorted position.
             if (!this.anyTurn) {
                 for (let i = this.factDirty; i < this.order.length; i += 1) {
-                    this.eventDirty = Math.min(this.eventDirty, this.order[i]!);
+                    this.eventDirty = Math.min(this.eventDirty, this.order.get(i)!);
                 }
             }
         }
         for (const id of affectedIds) {
             const slots = (this.ids.get(id) ?? []).filter((slot) => this.requests.get(slot).fact !== null);
-            slots.sort((a, b) => this.positions[a]! - this.positions[b]!);
+            slots.sort((a, b) => this.positions.get(a)! - this.positions.get(b)!);
             const occurrences = new Map<string, number>();
             for (const slot of slots) {
                 const bucket = this.own(slot);
@@ -1365,8 +1502,9 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
                         : tupleKey("req", producer.name, producer.node_id, id, String(occurrence));
                     fact.label = `${id} (${producer.name}@${producer.node_id}${occurrence === 0 ? "" : ` #${occurrence + 1}`})`;
                 }
-                this.rowsStart = Math.min(this.rowsStart, this.positions[slot]!);
-                this.requestDirty.add(this.positions[slot]!);
+                const position = this.positions.get(slot)!;
+                this.rowsStart = Math.min(this.rowsStart, position);
+                this.requestDirty.add(position);
                 bucket.published = Object.freeze(fact);
                 bucket.unit = undefined;
             }
@@ -1385,7 +1523,6 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
             this.anyTurn = true;
             this.eventDirty = 0;
             this.factDirty = 0;
-            this.groupsReset = true;
         }
         const lookup = cacheLookup(event);
         const values: EventValues = {
@@ -1400,7 +1537,7 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
         const requestId = str(event.request_id);
         if (requestId !== null) {
             const stream = keys.stream(event);
-            const key = tupleKey("request", stream, requestId);
+            const key = keys.request(stream, requestId);
             let request = this.streams.get(key);
             if (!request) {
                 request = {
@@ -1438,8 +1575,8 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
     }
 
     private foldEvents(fold: EventFold, bucket: AttributionBuckets, slot?: number): void {
-        const position = slot === undefined ? undefined : this.positions[slot];
         const fact = slot === undefined ? null : this.requests.get(slot).fact;
+        const position = fact === null ? undefined : this.positions.get(slot!);
         if (position === undefined) fold.requestUnattributed += bucket.events.events;
         for (const [explicit, piece] of bucket.runs) {
             const key = explicit ?? fact?.runId ?? null;
@@ -1469,7 +1606,7 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
     }
 
     private foldFact(fold: FactFold, position: number): void {
-        const fact = this.requests.get(this.order[position]!).fact!;
+        const fact = this.requests.get(this.order.get(position)!).fact!;
         addRequestToAcc(fold.totals, fact);
         if (fact.runId !== null) {
             addRequestToAcc(writableAccumulator(fold.runs, fact.runId), fact);
@@ -1482,88 +1619,75 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
         }
     }
 
-    private units(events: SegmentedMap<string, IndexedAccumulator>, loose: SegmentedMap<string | null, EventBucket>, requests: SegmentedMap<string, IndexedAccumulator>, memo: SegmentedMap<string, UnitMemo>, turns: boolean): UnitStats[] {
-        const previousUnits = turns ? this.turnUnits : this.runUnits;
+    private units(events: SegmentedMap<string, IndexedAccumulator>, loose: SegmentedMap<string | null, EventBucket>, requests: SegmentedMap<string, IndexedAccumulator>, memo: SegmentedMap<string, UnitMemo>, turns: boolean): OrderedPages<UnitStats> {
+        const prior = turns ? this.turnUnits : this.runUnits;
         const dirty = turns ? this.turnDirty : this.runDirty;
         const rebuilding = this.groupsReset;
-        if (rebuilding) for (const unit of previousUnits) dirty.add(unit.key);
-        const changed: number[] = [];
-        let orderChanged = false;
-        if (turns) {
-            this.changedTurnIndices = changed;
-            this.turnOrderChanged = false;
-        } else {
-            this.changedRunIndices = changed;
-            this.runOrderChanged = false;
+        if (rebuilding) {
+            for (const unit of prior) dirty.add(unit.key);
+            for (const [key] of events.entries()) dirty.add(key);
+            for (const [key] of requests.entries()) dirty.add(key);
+            for (const [key] of loose.entries()) if (key !== null) dirty.add(key);
         }
-        if (dirty.size === 0) return previousUnits;
-        const units = previousUnits.slice();
+        if (!dirty.size) return prior;
+        const units = rebuilding ? new OrderedPages<UnitStats>() : prior;
         const compare = (a: UnitStats, b: UnitStats): number => a.firstNs - b.firstNs || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
         const locate = (unit: UnitStats): number => {
             let lo = 0;
             let hi = units.length;
             while (lo < hi) {
                 const mid = (lo + hi) >>> 1;
-                if (compare(units[mid]!, unit) < 0) lo = mid + 1;
+                if (compare(units.get(mid)!, unit) < 0) lo = mid + 1;
                 else hi = mid;
             }
             return lo;
         };
+        const rebuilt: UnitStats[] = [];
         for (const key of dirty) {
             const eventAcc = events.get(key);
             const looseAcc = loose.get(key);
             const requestAcc = requests.get(key);
             const previous = memo.get(key);
             if (!eventAcc && !looseAcc && !requestAcc) {
-                if (previous) {
+                if (previous && !rebuilding) {
                     const index = locate(previous.unit);
-                    if (units[index]?.key === key) {
-                        units.splice(index, 1);
-                        orderChanged = true;
-                    }
-                    memo.delete(key);
+                    if (units.get(index)?.key === key) units.remove(index);
                 }
                 continue;
             }
-            const label = turns && this.anyTurn ? `turn ${key}` : key;
+            const label = turns && this.anyTurn ? "turn " + key : key;
             if (!rebuilding && previous && previous.events === eventAcc && previous.loose === looseAcc && previous.requests === requestAcc && previous.unit.label === label) continue;
             let merged = eventAcc;
             if (looseAcc) {
                 merged = eventAcc ? cloneAccumulator(eventAcc) : createIndexedAccumulator();
                 mergeBucketIntoAcc(merged, looseAcc);
             }
-            let unit = Object.freeze(finalizeUnit(key, label, combinedAccumulator(merged, requestAcc)));
-            if (previous && Object.keys(unit).every((name) => Object.is(previous.unit[name as keyof UnitStats], unit[name as keyof UnitStats]))) {
-                unit = previous.unit;
-            }
+            let unit = finalizeUnit(key, label, combinedAccumulator(merged, requestAcc));
+            if (previous && equalUnit(previous.unit, unit)) unit = previous.unit;
+            else Object.freeze(unit);
             memo.set(key, { events: eventAcc, loose: looseAcc, requests: requestAcc, unit });
-            if (!rebuilding && previous?.unit === unit) continue;
-            if (previous) {
-                const index = locate(previous.unit);
-                if (units[index]?.key === key && compare(previous.unit, unit) === 0) {
-                    units[index] = unit;
-                    changed.push(index);
-                    continue;
+            if (rebuilding) rebuilt.push(unit);
+            else if (previous?.unit !== unit) {
+                if (previous) {
+                    const index = locate(previous.unit);
+                    if (units.get(index)?.key === key) {
+                        if (compare(previous.unit, unit) === 0) {
+                            units.set(index, unit);
+                            continue;
+                        }
+                        units.remove(index);
+                    }
                 }
-                if (units[index]?.key === key) {
-                    units.splice(index, 1);
-                    orderChanged = true;
-                }
+                units.insert(locate(unit), unit);
             }
-            const index = locate(unit);
-            if (index !== units.length) orderChanged = true;
-            units.splice(index, 0, unit);
-            changed.push(index);
         }
-        if (rebuilding) orderChanged = true;
+        if (rebuilding) {
+            sortUnitsIfNeeded(rebuilt);
+            for (const unit of rebuilt) units.set(units.length, unit);
+        }
         dirty.clear();
-        if (turns) {
-            this.turnUnits = units;
-            this.turnOrderChanged = orderChanged;
-        } else {
-            this.runUnits = units;
-            this.runOrderChanged = orderChanged;
-        }
+        if (turns) this.turnUnits = units;
+        else this.runUnits = units;
         return units;
     }
 
@@ -1578,8 +1702,8 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
             this.factPrefix = emptyFactFold();
             this.groupsReset = true;
         }
-        const stableEvents = Math.max(0, (Math.max(0, this.requests.length - 16) >>> 4) << 4);
-        const stableFacts = Math.max(0, (Math.max(0, this.order.length - 16) >>> 4) << 4);
+        const stableEvents = (Math.max(0, this.requests.length - 16) >>> 4) << 4;
+        const stableFacts = (Math.max(0, this.order.length - 16) >>> 4) << 4;
         while (this.eventCount < stableEvents) {
             this.foldEvents(this.eventPrefix, this.requests.get(this.eventCount), this.eventCount);
             this.eventCount += 1;
@@ -1593,6 +1717,10 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
     }
 
     report(): Omit<SessionAnalysis, "topology"> {
+        return this.update(true)!;
+    }
+
+    private update(publish: boolean): Omit<SessionAnalysis, "topology"> | undefined {
         this.flush();
         this.advancePrefixes();
         const events = forkEventFold(this.eventPrefix);
@@ -1601,73 +1729,70 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
         for (let i = this.factCount; i < this.order.length; i += 1) this.foldFact(facts, i);
         this.eventDirty = this.requests.length;
         this.factDirty = this.order.length;
-        const requestStart = this.rowsStart;
-        const previousRequests = this.sortedRequestRows;
-        const previousRequestOrderSorted = this.requestOrderSorted;
         const requestIndices = [...this.requestDirty];
         if (this.requestOrderChanged) {
             requestIndices.length = 0;
-            for (let i = requestStart; i < this.order.length; i += 1) requestIndices.push(i);
+            for (let i = this.rowsStart; i < this.order.length; i += 1) requestIndices.push(i);
         }
         if (this.rowsStart < this.order.length || this.publishedRequests.length !== this.order.length) {
-            const published = this.publishedRequests.slice();
-            const rows = this.requestRows.slice();
+            const published = this.publishedRequests;
+            const rows = this.requestRows;
             for (const i of requestIndices) {
-                const bucket = this.requests.get(this.order[i]!);
-                published[i] = bucket.published!;
+                const bucket = this.requests.get(this.order.get(i)!);
+                published.set(i, bucket.published!);
                 if (!bucket.unit) {
                     const fact = bucket.published!;
                     const counter = bucket.events;
-                    bucket.unit = Object.freeze(buildRequestUnit(fact, Math.min(counter.firstNs, fact.startNs), counter.events,
-                        counter.retries, counter.hits, counter.misses, counter.errors, counter.budgetPeak));
+                    const unit = buildRequestUnit(fact, Math.min(counter.firstNs, fact.startNs), counter.events,
+                        counter.retries, counter.hits, counter.misses, counter.errors, counter.budgetPeak);
+                    const old = rows.get(i);
+                    bucket.unit = old && equalUnit(old, unit) ? old : Object.freeze(unit);
                 }
-                rows[i] = bucket.unit;
+                rows.set(i, bucket.unit);
             }
-            published.length = this.order.length;
-            rows.length = this.order.length;
-            this.publishedRequests = published;
-            this.requestRows = rows;
+            while (rows.length > this.order.length) rows.remove(rows.length - 1);
+            while (published.length > this.order.length) published.remove(published.length - 1);
             let ordered = this.requestOrderSorted;
             for (const index of requestIndices) {
                 for (let i = Math.max(1, index); ordered && i <= Math.min(index + 1, rows.length - 1); i += 1) {
-                    const a = rows[i - 1]!;
-                    const b = rows[i]!;
+                    const a = rows.get(i - 1)!;
+                    const b = rows.get(i)!;
                     if (a.firstNs > b.firstNs || (a.firstNs === b.firstNs && a.key > b.key)) ordered = false;
                 }
             }
-            this.sortedRequestRows = ordered ? rows : sortUnitsIfNeeded(rows.slice());
+            if (ordered) this.sortedRequestRows = rows;
+            else {
+                const sorted = new OrderedPages<UnitStats>();
+                for (const row of sortUnitsIfNeeded(Array.from(rows))) sorted.set(sorted.length, row);
+                this.sortedRequestRows = sorted;
+            }
             this.requestOrderSorted = ordered;
             this.rowsStart = this.order.length;
         }
-        const totals = finalizeUnit("session", "Session", combinedAccumulator(this.totals, facts.totals));
-        totals.costBudgetFraction = this.budget !== null && totals.costUsd !== null ? totals.costUsd / this.budget : null;
-        const result: Omit<SessionAnalysis, "topology"> = {
-            eventCount: this.count, synthetic: this.synthetic, sessionIds: [...this.sessionIds], requests: this.publishedRequests,
-            totals, costBudgetUsd: this.budget,
-            groups: {
-                run: { mode: "run", keySource: "reported", units: this.units(events.runs, this.looseRuns, facts.runs, this.runMemo, false), unattributedEvents: events.runUnattributed + (this.looseRuns.get(null)?.events ?? 0) },
-                request: { mode: "request", keySource: "reported", units: this.sortedRequestRows, unattributedEvents: events.requestUnattributed + this.looseEvents.events },
-                turn: { mode: "turn", keySource: this.anyTurn ? "reported" : "inferred", units: this.units(events.turns, this.anyTurn ? this.looseTurns : new SegmentedMap<string | null, EventBucket>(), facts.turns, this.turnMemo, true), unattributedEvents: events.turnUnattributed + (this.anyTurn ? this.looseTurns.get(null)?.events ?? 0 : this.looseEvents.events) },
-            },
-            findings: [],
-        };
-        if (this.previousGroups) {
-            let requestOrderChanged = this.requestOrderChanged || !previousRequestOrderSorted || !this.requestOrderSorted;
-            // Sorted request order normally follows start order. A moved or
-            // colliding key falls back to the full alignment path.
-            for (const i of requestIndices) {
-                if (i < previousRequests.length && previousRequests[i]!.key !== result.groups.request.units[i]!.key) requestOrderChanged = true;
-            }
-            unitGroupDeltas.set(result.groups.run, { previous: new WeakRef(this.previousGroups.run), indices: this.changedRunIndices, orderChanged: this.runOrderChanged });
-            unitGroupDeltas.set(result.groups.request, { previous: new WeakRef(this.previousGroups.request), indices: requestIndices, orderChanged: requestOrderChanged || result.groups.request.units.length < previousRequests.length });
-            unitGroupDeltas.set(result.groups.turn, { previous: new WeakRef(this.previousGroups.turn), indices: this.changedTurnIndices, orderChanged: this.turnOrderChanged });
-        }
-        this.previousGroups = result.groups;
+        const runUnits = this.units(events.runs, this.looseRuns, facts.runs, this.runMemo, false);
+        const turnUnits = this.units(events.turns, this.anyTurn ? this.looseTurns : emptyLooseBuckets, facts.turns, this.turnMemo, true);
         this.requestDirty.clear();
         this.requestOrderChanged = false;
         this.groupsReset = false;
         this.reportedAt = this.count;
-        return result;
+        this.startedInferred ||= !this.anyTurn && turnUnits.length > 0;
+        if (!publish) return undefined;
+        const totals = finalizeUnit("session", "Session", combinedAccumulator(this.totals, facts.totals));
+        totals.costBudgetFraction = this.budget !== null && totals.costUsd !== null ? totals.costUsd / this.budget : null;
+        return {
+            eventCount: this.count, synthetic: this.synthetic, sessionIds: [...this.sessionIds],
+            requests: this.publishedRequests.toArray(),
+            totals, costBudgetUsd: this.budget,
+            groups: {
+                run: publishGroup("run", "reported", runUnits,
+                    events.runUnattributed + (this.looseRuns.get(null)?.events ?? 0)),
+                request: publishGroup("request", "reported", this.sortedRequestRows,
+                    events.requestUnattributed + this.looseEvents.events),
+                turn: publishGroup("turn", this.anyTurn ? "reported" : "inferred", turnUnits,
+                    events.turnUnattributed + (this.anyTurn ? this.looseTurns.get(null)?.events ?? 0 : this.looseEvents.events)),
+            },
+            findings: [],
+        };
     }
 }
 
@@ -1760,7 +1885,10 @@ function cloneSessionAnalysis(analysis: SessionAnalysis): SessionAnalysis {
 
 const analysisIndexQuery = createHistoryCheckpointQuery<void, Omit<SessionAnalysis, "topology">, SessionAnalysisIndex>(
     () => new SessionAnalysisIndex(),
-    { stride: 2048, maxCheckpoints: 64, lazyCheckpoints: true },
+    {
+        stride: 512, maxCheckpoints: 512, lazyCheckpoints: true,
+        adoptLazyIndex: (live, built) => live.canAdoptReplay() && built.canAdoptReplay(),
+    },
 );
 const analysisMemo = new WeakMap<readonly ObservatoryEvent[], Map<number, SessionAnalysis>>();
 
@@ -1790,10 +1918,6 @@ function freezeSummary(analysis: Omit<SessionAnalysis, "topology">): Omit<Sessio
     Object.freeze(analysis.sessionIds);
     Object.freeze(analysis.requests);
     Object.freeze(analysis.totals);
-    for (const mode of ALIGN_MODES) {
-        Object.freeze(analysis.groups[mode].units);
-        Object.freeze(analysis.groups[mode]);
-    }
     Object.freeze(analysis.groups);
     return Object.freeze(analysis);
 }
