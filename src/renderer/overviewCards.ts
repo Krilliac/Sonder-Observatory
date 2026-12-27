@@ -12,7 +12,7 @@ import { executionRouteAt } from "../query/executionRouteIndex";
 import type { MultiGpuMetrics } from "../query/gpuMemory";
 import { gpuMemoryAt, nodeGpuMemoryAt } from "../query/gpuMemoryIndex";
 import { percentile, type Metrics, type RequestStartSource } from "../query/metrics";
-import { prefillDecodeAt } from "../query/prefillDecodeIndex";
+import { prefillDecodeCardAt } from "../query/prefillDecodeIndex";
 import type { SessionStore } from "../replay/session";
 import { byId, h } from "./dom";
 import { fmtBytes, fmtMs } from "./format";
@@ -697,7 +697,7 @@ export function renderOverviewCards(
     );
     const embedCard = renderEmbedCard(m);
     const embedCount = m.requests.filter((r) => r.requestKind === "embed").length;
-    const prefillDecode = prefillDecodeAt(events, visibleCount);
+    const prefillDecode = prefillDecodeCardAt(events, visibleCount);
     const routes = executionRouteAt(events, visibleCount);
     const nodeGpus = nodeGpuMemoryAt(events, visibleCount);
     const activeLiveNodes =

@@ -23,7 +23,18 @@
 
 /* Overflow hint (tabFade.ts): the rail has no scrollbar, so a side with more tabs
    cut off fades out. Set only while the rail overflows on that side; a mask paints
-   only, so no layout budget changes. Only the alpha of the mask colour counts; a token keeps the CSS token rule. */
+   only, so no layout budget changes. Only the alpha of the mask colour counts; a token keeps the CSS token rule.
+   Inside #analysis .view-bar, .view-bar::before draws the structural rail surface and border unmasked behind .tabs
+   so the fade masks only the scrolling tab list and never softens the structural bottom/outer border; mask-clip
+   keeps a standalone .tabs border crisp too, and -webkit-mask-* pairs WebKitGTK (Linux Tauri). */
+.tabs[data-fade-start],
+.tabs[data-fade-end] {
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+    -webkit-mask-clip: padding-box;
+    mask-clip: padding-box;
+}
+
 .tabs[data-fade-start] {
     -webkit-mask-image: linear-gradient(to right, transparent, var(--color-surface) var(--space-6));
     mask-image: linear-gradient(to right, transparent, var(--color-surface) var(--space-6));

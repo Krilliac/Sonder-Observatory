@@ -5,26 +5,63 @@ import { streamKey } from "../replay/order";
 
 /**
  * Events that share the most specific correlation id with `event`
- * (request, then agent, then tool_call_id), excluding the event itself.
+ * (`tool_call_id`, then producer-scoped `(stream, request_id)` per Contract 8.4,
+ * then `agent_id`), excluding the event itself. Uses the cached
+ * `CorrelationIndex` on ordered `SessionStore` snapshots for O(1) lookup.
  */
 export function relatedEvents(
     event: ObservatoryEvent,
     events: readonly ObservatoryEvent[],
     limit = 25,
 ): { by: string; value: string; events: ObservatoryEvent[] } | null {
-    const toolCall = typeof event.attributes.tool_call_id === "string" ? event.attributes.tool_call_id : null;
-    const candidates: [string, string | null | undefined, (e: ObservatoryEvent) => unknown][] = [
-        ["tool_call_id", toolCall, (e) => e.attributes.tool_call_id],
-        ["request_id", event.request_id, (e) => e.request_id],
-        ["agent_id", event.agent_id, (e) => e.agent_id],
-    ];
-    for (const [by, value, get] of candidates) {
-        if (!value) {
-            continue;
+    if (limit <= 0) return null;
+    const toolCall = typeof event.attributes.tool_call_id === "string" && event.attributes.tool_call_id !== "" ? event.attributes.tool_call_id : null;
+    const reqId = typeof event.request_id === "string" && event.request_id !== "" ? event.request_id : null;
+    const ownRequest = reqId ? requestKey(event) : null;
+    const agentId = typeof event.agent_id === "string" && event.agent_id !== "" ? event.agent_id : null;
+    const index = isOrdered(events) ? getCorrelationIndex(events) : null;
+
+    if (toolCall !== null) {
+        const pool = index ? index.lookup(events, "toolCall", [toolCall]) : events;
+        const matches: ObservatoryEvent[] = [];
+        for (const e of pool) {
+            if (e.event_id !== event.event_id && e.attributes.tool_call_id === toolCall) {
+                matches.push(e);
+                if (matches.length >= limit) break;
+            }
         }
-        const matches = events.filter((e) => e.event_id !== event.event_id && get(e) === value);
         if (matches.length > 0) {
-            return { by, value, events: matches.slice(0, limit) };
+            return { by: "tool_call_id", value: toolCall, events: matches };
+        }
+    }
+    if (reqId !== null && ownRequest !== null) {
+        const pool = index ? index.lookup(events, "requestKey", [ownRequest]) : events;
+        const matches: ObservatoryEvent[] = [];
+        for (const e of pool) {
+            if (
+                e.event_id !== event.event_id &&
+                e.request_id === reqId &&
+                (index !== null || requestKey(e) === ownRequest)
+            ) {
+                matches.push(e);
+                if (matches.length >= limit) break;
+            }
+        }
+        if (matches.length > 0) {
+            return { by: "request_id", value: reqId, events: matches };
+        }
+    }
+    if (agentId !== null) {
+        const pool = index ? index.lookup(events, "agent", [agentId]) : events;
+        const matches: ObservatoryEvent[] = [];
+        for (const e of pool) {
+            if (e.event_id !== event.event_id && e.agent_id === agentId) {
+                matches.push(e);
+                if (matches.length >= limit) break;
+            }
+        }
+        if (matches.length > 0) {
+            return { by: "agent_id", value: agentId, events: matches };
         }
     }
     return null;

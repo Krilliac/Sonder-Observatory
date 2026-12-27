@@ -1,6 +1,9 @@
 import type { ObservatoryEvent } from "../protocol/events";
-import { isOrdered, isPureExtension, onPrefixExtended } from "../replay/lookup";
+import { createHistoryBookmarkQuery } from "../query/historyBookmark";
+import { registerIndexStatsGetter } from "../query/indexStatsRegistry";
+import { isOrdered } from "../replay/lookup";
 import { orderEvents } from "../replay/order";
+import { snapshotBacking } from "../replay/session";
 import {
     edgeId,
     nodeId,
@@ -784,41 +787,12 @@ export class TopologyTimeline {
     }
 }
 
-const timelines = new WeakMap<readonly ObservatoryEvent[], TopologyTimeline>();
-
-// Store appends after its last event: the new array extends the old one.
-// A merged batch or a retention drop changes what the builder already applied:
-// the next array gets a new timeline.
-onPrefixExtended((previous, next, change) => {
-    const t = timelines.get(previous);
-    if (!t) {
-        return;
-    }
-    if (!isPureExtension(change)) {
-        if (previous === next) {
-            timelines.delete(next);
-        }
-        return;
-    }
-    if (!timelines.has(next)) {
-        timelines.set(next, t.extendTo(next));
-    }
-});
-
 /**
- * The cached topology timeline for an events array. Only store /
- * orderEvents arrays (never mutated) are cached; others get a fresh one.
+ * The cached topology timeline for an events array. Consolidated onto
+ * `topologyTimelineAt` so there is a single bookmarked cache across callers.
  */
-export function getTopologyTimeline(events: readonly ObservatoryEvent[]): TopologyTimeline {
-    if (!isOrdered(events)) {
-        return new TopologyTimeline(events);
-    }
-    let t = timelines.get(events);
-    if (!t) {
-        t = new TopologyTimeline(events);
-        timelines.set(events, t);
-    }
-    return t;
+export function getTopologyTimeline(events: readonly ObservatoryEvent[]): IndexedTopologyTimeline {
+    return topologyTimelineAt(events);
 }
 
 /** All diagnostics (node-attached and unattached), in time order. */
@@ -847,4 +821,379 @@ export function evidenceFor(graph: TopologyGraph, selection: { kind: "node" | "e
 /** True when the selection still resolves in `graph` (keep selection while scrubbing). */
 export function selectionValid(graph: TopologyGraph, selection: { kind: "node" | "edge"; id: string } | null): boolean {
     return selection !== null && evidenceFor(graph, selection).length > 0;
+}
+
+// ---------------------------------------------------------------------------
+// Store-bookmark incremental topology timeline (row scalar versions + immutable
+// evidence prefixes; preserves caller mutation isolation across snapshots).
+// ---------------------------------------------------------------------------
+
+interface TopologyVersion<T> {
+    at: number;
+    value: T;
+    evidenceLength: number;
+    diagnosticsLength: number;
+    published?: T;
+}
+
+const prefixBoxes = new WeakMap<unknown[], { backing: readonly unknown[]; length: number }>();
+const emptyPrefix: never[] = [];
+Object.freeze(emptyPrefix);
+
+const prefixHandler: ProxyHandler<unknown[]> = {
+    get(target, property, receiver) {
+        if (property === "length") {
+            return prefixBoxes.get(target)!.length;
+        }
+        if (typeof property === "string") {
+            const index = Number(property);
+            if (Number.isInteger(index) && index >= 0 && String(index) === property) {
+                const { backing, length } = prefixBoxes.get(target)!;
+                return index < length ? backing[index] : undefined;
+            }
+        }
+        return Reflect.get(target, property, receiver);
+    },
+    has(target, property) {
+        if (typeof property === "string") {
+            const index = Number(property);
+            if (Number.isInteger(index) && index >= 0 && String(index) === property) {
+                return index < prefixBoxes.get(target)!.length;
+            }
+        }
+        return Reflect.has(target, property);
+    },
+    getOwnPropertyDescriptor(target, property) {
+        if (property === "length") {
+            return { value: prefixBoxes.get(target)!.length, writable: true, enumerable: false, configurable: false };
+        }
+        if (typeof property === "string") {
+            const index = Number(property);
+            if (Number.isInteger(index) && index >= 0 && String(index) === property) {
+                const { backing, length } = prefixBoxes.get(target)!;
+                return index < length
+                    ? { value: backing[index], writable: false, enumerable: true, configurable: true }
+                    : undefined;
+            }
+        }
+        return Reflect.getOwnPropertyDescriptor(target, property);
+    },
+    ownKeys(target) {
+        const { length } = prefixBoxes.get(target)!;
+        const keys = new Array<string>(length + 1);
+        for (let i = 0; i < length; i += 1) {
+            keys[i] = String(i);
+        }
+        keys[length] = "length";
+        return keys;
+    },
+    set: () => false,
+    defineProperty: () => false,
+    deleteProperty: () => false,
+    setPrototypeOf: () => false,
+    preventExtensions: () => false,
+};
+
+/** Array-compatible immutable prefix, retaining its length across later pushes. */
+function topologyPrefix<T>(backing: readonly T[], length: number): T[] {
+    if (length === 0) return emptyPrefix;
+    const target: T[] = [];
+    prefixBoxes.set(target, { backing, length });
+    return new Proxy(target, prefixHandler as ProxyHandler<T[]>);
+}
+
+/** All mutating topology paths cite their node or edge before publication. */
+class VersionedGraphBuilder extends GraphBuilder {
+    readonly dirty = new Set<TopologyNode | TopologyEdge>();
+
+    override cite(target: { evidence: string[]; lastMonoNs: number }, event: ObservatoryEvent): void {
+        super.cite(target, event);
+        this.dirty.add(target as TopologyNode | TopologyEdge);
+    }
+
+    override diagnostic(kind: DiagnosticKind, event: ObservatoryEvent, node: TopologyNode | null): void {
+        super.diagnostic(kind, event, node);
+        const list = node ? node.diagnostics : this.unattached;
+        Object.freeze(list[list.length - 1]!);
+    }
+}
+
+function versionAt<T>(versions: readonly TopologyVersion<T>[], count: number): TopologyVersion<T> | undefined {
+    const latest = versions[versions.length - 1];
+    if (latest === undefined || latest.at <= count) {
+        return latest;
+    }
+    if (versions[0]!.at > count) {
+        return undefined;
+    }
+    let lo = 0;
+    let hi = versions.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (versions[mid]!.at <= count) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo > 0 ? versions[lo - 1] : undefined;
+}
+
+function publishNode(version: TopologyVersion<TopologyNode>): TopologyNode {
+    return (version.published ??= Object.freeze({
+        ...version.value,
+        evidence: topologyPrefix(version.value.evidence, version.evidenceLength),
+        diagnostics: topologyPrefix(version.value.diagnostics, version.diagnosticsLength),
+    }));
+}
+
+function publishEdge(version: TopologyVersion<TopologyEdge>): TopologyEdge {
+    return (version.published ??= Object.freeze({
+        ...version.value,
+        evidence: topologyPrefix(version.value.evidence, version.evidenceLength),
+    }));
+}
+
+function topologyRowOrder(a: { firstMonoNs: number; id: string }, b: { firstMonoNs: number; id: string }): number {
+    return a.firstMonoNs - b.firstMonoNs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+/** The current sorted rows plus the histories needed to publish an older prefix. */
+export interface TopologyRowsDelta {
+    previous: WeakRef<readonly unknown[]>;
+    indices: readonly number[];
+    orderChanged: boolean;
+}
+
+const topologyRowDeltas = new WeakMap<object, TopologyRowsDelta>();
+
+/** Internal dirty slots without retaining an earlier publication's row array. */
+export function topologyRowsDelta(rows: readonly unknown[]): TopologyRowsDelta | undefined {
+    return topologyRowDeltas.get(rows);
+}
+
+class TopologyRows<T extends { firstMonoNs: number; id: string }> {
+    readonly order: TopologyVersion<T>[][] = [];
+    private readonly byId = new Map<string, TopologyVersion<T>[]>();
+    private readonly slots = new Map<TopologyVersion<T>[], number>();
+    private readonly dirty = new Set<TopologyVersion<T>[]>();
+    private orderDirty = false;
+    current: T[] = [];
+
+    constructor(private readonly publish: (version: TopologyVersion<T>) => T) {
+        Object.freeze(this.current);
+    }
+
+    push(at: number, item: T, evidenceLength: number, diagnosticsLength: number): void {
+        let versions = this.byId.get(item.id);
+        if (versions === undefined) {
+            versions = [];
+            this.byId.set(item.id, versions);
+            const last = this.order.at(-1)?.[0]?.value;
+            if (!this.orderDirty && (last === undefined || topologyRowOrder(last, item) <= 0)) {
+                // Ordered appends only add a slot. Flush publishes its latest version with the existing dirty rows.
+                this.slots.set(versions, this.order.length);
+            } else {
+                this.orderDirty = true;
+            }
+            this.order.push(versions);
+        }
+        versions.push({ at, value: { ...item }, evidenceLength, diagnosticsLength });
+        this.dirty.add(versions);
+    }
+
+    flush(): void {
+        const previous = this.current;
+        const orderChanged = this.orderDirty;
+        const indices: number[] = [];
+        if (this.orderDirty) {
+            this.order.sort((a, b) => topologyRowOrder(a[0]!.value, b[0]!.value));
+            this.current = this.order.map((versions, slot) => {
+                this.slots.set(versions, slot);
+                return this.publish(versions.at(-1)!);
+            });
+            this.orderDirty = false;
+        } else if (this.dirty.size > 0) {
+            this.current = this.current.slice();
+            for (const versions of this.dirty) {
+                const slot = this.slots.get(versions)!;
+                this.current[slot] = this.publish(versions.at(-1)!);
+                indices.push(slot);
+            }
+        }
+        if (this.dirty.size > 0) {
+            Object.freeze(this.current);
+            topologyRowDeltas.set(this.current, { previous: new WeakRef(previous), indices, orderChanged });
+        }
+        this.dirty.clear();
+    }
+
+    at(count: number): T[] {
+        const rows: T[] = [];
+        for (const versions of this.order) {
+            const version = versionAt(versions, count);
+            if (version !== undefined) rows.push(this.publish(version));
+        }
+        Object.freeze(rows);
+        return rows;
+    }
+}
+
+class TopologyBookmarkIndex {
+    private readonly builder = new VersionedGraphBuilder();
+    private readonly nodes = new TopologyRows(publishNode);
+    private readonly edges = new TopologyRows(publishEdge);
+    private readonly topologyPositions: number[] = [];
+    private readonly totals: { at: number; mapped: number; unattached: number; unmapped: number }[] = [];
+    readonly byId = new Map<string, ObservatoryEvent>();
+    private processed = 0;
+
+    apply(event: ObservatoryEvent): void {
+        this.processed += 1;
+        if (!isTopologyEvent(event.event_type)) {
+            return;
+        }
+        const builder = this.builder;
+        builder.dirty.clear();
+        builder.begin();
+        applyEvent(builder, event);
+        builder.end(event);
+        this.topologyPositions.push(this.processed);
+        this.byId.set(event.event_id, event);
+        for (const item of builder.dirty) {
+            if ("diagnostics" in item) {
+                this.nodes.push(this.processed, item, item.evidence.length, item.diagnostics.length);
+            } else {
+                this.edges.push(this.processed, item, item.evidence.length, 0);
+            }
+        }
+        this.totals.push({
+            at: this.processed,
+            mapped: builder.mapped,
+            unattached: builder.unattached.length,
+            unmapped: builder.unmapped.length,
+        });
+    }
+
+    flush(): void {
+        this.nodes.flush();
+        this.edges.flush();
+    }
+
+    report(): TopologyBookmarkIndex {
+        return this;
+    }
+
+    graph(count: number, atMonoNs: number | null): TopologyGraph {
+        let total = this.totals[this.totals.length - 1];
+        const latest = total === undefined || total.at <= count;
+        if (!latest) {
+            let lo = 0;
+            let hi = this.topologyPositions.length;
+            while (lo < hi) {
+                const mid = (lo + hi) >>> 1;
+                if (this.topologyPositions[mid]! <= count) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            total = lo > 0 ? this.totals[lo - 1] : undefined;
+        }
+        return Object.freeze({
+            nodes: latest ? this.nodes.current : this.nodes.at(count),
+            edges: latest ? this.edges.current : this.edges.at(count),
+            unattachedDiagnostics: topologyPrefix(this.builder.unattached, total?.unattached ?? 0),
+            atMonoNs,
+            consideredEvents: count,
+            mappedEvents: total?.mapped ?? 0,
+            unmappedEventIds: topologyPrefix(this.builder.unmapped, total?.unmapped ?? 0),
+        });
+    }
+}
+
+const topologyBookmark = createHistoryBookmarkQuery<null, TopologyBookmarkIndex, TopologyBookmarkIndex>(
+    () => new TopologyBookmarkIndex(),
+);
+export const topologyBookmarkStats = topologyBookmark.stats;
+
+registerIndexStatsGetter("topology", () => ({ ...topologyBookmarkStats }));
+
+function topologyVisible(events: readonly ObservatoryEvent[], count: number, atMonoNs: number | null): number {
+    if (atMonoNs === null) return count;
+    const data = snapshotBacking(events)?.backing ?? events;
+    let lo = 0;
+    let hi = count;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (data[mid]!.mono_ns <= atMonoNs) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+/** Count-prefix graph over the complete bookmarked history. Cursor reads retain the live watermark. */
+export function topologyAt(
+    events: readonly ObservatoryEvent[],
+    count = events.length,
+    atMonoNs: number | null = null,
+): TopologyGraph {
+    const ordered = isOrdered(events) ? events : orderEvents(events).events;
+    const limit = Number.isNaN(count) ? 0 : Math.max(0, Math.min(ordered.length, Math.floor(count)));
+    const considered = topologyVisible(ordered, limit, atMonoNs);
+    return topologyBookmark.read(ordered, undefined, null).graph(considered, atMonoNs);
+}
+
+/** Timeline with immutable, allocation-bounded evidence publication and logarithmic scalar lookup. */
+export class IndexedTopologyTimeline {
+    readonly events: readonly ObservatoryEvent[];
+    private readonly index: TopologyBookmarkIndex;
+
+    constructor(events: readonly ObservatoryEvent[]) {
+        this.events = isOrdered(events) ? events : orderEvents(events).events;
+        this.index = topologyBookmark.read(this.events, undefined, null);
+    }
+
+    get byId(): ReadonlyMap<string, ObservatoryEvent> {
+        return this.index.byId;
+    }
+
+    get lastReplayed(): number {
+        return 0;
+    }
+
+    get minMonoNs(): number {
+        return this.events.length > 0 ? this.events[0]!.mono_ns : Number.POSITIVE_INFINITY;
+    }
+
+    graphAt(atMonoNs: number | null): TopologyGraph {
+        const count = topologyVisible(this.events, this.events.length, atMonoNs);
+        return this.index.graph(count, atMonoNs);
+    }
+
+    extendTo(next: readonly ObservatoryEvent[]): IndexedTopologyTimeline {
+        return topologyTimelineAt(next);
+    }
+
+    continues(previous: TopologyTimeline | IndexedTopologyTimeline): boolean {
+        return (
+            previous instanceof IndexedTopologyTimeline &&
+            this.index === previous.index &&
+            this.events.length >= previous.events.length
+        );
+    }
+}
+
+const indexedTimelines = new WeakMap<readonly ObservatoryEvent[], IndexedTopologyTimeline>();
+
+export function topologyTimelineAt(events: readonly ObservatoryEvent[]): IndexedTopologyTimeline {
+    if (!isOrdered(events)) {
+        return new IndexedTopologyTimeline(events);
+    }
+    let timeline = indexedTimelines.get(events);
+    if (timeline === undefined) {
+        timeline = new IndexedTopologyTimeline(events);
+        indexedTimelines.set(events, timeline);
+    }
+    return timeline;
 }

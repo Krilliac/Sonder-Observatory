@@ -155,3 +155,101 @@ export function contrastRatio(a: string, b: string): number {
     const lb = relativeLuminance(b);
     return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
 }
+
+export interface ThemeContrastRule {
+    foreground: string;
+    background: string;
+    threshold: number;
+}
+
+export interface ThemeContrastFailure {
+    role: string;
+    foreground: string;
+    background: string;
+    ratio: number | null;
+    threshold: number;
+    reason: "low-contrast" | "invalid-color" | "missing-token";
+}
+
+export interface ThemeContrastReport {
+    theme: ThemeName;
+    ok: boolean;
+    checked: number;
+    failures: ThemeContrastFailure[];
+}
+
+const TEXT_ROLES = ["text", "muted", "link", "textError", "textWarning", "textSuccess"] as const;
+const SURFACE_ROLES = ["background", "surface", "elevated"] as const;
+
+export const THEME_CONTRAST_RULES: readonly ThemeContrastRule[] = [
+    ...TEXT_ROLES.flatMap((fg) =>
+        SURFACE_ROLES.map((bg) => ({
+            foreground: `--color-${fg}`,
+            background: `--color-${bg}`,
+            threshold: 4.5,
+        })),
+    ),
+    { foreground: "--color-onAccent", background: "--color-accent", threshold: 4.5 },
+    { foreground: "--color-focus", background: "--color-surface", threshold: 3 },
+    { foreground: "--color-markSelected", background: "--color-background", threshold: 3 },
+];
+
+/**
+ * Validates WCAG contrast ratios for a resolved theme palette outside the
+ * render hot path. Reports only failing role names and computed ratios (never
+ * throws on low contrast or invalid color values).
+ */
+export function validateThemeContrast(
+    input: object,
+    theme: ThemeName,
+    rules: readonly ThemeContrastRule[] = THEME_CONTRAST_RULES,
+): ThemeContrastReport {
+    const vars = themeVariables(input, theme);
+    const failures: ThemeContrastFailure[] = [];
+    for (const rule of rules) {
+        const fg = vars[rule.foreground];
+        const bg = vars[rule.background];
+        const role = `${rule.foreground} on ${rule.background}`;
+        if (typeof fg !== "string" || typeof bg !== "string") {
+            failures.push({
+                role,
+                foreground: rule.foreground,
+                background: rule.background,
+                ratio: null,
+                threshold: rule.threshold,
+                reason: "missing-token",
+            });
+            continue;
+        }
+        let ratio: number;
+        try {
+            ratio = contrastRatio(fg, bg);
+        } catch {
+            failures.push({
+                role,
+                foreground: rule.foreground,
+                background: rule.background,
+                ratio: null,
+                threshold: rule.threshold,
+                reason: "invalid-color",
+            });
+            continue;
+        }
+        if (ratio < rule.threshold) {
+            failures.push({
+                role,
+                foreground: rule.foreground,
+                background: rule.background,
+                ratio,
+                threshold: rule.threshold,
+                reason: "low-contrast",
+            });
+        }
+    }
+    return {
+        theme,
+        ok: failures.length === 0,
+        checked: rules.length,
+        failures,
+    };
+}

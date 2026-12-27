@@ -6,14 +6,14 @@
  */
 import type { ExecutionRouteMetrics } from "../query/executionRoute";
 import type { Metrics } from "../query/metrics";
-import type { PrefillDecodeMetrics } from "../query/prefillDecode";
+import type { PrefillDecodeSummaryLike } from "../query/prefillDecode";
 import type { StripSeries } from "../query/series";
 import { h, svg } from "./dom";
 import { fmtMs, fmtRate } from "./format";
 import { stripBreakdownSummary, stripRouteSummary } from "./routeBadges";
 
 export interface StripExtras {
-    prefillDecode?: PrefillDecodeMetrics;
+    prefillDecode?: PrefillDecodeSummaryLike;
     routes?: ExecutionRouteMetrics;
 }
 
@@ -39,7 +39,7 @@ function trendWords(points: readonly number[]): string {
     return rel < 0.05 ? "flat" : d > 0 ? "rising" : "falling";
 }
 
-function tokenSub(m: Metrics, pd?: PrefillDecodeMetrics): string {
+function tokenSub(m: Metrics, pd?: PrefillDecodeSummaryLike): string {
     const t = m.tokens;
     const prefillRate = pd?.prefill.rateTokPerSec ?? null;
     const reloads = pd?.ttft.reload.count ?? 0;

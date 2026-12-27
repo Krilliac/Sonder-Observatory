@@ -20,9 +20,10 @@ import { sortEvents } from "./util";
 
 export * from "./types";
 export { findingsSignature, FindingsController } from "./controller";
-export type { DiagnosticsSelectionHost, FindingsFilter } from "./controller";
-export { renderFindingsPanel } from "./panel";
-export type { FindingsPanelOptions } from "./panel";
+export type { DiagnosticsSelectionHost, FindingsFilter, SelectedBurstVerification } from "./controller";
+export { renderFindingsPanel, sanitizeDiagnosticIndexStat } from "./panel";
+export type { DiagnosticIndexCounters, DiagnosticIndexStat, FindingsPanelOptions } from "./panel";
+export { DiagnosticIndex, diagnosticsAt, diagnosticsIndexStats } from "./indexed";
 
 export const DETECTORS: Record<FindingKind, Detector> = {
     "budget-pressure": detectBudgetPressure,

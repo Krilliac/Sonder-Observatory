@@ -12,7 +12,13 @@
  * follow-up; see docs/integration/perf.md.
  */
 import { parseNdjson, type RejectedLine } from "../recording/ndjson";
-import { loadRecording, RECORDING_FORMAT, type LoadedRecording, type RecordingManifest } from "../recording/sobs";
+import {
+    loadRecording,
+    RECORDING_FORMAT,
+    validateRecordingManifest,
+    type LoadedRecording,
+    type RecordingManifest,
+} from "../recording/sobs";
 import type { ObservatoryEvent } from "../protocol/events";
 import { estimateRejectedLineBytes } from "../protocol/size";
 import {
@@ -103,6 +109,7 @@ class SliceParser {
     readonly events: ObservatoryEvent[] = [];
     private readonly rejected: RejectedLine[] = [];
     private manifest: RecordingManifest | null = null;
+    private sawManifest = false;
     private readonly maxEvents: number;
     private readonly maxHeapBytes: number;
     private readonly maxLineChars: number;
@@ -130,6 +137,14 @@ class SliceParser {
         return this.truncated !== null;
     }
 
+    get remainingItemBudget(): number {
+        return Math.max(0, this.maxEvents - (this.events.length + this.totalRejected));
+    }
+
+    get remainingHeapBudget(): number {
+        return Math.max(0, this.maxHeapBytes - this.estimatedBytes);
+    }
+
     /** `slice` must contain whole lines (it may omit the final newline only at end of input). */
     push(slice: string): void {
         if (this.truncated !== null) {
@@ -145,7 +160,7 @@ class SliceParser {
             initialBytes: this.estimatedBytes,
             initialRejected: this.totalRejected,
             lineOffset: this.lineOffset,
-            hasRecord: this.manifest !== null,
+            hasRecord: this.sawManifest,
         });
         for (const e of parsed.events) {
             this.events.push(e);
@@ -155,8 +170,27 @@ class SliceParser {
             this.rejected.push(r);
         }
         this.totalRejected += parsed.rejectedCount;
-        if (parsed.records.length > 0 && this.manifest === null) {
-            this.manifest = parsed.records[0]!.value as unknown as RecordingManifest;
+        if (parsed.records.length > 0 && !this.sawManifest) {
+            this.sawManifest = true;
+            const rawManifest = parsed.records[0]!;
+            const checked = validateRecordingManifest(rawManifest.value);
+            if (checked.ok) {
+                this.manifest = checked.manifest;
+            } else {
+                this.totalRejected += 1;
+                if (this.rejected.length < this.maxRejected) {
+                    const entry: RejectedLine = {
+                        line: rawManifest.line,
+                        reason: checked.reason,
+                        raw: "",
+                    };
+                    if (rawManifest.line === 1) {
+                        this.rejected.unshift(entry);
+                    } else {
+                        this.rejected.push(entry);
+                    }
+                }
+            }
         }
         if (parsed.truncated) {
             this.truncated = parsed.truncated;
@@ -342,13 +376,141 @@ export async function loadRecordingStream(
             sliceStarted = now();
         },
     };
+    const customClock = options.now !== undefined;
+    const rawCap = Math.min(16 * 1024, Math.max(64, maxLine));
+    const rawBuf = new Uint8Array(rawCap);
+    let rawLen = 0;
+    let rawNewlines = 0;
     /** Pieces of the unterminated last line (no newline in any of them). */
     let carry: string[] = [];
     let carryChars = 0;
+    /** Completed newline-terminated segments buffered until `state.chunk`, slice budget, budget ceiling, or EOF. */
+    let ready: string[] = [];
+    let readyChars = 0;
+    let readyNewlines = 0;
+    let lastClockBytes = 0;
     /** Dropping an overlong line up to its newline. */
     let skipping = false;
     let head = "";
     let first = true;
+    const countNewlines = (str: string): number => {
+        let count = 0;
+        for (let idx = str.indexOf("\n"); idx >= 0; idx = str.indexOf("\n", idx + 1)) {
+            count += 1;
+        }
+        return count;
+    };
+    const flushReady = async (): Promise<void> => {
+        if (readyChars === 0) {
+            return;
+        }
+        const batch = ready.length === 1 ? ready[0]! : ready.join("");
+        ready = [];
+        readyChars = 0;
+        readyNewlines = 0;
+        await parseSlices(batch, parser, streamSliceOptions, state, () => {
+            if (!reportedProgress) {
+                reportProgress();
+            }
+        });
+    };
+    const processPiece = async (incoming: string): Promise<boolean> => {
+        let piece = incoming;
+        if (skipping) {
+            const nl = piece.indexOf("\n");
+            if (nl >= 0) {
+                skipping = false;
+                await flushReady();
+                if (parser.isTruncated) {
+                    if (bytesRead > 0) {
+                        reportProgress();
+                    }
+                    await reader.cancel().catch(() => undefined);
+                    return false;
+                }
+                parser.rejectLine(lineTooLong);
+                if (parser.isTruncated) {
+                    await reader.cancel().catch(() => undefined);
+                    return false;
+                }
+                piece = piece.slice(nl + 1);
+            } else {
+                piece = "";
+            }
+        }
+        // Only the new piece is searched for a newline: a long line is never rescanned.
+        const cut = skipping ? -1 : piece.lastIndexOf("\n");
+        if (cut >= 0) {
+            const firstNl = piece.indexOf("\n");
+            if (carryChars + firstNl > maxLine) {
+                // Flush any earlier buffered lines first so lineOffset matches the overlong line's 1-based line number.
+                await flushReady();
+                if (parser.isTruncated) {
+                    if (bytesRead > 0) {
+                        reportProgress();
+                    }
+                    await reader.cancel().catch(() => undefined);
+                    return false;
+                }
+                // The line that spans reads ends here, over the limit.
+                parser.rejectLine(lineTooLong);
+                if (parser.isTruncated) {
+                    await reader.cancel().catch(() => undefined);
+                    return false;
+                }
+                const rest = piece.slice(firstNl + 1, cut + 1);
+                if (rest.length > 0) {
+                    ready.push(rest);
+                    readyChars += rest.length;
+                    readyNewlines += countNewlines(rest);
+                }
+            } else if (carryChars > 0) {
+                const seg = piece.slice(0, cut + 1);
+                carry.push(seg);
+                const joined = carry.join("");
+                ready.push(joined);
+                readyChars += joined.length;
+                readyNewlines += countNewlines(seg);
+            } else {
+                const seg = piece.slice(0, cut + 1);
+                ready.push(seg);
+                readyChars += seg.length;
+                readyNewlines += countNewlines(seg);
+            }
+            const tail = piece.slice(cut + 1);
+            carry = tail.length > 0 ? [tail] : [];
+            carryChars = tail.length;
+        } else if (piece.length > 0) {
+            carry.push(piece);
+            carryChars += piece.length;
+        }
+        if (carryChars > maxLine) {
+            // The unterminated line is already too long: drop it unread.
+            carry = [];
+            carryChars = 0;
+            skipping = true;
+        }
+        return true;
+    };
+    const flushRaw = async (): Promise<boolean> => {
+        if (rawLen === 0) {
+            return true;
+        }
+        const decoded = decoder.decode(rawBuf.subarray(0, rawLen), { stream: true });
+        rawLen = 0;
+        rawNewlines = 0;
+        return decoded.length > 0 ? processPiece(decoded) : true;
+    };
+    const nearTruncationBudget = (): boolean => {
+        const pendingLines = rawNewlines + readyNewlines;
+        if (pendingLines === 0) {
+            return false;
+        }
+        if (pendingLines > parser.remainingItemBudget) {
+            return true;
+        }
+        return (rawLen + readyChars) * 8 + pendingLines * 256 >= parser.remainingHeapBudget;
+    };
     if (totalBytes > maxBytes) {
         await reader.cancel().catch(() => undefined);
         reader.releaseLock();
@@ -360,7 +522,6 @@ export async function loadRecordingStream(
                 throw abortError();
             }
             const { done, value } = await reader.read();
-            let piece = done ? decoder.decode() : decoder.decode(value, { stream: true });
             if (!done) {
                 bytesRead += value.byteLength;
                 if (bytesRead > maxBytes) {
@@ -370,6 +531,7 @@ export async function loadRecordingStream(
             }
             if (first) {
                 // The ZIP check needs the first two characters.
+                let piece = done ? decoder.decode() : decoder.decode(value, { stream: true });
                 head += piece;
                 if (head.length < 2 && !done) {
                     continue;
@@ -381,65 +543,83 @@ export async function loadRecordingStream(
                     await reader.cancel();
                     return loadRecording("PK");
                 }
-            }
-            if (skipping) {
-                const nl = piece.indexOf("\n");
-                if (nl >= 0) {
-                    skipping = false;
-                    parser.rejectLine(lineTooLong);
-                    if (parser.isTruncated) {
-                        await reader.cancel().catch(() => undefined);
+                if (piece.length > 0 && !(await processPiece(piece))) {
+                    break;
+                }
+            } else if (!done) {
+                const vLen = value.byteLength;
+                if (vLen >= rawCap) {
+                    if (!(await flushRaw())) {
                         break;
                     }
-                    piece = piece.slice(nl + 1);
-                } else {
-                    piece = "";
-                }
-            }
-            // Only the new piece is searched for a newline: a long line is never rescanned.
-            let text = "";
-            const cut = skipping ? -1 : piece.lastIndexOf("\n");
-            if (cut >= 0) {
-                const firstNl = piece.indexOf("\n");
-                if (carryChars + firstNl > maxLine) {
-                    // The line that spans reads ends here, over the limit.
-                    parser.rejectLine(lineTooLong);
-                    if (parser.isTruncated) {
-                        await reader.cancel().catch(() => undefined);
+                    const piece = decoder.decode(value, { stream: true });
+                    if (piece.length > 0 && !(await processPiece(piece))) {
                         break;
                     }
-                    text = piece.slice(firstNl + 1, cut + 1);
                 } else {
-                    carry.push(piece.slice(0, cut + 1));
-                    text = carry.join("");
+                    if (rawLen + vLen > rawCap && !(await flushRaw())) {
+                        break;
+                    }
+                    rawBuf.set(value, rawLen);
+                    rawLen += vLen;
+                    if (vLen === 1) {
+                        if (value[0] === 10) {
+                            rawNewlines += 1;
+                        }
+                    } else {
+                        for (let bi = 0; bi < vLen; bi += 1) {
+                            if (value[bi] === 10) {
+                                rawNewlines += 1;
+                            }
+                        }
+                    }
+                    if (rawLen >= rawCap && !(await flushRaw())) {
+                        break;
+                    }
                 }
-                carry = [piece.slice(cut + 1)];
-                carryChars = carry[0]!.length;
-            } else if (piece.length > 0) {
-                carry.push(piece);
-                carryChars += piece.length;
-            }
-            if (carryChars > maxLine) {
-                // The unterminated line is already too long: drop it unread.
-                carry = [];
-                carryChars = 0;
-                skipping = true;
+            } else {
+                if (!(await flushRaw())) {
+                    break;
+                }
+                const tailPiece = decoder.decode();
+                if (tailPiece.length > 0 && !(await processPiece(tailPiece))) {
+                    break;
+                }
             }
             if (done) {
                 if (skipping) {
-                    parser.rejectLine(lineTooLong);
+                    await flushReady();
+                    if (!parser.isTruncated) {
+                        parser.rejectLine(lineTooLong);
+                    }
                     skipping = false;
                 }
-                text += carry.join("");
-                carry = [];
-                carryChars = 0;
-            }
-            if (text.length > 0) {
-                await parseSlices(text, parser, streamSliceOptions, state, () => {
-                    if (!reportedProgress) {
+                if (carryChars > 0) {
+                    const tailText = carry.length === 1 ? carry[0]! : carry.join("");
+                    ready.push(tailText);
+                    readyChars += tailText.length;
+                    readyNewlines += 1;
+                    carry = [];
+                    carryChars = 0;
+                }
+                await flushReady();
+                if (parser.isTruncated) {
+                    if (bytesRead > 0) {
                         reportProgress();
                     }
-                });
+                    await reader.cancel().catch(() => undefined);
+                    break;
+                }
+                if (bytesRead > 0) {
+                    reportProgress();
+                }
+                break;
+            }
+            if (readyChars >= state.chunk || nearTruncationBudget()) {
+                if (!(await flushRaw())) {
+                    break;
+                }
+                await flushReady();
                 if (parser.isTruncated) {
                     if (bytesRead > 0) {
                         reportProgress();
@@ -448,19 +628,28 @@ export async function loadRecordingStream(
                     break;
                 }
             }
-            if (done) {
-                if (bytesRead > 0) {
-                    reportProgress();
-                }
-                break;
-            }
             // Stream reads can resolve as microtasks; yield once the slice budget is spent.
-            if (now() - sliceStarted >= budget) {
-                if (bytesRead > 0) {
-                    reportProgress();
+            // Default `performance.now` is sampled every >= 4 KiB so 1-byte stream reads avoid 900k timer syscalls.
+            if (customClock || bytesRead - lastClockBytes >= 4096) {
+                lastClockBytes = bytesRead;
+                if (now() - sliceStarted >= budget) {
+                    if (!(await flushRaw())) {
+                        break;
+                    }
+                    await flushReady();
+                    if (parser.isTruncated) {
+                        if (bytesRead > 0) {
+                            reportProgress();
+                        }
+                        await reader.cancel().catch(() => undefined);
+                        break;
+                    }
+                    if (bytesRead > 0) {
+                        reportProgress();
+                    }
+                    await pause();
+                    sliceStarted = now();
                 }
-                await pause();
-                sliceStarted = now();
             }
         }
     } finally {

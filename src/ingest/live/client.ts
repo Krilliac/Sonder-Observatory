@@ -22,15 +22,32 @@ import { boundRejectedLine, estimateEventBytes } from "../../protocol/size";
 import { formatIssues, isLimitViolation, validateEvent } from "../../protocol/validate";
 import type { RejectedLine } from "../../recording/ndjson";
 import type { WebSocketFactory, WebSocketLike } from "../../transport/live";
-import { normalizeAdapted, type EventAdapter } from "./adapter";
+import { normalizeAdapted, selectLiveAdapterForProfile, type EventAdapter } from "./adapter";
 import { Backoff, type BackoffOptions } from "./backoff";
 import { BoundedBuffer, type OverflowPolicy } from "./buffer";
+import {
+    parseAccelerationStatus,
+    parseAccelerationStatusEnvelope,
+    parseIgpuSchedulePlan,
+    parseIgpuSchedulePlanEnvelope,
+    parseKvHintInspectReceipt,
+    parseKvHintInspectReceiptEnvelope,
+    parsePredictionRepromptEnvelope,
+    parsePredictionRepromptStatus,
+    parsePrepackerStatus,
+    parsePrepackerStatusEnvelope,
+    parseTaskScheduleSummary,
+    parseTaskScheduleSummaryEnvelope,
+    parseW2RepackPlanReceipt,
+    parseW2RepackPlanReceiptEnvelope,
+} from "./diagnosticsSchemas";
 import { classifyProducerUrl, fetchDiscovery, selectStream } from "./discovery";
 import { resolveEndpoint, type LiveEndpoint, type TransportKind, type TransportPreference } from "./endpoint";
 import {
     openHttpStream,
     openWebSocket,
     type FetchLike,
+    type SseCursorDiagnostic,
     type TransportCallbacks,
     type TransportHandle,
 } from "./transports";
@@ -39,6 +56,13 @@ import {
 export interface LiveIngestSink {
     append(events: readonly ObservatoryEvent[]): void | Promise<void>;
     addRejected?(lines: readonly RejectedLine[]): void;
+    /** Optional session generation counter (e.g. `SessionStore.generation`) used to drop stale post-reset flushes. */
+    readonly generation?: number;
+}
+
+function readSinkGeneration(sink: LiveIngestSink): number | null {
+    const gen = sink.generation;
+    return typeof gen === "number" && Number.isFinite(gen) ? gen : null;
 }
 
 export type LiveState = "idle" | "connecting" | "open" | "reconnecting" | "closed" | "failed";
@@ -88,6 +112,8 @@ export interface LiveIngestOptions {
     transport?: TransportPreference;
     /** Maps producer-specific shapes before validation (Inference adapter hook). */
     adapter?: EventAdapter;
+    /** Opt-in named adapter profile (e.g. "normalized-v1"); ignored when `adapter` is provided. */
+    adapterProfile?: string;
     /** Max events held between flushes. Default 20000. */
     bufferCapacity?: number;
     /** Max estimated bytes held between flushes. Default DEFAULT_BUFFER_MAX_BYTES (16 MiB). */
@@ -266,6 +292,7 @@ function checkedEndpoint(options: LiveIngestOptions): LiveEndpoint {
 
 export class LiveIngestClient {
     private readonly options: LiveIngestOptions;
+    private readonly resolvedAdapter?: EventAdapter;
     private readonly buffer: BoundedBuffer<ObservatoryEvent>;
     private readonly backoff: Backoff;
     private readonly batchSize: number;
@@ -315,6 +342,7 @@ export class LiveIngestClient {
     private messageHadValidCursor = false;
     /** Cursor stream names in header order ("" first, then sorted); null after the stream set changed. */
     private cursorOrder: string[] | null = null;
+    private cursorDiagnosticValue: SseCursorDiagnostic | null = null;
     /** Size of the event most recently measured, so the buffer's sizeOf does not walk it again. */
     private memoEvent: ObservatoryEvent | null = null;
     private memoBytes = 0;
@@ -322,9 +350,12 @@ export class LiveIngestClient {
     private readonly measuresBytes: boolean;
     private gotDataSinceOpen = false;
     private generation = 0;
+    private boundSinkGeneration: number | null;
 
     constructor(options: LiveIngestOptions) {
         this.options = options;
+        this.resolvedAdapter = options.adapter ?? selectLiveAdapterForProfile(options.adapterProfile);
+        this.boundSinkGeneration = readSinkGeneration(options.sink);
         const capacity = options.bufferCapacity ?? 20_000;
         const maxBytes = options.bufferMaxBytes ?? DEFAULT_BUFFER_MAX_BYTES;
         this.measuresBytes = Number.isFinite(maxBytes);
@@ -380,6 +411,11 @@ export class LiveIngestClient {
         return { ...this.statusValue };
     }
 
+    /** Bounded internal SSE reconnect cursor diagnostic from the last attempt teardown (never exposes raw IDs). */
+    get lastCursorDiagnostic(): SseCursorDiagnostic | null {
+        return this.cursorDiagnosticValue;
+    }
+
     /** Subscribes to status changes; the listener is called immediately. */
     subscribe(listener: (status: LiveIngestStatus) => void): () => void {
         this.listeners.add(listener);
@@ -402,10 +438,24 @@ export class LiveIngestClient {
             this.kind = endpoint.kind;
         }
         this.stopped = false;
+        this.boundSinkGeneration = readSinkGeneration(this.options.sink);
         // An explicit start is a new retry run; automatic reconnects stay in connect().
         this.failures = 0;
         this.backoff.reset();
         this.connect();
+    }
+
+    /** Re-binds sink generation tracking after an intentional live-preserving store reset. */
+    rebindSinkGeneration(): void {
+        this.boundSinkGeneration = readSinkGeneration(this.options.sink);
+    }
+
+    private isSinkGenerationStale(): boolean {
+        if (this.boundSinkGeneration === null) {
+            return false;
+        }
+        const current = readSinkGeneration(this.options.sink);
+        return current !== null && current !== this.boundSinkGeneration;
     }
 
     /** Closes the connection and stops reconnecting. Buffered events are flushed. */
@@ -570,10 +620,18 @@ export class LiveIngestClient {
                 }
                 if (notice.kind === "dropped") {
                     this.statusValue.serverDropped = (this.statusValue.serverDropped ?? 0) + notice.count;
+                    this.drainBufferedSync();
                 } else {
                     this.statusValue.resumeGaps = (this.statusValue.resumeGaps ?? 0) + 1;
+                    this.drainBufferedSync();
                 }
                 this.emit();
+            },
+            getAcceptedLastEventId: () => this.statusValue.lastEventId,
+            onCursorDiagnostic: (state) => {
+                if (current()) {
+                    this.cursorDiagnosticValue = state;
+                }
             },
             onActivity: () => {
                 if (current()) {
@@ -619,12 +677,19 @@ export class LiveIngestClient {
         }
         if (terminal) {
             this.stopped = true;
+            this.drainBufferedSync();
             this.update({ state: "failed", lastError: reason, retryInMs: null });
             return;
         }
         if (this.options.reconnect === false) {
             this.stopped = true;
-            this.update({ state: failed ? "failed" : "closed", lastError: failed ? reason : null });
+            const prevError = this.statusValue.lastError;
+            this.drainBufferedSync();
+            const preservedError =
+                this.retryBatch !== null || this.statusValue.lastError !== prevError
+                    ? this.statusValue.lastError
+                    : null;
+            this.update({ state: failed ? "failed" : "closed", lastError: failed ? reason : preservedError });
             return;
         }
         if (!this.gotDataSinceOpen) {
@@ -633,9 +698,11 @@ export class LiveIngestClient {
         const maxRetries = this.options.maxRetries ?? Number.POSITIVE_INFINITY;
         if (this.failures > maxRetries) {
             this.stopped = true;
+            this.drainBufferedSync();
             this.update({ state: "failed", lastError: reason, retryInMs: null });
             return;
         }
+        this.drainBufferedSync();
         const delay = Math.max(this.serverRetryMs ?? 0, this.backoff.next());
         this.update({ state: "reconnecting", lastError: reason, retryInMs: delay });
         this.retryTimer = setTimeout(() => {
@@ -718,7 +785,7 @@ export class LiveIngestClient {
     // --- decoding --------------------------------------------------------------
 
     private *decodeLine(raw: string): Generator<{ event: ObservatoryEvent; rawChars: number } | { cursor: string | null; stream: string }> {
-        const adapter = this.options.adapter;
+        const adapter = this.resolvedAdapter;
         const line = ++this.lineCounter;
         let value: unknown;
         try {
@@ -748,7 +815,78 @@ export class LiveIngestClient {
                 }
                 continue;
             }
-            yield { event: result.event, rawChars: !adapter && values.length === 1 ? raw.length : 0 };
+            const ev = result.event;
+            if (ev.event_type === "task.schedule.summary" && parseTaskScheduleSummaryEnvelope(ev.attributes) === null) {
+                this.reject({ line, reason: "invalid task.schedule.summary attributes (closed schema required)", raw });
+                continue;
+            }
+            if (Object.hasOwn(ev.attributes, "task_schedule_summary") && parseTaskScheduleSummary(ev.attributes.task_schedule_summary) === null) {
+                this.reject({ line, reason: "invalid task_schedule_summary attribute (closed schema required)", raw });
+                continue;
+            }
+            if (
+                (ev.event_type === "igpu.schedule_plan" || ev.event_type === "igpu.schedule.plan") &&
+                parseIgpuSchedulePlanEnvelope(ev.attributes) === null
+            ) {
+                this.reject({ line, reason: "invalid igpu.schedule_plan attributes (closed schema required)", raw });
+                continue;
+            }
+            if (Object.hasOwn(ev.attributes, "igpu_schedule_plan") && parseIgpuSchedulePlan(ev.attributes.igpu_schedule_plan) === null) {
+                this.reject({ line, reason: "invalid igpu_schedule_plan attribute (closed schema required)", raw });
+                continue;
+            }
+            if (ev.event_type === "runtime.prepacker.status" && parsePrepackerStatusEnvelope(ev.attributes) === null) {
+                this.reject({ line, reason: "invalid runtime.prepacker.status attributes (closed schema required)", raw });
+                continue;
+            }
+            if (Object.hasOwn(ev.attributes, "prepacker_status") && parsePrepackerStatus(ev.attributes.prepacker_status) === null) {
+                this.reject({ line, reason: "invalid prepacker_status attribute (closed schema required)", raw });
+                continue;
+            }
+            if (ev.event_type === "runtime.acceleration.status" && parseAccelerationStatusEnvelope(ev.attributes) === null) {
+                this.reject({ line, reason: "invalid runtime.acceleration.status attributes (closed schema required)", raw });
+                continue;
+            }
+            if (Object.hasOwn(ev.attributes, "acceleration_status") && parseAccelerationStatus(ev.attributes.acceleration_status) === null) {
+                this.reject({ line, reason: "invalid acceleration_status attribute (closed schema required)", raw });
+                continue;
+            }
+            if (ev.event_type === "runtime.prediction_reprompt.status" && parsePredictionRepromptEnvelope(ev.attributes) === null) {
+                this.reject({ line, reason: "invalid runtime.prediction_reprompt.status attributes (closed schema required)", raw });
+                continue;
+            }
+            if (
+                Object.hasOwn(ev.attributes, "prediction_reprompt_status") &&
+                parsePredictionRepromptStatus(ev.attributes.prediction_reprompt_status) === null
+            ) {
+                this.reject({ line, reason: "invalid prediction_reprompt_status attribute (closed schema required)", raw });
+                continue;
+            }
+            if (ev.event_type === "kv.prefix.inspect" && parseKvHintInspectReceiptEnvelope(ev.attributes) === null) {
+                this.reject({ line, reason: "invalid kv.prefix.inspect attributes (closed schema required)", raw });
+                continue;
+            }
+            if (
+                ev.event_type !== "runtime.prediction_reprompt.status" &&
+                Object.hasOwn(ev.attributes, "kv_hint_inspect") &&
+                parseKvHintInspectReceipt(ev.attributes.kv_hint_inspect) === null
+            ) {
+                this.reject({ line, reason: "invalid kv_hint_inspect attribute (closed schema required)", raw });
+                continue;
+            }
+            if (ev.event_type === "w2.repack.plan" && parseW2RepackPlanReceiptEnvelope(ev.attributes) === null) {
+                this.reject({ line, reason: "invalid w2.repack.plan attributes (closed schema required)", raw });
+                continue;
+            }
+            if (
+                ev.event_type !== "runtime.prediction_reprompt.status" &&
+                Object.hasOwn(ev.attributes, "w2_tier_plan") &&
+                parseW2RepackPlanReceipt(ev.attributes.w2_tier_plan) === null
+            ) {
+                this.reject({ line, reason: "invalid w2_tier_plan attribute (closed schema required)", raw });
+                continue;
+            }
+            yield { event: ev, rawChars: !adapter && values.length === 1 ? raw.length : 0 };
         }
         // Reaching this marker means every output of this source line was consumed.
         yield { cursor, stream: cursorStream };
@@ -1008,6 +1146,99 @@ export class LiveIngestClient {
         return this.buffer.size > 0 || this.pendingRejected.length > 0 || this.retryBatch !== null;
     }
 
+    /**
+     * Best-effort synchronous drain used immediately before disconnect,
+     * resume-gap status transitions, and synchronous read barriers so observers
+     * do not see lagging counts for already-received events. Defers cleanly if
+     * an async flush is already in flight or the sink returns a Promise.
+     */
+    drainBufferedSync(): void {
+        if (this.flushing || this.retryBatch !== null || (!this.hasPendingWork())) {
+            return;
+        }
+        if (this.flushTimer !== null) {
+            clearTimeout(this.flushTimer);
+            this.flushTimer = null;
+        }
+        const sinkStale = this.isSinkGenerationStale();
+        if (this.pendingRejected.length > 0) {
+            const rejected = this.pendingRejected;
+            this.pendingRejected = [];
+            if (!sinkStale) {
+                try {
+                    this.options.sink.addRejected?.(rejected);
+                } catch (error) {
+                    this.statusValue.lastError = `sink error: ${(error as Error).message}`;
+                }
+            }
+        }
+        while (this.buffer.size > 0) {
+            const batch = this.buffer.drain(this.batchSize);
+            if (batch.length === 0) {
+                break;
+            }
+            if (sinkStale) {
+                this.sinkFailures = 0;
+                continue;
+            }
+            try {
+                const result = this.options.sink.append(batch);
+                if (result !== undefined && typeof (result as PromiseLike<void>).then === "function") {
+                    const p = Promise.resolve(result).then(
+                        () => {
+                            this.statusValue.appended += batch.length;
+                            this.statusValue.batches += 1;
+                            this.sinkFailures = 0;
+                        },
+                        (error: unknown) => {
+                            const message = error instanceof Error ? error.message : String(error);
+                            this.sinkFailures += 1;
+                            if (this.sinkFailures > MAX_SINK_RETRIES) {
+                                this.sinkFailures = 0;
+                                this.sinkDropped += batch.length;
+                                this.statusValue.lastError = `sink error: ${message} (discarded ${batch.length} events after ${MAX_SINK_RETRIES} retries)`;
+                            } else {
+                                this.retryBatch = batch;
+                                this.statusValue.lastError = `sink error: ${message}`;
+                            }
+                        },
+                    ).finally(() => {
+                        this.flushing = null;
+                        this.statusValue.buffered = this.buffer.size;
+                        this.statusValue.dropped = this.buffer.dropped + this.sinkDropped;
+                        if (this.hasPendingWork()) {
+                            this.scheduleFlush();
+                        }
+                        this.emit();
+                    });
+                    this.flushing = p;
+                    break;
+                }
+                this.statusValue.appended += batch.length;
+                this.statusValue.batches += 1;
+                this.sinkFailures = 0;
+            } catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                this.sinkFailures += 1;
+                if (this.sinkFailures > MAX_SINK_RETRIES) {
+                    this.sinkFailures = 0;
+                    this.sinkDropped += batch.length;
+                    this.statusValue.lastError = `sink error: ${message} (discarded ${batch.length} events after ${MAX_SINK_RETRIES} retries)`;
+                } else {
+                    this.retryBatch = batch;
+                    this.statusValue.lastError = `sink error: ${message}`;
+                    this.scheduleFlush();
+                }
+                break;
+            }
+        }
+        this.statusValue.buffered = this.buffer.size;
+        this.statusValue.dropped = this.buffer.dropped + this.sinkDropped;
+        if (this.isAtOrBelowLowWater() || this.buffer.size === 0) {
+            this.releaseWaiters();
+        }
+    }
+
     private flushOnce(): Promise<void> {
         if (this.flushing) {
             return this.flushing;
@@ -1015,7 +1246,8 @@ export class LiveIngestClient {
         const run = async () => {
             const rejected = this.pendingRejected;
             this.pendingRejected = [];
-            if (rejected.length > 0) {
+            const sinkStale = this.isSinkGenerationStale();
+            if (rejected.length > 0 && !sinkStale) {
                 try {
                     this.options.sink.addRejected?.(rejected);
                 } catch (error) {
@@ -1025,7 +1257,7 @@ export class LiveIngestClient {
             // A batch the sink refused goes first, so order is kept and nothing new is drained past it.
             const batch = this.retryBatch ?? this.buffer.drain(this.batchSize);
             this.retryBatch = null;
-            if (batch.length > 0) {
+            if (batch.length > 0 && !this.isSinkGenerationStale()) {
                 try {
                     await this.options.sink.append(batch);
                     this.statusValue.appended += batch.length;
@@ -1044,6 +1276,8 @@ export class LiveIngestClient {
                         this.statusValue.lastError = `sink error: ${message}`;
                     }
                 }
+            } else if (batch.length > 0) {
+                this.sinkFailures = 0;
             }
             this.statusValue.buffered = this.buffer.size;
             this.statusValue.dropped = this.buffer.dropped + this.sinkDropped;

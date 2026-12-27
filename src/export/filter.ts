@@ -1,25 +1,42 @@
 /**
  * Event-range selection for exports. Mirrors the renderer's event-table
- * filter (class + lower-case substring over type / id / request / agent) and
+ * filter (class + lower-case substring over type / id / request / run / agent / producer) and
  * adds an optional replay-time window, so "export what I am looking at" and
  * "export the whole session" use the same code path.
  */
 import type { ObservatoryEvent } from "../protocol/events";
-import { classifyEvent, type EventClass } from "../query/classify";
+import { classifyEvent, eventSearchText } from "../query/classify";
+import { EventFilterIndex, type EventFilterClass } from "../query/eventFilterIndex";
+import { isPrefillDecodeEvent } from "../query/prefillDecode";
+import { onSessionReset } from "../replay/lookup";
+import { snapshotBacking } from "../replay/session";
+
+const sharedExportFilterIndex = new EventFilterIndex();
+
+onSessionReset(() => {
+    sharedExportFilterIndex.clear();
+});
+
+/** Releases any backing array or snapshot retained by the shared export filter index. */
+export function clearExportFilterCache(): void {
+    sharedExportFilterIndex.clear();
+}
+
+/** @internal True while the shared export filter index retains a strong reference to a backing array or snapshot. */
+export function hasExportFilterCache(): boolean {
+    const idx = sharedExportFilterIndex as unknown as { data: unknown; events: unknown; followed: unknown };
+    return idx.data !== null || idx.events !== null || idx.followed !== null;
+}
 
 export interface ExportRange {
-    /** Event class, or "all" (default). */
-    cls?: EventClass | "all";
-    /** Case-insensitive substring over event type, id, request id and agent id. */
+    /** Event class, `"all"` (default), or `"prefill_decode"` (`isPrefillDecodeEvent`). */
+    cls?: EventFilterClass;
+    /** Case-insensitive substring over event type, id, request id, run id, agent id and producer name. */
     text?: string;
     /** Inclusive lower bound, producer mono_ns. */
     fromNs?: number | null;
     /** Inclusive upper bound, producer mono_ns (for example the replay cursor). */
     toNs?: number | null;
-}
-
-function haystack(e: ObservatoryEvent): string {
-    return `${e.event_type} ${e.event_id} ${e.request_id ?? ""} ${e.agent_id ?? ""}`.toLowerCase();
 }
 
 function finiteBound(ns: number | null | undefined): number | null {
@@ -41,8 +58,13 @@ export function isFullRange(range: ExportRange = {}): boolean {
  */
 export function filterEvents(events: readonly ObservatoryEvent[], range: ExportRange = {}): readonly ObservatoryEvent[] {
     if (isFullRange(range)) {
+        sharedExportFilterIndex.clear();
         return events;
     }
+    if (snapshotBacking(events) !== null) {
+        return sharedExportFilterIndex.filterEventsForExport(events, range);
+    }
+    sharedExportFilterIndex.clear();
     const cls = range.cls ?? "all";
     const text = (range.text ?? "").trim().toLowerCase();
     const from = finiteBound(range.fromNs) ?? -Infinity;
@@ -52,8 +74,8 @@ export function filterEvents(events: readonly ObservatoryEvent[], range: ExportR
             Number.isFinite(e.mono_ns) &&
             e.mono_ns >= from &&
             e.mono_ns <= to &&
-            (cls === "all" || classifyEvent(e) === cls) &&
-            (text === "" || haystack(e).includes(text)),
+            (cls === "all" || (cls === "prefill_decode" ? isPrefillDecodeEvent(e) : classifyEvent(e) === cls)) &&
+            (text === "" || eventSearchText(e).includes(text)),
     );
 }
 

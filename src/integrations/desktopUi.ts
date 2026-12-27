@@ -13,7 +13,7 @@
  */
 import type { ProducerEndpointInput } from "../ingest/live/manager";
 import * as bridge from "./desktop";
-import { launchProducers, type OpenedRecording, type RecentRecording } from "./desktop";
+import { launchProducers, type OpenedRecording, type RecentRecording, type RecordingGrant, type RecordingManifestPreview } from "./desktop";
 import { modeBadge, runtimeMode } from "./mode";
 
 export interface RecordingHost {
@@ -33,7 +33,8 @@ export interface RecordingHost {
 export type DesktopBridge = Pick<
     typeof bridge,
     "isDesktop" | "getLaunchInfo" | "openRecordingNative" | "listRecentRecordings" | "openRecentRecordingText" | "clearRecentRecordings" | "readGrantText"
->;
+> &
+    Partial<Pick<typeof bridge, "previewRecordingManifest">>;
 
 export interface RecentOption {
     value: string;
@@ -67,6 +68,11 @@ function errorText(err: unknown): string {
 export class DesktopIntegration {
     private status: HTMLElement | null = null;
     private recent: HTMLSelectElement | null = null;
+    private recentItems = new Map<string, RecentRecording>();
+    private previewEpoch = 0;
+    private passivePreviewEpoch = 0;
+    private openInFlight = 0;
+    private recentRequestSerial = 0;
 
     constructor(
         private readonly host: RecordingHost,
@@ -89,34 +95,162 @@ export class DesktopIntegration {
         await this.applyLaunch();
     }
 
+    private applyManifestPreview(preview: RecordingManifestPreview): void {
+        if (preview.status === "ok") {
+            const bits = [preview.sessionId, preview.eventCount !== null ? `${preview.eventCount} events` : null, preview.capturePolicy].filter(Boolean);
+            if (bits.length > 0) {
+                this.setStatus(`preview: ${bits.join(" · ")}`);
+                return;
+            }
+        }
+        this.setStatus("");
+    }
+
+    /** Reads a bounded manifest preview for a granted session folder without opening the full event stream. */
+    async previewManifest(
+        grant: RecordingGrant,
+        options?: { passive?: boolean },
+    ): Promise<RecordingManifestPreview | null> {
+        if (!this.api.previewRecordingManifest) {
+            return null;
+        }
+        if (options?.passive === true) {
+            if (this.openInFlight > 0) {
+                return null;
+            }
+            const baseOpenEpoch = this.previewEpoch;
+            const passiveEpoch = ++this.passivePreviewEpoch;
+            try {
+                const preview = await this.api.previewRecordingManifest(grant);
+                if (
+                    this.openInFlight === 0 &&
+                    baseOpenEpoch === this.previewEpoch &&
+                    passiveEpoch === this.passivePreviewEpoch
+                ) {
+                    this.applyManifestPreview(preview);
+                }
+                return preview;
+            } catch (err) {
+                if (
+                    this.openInFlight === 0 &&
+                    baseOpenEpoch === this.previewEpoch &&
+                    passiveEpoch === this.passivePreviewEpoch
+                ) {
+                    this.setStatus(`manifest preview unavailable: ${errorText(err)}`);
+                }
+                return null;
+            }
+        }
+        const epoch = ++this.previewEpoch;
+        try {
+            const preview = await this.api.previewRecordingManifest(grant);
+            if (epoch === this.previewEpoch) {
+                this.applyManifestPreview(preview);
+            }
+            return preview;
+        } catch (err) {
+            if (epoch === this.previewEpoch) {
+                this.setStatus(`manifest preview unavailable: ${errorText(err)}`);
+            }
+            return null;
+        }
+    }
+
+    /** Previews an available recent folder grant without committing an open or touching open-flow epochs. */
+    async previewRecentFolder(id: string): Promise<RecordingManifestPreview | null> {
+        if (this.openInFlight > 0) {
+            return null;
+        }
+        const item = this.recentItems.get(id);
+        if (!item || item.kind !== "folder" || !item.available) {
+            return null;
+        }
+        return this.previewManifest({ id: item.id, name: item.name, kind: "folder" }, { passive: true });
+    }
+
     /** Load a recording through the native dialog (desktop only). */
-    async openNative(): Promise<void> {
-        await this.run(() => this.api.openRecordingNative());
+    async openNative(folder = false): Promise<void> {
+        const epoch = ++this.previewEpoch;
+        this.openInFlight += 1;
+        try {
+            if (folder) {
+                this.setStatus("");
+                await this.run(
+                    () =>
+                        this.api.openRecordingNative(true, {
+                            onPreview: (p) => {
+                                if (epoch === this.previewEpoch) {
+                                    this.applyManifestPreview(p);
+                                }
+                            },
+                        }),
+                    false,
+                    epoch,
+                );
+                return;
+            }
+            await this.run(() => this.api.openRecordingNative(), true, epoch);
+        } finally {
+            this.openInFlight -= 1;
+        }
     }
 
     async openRecent(id: string): Promise<void> {
-        if (id === RECENT_CLEAR) {
-            await this.run(async () => {
-                await this.api.clearRecentRecordings();
-                return null;
-            });
-            return;
-        }
-        if (id !== RECENT_PLACEHOLDER) {
-            await this.run(() => this.api.openRecentRecordingText(id));
+        const epoch = ++this.previewEpoch;
+        this.openInFlight += 1;
+        try {
+            if (id === RECENT_CLEAR) {
+                await this.run(
+                    async () => {
+                        await this.api.clearRecentRecordings();
+                        return null;
+                    },
+                    true,
+                    epoch,
+                );
+                return;
+            }
+            if (id !== RECENT_PLACEHOLDER) {
+                if (this.recentItems.get(id)?.kind === "file") {
+                    await this.run(() => this.api.openRecentRecordingText(id), true, epoch);
+                } else {
+                    this.setStatus("");
+                    await this.run(
+                        () =>
+                            this.api.openRecentRecordingText(id, {
+                                onPreview: (p) => {
+                                    if (epoch === this.previewEpoch) {
+                                        this.applyManifestPreview(p);
+                                    }
+                                },
+                            }),
+                        false,
+                        epoch,
+                    );
+                }
+            }
+        } finally {
+            this.openInFlight -= 1;
         }
     }
 
-    async refreshRecent(): Promise<void> {
+    async refreshRecent(epoch = this.previewEpoch): Promise<void> {
         if (!this.recent) {
             return;
         }
+        const requestSerial = ++this.recentRequestSerial;
         let items: RecentRecording[] = [];
         try {
             items = await this.api.listRecentRecordings();
         } catch (err) {
-            this.setStatus(`recent recordings unavailable: ${errorText(err)}`);
+            if (epoch === this.previewEpoch && requestSerial === this.recentRequestSerial) {
+                this.setStatus(`recent recordings unavailable: ${errorText(err)}`);
+            }
         }
+        if (epoch !== this.previewEpoch || requestSerial !== this.recentRequestSerial) {
+            return;
+        }
+        this.recentItems = new Map(items.map((item) => [item.id, item]));
         this.recent.replaceChildren(
             ...recentOptions(items).map((o) => {
                 const opt = this.doc.createElement("option");
@@ -131,9 +265,10 @@ export class DesktopIntegration {
     }
 
     private async applyLaunch(): Promise<void> {
+        const launchEpoch = this.previewEpoch;
         try {
             const info = await this.api.getLaunchInfo();
-            if (!info) {
+            if (!info || launchEpoch !== this.previewEpoch) {
                 return;
             }
             if (info.warnings.length > 0) {
@@ -142,16 +277,39 @@ export class DesktopIntegration {
             const open = info.open;
             const producers = launchProducers(info);
             if (open) {
-                if (producers.length > 0) {
-                    // One source at a time: the recording wins over --connect.
-                    this.setStatus([...info.warnings, "--open and --connect both given; opened the recording"].join(" · "));
+                const epoch = ++this.previewEpoch;
+                this.openInFlight += 1;
+                try {
+                    if (producers.length > 0) {
+                        // One source at a time: the recording wins over --connect.
+                        this.setStatus([...info.warnings, "--open and --connect both given; opened the recording"].join(" · "));
+                    }
+                    if (open.kind === "folder") {
+                        await this.run(
+                            () =>
+                                this.api.readGrantText(open, {
+                                    onPreview: (p) => {
+                                        if (epoch === this.previewEpoch) {
+                                            this.applyManifestPreview(p);
+                                        }
+                                    },
+                                }),
+                            false,
+                            epoch,
+                        );
+                    } else {
+                        await this.run(() => this.api.readGrantText(open), false, epoch);
+                    }
+                } finally {
+                    this.openInFlight -= 1;
                 }
-                await this.run(() => this.api.readGrantText(open), false);
             } else if (producers.length > 0) {
                 this.connectLaunchProducers(producers, info.warnings);
             }
         } catch (err) {
-            this.setStatus(`launch arguments unavailable: ${errorText(err)}`);
+            if (launchEpoch === this.previewEpoch) {
+                this.setStatus(`launch arguments unavailable: ${errorText(err)}`);
+            }
         }
     }
 
@@ -175,24 +333,39 @@ export class DesktopIntegration {
         }
     }
 
-    private async run(load: () => Promise<OpenedRecording | null>, clearStatus = true): Promise<void> {
+    private async run(
+        load: () => Promise<OpenedRecording | null>,
+        clearStatus = true,
+        epoch = this.previewEpoch,
+    ): Promise<void> {
         try {
             const opened = await load();
+            if (epoch !== this.previewEpoch) {
+                if (opened?.stream) {
+                    void opened.stream.cancel().catch(() => undefined);
+                }
+                return;
+            }
             if (opened?.stream !== undefined && this.host.openRecordingStream) {
                 this.host.openRecordingStream(opened.stream, opened.label);
             } else if (opened) {
                 const text = opened.text ?? (opened.stream ? await new Response(opened.stream).text() : "");
+                if (epoch !== this.previewEpoch) {
+                    return;
+                }
                 this.host.openRecordingText(text, opened.label);
             }
             if (opened) {
-                if (clearStatus) {
+                if (clearStatus && epoch === this.previewEpoch) {
                     this.setStatus("");
                 }
             }
         } catch (err) {
-            this.setStatus(`could not open recording: ${errorText(err)}`);
+            if (epoch === this.previewEpoch) {
+                this.setStatus(`could not open recording: ${errorText(err)}`);
+            }
         }
-        await this.refreshRecent();
+        await this.refreshRecent(epoch);
     }
 
     private setStatus(text: string): void {
@@ -238,6 +411,14 @@ export class DesktopIntegration {
             recent.value = RECENT_PLACEHOLDER;
             void this.openRecent(id);
         });
+        const previewFocusedRecent = () => {
+            const candidateId = recent.value || recent.dataset.previewRecent || "";
+            if (candidateId && candidateId !== RECENT_PLACEHOLDER && candidateId !== RECENT_CLEAR) {
+                void this.previewRecentFolder(candidateId);
+            }
+        };
+        recent.addEventListener("focus", previewFocusedRecent);
+        recent.addEventListener("pointerenter", previewFocusedRecent);
         this.recent = recent;
 
         const status = this.doc.createElement("span");

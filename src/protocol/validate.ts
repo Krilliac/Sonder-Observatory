@@ -11,6 +11,7 @@ import {
     PRODUCER_REQUIRED_FIELDS,
     SAMPLING_LEVELS,
     SCHEMA_ID,
+    type NullableIdField,
     type ObservatoryEvent,
 } from "./events";
 
@@ -111,6 +112,15 @@ function findValueLimitIssue(
         }
         return null;
     }
+    if (typeof value === "number") {
+        if (!Number.isFinite(value)) {
+            return {
+                path: buildLimitPath(root, segments),
+                message: "number must be finite",
+            };
+        }
+        return null;
+    }
     if (value === null || typeof value !== "object") {
         return null;
     }
@@ -142,6 +152,16 @@ function findValueLimitIssue(
                         path: buildLimitPath(root, segments),
                         message: `string exceeds maximum length of ${MAX_ATTRIBUTE_STRING_LENGTH} characters`,
                         code: "limit",
+                    };
+                    segments.pop();
+                    return issue;
+                }
+            } else if (typeof elem === "number") {
+                if (!Number.isFinite(elem)) {
+                    segments.push(i);
+                    const issue: ValidationIssue = {
+                        path: buildLimitPath(root, segments),
+                        message: "number must be finite",
                     };
                     segments.pop();
                     return issue;
@@ -184,6 +204,16 @@ function findValueLimitIssue(
                     path: buildLimitPath(root, segments),
                     message: `string exceeds maximum length of ${MAX_ATTRIBUTE_STRING_LENGTH} characters`,
                     code: "limit",
+                };
+                segments.pop();
+                return issue;
+            }
+        } else if (typeof prop === "number") {
+            if (!Number.isFinite(prop)) {
+                segments.push(key);
+                const issue: ValidationIssue = {
+                    path: buildLimitPath(root, segments),
+                    message: "number must be finite",
                 };
                 segments.pop();
                 return issue;
@@ -234,6 +264,16 @@ function findUnknownPropsLimitIssue(
                     path: buildLimitPath(root, segments),
                     message: `string exceeds maximum length of ${MAX_ATTRIBUTE_STRING_LENGTH} characters`,
                     code: "limit",
+                };
+                segments.pop();
+                return issue;
+            }
+        } else if (typeof prop === "number") {
+            if (!Number.isFinite(prop)) {
+                segments.push(key);
+                const issue: ValidationIssue = {
+                    path: buildLimitPath(root, segments),
+                    message: "number must be finite",
                 };
                 segments.pop();
                 return issue;
@@ -333,7 +373,7 @@ export function validateEvent(value: unknown): ValidationResult {
     }
 
     for (let i = 0; i < NULLABLE_ID_FIELDS.length; i += 1) {
-        const key = NULLABLE_ID_FIELDS[i]!;
+        const key: NullableIdField = NULLABLE_ID_FIELDS[i]!;
         const field = value[key];
         if (field !== undefined && field !== null) {
             if (typeof field !== "string") {

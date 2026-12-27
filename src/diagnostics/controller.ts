@@ -1,6 +1,8 @@
 /** DOM-free findings/evidence selection and bounded page state. */
-import type { Finding, FindingKind, Severity } from "./types";
-import { SEVERITY_RANK } from "./types";
+import type { ObservatoryEvent } from "../protocol/events";
+import { compareEvents } from "../replay/order";
+import { DEFAULT_CONFIG, SEVERITY_RANK, type DiagnosticsConfig, type Finding, type FindingKind, type Severity } from "./types";
+import { findBursts } from "./util";
 
 export const FINDINGS_PAGE_SIZE = 50;
 export const EVIDENCE_PAGE_SIZE = 50;
@@ -60,6 +62,32 @@ function sameIds(a: readonly string[], b: readonly string[]): boolean {
     return a.length === b.length && a.every((id, i) => id === b[i]);
 }
 
+export interface SelectedBurstVerification {
+    readonly findingId: string;
+    readonly count: number;
+    readonly windowMs: number;
+    readonly burstCount: number;
+    readonly matchedCount: number;
+    readonly mismatchCount: number;
+    readonly mismatchedIds: readonly string[];
+    readonly missingEvidenceCount: number;
+}
+
+const MAX_REPORTED_BURST_MISMATCHES = 8;
+
+function burstParamsForKind(kind: FindingKind, config: DiagnosticsConfig): { count: number; windowMs: number } {
+    if (kind === "retry-storm") {
+        return config.retryStorm;
+    }
+    if (kind === "compaction") {
+        return { count: config.compaction.churnCount, windowMs: config.compaction.windowMs };
+    }
+    if (kind === "model-churn") {
+        return config.modelChurn;
+    }
+    return config.errorBurst;
+}
+
 export class FindingsController {
     private findings: Finding[] = [];
     private byId = new Map<string, Finding>();
@@ -70,6 +98,7 @@ export class FindingsController {
     private filtered: Finding[] | null = null;
     private filterKey = "";
     private severityCounts: Record<Severity, number> = { info: 0, warning: 0, critical: 0 };
+    private lastBurstVerification: SelectedBurstVerification | null = null;
     filter: FindingsFilter = { minSeverity: "info", kinds: [] };
 
     constructor(private readonly host: DiagnosticsSelectionHost) {}
@@ -100,7 +129,8 @@ export class FindingsController {
         }
         const current = this.selectedId ? this.byId.get(this.selectedId) : undefined;
         if (previous && current && !sameIds(previous.evidenceEventIds, current.evidenceEventIds)) {
-            // Evidence grew or changed under a persistent selection: refresh the highlight only.
+            // Evidence grew or changed under a persistent selection: invalidate stale burst verification and refresh highlight.
+            this.lastBurstVerification = null;
             this.host.highlightEvents(current.evidenceEventIds);
         }
         const list = this.filteredFindings();
@@ -166,6 +196,7 @@ export class FindingsController {
         }
         if (this.selectedId !== finding.id) {
             this.evidencePageIndex = 0;
+            this.lastBurstVerification = null;
         }
         this.selectedId = finding.id;
         const index = this.filteredFindings().findIndex((item) => item.id === finding.id);
@@ -186,9 +217,92 @@ export class FindingsController {
         }
     }
 
+    /** Last on-demand `findBursts` check for the currently selected finding, or null if not run. */
+    burstVerification(): SelectedBurstVerification | null {
+        const selected = this.selected();
+        if (!selected || this.lastBurstVerification?.findingId !== selected.id) {
+            return null;
+        }
+        return this.lastBurstVerification;
+    }
+
+    /**
+     * On-demand independent burst verification for the selected finding using `findBursts`.
+     * Never called during live append or background finding sweeps.
+     */
+    verifySelectedBursts(
+        events: readonly ObservatoryEvent[],
+        config: DiagnosticsConfig = DEFAULT_CONFIG,
+    ): SelectedBurstVerification | null {
+        const finding = this.selected();
+        if (!finding) {
+            this.lastBurstVerification = null;
+            return null;
+        }
+        const wanted = new Set(finding.evidenceEventIds);
+        const retained = new Map<string, ObservatoryEvent>();
+        for (let i = 0; i < events.length && retained.size < wanted.size; i += 1) {
+            const ev = events[i]!;
+            if (wanted.has(ev.event_id) && !retained.has(ev.event_id)) {
+                retained.set(ev.event_id, ev);
+            }
+        }
+        const missingEvidenceCount = wanted.size - retained.size;
+        const grouped = new Map<string, ObservatoryEvent[]>();
+        for (const ev of retained.values()) {
+            const scope = `${ev.producer.name}\0${ev.producer.node_id}\0${ev.request_id ?? ""}`;
+            let list = grouped.get(scope);
+            if (!list) {
+                list = [];
+                grouped.set(scope, list);
+            }
+            list.push(ev);
+        }
+        const { count, windowMs } = burstParamsForKind(finding.kind, config);
+        const burstIds = new Set<string>();
+        let burstCount = 0;
+        for (const list of grouped.values()) {
+            list.sort(compareEvents);
+            const bursts = findBursts(list, count, windowMs);
+            burstCount += bursts.length;
+            for (const burst of bursts) {
+                for (const ev of burst) {
+                    burstIds.add(ev.event_id);
+                }
+            }
+        }
+        let matchedCount = 0;
+        const mismatchedIds: string[] = [];
+        let mismatchCount = 0;
+        for (const id of wanted) {
+            if (burstIds.has(id)) {
+                matchedCount += 1;
+            } else {
+                mismatchCount += 1;
+                if (mismatchedIds.length < MAX_REPORTED_BURST_MISMATCHES) {
+                    mismatchedIds.push(id);
+                }
+            }
+        }
+        const result: SelectedBurstVerification = {
+            findingId: finding.id,
+            count,
+            windowMs,
+            burstCount,
+            matchedCount,
+            mismatchCount,
+            mismatchedIds,
+            missingEvidenceCount,
+        };
+        this.lastBurstVerification = result;
+        this.version += 1;
+        return result;
+    }
+
     clear(): void {
         this.selectedId = null;
         this.evidencePageIndex = 0;
+        this.lastBurstVerification = null;
         this.version += 1;
         this.host.highlightEvents([]);
     }

@@ -12,7 +12,9 @@
  * still selects the row the press started on.
  */
 import type { ObservatoryEvent } from "../protocol/events";
-import type { EventClass } from "../query/classify";
+import { classifyEvent, eventSearchText } from "../query/classify";
+import type { EventFilterClass } from "../query/eventFilterIndex";
+import { isPrefillDecodeEvent } from "../query/prefillDecode";
 import { h } from "./dom";
 import "./eventTable.css";
 import { fmtRelNs, summarizeAttributes } from "./format";
@@ -26,7 +28,7 @@ export interface EventTableState {
     events: readonly ObservatoryEvent[];
     /** Events at or before the replay cursor (prefix length of `events`). */
     visibleCount: number;
-    filterClass: EventClass | "all";
+    filterClass: EventFilterClass;
     filterText: string;
     selectedId: string | null;
     highlighted: ReadonlySet<string>;
@@ -111,6 +113,32 @@ export class EventTable {
             this.revealSelected();
         }
         return { shown: this.rowCount, atCursor: state.visibleCount };
+    }
+
+    /** First matching event after the cursor, including unrendered future rows. */
+    findNextMatch(
+        events: readonly ObservatoryEvent[],
+        visibleCount: number,
+        filterClass: EventFilterClass,
+        filterText: string,
+    ): ObservatoryEvent | undefined {
+        const state = this.state;
+        if (state?.events === events && state.filterClass === filterClass && state.filterText === filterText) {
+            const row = this.rows.countBefore(visibleCount);
+            return row < this.rows.length ? events[this.rows.positionOf(row)] : undefined;
+        }
+        // A hidden tab or a queued render can leave the table index stale.
+        for (let i = visibleCount; i < events.length; i += 1) {
+            const event = events[i]!;
+            if (
+                (filterClass === "all" ||
+                    (filterClass === "prefill_decode" ? isPrefillDecodeEvent(event) : classifyEvent(event) === filterClass)) &&
+                (filterText === "" || eventSearchText(event).includes(filterText))
+            ) {
+                return event;
+            }
+        }
+        return undefined;
     }
 
     /**
@@ -230,11 +258,10 @@ export class EventTable {
         this.bottomSpacer.style.height = `${w.padBottom}px`;
         const next = new Map<number, { tr: HTMLTableRowElement; event: ObservatoryEvent; stamp: string }>();
         const rows: HTMLTableRowElement[] = [];
-        for (let r = w.start; r < w.end; r += 1) {
-            const pos = this.rows.positionOf(r);
+        this.rows.forEachWindow(w.start, w.end, (pos, r) => {
             const e = s.events[pos];
             if (!e) {
-                continue;
+                return;
             }
             const cls = TRACKS[index.cls[pos]!] ?? "other";
             const selected = e.event_id === s.selectedId;
@@ -255,7 +282,7 @@ export class EventTable {
             }
             next.set(pos, { tr, event: e, stamp });
             rows.push(tr);
-        }
+        });
         this.painted = next;
         // Reorder only when the sequence of row elements changed; kept rows are not detached.
         const current = this.body.children;

@@ -23,6 +23,7 @@ import { inspectorEventId, openFixture, scrubTo, shot, wideFont } from "./helper
 
 interface Hook {
     webgl: boolean;
+    graphicsStatus(): { webgl: boolean; webglVersion: 1 | 2 | null; contextLost: boolean; label: string };
     animating(): boolean;
     reducedMotion(): boolean;
     entities(): { id: string; kind: string; label: string }[];

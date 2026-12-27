@@ -42,8 +42,9 @@ import {
     type SessionCounters,
 } from "./sessionCounters";
 import {
-    computeTokenMetrics,
     ListTokenSeries,
+    prepareTokenSpans,
+    publishTokenMetrics,
     RECENT_WINDOW_MS,
     type DecodeSource,
     type DecodeWindow,
@@ -83,6 +84,11 @@ export type {
 };
 
 export type Provenance = "measured" | "backend-reported" | "derived" | "estimated" | "unavailable";
+
+/** Maps a token or phase provenance label onto the canonical `Provenance` vocabulary. */
+export function normalizeMetricProvenance(source: TokenProvenance): Provenance {
+    return source === "mixed" ? "derived" : source;
+}
 
 /** How a RequestSpan's start timestamp was established. */
 export type RequestStartSource = "started" | "queued" | "reported-duration" | "outcome-only";
@@ -651,10 +657,9 @@ export function deriveOrchestrationMetrics(events: readonly ObservatoryEvent[]):
     };
 }
 
-function buildExecutionRouteBreakdown(
-    routeEvents: readonly ObservatoryEvent[] | undefined,
+function prepareRouteLatency(
     finished: readonly RequestSpan[],
-): ExecutionRouteBreakdown {
+) {
     const byModeDurations = new Map<ExecutionMode, number[]>();
     const byBandDurations = new Map<DifficultyBand, number[]>();
     for (const s of finished) {
@@ -686,34 +691,14 @@ function buildExecutionRouteBreakdown(
     for (const [band, durs] of byBandDurations) {
         latencyByBand[band] = latencyStats(durs);
     }
-
-    if (!routeEvents || routeEvents.length === 0) {
-        return {
-            total: 0,
-            byMode: { single: 0, ensemble: 0, fanout: 0, agent: 0 },
-            byBand: { quick: 0, standard: 0, hard: 0, multi_scope: 0 },
-            autoCount: 0,
-            manualCount: 0,
-            latencyByMode,
-            latencyByBand,
-        };
-    }
-
-    const derived = deriveExecutionRoutes(routeEvents);
-    return {
-        total: derived.total,
-        byMode: { ...derived.byMode },
-        byBand: { ...derived.byBand },
-        autoCount: derived.autoCount,
-        manualCount: derived.manualCount,
-        latencyByMode,
-        latencyByBand,
-    };
+    return { latencyByMode, latencyByBand };
 }
 
-/** The summary statistics shared by deriveMetrics and the incremental index. */
-export function assembleMetrics(p: MetricsParts): Metrics {
-    const { requests, counters: c } = p;
+export function prepareMetricRequests(
+    requests: RequestSpan[],
+    workOf: (span: RequestSpan) => SpanWork,
+    finalized: boolean,
+) {
     const finished: RequestSpan[] = [];
     const finishedDurations: number[] = [];
     const ttftDurations: number[] = [];
@@ -733,13 +718,173 @@ export function assembleMetrics(p: MetricsParts): Metrics {
             ? { ...requestLatencyByProducer[producerKeys[0]!]! }
             : latencyStats(finishedDurations);
 
-    const tokens = computeTokenMetrics(requests, p.workOf, p.looseTokens, p.chunkEvents, p.firstNs, p.lastNs);
     return {
-        eventCount: p.eventCount,
-        requests,
         requestLatency,
         requestLatencyByProducer,
         timeToFirstToken: latencyStats(ttftDurations),
+        reuse: reuseMetrics(requests),
+        routeLatency: prepareRouteLatency(finished),
+        tokens: prepareTokenSpans(requests, workOf, finalized),
+    };
+}
+
+export type RouteCounts = Pick<ExecutionRouteBreakdown, "total" | "byMode" | "byBand" | "autoCount" | "manualCount">;
+
+export function prepareMetricRoutes(routeEvents: readonly ObservatoryEvent[]): RouteCounts {
+    const { total, byMode, byBand, autoCount, manualCount } = deriveExecutionRoutes(routeEvents);
+    return { total, byMode: { ...byMode }, byBand: { ...byBand }, autoCount, manualCount };
+}
+
+function cloneLatencyRecord<K extends string>(
+    map: Partial<Record<K, LatencyStats>>,
+): Partial<Record<K, LatencyStats>> {
+    const out = Object.create(Object.getPrototypeOf(map)) as Partial<Record<K, LatencyStats>>;
+    for (const key of Object.keys(map) as K[]) {
+        const v = map[key];
+        if (v !== undefined) {
+            out[key] = { ...v };
+        }
+    }
+    return out;
+}
+
+function cloneRequestSpan(span: RequestSpan): RequestSpan {
+    return {
+        ...span,
+        decode: span.decode ? { ...span.decode } : null,
+        promptCache: span.promptCache ? { ...span.promptCache } : null,
+        speculation: span.speculation ? { ...span.speculation } : null,
+        executionRoute: span.executionRoute
+            ? {
+                  ...span.executionRoute,
+                  recommendedTiers: span.executionRoute.recommendedTiers.slice(),
+              }
+            : null,
+    };
+}
+
+function cloneGroupedTotals<T extends object>(record: Record<string, T>): Record<string, T> {
+    const out = Object.create(Object.getPrototypeOf(record)) as Record<string, T>;
+    for (const [k, v] of Object.entries(record)) {
+        out[k] = { ...v };
+    }
+    return out;
+}
+
+function cloneCountMap(record: Record<string, number>): Record<string, number> {
+    return Object.assign(Object.create(Object.getPrototypeOf(record)) as Record<string, number>, record);
+}
+
+/** Returns a detached deep copy of `Metrics` so caller edits never poison cached publications. */
+export function cloneMetrics(m: Metrics): Metrics {
+    const requestLatencyByProducer = Object.create(
+        Object.getPrototypeOf(m.requestLatencyByProducer),
+    ) as Record<string, LatencyStats>;
+    for (const [k, v] of Object.entries(m.requestLatencyByProducer)) {
+        requestLatencyByProducer[k] = { ...v };
+    }
+    return {
+        eventCount: m.eventCount,
+        requests: m.requests.map(cloneRequestSpan),
+        requestLatency: { ...m.requestLatency },
+        requestLatencyByProducer,
+        timeToFirstToken: { ...m.timeToFirstToken },
+        tokens: { ...m.tokens },
+        errors: {
+            total: m.errors.total,
+            byType: cloneCountMap(m.errors.byType),
+            eventIds: m.errors.eventIds.slice(),
+        },
+        agents: {
+            ...m.agents,
+            active: m.agents.active.slice(),
+        },
+        tools: {
+            ...m.tools,
+            active: m.tools.active.slice(),
+        },
+        resources: {
+            latest: m.resources.latest ? { ...m.resources.latest } : null,
+            peak: m.resources.peak ? { ...m.resources.peak } : null,
+            devices: m.resources.devices.map((d) => ({ ...d })),
+            pressureEvents: m.resources.pressureEvents,
+            latestComputeUtilization: m.resources.latestComputeUtilization,
+        },
+        droppedEvents: m.droppedEvents,
+        promptCache: {
+            ...m.promptCache,
+            byModel: cloneGroupedTotals(m.promptCache.byModel),
+            bySession: cloneGroupedTotals(m.promptCache.bySession),
+            eventIds: m.promptCache.eventIds.slice(),
+        },
+        speculation: {
+            ...m.speculation,
+            byModel: cloneGroupedTotals(m.speculation.byModel),
+            bySession: cloneGroupedTotals(m.speculation.bySession),
+            ...(m.speculation.byMethod ? { byMethod: cloneGroupedTotals(m.speculation.byMethod) } : {}),
+            eventIds: m.speculation.eventIds.slice(),
+        },
+        executionRoutes: {
+            total: m.executionRoutes.total,
+            byMode: { ...m.executionRoutes.byMode },
+            byBand: { ...m.executionRoutes.byBand },
+            autoCount: m.executionRoutes.autoCount,
+            manualCount: m.executionRoutes.manualCount,
+            latencyByMode: cloneLatencyRecord(m.executionRoutes.latencyByMode),
+            latencyByBand: cloneLatencyRecord(m.executionRoutes.latencyByBand),
+        },
+        orchestration: {
+            spans: m.orchestration.spans.map((s) => ({
+                ...s,
+                tiers: s.tiers.slice(),
+                eventIds: s.eventIds.slice(),
+            })),
+            fanout: { ...m.orchestration.fanout, latency: { ...m.orchestration.fanout.latency } },
+            ensemble: { ...m.orchestration.ensemble, latency: { ...m.orchestration.ensemble.latency } },
+        },
+    };
+}
+
+function freezeDeep(value: unknown): void {
+    if (value === null || typeof value !== "object" || Object.isFrozen(value)) {
+        return;
+    }
+    Object.freeze(value);
+    if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i += 1) {
+            freezeDeep(value[i]);
+        }
+        return;
+    }
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+        freezeDeep((value as Record<string, unknown>)[key]);
+    }
+}
+
+/**
+ * Deep-freezes a published `Metrics` snapshot in place without altering prototypes.
+ * Already-frozen sub-objects (e.g. reused `requests` arrays) are skipped in O(1).
+ */
+export function freezeMetrics(m: Metrics): Metrics {
+    freezeDeep(m);
+    return m;
+}
+
+/** The summary statistics shared by deriveMetrics and the incremental index. */
+export function assembleMetrics(
+    p: MetricsParts,
+    prepared = prepareMetricRequests(p.requests, p.workOf, false),
+    routeCounts = prepareMetricRoutes(p.routeEvents ?? []),
+    orchestration = deriveOrchestrationMetrics(p.orchestrationEvents ?? []),
+): Metrics {
+    const { requests, counters: c } = p;
+    const tokens = publishTokenMetrics(prepared.tokens, p.looseTokens, p.chunkEvents, p.firstNs, p.lastNs);
+    return {
+        eventCount: p.eventCount,
+        requests,
+        requestLatency: prepared.requestLatency,
+        requestLatencyByProducer: prepared.requestLatencyByProducer,
+        timeToFirstToken: prepared.timeToFirstToken,
         tokens,
         errors: {
             total: p.errorIds.length,
@@ -766,9 +911,9 @@ export function assembleMetrics(p: MetricsParts): Metrics {
             latestComputeUtilization: c.latestCompute,
         },
         droppedEvents: sumDroppedReports(c.dropped),
-        ...reuseMetrics(requests),
-        executionRoutes: buildExecutionRouteBreakdown(p.routeEvents, finished),
-        orchestration: deriveOrchestrationMetrics(p.orchestrationEvents ?? []),
+        ...prepared.reuse,
+        executionRoutes: { ...routeCounts, ...prepared.routeLatency },
+        orchestration,
     };
 }
 

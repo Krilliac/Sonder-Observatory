@@ -343,7 +343,7 @@ describe("GPU placement at load and execution at deep level", () => {
             placement: { ...load, tensorOverrides: true, offloadSource: "requested" }, execution: new Map([[5, run]]),
         });
         const rows = buildRows(model);
-        const summary = "Up to 3 of 6 layers on a GPU, all requested, approximate layer split, from the load options, adapter gpu:2, output on GPU";
+        const summary = "Up to 3 of 6 layers on a GPU, all requested, approximate layer split, split none, from the load options, adapter gpu:2, output on GPU";
         expect(summaryText(model, rows, true)).toContain(summary);
         expect(rowFacts(rows[2]!)).toContain(summary);
         expect(rows.map((r) => r.name)).toEqual(["layers 0-1", "layers 2-3", "layers 4-5 (some NextN)"]);
@@ -379,7 +379,7 @@ describe("GPU placement at load and execution at deep level", () => {
         expect(placed.map(placementCellText)).toEqual(["not reported", "not reported", "GPU", "GPU"]);
         expect(placed[3]!.layerText).toBe("5 NextN");
         expect(rowFacts(placed[3]!)[0]).toContain("layer 5 NextN");
-        expect(placementSummary({ ...load, gpuLayers: null, firstGpuLayer: null, outputOnGpu: null, adapterId: null, gpuLayersRequested: 3 })).toBe("GPU placement not reported, 3 requested on a GPU");
+        expect(placementSummary({ ...load, gpuLayers: null, firstGpuLayer: null, outputOnGpu: null, adapterId: null, gpuLayersRequested: 3 })).toBe("GPU placement not reported, 3 requested on a GPU, split none");
     });
 });
 
@@ -767,6 +767,10 @@ describe("the table's count line and the note in the canvas", () => {
     it("count line: the rows, the file order, and the scroll cue only while the tensor table overflows sideways", () => {
         expect(TABLE_SCROLL_CUE).toBe(" · scroll sideways for layer, group and type");
         expect(tableCountText(111, "tensors", false, false)).toBe("111 tensors · file order");
+        expect(tableCountText(111, "tensors", false, false, false, 3)).toBe("111 tensors · keyframe #3 · file order");
+        expect(tableCountText(111, "tensors", false, true, false, 3)).toBe("111 tensors · keyframe #3 · file order · scroll sideways for layer, group and type");
+        expect(tableCountText(111, "tensors", true, true, true, 1)).toBe("111 tensors · keyframe #1 · scroll sideways for layer, group, type and GPU / CPU");
+        expect(tableCountText(12, "layers", false, true, true, 7)).toBe("12 layer cells · file order");
         expect(tableCountText(111, "tensors", false, true)).toBe("111 tensors · file order · scroll sideways for layer, group and type");
         expect(tableCountText(111, "tensors", true, true)).toBe("111 tensors · scroll sideways for layer, group and type");
         expect(tableCountText(111, "tensors", true, false)).toBe("111 tensors");

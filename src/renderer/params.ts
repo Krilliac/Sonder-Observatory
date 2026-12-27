@@ -65,10 +65,10 @@ export function partitionConnectUrls(urls: readonly string[]): { autoConnect: st
 }
 
 /**
- * `url` without userinfo (`user:pass@`) and without token/access_token/api_key
- * query parameters (any case, `&` or `;` separated), for display, storage-free
- * echoes and the address bar. Everything else is kept as written. Never logs
- * the value.
+ * `url` without userinfo (`user:pass@`), without fragments (`#...`), and
+ * without token/access_token/api_key query parameters (any case, `&` or `;`
+ * separated), for display, storage-free echoes and the address bar. Everything
+ * else is kept as written. Never logs the value.
  */
 export function redactUrlSecrets(url: string): string {
     let parsed: URL | null;
@@ -78,7 +78,9 @@ export function redactUrlSecrets(url: string): string {
         parsed = null;
     }
     if (!parsed) {
-        return url
+        const hashAt = url.indexOf("#");
+        const display = hashAt < 0 ? url : url.slice(0, hashAt);
+        return display
             .replace(USERINFO_TEXT, "$1")
             .replace(SECRET_PARAM_TEXT, "$1")
             .replace(/([?&;])[&;]+/g, "$1")
@@ -105,6 +107,10 @@ export function redactUrlSecrets(url: string): string {
             parsed.searchParams.delete(name);
             changed = true;
         }
+    }
+    if (parsed.hash !== "") {
+        parsed.hash = "";
+        changed = true;
     }
     return changed ? parsed.toString() : url;
 }

@@ -15,9 +15,9 @@
  * the existing positions instead of refiltering the whole session.
  */
 import type { ObservatoryEvent } from "../protocol/events";
-import type { EventClass } from "../query/classify";
+import { eventSearchText } from "../query/classify";
+import { EventFilterIndex, type EventFilterClass } from "../query/eventFilterIndex";
 import { isPureExtension, onPrefixExtended } from "../replay/lookup";
-import { getEventIndex, TRACKS } from "./timelineModel";
 
 export const MAX_SCROLL_HEIGHT = 8_000_000;
 
@@ -45,27 +45,43 @@ export interface RowWindow {
     scaled: boolean;
 }
 
+function finiteNonNeg(value: number): number {
+    return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function finiteNonNegInt(value: number): number {
+    return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
+
 export function computeWindow(input: WindowInput): RowWindow {
-    const rowH = Math.max(1, input.rowHeight);
-    const rows = Math.max(0, Math.floor(input.rowCount));
-    const vh = Math.max(0, input.viewportHeight);
-    const overscan = Math.max(0, Math.floor(input.overscan ?? 8));
-    const maxH = Math.max(vh + rowH, input.maxScrollHeight ?? MAX_SCROLL_HEIGHT);
+    const rowH = Number.isFinite(input.rowHeight) ? Math.max(1, input.rowHeight) : 1;
+    const rows = finiteNonNegInt(input.rowCount);
+    const vh = finiteNonNeg(input.viewportHeight);
+    const rawOverscan = input.overscan ?? 8;
+    const overscan = Number.isFinite(rawOverscan) ? Math.max(0, Math.floor(rawOverscan)) : 0;
+    const rawMaxH = input.maxScrollHeight ?? MAX_SCROLL_HEIGHT;
+    const minMaxH = Number.isFinite(vh + rowH) ? vh + rowH : MAX_SCROLL_HEIGHT;
+    const maxH = Number.isFinite(rawMaxH) ? Math.max(minMaxH, rawMaxH) : Math.max(minMaxH, MAX_SCROLL_HEIGHT);
+    const rawScrollTop = finiteNonNeg(input.scrollTop);
     const natural = rows * rowH;
     if (rows === 0) {
         return { start: 0, end: 0, padTop: 0, padBottom: 0, totalHeight: 0, scaled: false };
     }
+    if (!Number.isFinite(natural)) {
+        const end = Math.min(rows, Math.ceil(vh / rowH) + 1 + overscan);
+        return { start: 0, end, padTop: 0, padBottom: Math.max(0, maxH - end * rowH), totalHeight: maxH, scaled: true };
+    }
     const visibleRows = Math.ceil(vh / rowH) + 1;
     if (natural <= maxH) {
-        const top = Math.min(Math.max(0, input.scrollTop), Math.max(0, natural - vh));
+        const top = Math.min(rawScrollTop, Math.max(0, natural - vh));
         const first = Math.floor(top / rowH);
         const start = Math.max(0, first - overscan);
         const end = Math.min(rows, first + visibleRows + overscan);
         return { start, end, padTop: start * rowH, padBottom: (rows - end) * rowH, totalHeight: natural, scaled: false };
     }
     // Compressed: map scrollTop in [0, maxH - vh] onto virtual offsets in [0, natural - vh].
-    const scrollRange = maxH - vh;
-    const top = Math.min(Math.max(0, input.scrollTop), scrollRange);
+    const scrollRange = Math.max(1, maxH - vh);
+    const top = Math.min(rawScrollTop, scrollRange);
     const virtualTop = (top / scrollRange) * (natural - vh);
     const first = Math.min(rows - 1, Math.floor(virtualTop / rowH));
     const start = Math.max(0, first - overscan);
@@ -82,33 +98,36 @@ export function computeWindow(input: WindowInput): RowWindow {
  * viewport (clamped to the scroll range). Inverse of computeWindow.
  */
 export function scrollTopForRow(row: number, input: Omit<WindowInput, "scrollTop">, align: "start" | "center" = "start"): number {
-    const rowH = Math.max(1, input.rowHeight);
-    const rows = Math.max(0, Math.floor(input.rowCount));
-    const vh = Math.max(0, input.viewportHeight);
-    const maxH = Math.max(vh + rowH, input.maxScrollHeight ?? MAX_SCROLL_HEIGHT);
+    const rowH = Number.isFinite(input.rowHeight) ? Math.max(1, input.rowHeight) : 1;
+    const rows = finiteNonNegInt(input.rowCount);
+    const vh = finiteNonNeg(input.viewportHeight);
+    const rawMaxH = input.maxScrollHeight ?? MAX_SCROLL_HEIGHT;
+    const minMaxH = Number.isFinite(vh + rowH) ? vh + rowH : MAX_SCROLL_HEIGHT;
+    const maxH = Number.isFinite(rawMaxH) ? Math.max(minMaxH, rawMaxH) : Math.max(minMaxH, MAX_SCROLL_HEIGHT);
+    if (rows === 0) {
+        return 0;
+    }
     const natural = rows * rowH;
-    const rowTop = Math.min(Math.max(0, row), Math.max(0, rows - 1)) * rowH;
+    if (!Number.isFinite(natural)) {
+        return 0;
+    }
+    const safeRow = finiteNonNeg(row);
+    const rowTop = Math.min(safeRow, Math.max(0, rows - 1)) * rowH;
     const wanted = align === "center" ? rowTop - (vh - rowH) / 2 : rowTop;
     const virtualTop = Math.min(Math.max(0, wanted), Math.max(0, natural - vh));
     if (natural <= maxH) {
         return virtualTop;
     }
-    return (virtualTop / (natural - vh)) * (maxH - vh);
+    return (virtualTop / Math.max(1, natural - vh)) * Math.max(1, maxH - vh);
 }
 
 export interface RowFilter {
-    cls: EventClass | "all";
+    cls: EventFilterClass;
     /** Lower-case substring; empty means no text filter. */
     text: string;
 }
 
-/**
- * Text the event filter (#filter-text) matches: event type, event id,
- * request id, run id, agent id and producer name (contract section 8.6).
- */
-export function eventSearchText(e: ObservatoryEvent): string {
-    return `${e.event_type} ${e.event_id} ${e.request_id ?? ""} ${e.run_id ?? ""} ${e.agent_id ?? ""} ${e.producer.name}`.toLowerCase();
-}
+export { eventSearchText };
 
 /** Live FilteredRows, weakly held, so the history listener can advance each along the store's arrays. */
 const followers = new Set<WeakRef<FilteredRows>>();
@@ -132,13 +151,10 @@ function followHistory(): void {
 }
 
 export class FilteredRows {
+    private readonly index = new EventFilterIndex();
     private events: readonly ObservatoryEvent[] | null = null;
     private filter: RowFilter = { cls: "all", text: "" };
-    /** Backing store of `positions` (capacity doubles; `positions` is its used prefix). */
-    private buffer: Uint32Array = new Uint32Array(0);
-    private positions: Uint32Array = this.buffer;
-    private all = true;
-    /** Events of `events` already tested into `positions`. */
+    /** Events of `events` already processed. */
     private processed = 0;
     /** The newest array the store handed out after `events` by plain appends only; null when that chain broke. */
     private followed: readonly ObservatoryEvent[] | null = null;
@@ -156,8 +172,6 @@ export class FilteredRows {
         if (this.followed !== previous) {
             return;
         }
-        // The store never changes an array it has handed out, so `previous` here was only ever read once
-        // (or is the unread tail it appends to in place, previous === next): a plain append keeps the chain.
         this.followed = pure ? next : null;
     }
 
@@ -166,115 +180,60 @@ export class FilteredRows {
         const sameFilter = this.filter.cls === filter.cls && this.filter.text === filter.text;
         if (sameFilter && this.events !== null && this.followed === events && events.length >= this.processed) {
             if (events.length > this.processed) {
-                this.extend(events, filter);
-            } else {
-                this.events = events;
+                this.extensions += 1;
             }
-            return this.length;
+            try {
+                this.index.update(events, filter);
+            } catch (err) {
+                this.events = null;
+                this.followed = null;
+                this.processed = 0;
+                throw err;
+            }
+            this.events = events;
+            this.processed = events.length;
+            return this.index.length;
         }
         if (this.events === events && sameFilter) {
-            return this.length;
+            return this.index.length;
         }
-        const narrowing =
-            this.events === events &&
-            this.filter.cls === filter.cls &&
-            this.filter.text !== "" &&
-            filter.text.includes(this.filter.text);
         this.recomputes += 1;
-        if (filter.cls === "all" && filter.text === "") {
-            this.all = true;
-            this.buffer = new Uint32Array(0);
-            this.positions = this.buffer;
-        } else {
-            const index = getEventIndex(events);
-            const want = filter.cls === "all" ? -1 : TRACKS.indexOf(filter.cls);
-            const out = new Uint32Array(narrowing && !this.all ? this.positions.length : events.length);
-            let n = 0;
-            const test = (i: number) =>
-                (want < 0 || index.cls[i] === want) && (filter.text === "" || eventSearchText(events[i]!).includes(filter.text));
-            if (narrowing && !this.all) {
-                for (const i of this.positions) {
-                    if (test(i)) {
-                        out[n++] = i;
-                    }
-                }
-            } else {
-                for (let i = 0; i < events.length; i += 1) {
-                    if (test(i)) {
-                        out[n++] = i;
-                    }
-                }
-            }
-            this.all = false;
-            this.buffer = out;
-            this.positions = out.subarray(0, n);
+        try {
+            this.index.update(events, filter);
+        } catch (err) {
+            this.events = null;
+            this.followed = null;
+            this.processed = 0;
+            throw err;
         }
         this.events = events;
         this.followed = events;
         this.processed = events.length;
         this.filter = { ...filter };
-        return this.length;
-    }
-
-    /** `events` starts with every event already processed (plain appends): test only the new tail. */
-    private extend(events: readonly ObservatoryEvent[], filter: RowFilter): void {
-        this.extensions += 1;
-        if (!this.all) {
-            const index = getEventIndex(events);
-            const want = filter.cls === "all" ? -1 : TRACKS.indexOf(filter.cls);
-            let n = this.positions.length;
-            for (let i = this.processed; i < events.length; i += 1) {
-                if ((want < 0 || index.cls[i] === want) && (filter.text === "" || eventSearchText(events[i]!).includes(filter.text))) {
-                    if (n === this.buffer.length) {
-                        const grown = new Uint32Array(Math.max(16, n * 2));
-                        grown.set(this.buffer.subarray(0, n));
-                        this.buffer = grown;
-                    }
-                    this.buffer[n++] = i;
-                }
-            }
-            this.positions = this.buffer.subarray(0, n);
-        }
-        this.events = events;
-        this.processed = events.length;
+        return this.index.length;
     }
 
     get length(): number {
-        return this.all ? (this.events?.length ?? 0) : this.positions.length;
+        return this.index.length;
     }
 
     /** Position in the events array of filtered row `row`. */
     positionOf(row: number): number {
-        return this.all ? row : (this.positions[row] ?? -1);
+        return this.index.positionOf(row);
     }
 
-    /** Number of filtered rows whose event position is < `visibleCount` (binary search). */
+    /** Single-pass bounded traversal of visible filtered rows in ascending row order. */
+    forEachWindow(startRow: number, endRow: number, visit: (position: number, row: number) => void): void {
+        this.index.forEachWindow(startRow, endRow, visit);
+    }
+
+    /** Number of filtered rows whose event position is < `visibleCount`. */
     countBefore(visibleCount: number): number {
-        if (this.all) {
-            return Math.min(visibleCount, this.length);
-        }
-        let lo = 0;
-        let hi = this.positions.length;
-        while (lo < hi) {
-            const mid = (lo + hi) >>> 1;
-            if (this.positions[mid]! < visibleCount) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        return lo;
+        return this.index.countBefore(visibleCount);
     }
 
     /** Filtered row index for an event position, or -1 if filtered out. */
     rowOfPosition(position: number): number {
-        if (position < 0) {
-            return -1;
-        }
-        if (this.all) {
-            return position < this.length ? position : -1;
-        }
-        const row = this.countBefore(position);
-        return this.positions[row] === position ? row : -1;
+        return this.index.rowOfPosition(position);
     }
 }

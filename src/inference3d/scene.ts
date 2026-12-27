@@ -392,8 +392,8 @@ export interface SceneOptions {
 
 export interface RendererOptions {
     /**
-     * GPU hint for the WebGL context. Unset (the browser default) on purpose: "high-performance" moves the view
-     * to the discrete GPU, which has to be measured before it becomes the default.
+     * GPU hint for the WebGL 2 context. Defaults to "low-power" so 3D Inference stays on the iGPU
+     * unless a caller explicitly opts into another preference (e.g. "high-performance").
      */
     powerPreference?: WebGLPowerPreference;
 }
@@ -446,10 +446,11 @@ function makeGeometry(kind: GeometryKind): BufferGeometry {
 export function createRenderer(canvas: HTMLCanvasElement, options: RendererOptions = {}): WebGLRenderer | null {
     try {
         // three.js r163+ renders with WebGL 2 only. The context is created here, so the GPU hint goes here too.
-        const attributes: WebGLContextAttributes = { antialias: true, alpha: true };
-        if (options.powerPreference !== undefined) {
-            attributes.powerPreference = options.powerPreference;
-        }
+        const attributes: WebGLContextAttributes = {
+            antialias: true,
+            alpha: true,
+            powerPreference: options.powerPreference ?? "low-power",
+        };
         const context = canvas.getContext("webgl2", attributes);
         if (!context) {
             return null;

@@ -29,17 +29,23 @@ import type { ObservatoryEvent } from "../protocol/events";
 import { HistoryIndexCache, isOrdered, type HistoryChange } from "../replay/lookup";
 import { backendEvalMs, backendTokenCount, outputTokenCount } from "./attributes";
 import { isErrorEvent } from "./classify";
-import { isExecutionRouteEvent, parseExecutionRoute } from "./executionRoute";
+import { isExecutionRouteEvent, mergeRecord, parseExecutionRoute, type ExecutionRouteRecord } from "./executionRoute";
 import { createIdentityKeys } from "./identity";
+import { snapshotBacking } from "../replay/session";
+import { computeTokenMetrics, finalizeTokenSpan, type TokenMetrics } from "./tokenMetrics";
 import {
     assembleMetrics,
     cloneCounters,
+    deriveOrchestrationMetrics,
+    freezeMetrics,
     EMPTY_SPAN_WORK,
     isEmbeddingRequestEvent,
     isOrchestrationEvent,
     mergeRequestExecutionRoute,
     newCounters,
     noteSpanReports,
+    prepareMetricRequests,
+    prepareMetricRoutes,
     reportedRequestDurationMs,
     requestKindOf,
     requestRouteFromRecord,
@@ -194,6 +200,7 @@ interface SpanInstance {
 }
 
 interface SpanKeyEntry {
+    slot: number;
     /** Instances in start order (usually exactly one). */
     instances: SpanInstance[];
 }
@@ -250,6 +257,19 @@ export class MetricsIndex {
     /** Indexed prefix a history change left valid; the rewind happens on the next query. */
     private validPrefix = Number.POSITIVE_INFINITY;
 
+    // Counts in these caches describe only the indexed watermark. Historical reads
+    // use independent projections and never move this publication window backwards.
+    private publication = new MetricsPublication();
+    private readonly dirtySpans = new Set<number>();
+    private refreshAllSpans = false;
+    readonly publicationStats = { projectedSpans: 0, requestArrays: 0, liveReads: 0 };
+
+    private invalidatePublication(): void {
+        this.publication = new MetricsPublication();
+        this.dirtySpans.clear();
+        this.refreshAllSpans = true;
+    }
+
     constructor(events: readonly ObservatoryEvent[]) {
         this.events = events;
     }
@@ -286,6 +306,7 @@ export class MetricsIndex {
             return;
         }
         this.rewinds += 1;
+        this.invalidatePublication();
         const rel = valid - this.journalFloor;
         const target = this.undoStarts[rel]!;
         while (this.undoOps.length > target) {
@@ -306,6 +327,7 @@ export class MetricsIndex {
 
     /** Back to an empty index over `events`. */
     private clear(): void {
+        this.invalidatePublication();
         this.processed = 0;
         this.counters = newCounters();
         this.checkpoints.length = 0;
@@ -333,7 +355,7 @@ export class MetricsIndex {
     extendTo(target: number): void {
         this.settle();
         const end = Math.min(target, this.events.length);
-        const events = this.events;
+        const events = snapshotBacking(this.events)?.backing ?? this.events;
         const idKeys = createIdentityKeys();
         // Journal only what could still be rewound over: of a bulk extension
         // (a loaded recording, a rebuild) that is its newest window.
@@ -400,7 +422,7 @@ export class MetricsIndex {
                 entry.instances.pop();
             });
         } else {
-            const created: SpanKeyEntry = { instances: [inst] };
+            const created: SpanKeyEntry = { instances: [inst], slot: this.keyOrder.length };
             let byRid = this.keysByStream.get(stream);
             if (!byRid) {
                 byRid = new Map<string, SpanKeyEntry>();
@@ -711,12 +733,16 @@ export class MetricsIndex {
                 }
             }
         }
+        if (current && rid) {
+            this.dirtySpans.add(this.lookupEntry(stream, rid)!.slot);
+        }
         if (t === "session.created") {
             const model = sessionCreatedModel(e);
             if (model !== null) {
                 const key = idKeys.session(idKeys.stream(e), e.session_id);
                 if (!this.sessionModels.has(key)) {
                     this.sessionModels.set(key, { idx: i, model });
+                    this.refreshAllSpans = true;
                     undo?.push(() => {
                         this.sessionModels.delete(key);
                     });
@@ -736,7 +762,7 @@ export class MetricsIndex {
         }
     }
 
-    /** Equal to deriveMetrics(events.slice(0, count)). */
+    /** Equal to deriveMetrics(events.slice(0, count)), memoized and deep-frozen against mutation. */
     at(count: number): Metrics {
         const c = Math.max(0, Math.min(Math.floor(count), this.events.length));
         this.settle();
@@ -752,26 +778,135 @@ export class MetricsIndex {
             }
             return entry.value;
         }
-        const value = this.compute(c);
+        const value = freezeMetrics(this.compute(c));
         this.memo.unshift({ count: c, value });
         this.memo.length = Math.min(this.memo.length, 2);
         return value;
     }
 
-    private compute(c: number): Metrics {
-        const events = this.events;
-        let counters: SessionCounters;
-        this.lastReplayed = 0;
-        if (c === this.processed) {
-            counters = cloneCounters(this.counters);
-        } else {
-            const cp = Math.floor(c / METRICS_CHECKPOINT);
-            counters = cloneCounters(this.checkpoints[cp]!);
-            for (let i = cp * METRICS_CHECKPOINT; i < c; i += 1) {
-                stepCounters(counters, events[i]!);
-            }
-            this.lastReplayed = c - cp * METRICS_CHECKPOINT;
+    private project(inst: SpanInstance, c: number): { span: RequestSpan; work: SpanWork } {
+        const ended = inst.endIdx >= 0 && inst.endIdx < c;
+        const nTok = inst.tokens !== null ? countBelow(inst.tokens.idx, c) : 0;
+        const nEval = inst.evals !== null ? countBelow(inst.evals.idx, c) : 0;
+        const nCache = inst.cache !== null ? countBelow(inst.cache.idx, c) : 0;
+        const nSpec = inst.spec !== null ? countBelow(inst.spec.idx, c) : 0;
+        const nRoute = inst.routes !== null ? countBelow(inst.routes.idx, c) : 0;
+        const sessionModel = this.sessionModels.get(inst.sessionKey);
+        const span: RequestSpan = {
+            requestId: inst.requestId,
+            streamKey: inst.streamKey,
+            producer: inst.producer,
+            startNs: inst.startNs,
+            endNs: ended ? inst.endNs : null,
+            outcome: ended ? inst.outcome : "open",
+            firstTokenNs: inst.firstOutIdx >= 0 && inst.firstOutIdx < c ? inst.firstOutNs : null,
+            tokens: nTok > 0 ? inst.tokens!.cum[nTok - 1]! : 0,
+            chunks: inst.chunkIdx !== null ? countBelow(inst.chunkIdx, c) : 0,
+            backendTokens: ended ? inst.backendTokens : null,
+            tokenCount: null,
+            decode: null,
+            sessionId: inst.sessionId,
+            model:
+                (inst.attrModelIdx >= 0 && inst.attrModelIdx < c ? inst.attrModel : null) ??
+                (sessionModel && sessionModel.idx < c ? sessionModel.model : null) ??
+                inst.envModel,
+            promptCache: nCache > 0 ? inst.cache!.items[nCache - 1]! : null,
+            speculation: nSpec > 0 ? inst.spec!.items[nSpec - 1]! : null,
+            requestKind: inst.requestKind ?? (ended ? inst.endRequestKind : null),
+            startSource: inst.startSource,
+            executionRoute: nRoute > 0 ? inst.routes!.items[nRoute - 1]! : inst.initialRoute,
+        };
+        const totalMs = ended ? inst.totalMs : null;
+        const ttftMs = ended ? inst.ttftMs : null;
+        if (nTok > 0 || nEval > 0 || totalMs !== null || ttftMs !== null) {
+            return {
+                span,
+                work: {
+                    tokens: nTok > 0 ? inst.tokens!.prefix(nTok) : EMPTY_SPAN_WORK.tokens,
+                    evalMs: nEval > 0 ? inst.evals!.ms[nEval - 1]! : null,
+                    evalEndNs: nEval > 0 ? inst.evals!.ns[nEval - 1]! : null,
+                    totalMs,
+                    ttftMs,
+                },
+            };
         }
+        return { span, work: EMPTY_SPAN_WORK };
+    }
+
+    private computeLive(c: number): Metrics {
+        const live = this.publication;
+        const events = snapshotBacking(this.events)?.backing ?? this.events;
+        this.publicationStats.liveReads += 1;
+        this.lastReplayed = 0;
+        const update = (slot: number) => {
+            const { span, work } = this.project(this.keyOrder[slot]!.instances.at(-1)!, c);
+            finalizeTokenSpan(span, work);
+            live.requests[slot] = span;
+            live.work.set(span, work);
+            this.publicationStats.projectedSpans += 1;
+        };
+        if (this.refreshAllSpans || this.dirtySpans.size > 0) {
+            // A new output array is required when its contents change. All other
+            // slots share finalized spans and avoid reallocation.
+            live.requests = live.requests.slice();
+            this.publicationStats.requestArrays += 1;
+            if (this.refreshAllSpans) {
+                for (let slot = 0; slot < this.keyOrder.length; slot += 1) update(slot);
+            } else {
+                for (const slot of this.dirtySpans) update(slot);
+            }
+            live.prepared = prepareMetricRequests(live.requests, live.workOf, true);
+            this.refreshAllSpans = false;
+            this.dirtySpans.clear();
+        }
+        if (live.errorCount !== this.errorIdx.length) {
+            const byType = { ...live.errorsByType };
+            for (let i = live.errorCount; i < this.errorIdx.length; i += 1) {
+                const t = this.errorTypes[i]!;
+                byType[t] = (byType[t] ?? 0) + 1;
+            }
+            live.errorCount = this.errorIdx.length;
+            live.errorsByType = byType;
+            live.errorIds = this.errorIds.slice();
+        }
+        if (live.routeCount !== this.routeEvents.length) {
+            live.updateRoutes(this.routeEvents);
+            live.routeCount = this.routeEvents.length;
+        }
+        if (live.orchestrationCount !== this.orchEvents.length) {
+            live.orchestration = deriveOrchestrationMetrics(this.orchEvents);
+            live.orchestrationCount = this.orchEvents.length;
+        }
+        return assembleMetrics(
+            {
+                eventCount: c,
+                requests: live.requests,
+                workOf: live.workOf,
+                looseTokens: this.loose.prefix(this.loose.idx.length),
+                chunkEvents: this.chunkIdx.length,
+                firstNs: c > 0 ? events[0]!.mono_ns : null,
+                lastNs: c > 0 ? events[c - 1]!.mono_ns : null,
+                errorsByType: live.errorsByType,
+                errorIds: live.errorIds,
+                counters: this.counters,
+            },
+            live.prepared,
+            live.routes,
+            live.orchestration,
+        );
+    }
+
+    private compute(c: number): Metrics {
+        if (c === this.processed) {
+            return this.computeLive(c);
+        }
+        const events = this.events;
+        const cp = Math.floor(c / METRICS_CHECKPOINT);
+        const counters = cloneCounters(this.checkpoints[cp]!);
+        for (let i = cp * METRICS_CHECKPOINT; i < c; i += 1) {
+            stepCounters(counters, events[i]!);
+        }
+        this.lastReplayed = c - cp * METRICS_CHECKPOINT;
 
         const requests: RequestSpan[] = [];
         const work = new Map<RequestSpan, SpanWork>();
@@ -784,49 +919,9 @@ export class MetricsIndex {
                 k -= 1;
             }
             const inst = list[k]!;
-            const ended = inst.endIdx >= 0 && inst.endIdx < c;
-            const nTok = inst.tokens !== null ? countBelow(inst.tokens.idx, c) : 0;
-            const nEval = inst.evals !== null ? countBelow(inst.evals.idx, c) : 0;
-            const nCache = inst.cache !== null ? countBelow(inst.cache.idx, c) : 0;
-            const nSpec = inst.spec !== null ? countBelow(inst.spec.idx, c) : 0;
-            const nRoute = inst.routes !== null ? countBelow(inst.routes.idx, c) : 0;
-            const sessionModel = this.sessionModels.get(inst.sessionKey);
-            const span: RequestSpan = {
-                requestId: inst.requestId,
-                streamKey: inst.streamKey,
-                producer: inst.producer,
-                startNs: inst.startNs,
-                endNs: ended ? inst.endNs : null,
-                outcome: ended ? inst.outcome : "open",
-                firstTokenNs: inst.firstOutIdx >= 0 && inst.firstOutIdx < c ? inst.firstOutNs : null,
-                tokens: nTok > 0 ? inst.tokens!.cum[nTok - 1]! : 0,
-                chunks: inst.chunkIdx !== null ? countBelow(inst.chunkIdx, c) : 0,
-                backendTokens: ended ? inst.backendTokens : null,
-                tokenCount: null,
-                decode: null,
-                sessionId: inst.sessionId,
-                model:
-                    (inst.attrModelIdx >= 0 && inst.attrModelIdx < c ? inst.attrModel : null) ??
-                    (sessionModel && sessionModel.idx < c ? sessionModel.model : null) ??
-                    inst.envModel,
-                promptCache: nCache > 0 ? inst.cache!.items[nCache - 1]! : null,
-                speculation: nSpec > 0 ? inst.spec!.items[nSpec - 1]! : null,
-                requestKind: inst.requestKind ?? (ended ? inst.endRequestKind : null),
-                startSource: inst.startSource,
-                executionRoute: nRoute > 0 ? inst.routes!.items[nRoute - 1]! : inst.initialRoute,
-            };
-            requests.push(span);
-            const totalMs = ended ? inst.totalMs : null;
-            const ttftMs = ended ? inst.ttftMs : null;
-            if (nTok > 0 || nEval > 0 || totalMs !== null || ttftMs !== null) {
-                work.set(span, {
-                    tokens: nTok > 0 ? inst.tokens!.prefix(nTok) : EMPTY_SPAN_WORK.tokens,
-                    evalMs: nEval > 0 ? inst.evals!.ms[nEval - 1]! : null,
-                    evalEndNs: nEval > 0 ? inst.evals!.ns[nEval - 1]! : null,
-                    totalMs,
-                    ttftMs,
-                });
-            }
+            const projected = this.project(inst, c);
+            requests.push(projected.span);
+            work.set(projected.span, projected.work);
         }
 
         const nErr = countBelow(this.errorIdx, c);
@@ -853,6 +948,76 @@ export class MetricsIndex {
             routeEvents: nRouteEv > 0 ? this.routeEvents.slice(0, nRouteEv) : undefined,
             orchestrationEvents: nOrchEv > 0 ? this.orchEvents.slice(0, nOrchEv) : undefined,
         });
+    }
+
+    /** Fresh unfinalized request spans and loose-token inputs for off-hot-path token metrics parity checks. */
+    tokenParityInputs(c: number): {
+        requests: RequestSpan[];
+        workOf: (span: RequestSpan) => SpanWork;
+        looseTokens: TokenSeries;
+        chunks: number;
+        firstNs: number | null;
+        lastNs: number | null;
+    } {
+        const events = snapshotBacking(this.events)?.backing ?? this.events;
+        const limit = Math.max(0, Math.min(this.processed, c));
+        const requests: RequestSpan[] = [];
+        const work = new Map<RequestSpan, SpanWork>();
+        const nKeys = countBelow(this.keyFirstIdx, limit);
+        for (let r = 0; r < nKeys; r += 1) {
+            const list = this.keyOrder[r]!.instances;
+            let k = list.length - 1;
+            while (list[k]!.startIdx >= limit) {
+                k -= 1;
+            }
+            const projected = this.project(list[k]!, limit);
+            requests.push(projected.span);
+            work.set(projected.span, projected.work);
+        }
+        return {
+            requests,
+            workOf: (span) => work.get(span) ?? EMPTY_SPAN_WORK,
+            looseTokens: this.loose.prefix(countBelow(this.loose.idx, limit)),
+            chunks: countBelow(this.chunkIdx, limit),
+            firstNs: limit > 0 ? events[0]!.mono_ns : null,
+            lastNs: limit > 0 ? events[limit - 1]!.mono_ns : null,
+        };
+    }
+}
+
+class MetricsPublication {
+    requests: RequestSpan[] = [];
+    readonly work = new WeakMap<RequestSpan, SpanWork>();
+    readonly workOf = (span: RequestSpan) => this.work.get(span) ?? EMPTY_SPAN_WORK;
+    prepared = prepareMetricRequests(this.requests, this.workOf, true);
+    errorsByType: Record<string, number> = {};
+    errorIds: string[] = [];
+    errorCount = 0;
+    routes = prepareMetricRoutes([]);
+    routeCount = 0;
+    private readonly routeRecords = new Map<string, ExecutionRouteRecord>();
+    orchestration = deriveOrchestrationMetrics([]);
+    orchestrationCount = 0;
+
+    updateRoutes(events: readonly ObservatoryEvent[]): void {
+        const counts = { ...this.routes, byMode: { ...this.routes.byMode }, byBand: { ...this.routes.byBand } };
+        const step = (record: ExecutionRouteRecord, amount: 1 | -1) => {
+            counts.byMode[record.mode] += amount;
+            if (record.band !== null) counts.byBand[record.band] += amount;
+            if (record.autoSelected === true) counts.autoCount += amount;
+            else if (record.autoSelected === false) counts.manualCount += amount;
+        };
+        for (let i = this.routeCount; i < events.length; i += 1) {
+            const record = parseExecutionRoute(events[i]!);
+            if (!record) continue;
+            const prior = this.routeRecords.get(record.key);
+            const merged = prior ? mergeRecord(prior, record) : record;
+            if (prior) step(prior, -1);
+            step(merged, 1);
+            this.routeRecords.set(merged.key, merged);
+        }
+        counts.total = this.routeRecords.size;
+        this.routes = counts;
     }
 }
 
@@ -889,4 +1054,71 @@ export function cachedMetrics(events: readonly ObservatoryEvent[]): Metrics | nu
     }
     const index = indexes.get(events);
     return index ? index.at(events.length) : null;
+}
+
+export interface TokenMetricsParityResult {
+    readonly ok: boolean;
+    readonly eventCount: number;
+    readonly mismatchedFields: string[];
+}
+
+const DEFAULT_TOKEN_PARITY_MAX_PREFIX = 8192;
+const TOKEN_METRICS_FIELDS: readonly (keyof TokenMetrics)[] = [
+    "total",
+    "provenance",
+    "fromBackend",
+    "fromEvents",
+    "chunks",
+    "uncountedRequests",
+    "overallRate",
+    "activeDecodeMs",
+    "recentRate",
+    "windowMs",
+    "backendReported",
+];
+
+/**
+ * Opt-in bounded developer diagnostic (Wave-15K / lane07 orphan #11): compares
+ * independent `computeTokenMetrics` over freshly cloned request span inputs
+ * against indexed `publishTokenMetrics` on a capped recording prefix. Never
+ * runs on hot ingest/render paths and never mutates input events or index state.
+ */
+export function verifyTokenMetricsParity(
+    events: readonly ObservatoryEvent[],
+    count?: number,
+    maxPrefix: number = DEFAULT_TOKEN_PARITY_MAX_PREFIX,
+): TokenMetricsParityResult {
+    const cap = Number.isFinite(maxPrefix) && maxPrefix >= 0 ? Math.floor(maxPrefix) : DEFAULT_TOKEN_PARITY_MAX_PREFIX;
+    const requested = count === undefined ? events.length : Number.isNaN(count) ? 0 : Math.max(0, Math.floor(count));
+    const limit = Math.min(events.length, cap, requested);
+    const snapshot = isOrdered(events) ? events : Object.freeze(events.slice(0, limit));
+    const index = getMetricsIndex(snapshot);
+    const indexed = index.at(limit).tokens;
+    const inputs = index.tokenParityInputs(limit);
+    // Clone fresh span objects before computeTokenMetrics finalizes span state.
+    const workClones = new Map<RequestSpan, SpanWork>();
+    const freshRequests = inputs.requests.map((span) => {
+        const clone: RequestSpan = { ...span, tokenCount: null, decode: null };
+        workClones.set(clone, inputs.workOf(span));
+        return clone;
+    });
+    const direct = computeTokenMetrics(
+        freshRequests,
+        (span) => workClones.get(span) ?? EMPTY_SPAN_WORK,
+        inputs.looseTokens,
+        inputs.chunks,
+        inputs.firstNs,
+        inputs.lastNs,
+    );
+    const mismatchedFields: string[] = [];
+    for (const field of TOKEN_METRICS_FIELDS) {
+        if (!Object.is(direct[field], indexed[field])) {
+            mismatchedFields.push(field);
+        }
+    }
+    return {
+        ok: mismatchedFields.length === 0,
+        eventCount: limit,
+        mismatchedFields,
+    };
 }

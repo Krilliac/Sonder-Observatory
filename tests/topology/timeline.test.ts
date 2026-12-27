@@ -7,7 +7,7 @@ import type { ObservatoryEvent } from "../../src/protocol/events";
 import { parseNdjson } from "../../src/recording/ndjson";
 import { orderEvents } from "../../src/replay/order";
 import { SessionStore } from "../../src/replay/session";
-import { deriveTopology, getTopologyTimeline, isTopologyEvent, TOPOLOGY_SNAPSHOT_EVERY, TopologyTimeline } from "../../src/topology/derive";
+import { deriveTopology, getTopologyTimeline, isTopologyEvent, TOPOLOGY_SNAPSHOT_EVERY, topologyTimelineAt, TopologyTimeline } from "../../src/topology/derive";
 import { topologyFixtureEvents } from "../../src/topology/fixtures/topology-synthetic";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
@@ -52,15 +52,27 @@ describe("TopologyTimeline equals deriveTopology", () => {
         expect(timeline.graphAt(null)).toEqual(deriveTopology(large));
     });
 
-    it("graphs are independent copies (mutating one does not change the next)", () => {
-        const timeline = getTopologyTimeline(large);
+    it("graphs are independent copies for TopologyTimeline and frozen/isolated for getTopologyTimeline", () => {
+        const snapshotTimeline = new TopologyTimeline(large);
         const t = large[Math.floor(large.length / 2)]!.mono_ns;
-        const a = timeline.graphAt(t);
+        const a = snapshotTimeline.graphAt(t);
         a.nodes[0]!.evidence.push("mutated");
         a.nodes[0]!.status = "failed";
         a.unmappedEventIds.push("mutated");
-        expect(timeline.graphAt(t)).toEqual(deriveTopology(large, { atMonoNs: t }));
-        expect(timeline.graphAt(null)).toEqual(deriveTopology(large));
+        expect(snapshotTimeline.graphAt(t)).toEqual(deriveTopology(large, { atMonoNs: t }));
+        expect(snapshotTimeline.graphAt(null)).toEqual(deriveTopology(large));
+
+        const indexed = getTopologyTimeline(large);
+        expect(indexed).toBe(topologyTimelineAt(large));
+        const g = indexed.graphAt(t);
+        expect(() => {
+            g.nodes[0]!.evidence.push("mutated");
+        }).toThrow();
+        expect(() => {
+            g.unmappedEventIds.push("mutated");
+        }).toThrow();
+        expect(indexed.graphAt(t)).toEqual(deriveTopology(large, { atMonoNs: t }));
+        expect(indexed.graphAt(null)).toEqual(deriveTopology(large));
     });
 
     it("continues across in-order live appends and restarts after out-of-order ones", () => {
@@ -93,7 +105,7 @@ describe("TopologyTimeline equals deriveTopology", () => {
 
 describe("TopologyTimeline cost", () => {
     it("replays at most one snapshot interval of topology events per scrub", () => {
-        const timeline = getTopologyTimeline(large);
+        const timeline = new TopologyTimeline(large);
         let worst = 0;
         for (const t of probeTimes(large, 200)) {
             timeline.graphAt(t);

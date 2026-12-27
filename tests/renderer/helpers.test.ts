@@ -166,7 +166,7 @@ describe("URL parameters", () => {
         expect(redactUrlSecrets("http://127.0.0.1:9/sse?ACCESS_TOKEN=a&x=1&token=b")).toBe("http://127.0.0.1:9/sse?x=1");
         // Values that do not parse as URLs are cleaned textually.
         expect(redactUrlSecrets("127.0.0.1:9/sse?token=abc")).toBe("127.0.0.1:9/sse");
-        expect(redactUrlSecrets("::bad?x=1&access_token=abc#f")).toBe("::bad?x=1#f");
+        expect(redactUrlSecrets("::bad?x=1&access_token=abc#f")).toBe("::bad?x=1");
         expect(redactUrlSecrets("weird://user:pw@")).not.toMatch(/pw/);
         // Semicolon-delimited secrets inside valid and non-URL values are redacted (F6).
         expect(redactUrlSecrets("http://127.0.0.1:9/sse?format=ndjson;token=SECRET")).toBe("http://127.0.0.1:9/sse?format=ndjson");

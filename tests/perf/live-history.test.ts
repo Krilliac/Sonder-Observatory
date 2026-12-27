@@ -319,21 +319,24 @@ describe("ING-2: a snapshot is immutable and copied once per read, not once per 
         }
         expect(store.historyCopies).toBe(0);
         expect(store.eventCount).toBe(n + 200 * 60);
-        // 20 renders, each followed by 10 batches: 20 copies, not 200.
+        // 20 renders, each followed by 10 batches: 0 backing-array copies and
+        // 20 O(1) snapshot detaches (not 200).
         for (let render = 0; render < 20; render += 1) {
             expect(store.events.length).toBe(store.eventCount);
             for (let b = 0; b < 10; b += 1) {
                 store.append(Array.from({ length: 50 }, () => ev("p0", seq, seq++ * 1000)));
             }
         }
-        expect(store.historyCopies).toBe(20);
+        expect(store.historyCopies).toBe(0);
+        expect(store.snapshotDetaches).toBe(20);
         // version counts every change; reading it or eventCount does not pin a snapshot.
         const version = store.version;
         store.append([ev("p0", seq, seq * 1000)]);
         expect(store.version).toBe(version + 1);
         expect(store.eventCount).toBe(n + 200 * 60 + 20 * 10 * 50 + 1);
         store.append([ev("p0", seq + 1, (seq + 1) * 1000)]);
-        expect(store.historyCopies).toBe(20);
+        expect(store.historyCopies).toBe(0);
+        expect(store.snapshotDetaches).toBe(20);
     });
 });
 

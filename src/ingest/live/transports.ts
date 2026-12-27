@@ -13,6 +13,9 @@ export type SseServerNotice =
     | { kind: "resume-gap"; from: number; to: number; stream?: string }
     | { kind: "dropped"; count: number };
 
+/** Bounded internal reconnect cursor comparison (never exposes raw opaque event IDs). */
+export type SseCursorDiagnostic = "absent" | "agrees" | "parser_ahead";
+
 export interface TransportCallbacks {
     onOpen(kind: TransportKind): void;
     /** One or more NDJSON lines; HTTP awaits consumption. `id` is the SSE id, if any. */
@@ -23,6 +26,10 @@ export interface TransportCallbacks {
     onRetryHint(ms: number): void;
     /** Producer-announced SSE stream notice (`: resume-gap` or `: dropped`). */
     onServerNotice?(notice: SseServerNotice): void;
+    /** Reads the client generation's accepted resume cursor for internal teardown comparison. */
+    getAcceptedLastEventId?(): string | null;
+    /** Receives a bounded SSE parser-vs-accepted cursor state right before attempt-local reset. */
+    onCursorDiagnostic?(state: SseCursorDiagnostic): void;
     /**
      * Anything arrived from the producer: a WebSocket frame or an HTTP body
      * chunk, including heartbeats that carry no event. Feeds the client's
@@ -325,6 +332,7 @@ export function openHttpStream(
         };
         let feed: (text: string) => void;
         let end: () => void;
+        let emitCursorDiag: (() => void) | null = null;
         if (kind === "sse") {
             const parser = new SseParser({
                 onMessage: (m) => {
@@ -341,8 +349,31 @@ export function openHttpStream(
                 },
                 onOversize: (reason) => callbacks.onInvalidFrame(reason),
             });
+            let cursorDiagEmitted = false;
+            emitCursorDiag = () => {
+                if (cursorDiagEmitted) {
+                    return;
+                }
+                cursorDiagEmitted = true;
+                const parserCursor = parser.currentLastEventId;
+                if (parserCursor === "") {
+                    callbacks.onCursorDiagnostic?.("absent");
+                    return;
+                }
+                const accepted = callbacks.getAcceptedLastEventId
+                    ? callbacks.getAcceptedLastEventId()
+                    : request.lastEventId;
+                const agrees =
+                    accepted !== null &&
+                    accepted !== "" &&
+                    (accepted === parserCursor || accepted.split(",").includes(parserCursor));
+                callbacks.onCursorDiagnostic?.(agrees ? "agrees" : "parser_ahead");
+            };
             feed = (text) => parser.feed(text);
-            end = () => parser.reset();
+            end = () => {
+                emitCursorDiag?.();
+                parser.reset();
+            };
         } else {
             const splitter = new LineSplitter({ onOversize: (reason) => callbacks.onInvalidFrame(reason) });
             feed = (text) => {
@@ -384,6 +415,7 @@ export function openHttpStream(
                 await deliver();
             }
         } finally {
+            emitCursorDiag?.();
             await reader.cancel().catch(() => undefined);
             reader.releaseLock();
         }

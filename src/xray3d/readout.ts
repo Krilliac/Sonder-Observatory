@@ -331,6 +331,7 @@ export function placementSummary(load: Xray3dModel["placement"]): string {
         facts.push(`inconsistent load report (${issues.join(", ")})`);
     }
     if (load.tensorOverrides) facts.push("approximate layer split");
+    if (load.splitMode) facts.push(`split ${load.splitMode}`);
     if (load.offloadSource === "requested") facts.push("from the load options");
     if (load.earlierLoad) facts.push("last reported by an earlier load");
     if (load.adapterId) facts.push(`adapter ${load.adapterId}`);
@@ -577,12 +578,20 @@ export function tableScrollCue(placement: boolean): string {
  * the scroll cue while the tensor table overflows its box sideways (`overflows`; `placement`: it has the
  * "GPU / CPU" column, which the cue then names). "" for no rows.
  */
-export function tableCountText(rows: number, mode: "tensors" | "layers", sorted: boolean, overflows: boolean, placement = false): string {
+export function tableCountText(
+    rows: number,
+    mode: "tensors" | "layers",
+    sorted: boolean,
+    overflows: boolean,
+    placement = false,
+    tableSeq: number | null = null,
+): string {
     if (rows === 0) {
         return "";
     }
     const count = mode === "layers" ? plural(rows, "layer cell", "layer cells") : plural(rows, "tensor", "tensors");
-    return `${count}${sorted ? "" : " · file order"}${overflows && mode === "tensors" ? tableScrollCue(placement) : ""}`;
+    const keyframe = mode === "tensors" && tableSeq !== null ? ` · keyframe #${tableSeq}` : "";
+    return `${count}${keyframe}${sorted ? "" : " · file order"}${overflows && mode === "tensors" ? tableScrollCue(placement) : ""}`;
 }
 
 /** The note in the middle of the canvas of an unmapped model with no block drawn. */

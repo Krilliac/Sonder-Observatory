@@ -230,7 +230,31 @@ export function sumDroppedReports(latest: ReadonlyMap<string, number>): number {
 }
 
 function count(value: unknown): number | null {
-    return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
+    return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? (value === 0 ? 0 : value) : null;
+}
+
+/** Closed allowlist of speculative-decoding methods reported by Sonder-Inference / Runtime. */
+export type EffectiveSpecMethod = "cplm-tree2" | "ngram" | "draft" | "mtp" | "none";
+
+const EFFECTIVE_SPEC_METHODS: ReadonlySet<string> = new Set<EffectiveSpecMethod>([
+    "cplm-tree2",
+    "ngram",
+    "draft",
+    "mtp",
+    "none",
+]);
+
+/** Validates `effective_spec_method` against the closed allowlist; rejects free-text strings. */
+export function readEffectiveSpecMethod(value: unknown): EffectiveSpecMethod | null {
+    if (typeof value !== "string") {
+        return null;
+    }
+    const normalized = value.trim().toLowerCase();
+    return EFFECTIVE_SPEC_METHODS.has(normalized) ? (normalized as EffectiveSpecMethod) : null;
+}
+
+function ownAttr(attrs: Record<string, unknown>, key: string): unknown {
+    return Object.hasOwn(attrs, key) ? attrs[key] : undefined;
 }
 
 /** Which attribute convention a prompt-cache report was read from. */
@@ -289,35 +313,47 @@ export function promptCacheReport(event: ObservatoryEvent): PromptCacheReport | 
 }
 
 /** Which attribute convention a speculative-decoding report was read from. */
-export type SpeculationSource = "backend_draft_tokens" | "draft_n";
+export type SpeculationSource = "proposed_draft_tokens" | "backend_draft_tokens" | "draft_n";
 
 /** Speculative-decoding draft tokens proposed and accepted for one request. */
 export interface SpeculationReport {
     draftTokens: number;
     acceptedTokens: number;
     source: SpeculationSource;
+    /** Present only when `effective_spec_method` matches the closed allowlist. */
+    effectiveSpecMethod?: EffectiveSpecMethod;
 }
 
 /**
- * Speculative-decoding draft counts on an event: `backend_draft_tokens` +
- * `backend_draft_accepted_tokens` (Sonder-Inference llamaserver backend, on
- * `request.completed` and `inference.decode.completed`) or the raw
+ * Speculative-decoding draft counts on an event: native Sonder-Inference /
+ * Runtime `proposed_draft_tokens` + `accepted_draft_tokens`, legacy
+ * llamaserver `backend_draft_tokens` + `backend_draft_accepted_tokens`, or raw
  * llama-server timings `draft_n` + `draft_n_accepted`. Both counts must be
- * present and accepted <= drafted. Null when absent (most backends do not
- * speculate). `backend_draft_acceptance_ratio` is not read: it is the same
- * ratio, recomputed from the counts.
+ * finite non-negative safe integers and accepted <= proposed. Null when absent
+ * (most backends do not speculate). `backend_draft_acceptance_ratio` is not
+ * read: it is the same ratio, recomputed from the counts.
  */
 export function speculationReport(event: ObservatoryEvent): SpeculationReport | null {
     const a = event.attributes;
-    const draft = count(a.backend_draft_tokens);
-    const accepted = count(a.backend_draft_accepted_tokens);
-    if (draft !== null && accepted !== null && accepted <= draft) {
-        return { draftTokens: draft, acceptedTokens: accepted, source: "backend_draft_tokens" };
+    if (typeof a !== "object" || a === null || Array.isArray(a)) {
+        return null;
     }
-    const draftN = count(a.draft_n);
-    const acceptedN = count(a.draft_n_accepted);
+    const effectiveSpecMethod = readEffectiveSpecMethod(ownAttr(a, "effective_spec_method"));
+    const methodField = effectiveSpecMethod !== null ? { effectiveSpecMethod } : {};
+    const proposed = count(ownAttr(a, "proposed_draft_tokens"));
+    const proposedAccepted = count(ownAttr(a, "accepted_draft_tokens"));
+    if (proposed !== null && proposedAccepted !== null && proposedAccepted <= proposed) {
+        return { draftTokens: proposed, acceptedTokens: proposedAccepted, source: "proposed_draft_tokens", ...methodField };
+    }
+    const draft = count(ownAttr(a, "backend_draft_tokens"));
+    const accepted = count(ownAttr(a, "backend_draft_accepted_tokens"));
+    if (draft !== null && accepted !== null && accepted <= draft) {
+        return { draftTokens: draft, acceptedTokens: accepted, source: "backend_draft_tokens", ...methodField };
+    }
+    const draftN = count(ownAttr(a, "draft_n"));
+    const acceptedN = count(ownAttr(a, "draft_n_accepted"));
     if (draftN !== null && acceptedN !== null && acceptedN <= draftN) {
-        return { draftTokens: draftN, acceptedTokens: acceptedN, source: "draft_n" };
+        return { draftTokens: draftN, acceptedTokens: acceptedN, source: "draft_n", ...methodField };
     }
     return null;
 }
@@ -378,4 +414,71 @@ export function samplerSettings(event: ObservatoryEvent): SamplerSetting[] | nul
         }
     }
     return rows;
+}
+
+/** Validated preemption cost-model diagnostics emitted on `scheduler.preempted`. */
+export interface PreemptionCostModel {
+    recomputeCostUs: number | null;
+    spillRestoreCostUs: number | null;
+    estimatedSpillBytes: number | null;
+    /** `-1` before first calibration update, or finite microseconds `>= 0`. */
+    costModelAgeUs: number | null;
+    costModelUpdates: number | null;
+    costModelRejectedUpdates: number | null;
+}
+
+function ageUs(value: unknown): number | null {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+        return null;
+    }
+    if (value === -1) {
+        return -1;
+    }
+    return value >= 0 ? (value === 0 ? 0 : value) : null;
+}
+
+function nonNegFiniteZero(value: unknown): number | null {
+    const n = nonNegativeFinite(value);
+    return n === null ? null : n === 0 ? 0 : n;
+}
+
+/**
+ * Reads optional preemption cost-model fields emitted by Sonder-Inference
+ * (`af5724ef`) on `scheduler.preempted` events. Returns `null` when absent or
+ * on other event types.
+ */
+export function readPreemptionCost(
+    event: Pick<ObservatoryEvent, "event_type" | "attributes">,
+): PreemptionCostModel | null {
+    if (event.event_type !== "scheduler.preempted") {
+        return null;
+    }
+    const a = event.attributes;
+    if (typeof a !== "object" || a === null || Array.isArray(a)) {
+        return null;
+    }
+    const recomputeCostUs = nonNegFiniteZero(ownAttr(a, "recompute_cost_us"));
+    const spillRestoreCostUs = nonNegFiniteZero(ownAttr(a, "spill_restore_cost_us"));
+    const estimatedSpillBytes = count(ownAttr(a, "estimated_spill_bytes"));
+    const costModelAgeUs = ageUs(ownAttr(a, "cost_model_age_us"));
+    const costModelUpdates = count(ownAttr(a, "cost_model_updates"));
+    const costModelRejectedUpdates = count(ownAttr(a, "cost_model_rejected_updates"));
+    if (
+        recomputeCostUs === null &&
+        spillRestoreCostUs === null &&
+        estimatedSpillBytes === null &&
+        costModelAgeUs === null &&
+        costModelUpdates === null &&
+        costModelRejectedUpdates === null
+    ) {
+        return null;
+    }
+    return {
+        recomputeCostUs,
+        spillRestoreCostUs,
+        estimatedSpillBytes,
+        costModelAgeUs,
+        costModelUpdates,
+        costModelRejectedUpdates,
+    };
 }

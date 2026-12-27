@@ -199,10 +199,23 @@ function capacityFor(count: number): number {
     return Math.max(64, 2 ** Math.ceil(Math.log2(Math.max(1, count))));
 }
 
+export interface MemoryRendererOptions {
+    /**
+     * GPU hint for the WebGL 2 context. Defaults to "low-power" so 3D Memory stays on the iGPU
+     * unless a caller explicitly opts into another preference (e.g. "high-performance").
+     */
+    powerPreference?: WebGLPowerPreference;
+}
+
 /** Creates the WebGL 2 renderer (three r163+ has no WebGL 1 path), or returns null when WebGL 2 is unavailable. */
-export function createMemoryRenderer(canvas: HTMLCanvasElement): WebGLRenderer | null {
+export function createMemoryRenderer(canvas: HTMLCanvasElement, options: MemoryRendererOptions = {}): WebGLRenderer | null {
     try {
-        const context = canvas.getContext("webgl2", { antialias: true, alpha: true });
+        const attributes: WebGLContextAttributes = {
+            antialias: true,
+            alpha: true,
+            powerPreference: options.powerPreference ?? "low-power",
+        };
+        const context = canvas.getContext("webgl2", attributes);
         if (!context) {
             return null;
         }
@@ -1196,10 +1209,10 @@ export class MemoryScene {
      * its first (the frame's own air is enough for one row), so a key that wraps does not cover the nearest model.
      * A camera the user moved keeps its place and is only shifted. Main thread, like every call here.
      */
-    setBottomInset(px: number): void {
+    setBottomInset(px: number): boolean {
         const inset = Number.isFinite(px) ? Math.max(0, Math.round(px)) : 0;
         if (inset === this.bottomInset) {
-            return;
+            return false;
         }
         this.bottomInset = inset;
         this.applyInset();
@@ -1209,6 +1222,7 @@ export class MemoryScene {
             this.labelsDirty = true;
             this.requestRender();
         }
+        return true;
     }
 
     /** The share of the canvas height that is framed: all of it without an inset. */

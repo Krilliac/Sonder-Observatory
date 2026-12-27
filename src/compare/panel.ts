@@ -10,24 +10,14 @@ import { RECORDING_EXTENSION } from "../recording/sobs";
 import { CHUNKED_LOAD_THRESHOLD_CHARS, loadRecordingChunked, loadRecordingStream } from "../renderer/chunkedLoad";
 import { h } from "../renderer/dom";
 import type { ObservatoryPanel, PanelContext } from "../renderer/panels";
-import type { Comparison } from "./compare";
+import { comparisonPanelWindow, type Comparison } from "./compare";
 import { CompareController, type CompareControllerOptions, type LoadResult, type SideId } from "./controller";
-import { METRICS, type MetricDelta, type MetricKey } from "./delta";
+import { METRICS, type MetricDelta } from "./delta";
 import { SEVERITY_TEXT, VERDICT_TEXT, describeAlignment, edgeText, formatDelta, formatValue, nodeText, presentDelta } from "./present";
 import { ALIGN_MODES, type AlignMode } from "./summary";
 import "./compare.css";
 
-/** Metrics shown per aligned unit (the totals table shows all of METRICS). */
-export const ROW_METRICS: readonly MetricKey[] = [
-    "ttftMs",
-    "decodeTokPerSec",
-    "promptTokens",
-    "completionTokens",
-    "costUsd",
-    "retries",
-    "cacheHitRate",
-    "errors",
-];
+export { ROW_METRICS } from "./compare";
 
 /** Aligned rows rendered at most (large sessions); the rest are summarized. */
 export const MAX_ROWS = 200;
@@ -69,6 +59,8 @@ export class ComparePanel implements ObservatoryPanel {
     private sideLoadTokens: Record<SideId, number> = { a: 0, b: 0 };
     private sideAborts: Record<SideId, AbortController | null> = { a: null, b: null };
     private modeInputs: HTMLInputElement[] = [];
+    private prefixInputs: Partial<Record<SideId, HTMLInputElement>> = {};
+    private prefixResetBtn: HTMLButtonElement | null = null;
     private lastStamp = "";
     private refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -254,16 +246,66 @@ export class ComparePanel implements ObservatoryPanel {
             return input;
         });
         this.modeInputs = radios;
+        const prefixInput = (id: SideId, label: string): HTMLInputElement => {
+            const input = h("input", {
+                type: "number",
+                class: "compare-prefix-input mono",
+                min: "0",
+                step: "1",
+                inputmode: "numeric",
+                placeholder: "All",
+                "aria-label": `${label} prefix event count`,
+                "data-testid": `compare-prefix-${id}`,
+            });
+            input.addEventListener("change", () => {
+                const raw = input.value.trim();
+                if (raw === "") {
+                    this.controller.setPrefixCount(id, undefined);
+                } else {
+                    const parsed = Number(raw);
+                    this.controller.setPrefixCount(id, Number.isFinite(parsed) ? parsed : undefined);
+                }
+                this.update();
+            });
+            return input;
+        };
+        const prefixA = prefixInput("a", "A baseline");
+        const prefixB = prefixInput("b", "B candidate");
+        const prefixReset = h("button", {
+            type: "button",
+            class: "compare-prefix-reset",
+            text: "Full",
+            "aria-label": "Reset both prefix counts to full sessions",
+            "data-testid": "compare-prefix-reset",
+        });
+        prefixReset.addEventListener("click", () => {
+            this.controller.clearPrefixCounts();
+            this.update();
+        });
+        this.prefixInputs = { a: prefixA, b: prefixB };
+        this.prefixResetBtn = prefixReset;
         this.results = h("div", { class: "compare-results", "aria-live": "polite" });
         return h(
             "section",
             { class: "compare", "aria-label": "Session comparison" },
             h("div", { class: "compare-sources" }, sides[0]!, swap, sides[1]!),
             h(
-                "fieldset",
-                { class: "compare-align" },
-                h("legend", { text: "Align by" }),
-                ...radios.map((r, i) => h("label", { class: "check" }, r, ` ${MODE_LABEL[ALIGN_MODES[i]!]}`)),
+                "div",
+                { class: "compare-controls" },
+                h(
+                    "fieldset",
+                    { class: "compare-align" },
+                    h("legend", { text: "Align by" }),
+                    ...radios.map((r, i) => h("label", { class: "check" }, r, ` ${MODE_LABEL[ALIGN_MODES[i]!]}`)),
+                ),
+                h(
+                    "div",
+                    { class: "compare-prefix", role: "group", "aria-label": "Prefix event bounds" },
+                    h("span", { class: "compare-prefix-legend", text: "Prefix" }),
+                    h("label", { class: "compare-prefix-label" }, "A ", prefixA),
+                    h("label", { class: "compare-prefix-label" }, "B ", prefixB),
+                    prefixReset,
+                ),
             ),
             this.results,
         );
@@ -354,7 +396,7 @@ export class ComparePanel implements ObservatoryPanel {
                 parts.push(
                     h("span", {
                         class: "muted",
-                        text: ` · ${v.events ?? 0} events${v.rejected ? ` · ${v.rejected} rejected` : ""}${v.truncated ? " · truncated" : ""}`,
+                        text: ` · ${v.prefixCount !== null && v.events !== null ? `${v.prefixCount}/${v.events}` : (v.events ?? 0)} events${v.rejected ? ` · ${v.rejected} rejected` : ""}${v.truncated ? " · truncated" : ""}`,
                     }),
                 );
                 if (v.synthetic) {
@@ -371,6 +413,19 @@ export class ComparePanel implements ObservatoryPanel {
         }
         for (const input of this.modeInputs) {
             input.checked = input.value === this.controller.mode;
+        }
+        for (const id of ["a", "b"] as const) {
+            const pInput = this.prefixInputs[id];
+            if (pInput) {
+                const eff = this.controller.effectiveCount(id);
+                const nextVal = eff === null ? "" : String(eff);
+                if (pInput.value !== nextVal) {
+                    pInput.value = nextVal;
+                }
+            }
+        }
+        if (this.prefixResetBtn) {
+            this.prefixResetBtn.disabled = !this.controller.compareState().bounded;
         }
         const c = this.controller.comparison();
         this.results.replaceChildren(...(c ? renderComparison(c) : [renderEmpty()]));
@@ -458,20 +513,19 @@ function renderTotals(c: Comparison): HTMLElement[] {
 }
 
 function renderRows(c: Comparison): HTMLElement[] {
-    const defs = METRICS.map((m, index) => ({ m, index })).filter(({ m }) => ROW_METRICS.includes(m.key));
-    const shown = defs.filter(({ m }) =>
-        c.alignment.pairs.some((p) => (p.a !== null && p.a[m.key] !== null) || (p.b !== null && p.b[m.key] !== null)),
-    );
-    const rows = c.rows.slice(0, MAX_ROWS);
+    const window = comparisonPanelWindow(c, 0, MAX_ROWS);
+    const shown = METRICS.map((m, index) => ({ m, index })).filter(({ m }) => window.shownMetrics.includes(m.key));
+    const rows = window.rows;
     const statusText = { matched: "matched", "only-a": "only in A", "only-b": "only in B" } as const;
-    const body = rows.map((r) =>
-        h(
+    const body = rows.map((r) => {
+        const metricDeltas = shown.length > 0 ? r.deltas : [];
+        return h(
             "tr",
             { "data-status": r.status },
             h("th", { scope: "row", class: "mono", text: r.label }),
             h("td", { class: `compare-status status-${r.status}`, text: statusText[r.status] }),
             ...shown.map(({ m, index }) => {
-                const d = r.deltas[index]!;
+                const d = metricDeltas[index]!;
                 return h(
                     "td",
                     { class: "num", "data-metric": m.key, "data-verdict": d.verdict },
@@ -479,8 +533,8 @@ function renderRows(c: Comparison): HTMLElement[] {
                     d.verdict === "n/a" ? null : h("div", { class: `compare-delta verdict-${d.verdict}`, text: `${formatDelta(d)} · ${VERDICT_TEXT[d.verdict]}` }),
                 );
             }),
-        ),
-    );
+        );
+    });
     const out: HTMLElement[] = [
         heading(`Aligned by ${c.mode}`, "compare-rows-heading"),
         h("p", { class: "muted compare-alignment", text: describeAlignment(c.alignment) }),

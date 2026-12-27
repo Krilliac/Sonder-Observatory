@@ -27,7 +27,7 @@ if (!root) {
 // wired as view tabs inside ObservatoryApp (see app.ts VIEWS).
 const panels: ObservatoryPanel[] = [new XrayPanel()];
 
-const app = new ObservatoryApp(root, panels, { theme });
+const app = new ObservatoryApp(root, panels, { theme, designTokens: tokens });
 app.start(params);
 
 // Protect unsaved live sessions on browser tab/window exit. The desktop shell

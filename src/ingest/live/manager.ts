@@ -21,7 +21,7 @@
  * ws(s) stream is refused.
  */
 import type { ProducerDiscovery } from "../../protocol/discovery";
-import type { ObservatoryEvent } from "../../protocol/events";
+import type { ObservatoryEvent, ProducerRole } from "../../protocol/events";
 import { producerInstance } from "../../query/attributes";
 import type { SessionStore } from "../../replay/session";
 import type { WebSocketFactory } from "../../transport/live";
@@ -30,18 +30,30 @@ import { LiveIngestClient, type LiveIngestStatus } from "./client";
 import { DEFAULT_DISCOVERY_TIMEOUT_MS, classifyProducerUrl, corsHint, fetchDiscovery, selectStream } from "./discovery";
 import { isLoopbackHost, resolveEndpoint, type TransportPreference } from "./endpoint";
 import {
+    cloneToolCallingPosture,
     fetchProducerHealth,
+    fetchProducerModels,
     fetchProducerNode,
     healthUrl,
+    mergeModelsCatalog,
+    modelsUrl,
     nodeUrl,
+    type HealthBackend,
     type HealthGpuDevice,
     type HealthGpuPool,
+    type HealthModelSummary,
+    type HealthMoeRoutingTelemetry,
+    type HealthResidency,
     HEALTH_TIMEOUT_MS,
     type HealthScheduler,
+    type PredictionRepromptStatus,
     type ProducerHealth,
     type ProducerNode,
+    type RuntimeAccelerationStatus,
 } from "./health";
-import { NO_CREDENTIALS, NO_REDIRECTS, describeHttpFailure, isRedirect, type FetchLike } from "./transports";
+import { NO_CREDENTIALS, NO_REDIRECTS, describeHttpFailure, isRedirect, type FetchLike, type SseCursorDiagnostic } from "./transports";
+import { createCoalescedLiveSink, type CoalescedLiveSinkHandle } from "./session";
+import { DIRTY_ALL, decodeDirtyPaintMask, type AdaptiveLiveFrameCoalescerOptions } from "./frameCoalescer";
 
 export type { FetchLike } from "./transports";
 
@@ -91,6 +103,8 @@ export interface ProducerConnection {
      * not advertised or not yet fetched.
      */
     node?: ProducerNode | null;
+    /** Bounded internal SSE reconnect cursor diagnosis from the owned client (never exposes raw cursor IDs). */
+    lastCursorDiagnostic?: SseCursorDiagnostic | null;
     status: LiveIngestStatus;
 }
 
@@ -120,10 +134,18 @@ export interface LiveConnectionManagerOptions {
     discoveryBackoff?: BackoffOptions;
     /** Passed to each LiveIngestClient (idle watchdog; 0 disables). Mainly for tests. */
     idleTimeoutMs?: number;
+    /** Route multi-producer arrivals through one shared `AdaptiveLiveFrameCoalescer` per live session. */
+    coalesceFrames?: boolean;
+    /** Optional animation-frame scheduler overrides when `coalesceFrames` is enabled. */
+    requestFrame?: AdaptiveLiveFrameCoalescerOptions["requestFrame"];
+    cancelFrame?: AdaptiveLiveFrameCoalescerOptions["cancelFrame"];
+    onCritical?: AdaptiveLiveFrameCoalescerOptions["onCritical"];
+    maxBatch?: number;
+    maxPendingBytes?: number;
 }
 
 /** Well-known local producers (contract section 6 default ports). */
-export const LOCAL_PRESETS: readonly { label: string; url: string; role: "runtime" | "inference" | "fixture" | "system" }[] = [
+export const LOCAL_PRESETS: readonly { label: string; url: string; role: ProducerRole }[] = [
     { label: "Sonder Runtime (local)", url: "http://127.0.0.1:11435", role: "runtime" },
     { label: "Sonder-Inference (local)", url: "http://127.0.0.1:11437", role: "inference" },
     { label: "Sonder X-ray (local)", url: "http://127.0.0.1:11439", role: "system" },
@@ -374,6 +396,8 @@ interface Entry {
     client: LiveIngestClient | null;
     unsubscribe: (() => void) | null;
     removed: boolean;
+    /** Originating `SessionStore.generation` bound when this producer's live stream opened. */
+    storeGeneration?: number;
     /** Normalized bearer token this connection was created with. */
     token: string | undefined;
     /** Rate limit state for identity-triggered re-polls. */
@@ -403,6 +427,7 @@ interface Entry {
     /** Health re-poll state (live connections with a `links.health`); null until the first fetch is scheduled. */
     healthPoll?: {
         url: string;
+        modelsUrl?: string;
         token: string | undefined;
         failures: number;
         inFlight: boolean;
@@ -465,30 +490,191 @@ function cloneGpuPool(p: HealthGpuPool): HealthGpuPool {
     return { ...p, recommendedDevices: [...p.recommendedDevices] };
 }
 
-function cloneHealth(h: ProducerHealth): ProducerHealth {
+function cloneMoeRoutingTelemetry(m: HealthMoeRoutingTelemetry): HealthMoeRoutingTelemetry {
+    return {
+        ...m,
+        layers: m.layers.map((l) => ({
+            ...l,
+            topExperts: l.topExperts.map((e) => ({ ...e })),
+        })),
+    };
+}
+
+function cloneModelSummary(m: HealthModelSummary): HealthModelSummary {
+    return {
+        id: m.id,
+        backend: m.backend,
+        ...(m.footprint != null
+            ? { footprint: { ram: m.footprint.ram, vram: m.footprint.vram } }
+            : m.footprint !== undefined
+              ? { footprint: m.footprint }
+              : {}),
+        ...(m.resident !== undefined ? { resident: m.resident } : {}),
+        ...(m.contextLength !== undefined ? { contextLength: m.contextLength } : {}),
+        ...(m.configuredCtx !== undefined ? { configuredCtx: m.configuredCtx } : {}),
+        ...(m.fittedCtx !== undefined ? { fittedCtx: m.fittedCtx } : {}),
+        ...(m.promptInjectedToolsReady !== undefined ? { promptInjectedToolsReady: m.promptInjectedToolsReady } : {}),
+        ...(m.toolCallingPosture != null ? { toolCallingPosture: cloneToolCallingPosture(m.toolCallingPosture) } : {}),
+    };
+}
+
+function cloneWarmup(w: NonNullable<ProducerHealth["warmup"]>): NonNullable<ProducerHealth["warmup"]> {
+    return { ...w, targets: [...w.targets] };
+}
+
+function cloneResidency(r: HealthResidency): HealthResidency {
+    return {
+        dynamicKvCapacity: r.dynamicKvCapacity ? { ...r.dynamicKvCapacity } : null,
+    };
+}
+
+function cloneAccelerationStatus(a: RuntimeAccelerationStatus): RuntimeAccelerationStatus {
+    const si = a.sonderInference;
+    return {
+        ...a,
+        prewarm: { ...a.prewarm },
+        scheduler: {
+            ...a.scheduler,
+            w2Crossover2048Pq2: { ...a.scheduler.w2Crossover2048Pq2 },
+            w2Crossover2048Q4: { ...a.scheduler.w2Crossover2048Q4 },
+        },
+        prepacker: { ...a.prepacker },
+        sonderInference: {
+            ...si,
+            w2Repack: si.w2Repack ? { ...si.w2Repack } : null,
+            cplm: si.cplm
+                ? {
+                      ...si.cplm,
+                      lazyTree2: si.cplm.lazyTree2 ? { ...si.cplm.lazyTree2 } : null,
+                  }
+                : null,
+            speculativeDistribution: si.speculativeDistribution ? { ...si.speculativeDistribution } : null,
+            kvHintInspect: si.kvHintInspect ? { ...si.kvHintInspect } : null,
+            w2TierPlan: si.w2TierPlan ? { ...si.w2TierPlan } : null,
+        },
+        poolCapabilities: [...a.poolCapabilities],
+    };
+}
+
+function clonePredictionRepromptStatus(p: PredictionRepromptStatus): PredictionRepromptStatus {
+    return {
+        ...p,
+        prediction: { ...p.prediction },
+        kvPrefixHook: { ...p.kvPrefixHook },
+        repromptHooks: { ...p.repromptHooks },
+        w2Bundle: p.w2Bundle ? { ...p.w2Bundle } : null,
+        kvHintInspect: p.kvHintInspect ? { ...p.kvHintInspect } : null,
+        w2TierPlan: p.w2TierPlan ? { ...p.w2TierPlan } : null,
+    };
+}
+
+export function cloneBackend(b: HealthBackend): HealthBackend {
+    if (!b.runtime) {
+        return { ...b, capabilities: [...b.capabilities] };
+    }
+    const diag = b.runtime.diagnostics;
+    const ctx = b.runtime.context;
+    return {
+        ...b,
+        capabilities: [...b.capabilities],
+        runtime: {
+            ...(diag
+                ? {
+                      diagnostics: {
+                          ...(diag.cplm ? { cplm: { ...diag.cplm } } : {}),
+                          ...(diag.batchPlanner ? { batchPlanner: { ...diag.batchPlanner } } : {}),
+                          ...(diag.fusedQ4CpuMoeSwiglu ? { fusedQ4CpuMoeSwiglu: { ...diag.fusedQ4CpuMoeSwiglu } } : {}),
+                          ...(diag.fusedQ8LmHead ? { fusedQ8LmHead: { ...diag.fusedQ8LmHead } } : {}),
+                          ...(diag.treeDraftVerify ? { treeDraftVerify: { ...diag.treeDraftVerify } } : {}),
+                          ...(diag.w2Repack ? { w2Repack: { ...diag.w2Repack } } : {}),
+                          ...(diag.prefixCoalescer ? { prefixCoalescer: { ...diag.prefixCoalescer } } : {}),
+                          ...(diag.swaRollback ? { swaRollback: { ...diag.swaRollback } } : {}),
+                          ...(diag.moeRoutingTelemetry ? { moeRoutingTelemetry: cloneMoeRoutingTelemetry(diag.moeRoutingTelemetry) } : {}),
+                          ...(diag.preemption ? { preemption: { ...diag.preemption } } : {}),
+                          ...(diag.suffixCost ? { suffixCost: { ...diag.suffixCost } } : {}),
+                          ...(diag.concurrentSpecCostGate
+                              ? { concurrentSpecCostGate: { ...diag.concurrentSpecCostGate } }
+                              : {}),
+                          ...(diag.kvRotation ? { kvRotation: { ...diag.kvRotation } } : {}),
+                          ...(diag.lastPrefixCheckpointEvent
+                              ? {
+                                    lastPrefixCheckpointEvent: {
+                                        ...diag.lastPrefixCheckpointEvent,
+                                        fields: { ...diag.lastPrefixCheckpointEvent.fields },
+                                    },
+                                }
+                              : {}),
+                          ...(diag.speculativeDistribution ? { speculativeDistribution: { ...diag.speculativeDistribution } } : {}),
+                          ...(diag.lazyTree2 ? { lazyTree2: { ...diag.lazyTree2 } } : {}),
+                      },
+                  }
+                : {}),
+            ...(ctx ? { context: { ...ctx } } : {}),
+        },
+    };
+}
+
+export function cloneHealth(h: ProducerHealth): ProducerHealth {
     return {
         ...(h.instanceId !== undefined ? { instanceId: h.instanceId } : {}),
-        backends: h.backends.map((b) => ({ ...b, capabilities: [...b.capabilities] })),
-        models: h.models.map((m) => ({ ...m })),
+        backends: h.backends.map(cloneBackend),
+        models: h.models.map(cloneModelSummary),
         telemetryLevel: h.telemetryLevel,
         ...(h.scheduler !== undefined
-            ? { scheduler: { ...h.scheduler, kv: h.scheduler.kv ? { ...h.scheduler.kv } : null, counters: h.scheduler.counters ? { values: new Map(h.scheduler.counters.values), preemptions: new Map(h.scheduler.counters.preemptions) } : null } }
+            ? {
+                  scheduler: {
+                      ...h.scheduler,
+                      kv: h.scheduler.kv ? { ...h.scheduler.kv } : null,
+                      counters: h.scheduler.counters
+                          ? {
+                                values: new Map(h.scheduler.counters.values),
+                                preemptions: new Map(h.scheduler.counters.preemptions),
+                            }
+                          : null,
+                  },
+              }
             : {}),
         ...(h.receivedAtMs !== undefined ? { receivedAtMs: h.receivedAtMs } : {}),
         ...(h.gpus !== undefined ? { gpus: h.gpus.map(cloneGpu) } : {}),
         ...(h.gpuPool !== undefined ? { gpuPool: h.gpuPool ? cloneGpuPool(h.gpuPool) : null } : {}),
         ...(h.combinedGpuVramMib !== undefined ? { combinedGpuVramMib: h.combinedGpuVramMib } : {}),
+        ...(h.warmup !== undefined ? { warmup: cloneWarmup(h.warmup) } : {}),
+        ...(h.residency !== undefined ? { residency: cloneResidency(h.residency) } : {}),
+        ...(h.devicePolicy !== undefined ? { devicePolicy: h.devicePolicy } : {}),
+        ...(h.taskScheduleSummary !== undefined ? { taskScheduleSummary: { ...h.taskScheduleSummary } } : {}),
+        ...(h.igpuSchedulePlan !== undefined ? { igpuSchedulePlan: { ...h.igpuSchedulePlan } } : {}),
+        ...(h.deviceHealth !== undefined ? { deviceHealth: { ...h.deviceHealth } } : {}),
+        ...(h.accelerationStatus !== undefined ? { accelerationStatus: cloneAccelerationStatus(h.accelerationStatus) } : {}),
+        ...(h.predictionRepromptStatus !== undefined ? { predictionRepromptStatus: clonePredictionRepromptStatus(h.predictionRepromptStatus) } : {}),
+        ...(h.kvHintInspect !== undefined ? { kvHintInspect: { ...h.kvHintInspect } } : {}),
+        ...(h.w2TierPlan !== undefined ? { w2TierPlan: { ...h.w2TierPlan } } : {}),
+        ...(h.fusedQ8LmHead !== undefined ? { fusedQ8LmHead: { ...h.fusedQ8LmHead } } : {}),
+        ...(h.treeDraftVerify !== undefined ? { treeDraftVerify: { ...h.treeDraftVerify } } : {}),
+        ...(h.prefixCoalescer !== undefined ? { prefixCoalescer: { ...h.prefixCoalescer } } : {}),
     };
 }
 
-function cloneNode(n: ProducerNode): ProducerNode {
+export function cloneNode(n: ProducerNode): ProducerNode {
     return {
         ...n,
         gpus: n.gpus.map(cloneGpu),
         gpuPool: n.gpuPool ? cloneGpuPool(n.gpuPool) : null,
         capabilities: { ...n.capabilities },
-        backends: n.backends.map((b) => ({ ...b, capabilities: [...b.capabilities] })),
-        models: n.models.map((m) => ({ ...m })),
+        backends: n.backends.map(cloneBackend),
+        models: n.models.map(cloneModelSummary),
+        ...(n.warmup !== undefined ? { warmup: cloneWarmup(n.warmup) } : {}),
+        ...(n.residency !== undefined ? { residency: cloneResidency(n.residency) } : {}),
+        ...(n.devicePolicy !== undefined ? { devicePolicy: n.devicePolicy } : {}),
+        ...(n.taskScheduleSummary !== undefined ? { taskScheduleSummary: { ...n.taskScheduleSummary } } : {}),
+        ...(n.igpuSchedulePlan !== undefined ? { igpuSchedulePlan: { ...n.igpuSchedulePlan } } : {}),
+        ...(n.deviceHealth !== undefined ? { deviceHealth: { ...n.deviceHealth } } : {}),
+        ...(n.accelerationStatus !== undefined ? { accelerationStatus: cloneAccelerationStatus(n.accelerationStatus) } : {}),
+        ...(n.predictionRepromptStatus !== undefined ? { predictionRepromptStatus: clonePredictionRepromptStatus(n.predictionRepromptStatus) } : {}),
+        ...(n.kvHintInspect !== undefined ? { kvHintInspect: { ...n.kvHintInspect } } : {}),
+        ...(n.w2TierPlan !== undefined ? { w2TierPlan: { ...n.w2TierPlan } } : {}),
+        ...(n.fusedQ8LmHead !== undefined ? { fusedQ8LmHead: { ...n.fusedQ8LmHead } } : {}),
+        ...(n.treeDraftVerify !== undefined ? { treeDraftVerify: { ...n.treeDraftVerify } } : {}),
+        ...(n.prefixCoalescer !== undefined ? { prefixCoalescer: { ...n.prefixCoalescer } } : {}),
     };
 }
 
@@ -517,6 +703,7 @@ function snapshot(entry: Entry): ProducerConnection {
         identity: connection.identity ? { ...connection.identity } : null,
         health: connection.health ? frozenChild(entry, "health", connection.health, cloneHealth) : null,
         ...(connection.node !== undefined ? { node: connection.node ? frozenChild(entry, "node", connection.node, cloneNode) : null } : {}),
+        ...(connection.lastCursorDiagnostic !== undefined ? { lastCursorDiagnostic: connection.lastCursorDiagnostic } : {}),
         status: { ...connection.status },
     };
 }
@@ -570,12 +757,151 @@ export class LiveConnectionManager {
     private readonly store: SessionStore;
     private readonly options: LiveConnectionManagerOptions;
     private readonly entries = new Map<string, Entry>();
+    private readonly pendingRemovals = new Set<Promise<void>>();
+    private readonly stoppingClients = new Set<LiveIngestClient>();
     private readonly listeners = new Set<(connections: readonly ProducerConnection[]) => void>();
+    private coalescedSink: CoalescedLiveSinkHandle | null = null;
+    private readonly mountedPanels = new Map<number, (now: number) => void>();
     private counter = 0;
 
     constructor(store: SessionStore, options: LiveConnectionManagerOptions = {}) {
         this.store = store;
         this.options = options;
+    }
+
+    /** Active frame coalescer when `coalesceFrames` is enabled, or null in direct-append mode. */
+    get frameCoalescer(): CoalescedLiveSinkHandle["coalescer"] | null {
+        return this.coalescedSink?.coalescer ?? null;
+    }
+
+    /**
+     * Reads a non-scheduling diagnostics snapshot from the owned frame coalescer,
+     * decoding `currentPaintMask` against mounted subsystem panel bits alongside
+     * pending event count and frame generation.
+     */
+    coalescerDiagnostics(): {
+        paintMask: number;
+        mountedMask: number;
+        dirtyPanels: string[];
+        pendingCount: number;
+        generation: number;
+    } | null {
+        const coalescer = this.frameCoalescer;
+        if (coalescer === null) {
+            return null;
+        }
+        let mountedMask = 0;
+        for (const bit of this.mountedPanels.keys()) {
+            mountedMask |= bit & DIRTY_ALL;
+        }
+        const paintMask = coalescer.currentPaintMask & mountedMask;
+        return {
+            paintMask,
+            mountedMask,
+            dirtyPanels: decodeDirtyPaintMask(paintMask),
+            pendingCount: coalescer.pendingCount,
+            generation: coalescer.generation,
+        };
+    }
+
+    /** Registers a live panel repaint callback for one dirty-subsystem bit. */
+    mountPanel(bit: number, paint: (now: number) => void): void {
+        this.mountedPanels.set(bit, paint);
+        this.coalescedSink?.mountPanel(bit, paint);
+    }
+
+    /** Unregisters a live panel repaint callback and clears its dirty/pause/failure state. */
+    unmountPanel(bit: number): void {
+        this.mountedPanels.delete(bit);
+        this.coalescedSink?.unmountPanel(bit);
+    }
+
+    /** Drains every owned client's buffer synchronously, then flushes queued coalesced live events into `store`. */
+    flushBeforeRead(): void {
+        for (const entry of this.entries.values()) {
+            entry.client?.drainBufferedSync();
+        }
+        this.coalescedSink?.flushBeforeRead();
+    }
+
+    /** Awaits every owned (and stopping) client's in-flight/buffered flush, then flushes the shared coalescer into `store`. */
+    async flushBeforeReadAsync(): Promise<void> {
+        const clients: LiveIngestClient[] = [];
+        for (const entry of this.entries.values()) {
+            if (entry.client !== null) {
+                clients.push(entry.client);
+            }
+        }
+        for (const client of this.stoppingClients) {
+            clients.push(client);
+        }
+        try {
+            await Promise.allSettled(clients.map((client) => client.flush()));
+        } finally {
+            this.coalescedSink?.flushBeforeRead();
+        }
+    }
+
+    private ensureCoalescedSink(): CoalescedLiveSinkHandle | null {
+        if (!this.options.coalesceFrames) {
+            return null;
+        }
+        if (this.coalescedSink !== null) {
+            if (this.coalescedSink.coalescer.generation !== this.store.generation) {
+                this.coalescedSink.resetGeneration(this.store.generation);
+            }
+            return this.coalescedSink;
+        }
+        const handle = createCoalescedLiveSink(this.store, {
+            generation: () => this.store.generation,
+            onAppend: (store) => this.options.onAppend?.(store),
+            requestFrame: this.options.requestFrame,
+            cancelFrame: this.options.cancelFrame,
+            onCritical: this.options.onCritical,
+            maxBatch: this.options.maxBatch,
+            maxPendingBytes: this.options.maxPendingBytes,
+        });
+        for (const [bit, paint] of this.mountedPanels) {
+            handle.mountPanel(bit, paint);
+        }
+        this.coalescedSink = handle;
+        return handle;
+    }
+
+    private closeCoalescedSink(): void {
+        if (this.coalescedSink === null) {
+            return;
+        }
+        const sink = this.coalescedSink;
+        this.coalescedSink = null;
+        for (const bit of this.mountedPanels.keys()) {
+            sink.unmountPanel(bit);
+        }
+        sink.close();
+    }
+
+    private isOwnedActive(entry: Entry): boolean {
+        return !entry.removed && this.entries.get(entry.connection.id) === entry;
+    }
+
+    /** True while any removed producer is still flushing and shutting down its client. */
+    hasPendingShutdowns(): boolean {
+        return this.pendingRemovals.size > 0;
+    }
+
+    /** Re-binds active, non-removed live producers to the store's current generation (e.g. `resetKeepLive`). */
+    rebindLiveGeneration(): void {
+        if (this.store.source !== "live") {
+            return;
+        }
+        const gen = this.store.generation;
+        this.coalescedSink?.resetGeneration(gen);
+        for (const entry of this.entries.values()) {
+            if (this.isOwnedActive(entry)) {
+                entry.storeGeneration = gen;
+                entry.client?.rebindSinkGeneration();
+            }
+        }
     }
 
     /**
@@ -652,6 +978,9 @@ export class LiveConnectionManager {
         const connectPromise = (async () => {
             try {
                 await Promise.all(removals);
+                if (!this.isOwnedActive(entry)) {
+                    return;
+                }
                 await this.connect(entry, input, token);
             } catch (error) {
                 this.fail(entry, `unexpected error: ${(error as Error)?.message ?? String(error)}`);
@@ -683,23 +1012,66 @@ export class LiveConnectionManager {
         entry.unsubscribe = null;
         const client = entry.client;
         entry.client = null;
-        this.entries.delete(id);
-        if (client) {
-            await client.stop();
-            // The status listener was detached before stop(), so take the post-flush status from the client.
-            entry.connection.status = client.status;
+        if (client !== null) {
+            this.stoppingClients.add(client);
         }
-        this.updateSourceLabel();
-        this.notify();
-        return snapshot(entry);
+        this.entries.delete(id);
+        const shutdown = (async () => {
+            try {
+                if (client) {
+                    await client.stop();
+                    this.flushBeforeRead();
+                    // The status listener was detached before stop(), so take the post-flush status from the client.
+                    entry.connection.status = client.status;
+                    entry.connection.lastCursorDiagnostic = client.lastCursorDiagnostic;
+                } else {
+                    entry.connection.status = { ...entry.connection.status, state: "closed", retryInMs: null };
+                }
+            } finally {
+                if (client !== null) {
+                    this.stoppingClients.delete(client);
+                }
+                try {
+                    if (this.entries.size === 0) {
+                        this.closeCoalescedSink();
+                    }
+                } finally {
+                    this.updateSourceLabel();
+                    this.notify();
+                }
+            }
+            return snapshot(entry);
+        })();
+        const settled = shutdown.then(
+            () => undefined,
+            () => undefined,
+        );
+        this.pendingRemovals.add(settled);
+        void settled.finally(() => {
+            this.pendingRemovals.delete(settled);
+        });
+        return shutdown;
     }
 
     async disconnectAll(): Promise<void> {
-        await Promise.all([...this.entries.keys()].map((id) => this.remove(id)));
+        const results = await Promise.allSettled([...this.entries.keys()].map((id) => this.remove(id)));
+        while (this.pendingRemovals.size > 0) {
+            await Promise.all([...this.pendingRemovals]);
+        }
+        this.closeCoalescedSink();
+        const rejected = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+        if (rejected) {
+            throw rejected.reason;
+        }
     }
 
     list(): ProducerConnection[] {
         return [...this.entries.values()].map((e) => cachedSnapshot(e));
+    }
+
+    /** URLs of currently active connections that count as connected (neither failed nor closed). */
+    connectedProducerUrls(): string[] {
+        return connectedProducerUrls(this.list());
     }
 
     /** Subscribes to connection changes; the listener is called immediately. */
@@ -714,6 +1086,9 @@ export class LiveConnectionManager {
     // --- internals ------------------------------------------------------------
 
     private async connect(entry: Entry, input: ProducerEndpointInput, token: string | undefined): Promise<void> {
+        if (!this.isOwnedActive(entry)) {
+            return;
+        }
         const problem = token !== undefined ? tokenProblem(token) : null;
         if (problem !== null) {
             this.fail(entry, problem);
@@ -743,7 +1118,7 @@ export class LiveConnectionManager {
             if (retry.abort === abort) {
                 retry.abort = null;
             }
-            if (entry.removed) {
+            if (!this.isOwnedActive(entry)) {
                 return;
             }
             if (!fetched.ok || !fetched.discovery) {
@@ -763,7 +1138,7 @@ export class LiveConnectionManager {
                     this.notify();
                     retry.timer = setTimeout(() => {
                         retry.timer = null;
-                        if (!entry.removed) {
+                        if (this.isOwnedActive(entry)) {
                             void this.connect(entry, input, token).catch((error) => {
                                 this.fail(entry, `unexpected error: ${(error as Error)?.message ?? String(error)}`);
                             });
@@ -785,7 +1160,13 @@ export class LiveConnectionManager {
             };
             entry.connection.discovery = fetched.discovery;
             entry.connection.identity = identityFromDiscovery(fetched.discovery);
-            void this.loadHealth(entry, classified.discoveryUrl!, fetched.discovery.links?.health, token);
+            void this.loadHealth(
+                entry,
+                classified.discoveryUrl!,
+                fetched.discovery.links?.health,
+                token,
+                fetched.discovery.links?.models,
+            );
             void this.loadNode(entry, classified.discoveryUrl!, fetched.discovery.links?.node, token);
             const selected = selectStream(fetched.discovery, classified.discoveryUrl!, {
                 transport: input.transport,
@@ -799,6 +1180,9 @@ export class LiveConnectionManager {
             streamUrl = selected.url;
             transport = selected.transport;
         }
+        if (!this.isOwnedActive(entry)) {
+            return;
+        }
         entry.connection.streamUrl = streamUrl;
         // Same checks the client applies in start(), made here so that a
         // refused stream fails before the store is touched.
@@ -811,6 +1195,15 @@ export class LiveConnectionManager {
             this.fail(entry, TOKEN_REFUSED_WS);
             return;
         }
+        if (!this.isOwnedActive(entry)) {
+            return;
+        }
+
+        // Only now, with the stream validated and entry still owned & active,
+        // does a non-live store give way to the live session and bind its generation.
+        this.ensureLiveStore(streamUrl);
+        entry.storeGeneration = this.store.generation;
+        const coalesced = this.ensureCoalescedSink();
 
         const client = new LiveIngestClient({
             url: streamUrl,
@@ -823,17 +1216,36 @@ export class LiveConnectionManager {
             webSocketFactory: this.options.webSocketFactory,
             sink: {
                 append: (events) => {
+                    if (this.store.source !== "live" || this.store.generation !== entry.storeGeneration) {
+                        return;
+                    }
+                    if (this.isOwnedActive(entry)) {
+                        this.observeIdentity(entry, events);
+                    }
+                    if (coalesced !== null) {
+                        coalesced.enqueueEvents(events, entry.storeGeneration);
+                        return;
+                    }
                     this.store.append(events);
-                    this.observeIdentity(entry, events);
                     this.options.onAppend?.(this.store);
                 },
-                addRejected: (lines) => this.store.addRejected(lines),
+                addRejected: (lines) => {
+                    if (this.store.source !== "live" || this.store.generation !== entry.storeGeneration) {
+                        return;
+                    }
+                    if (coalesced !== null) {
+                        coalesced.addRejected(lines, entry.storeGeneration);
+                        return;
+                    }
+                    this.store.addRejected(lines);
+                },
             },
         });
         entry.client = client;
+        entry.connection.lastCursorDiagnostic = null;
         let prevState: string = "idle";
-        entry.unsubscribe = client.subscribe((status) => {
-            if (!entry.removed) {
+        const handleStatus = (status: import("./client").LiveIngestStatus): void => {
+            if (this.isOwnedActive(entry) && entry.client === client) {
                 if (status.state === "failed" || status.state === "closed") {
                     this.stopHealthPoll(entry, true);
                     entry.nodeRefresh = undefined;
@@ -855,13 +1267,21 @@ export class LiveConnectionManager {
                 }
                 prevState = status.state;
                 entry.connection.status = status;
+                entry.connection.lastCursorDiagnostic = client.lastCursorDiagnostic;
                 this.notify();
             }
-        });
-        // Only now, with the stream about to open, does a non-live store (a
-        // loaded recording or fixture) give way to the live session: a failed
-        // or refused add() leaves whatever the viewer had loaded untouched.
-        this.ensureLiveStore(streamUrl);
+        };
+        entry.unsubscribe = client.subscribe(
+            coalesced !== null
+                ? coalesced.wrapOnStatus(handleStatus, () => entry.storeGeneration ?? this.store.generation)
+                : handleStatus,
+        );
+        if (!this.isOwnedActive(entry)) {
+            entry.unsubscribe?.();
+            entry.unsubscribe = null;
+            entry.client = null;
+            return;
+        }
         this.updateSourceLabel();
         client.start();
     }
@@ -884,13 +1304,31 @@ export class LiveConnectionManager {
         }
     }
 
-    /** Fetches the optional health document; failures are silent (in-stream backend.registered still works). */
-    private async loadHealth(entry: Entry, discoveryUrl: string, link: unknown, token: string | undefined): Promise<void> {
+    /** Fetches the optional health document (and optional same-origin `/v1/models` catalog); failures are silent. */
+    private async loadHealth(
+        entry: Entry,
+        discoveryUrl: string,
+        link: unknown,
+        token: string | undefined,
+        modelsLink?: unknown,
+    ): Promise<void> {
         const url = healthUrl(discoveryUrl, link);
         if (url === null) {
             return;
         }
-        entry.healthPoll = { url, token, failures: 0, inFlight: false, timer: null, expiryTimer: null, decided: false, lastRedecideAt: null, lastKey: "" };
+        const resolvedModelsUrl = modelsUrl(discoveryUrl, modelsLink);
+        entry.healthPoll = {
+            url,
+            ...(resolvedModelsUrl !== null ? { modelsUrl: resolvedModelsUrl } : {}),
+            token,
+            failures: 0,
+            inFlight: false,
+            timer: null,
+            expiryTimer: null,
+            decided: false,
+            lastRedecideAt: null,
+            lastKey: "",
+        };
         await this.pollHealth(entry);
     }
 
@@ -906,8 +1344,16 @@ export class LiveConnectionManager {
         poll.inFlight = true;
         poll.timer = null;
         let health: ProducerHealth | null;
+        const fetchOpts = { token: poll.token, fetch: this.options.fetch, timeoutMs: this.options.discoveryTimeoutMs };
         try {
-            health = await fetchProducerHealth(poll.url, { token: poll.token, fetch: this.options.fetch, timeoutMs: this.options.discoveryTimeoutMs });
+            const [fetchedHealth, catalogModels] = await Promise.all([
+                fetchProducerHealth(poll.url, fetchOpts),
+                poll.modelsUrl ? fetchProducerModels(poll.modelsUrl, fetchOpts) : Promise.resolve(null),
+            ]);
+            health = fetchedHealth;
+            if (health !== null && catalogModels !== null && catalogModels.length > 0) {
+                health.models = mergeModelsCatalog(health.models, catalogModels);
+            }
         } finally {
             poll.inFlight = false;
         }
@@ -939,6 +1385,24 @@ export class LiveConnectionManager {
                     void this.refreshNode(entry);
                 }
             }
+            if (poll.expiryTimer) {
+                clearTimeout(poll.expiryTimer);
+            }
+            const snapshotMaxAgeMs =
+                this.options.discoveryTimeoutMs === undefined || this.options.discoveryTimeoutMs === HEALTH_TIMEOUT_MS
+                    ? HEALTH_SNAPSHOT_MAX_AGE_MS
+                    : healthSnapshotMaxAgeMs(this.options.discoveryTimeoutMs);
+            poll.expiryTimer = setTimeout(() => {
+                poll.expiryTimer = null;
+                if (!this.isOwnedActive(entry) || entry.healthPoll !== poll) {
+                    return;
+                }
+                if (entry.connection.healthFresh === true) {
+                    entry.connection.healthFresh = false;
+                    this.notify();
+                }
+            }, snapshotMaxAgeMs);
+            (poll.expiryTimer as { unref?: () => void }).unref?.();
             if (repoll) {
                 void this.pollHealth(entry);
                 return;
@@ -949,14 +1413,6 @@ export class LiveConnectionManager {
                     return; // older server: no scheduler block, so no re-polling
                 }
             }
-            if (poll.expiryTimer) {
-                clearTimeout(poll.expiryTimer);
-            }
-            poll.expiryTimer = setTimeout(() => {
-                entry.connection.healthFresh = false;
-                this.notify();
-            }, healthSnapshotMaxAgeMs(this.options.discoveryTimeoutMs));
-            (poll.expiryTimer as { unref?: () => void }).unref?.();
         } else {
             if (!healthMismatch) {
                 poll.failures += 1;
@@ -988,6 +1444,7 @@ export class LiveConnectionManager {
             return;
         }
         nr.inFlight = true;
+        const requestInstance = entry.connection.identity?.instance_id ?? null;
         let node: ProducerNode | null;
         try {
             node = await fetchProducerNode(nr.url, { token: nr.token, fetch: this.options.fetch, timeoutMs: this.options.discoveryTimeoutMs });
@@ -1002,7 +1459,7 @@ export class LiveConnectionManager {
         const currentInst = entry.connection.identity?.instance_id ?? null;
         const nodeMismatch =
             node !== null && node.instanceId != null && currentInst !== null && node.instanceId !== currentInst;
-        if (node !== null && !nodeMismatch) {
+        if (currentInst === requestInstance && node !== null && !nodeMismatch) {
             nr.pollsSinceRefresh = 0;
             entry.connection.node = node;
             this.notify();

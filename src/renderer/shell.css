@@ -5,7 +5,7 @@
 
 /* ---------------------------------------------------------------- app bar */
 
-/* One row at 1440 and wider: brand, Sources, status group, spacer, actions.
+/* One row at 1360 and wider: brand, Sources, status group, spacer, actions.
    Flat surface: no gradient, no shadow, one hairline. */
 #shell .topbar {
     position: relative;
@@ -79,24 +79,22 @@
     flex: none;
 }
 
-/* The source badge sits in a slot with a large shrink factor (100), so it
-   gives up width much faster than the capture badge when the row is full.
-   Both shrink together, but neither below a floor (--pill-min, 86 px: 60 px
-   of text inside the 2 x --space-5 padding and the 2 px border). Without a
-   floor, measured with Linux fonts (the CI fallback is wider than Inter or
-   Segoe) in the one-row bar at 1440 px, the source pill ended at its padding
-   box (content width 0, a clipped fragment of text and no ellipsis) when
-   partly connected. The floor binds because the room exists: the chip, the
-   synthetic marker and the mode badge are 148 + 140 + 74 px, the two floors
-   86 + 86, gaps 24, so 558 px of the 574 the group gets at 1440. Where that
-   is still tight (1440 to 1519 px), the capture badge drops its "text
-   capture: " prefix visually (statusChrome.ts keeps it for assistive
-   technology and in the title), so the policy value shows, not the label;
-   SYNTHETIC DATA drops "DATA" and the actions pack closer (rule below).
-   Below 1440 px the group has a row of its own (media query below). */
+/* The source badge sits in a slot with a balanced 2:1 shrink factor against
+   the capture badge, so neither pill crushes the other to a stub when one label
+   is long. Both shrink together, and neither below a floor (--pill-min, 86 px:
+   60 px of text inside the 2 x --space-5 padding and the 2 px border). Without
+   a floor, measured with wider Linux fallback fonts (CI sans-serif is wider
+   than Inter or Segoe), the source and capture pills squeezed to their 26 px
+   padding box (content width 0, a clipped 1-2 char fragment) at 1360-1440 px
+   with two producers. Where the one-row bar is tight (1360 to 1599 px, where
+   h1 is already sr-only), the capture badge drops its "text capture: " prefix
+   visually (statusChrome.ts keeps it for assistive technology and in the
+   title), SYNTHETIC DATA drops "DATA", and the controls pack closer so 1360 px
+   with two producers stays on one row with readable pills. Below 1360 px the
+   status group wraps cleanly to its own row (media query below). */
 #shell .source-slot {
     display: flex;
-    flex: 0 100 auto;
+    flex: 0 2 auto;
     min-width: var(--pill-min);
     max-width: max-content;
     overflow: visible;
@@ -109,30 +107,8 @@
 }
 
 #shell #capture-badge {
+    flex: 0 1 auto;
     min-width: var(--pill-min);
-}
-
-/* One-row bar, tight (the worst case is partly connected with a synthetic producer: the
-   chip is 214 px and SYNTHETIC DATA 140): the capture prefix and the word DATA are clipped
-   away, not removed (the declarations of .sr-only), and the actions pack a little closer. */
-@media (min-width: 1440px) and (max-width: 1519px) {
-    #shell .actions {
-        gap: var(--space-2);
-    }
-
-    #shell .actions button,
-    #shell .actions .button-like {
-        padding-inline: var(--space-4);
-    }
-
-    #shell #capture-badge .badge-prefix,
-    #shell #synthetic-badge .badge-prefix {
-        position: absolute;
-        width: 1px;
-        height: 1px;
-        overflow: hidden;
-        clip: rect(0 0 0 0);
-    }
 }
 
 /* Text is being captured: the badge says so in words; the tone repeats it. */
@@ -150,10 +126,48 @@
     margin-left: auto;
 }
 
-/* Below 1440 px, and in the desktop shell (which adds a Recent menu), the
+/* One-row bar, compact band (1360 to 1599 px, including 1360 px with two active producers
+   under wider Linux fonts): the capture prefix and the word DATA are clipped away visually
+   (.sr-only, kept in textContent and title), and the controls pack slightly closer so both
+   source and capture pills stay >= --pill-min on a single row without second-row wrapping.
+   Declared after base #shell .actions so gap: var(--space-2) (4 px) wins in cascade order. */
+@media (min-width: 1360px) and (max-width: 1599px) {
+    #shell .topbar {
+        padding-inline: var(--space-4);
+        column-gap: var(--space-2);
+    }
+
+    #shell #sidebar-toggle {
+        padding-inline: var(--space-3);
+    }
+
+    #shell .badges {
+        gap: var(--space-1) var(--space-2);
+    }
+
+    #shell .actions {
+        gap: var(--space-2);
+    }
+
+    #shell .actions button,
+    #shell .actions .button-like {
+        padding-inline: var(--space-3);
+    }
+
+    #shell #capture-badge .badge-prefix,
+    #shell #synthetic-badge .badge-prefix {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip: rect(0 0 0 0);
+    }
+}
+
+/* Below 1360 px, and in the desktop shell (which adds a Recent menu), the
    status group is a second row under the brand and the actions. The two rows
    are packed tighter than the single one, so the bar stays under 68 px. */
-@media (max-width: 1439px) {
+@media (max-width: 1359px) {
     #shell .topbar {
         padding-block: var(--space-2);
         row-gap: var(--space-1);
@@ -237,24 +251,43 @@
 
 /* ---------------------------------------------------------------- view bar */
 
-/* One row above the dock: the tab rail takes the width and scrolls inside
-   itself (views.css); the Metrics toggle keeps its place at the end, outside
-   the tablist. The bands of #analysis (view bar, dock, metric strip, split)
-   are 8 px apart (.analysis gap, styles.css). */
+/* One row above the dock: the tab rail takes column 1 and scrolls inside
+   itself (views.css); the Metrics toggle keeps its place in column 2, outside
+   the tablist. .view-bar::before sits in column 1 behind .tabs and paints the
+   structural rail surface and 1 px border unmasked, so the edge scroll-fade
+   mask on .tabs[data-fade-*] fades only the scrolling tab buttons and never
+   washes out the rail's structural bottom/outer border. */
 #analysis .view-bar {
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
     gap: var(--space-3);
     flex: none;
     min-width: 0;
 }
 
-#analysis .view-bar .tabs {
-    flex: 1 1 auto;
+#analysis .view-bar::before {
+    content: "";
+    grid-area: 1 / 1;
+    align-self: stretch;
+    justify-self: stretch;
+    pointer-events: none;
+    background: color-mix(in srgb, var(--color-surface) 82%, var(--color-background));
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-lg);
+    box-shadow: inset 0 1px 3px color-mix(in srgb, var(--neutral-n900) 20%, transparent);
+}
+
+#analysis .view-bar > .tabs {
+    grid-area: 1 / 1;
     min-width: 0;
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
 }
 
 #analysis #metrics-toggle {
+    grid-area: 1 / 2;
     flex: none;
 }
 

@@ -12,7 +12,7 @@ import { FocusRow } from "../focus/focusRow";
 import { FOCUS_CLEARED, focusWords, otherInstanceNote, type FocusWords } from "../focus/words";
 import type { ObservatoryEvent } from "../protocol/events";
 import { h } from "../renderer/dom";
-import { derivePipeline } from "./derive";
+import { derivePipelineAt } from "./derive";
 import { requestLabelsAt } from "./labels";
 import type { HealthBackend, HealthScheduler, PipelineCore, PipelineModel, TokenRidgeRow } from "./model";
 import {
@@ -93,8 +93,16 @@ export interface Inference3DInput {
     relativeTime(ns: number): string;
 }
 
+export interface InferenceGraphicsStatus {
+    webgl: boolean;
+    webglVersion: 1 | 2 | null;
+    contextLost: boolean;
+    label: string;
+}
+
 export interface Inference3DTestHook {
     webgl: boolean;
+    graphicsStatus(): InferenceGraphicsStatus;
     animating(): boolean;
     reducedMotion(): boolean;
     entities(): { id: string; kind: string; label: string }[];
@@ -212,8 +220,10 @@ export class Inference3DPanel {
     private ridgeEntities: { rows: readonly TokenRidgeRow[]; entities: Map<string, EntityRow> } | null = null;
     private readonly summary: HTMLElement;
     private readonly motionNote: HTMLElement;
+    private readonly graphicsStatusEl: HTMLElement;
     private scene: InferenceScene | null = null;
     private readonly webgl: boolean;
+    private webglVersionValue: 1 | 2 | null = null;
     private model: PipelineModel | null = null;
     /** The last input's visible events, to label the requests of the ridge rows a selection brings up. */
     private visible: readonly ObservatoryEvent[] = [];
@@ -268,6 +278,7 @@ export class Inference3DPanel {
         this.ridge = createTokenRidgeSection();
         this.summary = h("p", { id: "i3d-summary", class: "muted small i3d-summary" });
         this.motionNote = h("span", { class: "i3d-motion muted small" });
+        this.graphicsStatusEl = h("span", { class: "i3d-graphics-status muted small", role: "status", "data-testid": "i3d-graphics-status" });
         this.motion = window.matchMedia?.("(prefers-reduced-motion: reduce)") ?? null;
 
         const cameraButtons = createCameraControls((action) => {
@@ -297,6 +308,7 @@ export class Inference3DPanel {
                 { class: "i3d-head" },
                 h("h2", { id: "i3d-title", text: "3D Inference" }),
                 h("p", { class: "muted small i3d-lede", text: "Requests moving through the pipeline the producers report, at the replay cursor." }),
+                this.graphicsStatusEl,
                 this.motionNote,
             ),
             h(
@@ -355,14 +367,24 @@ export class Inference3DPanel {
         const renderer = createRenderer(this.canvas);
         this.webgl = renderer !== null;
         if (renderer) {
-            this.scene = new InferenceScene(renderer, this.readThemePalette(), {
-                reducedMotion: this.reducedMotion(),
-                onPick: (id) => this.select(id),
-                onFrame: (labels) => this.placeLabels(labels),
-                onContextLost: () => this.showFallback(true),
-                onContextRestored: () => this.showFallback(false),
-            });
+            try {
+                this.scene = new InferenceScene(renderer, this.readThemePalette(), {
+                    reducedMotion: this.reducedMotion(),
+                    onPick: (id) => this.select(id),
+                    onFrame: (labels) => this.placeLabels(labels),
+                    onContextLost: () => this.showFallback(true),
+                    onContextRestored: () => this.showFallback(false),
+                });
+                const rawVersion = this.scene.webglVersion;
+                this.webglVersionValue = rawVersion === 2 ? 2 : rawVersion === 1 ? 1 : null;
+            } catch {
+                this.scene = null;
+                this.webglVersionValue = null;
+                this.canvas.hidden = true;
+                this.fallback.hidden = false;
+            }
         } else {
+            this.webglVersionValue = null;
             this.canvas.hidden = true;
             this.fallback.hidden = false;
         }
@@ -370,8 +392,10 @@ export class Inference3DPanel {
         document.addEventListener("visibilitychange", this.onVisibilityChange);
         window.addEventListener("resize", this.onWindowResize);
         this.renderMotionNote();
+        this.renderGraphicsStatus();
         window.__observatory3d = {
             webgl: this.webgl,
+            graphicsStatus: () => this.graphicsStatusModel(),
             animating: () => this.scene?.animating ?? false,
             reducedMotion: () => this.reducedMotion(),
             entities: () => [...this.listedRows().values()].map((r) => ({ id: r.id, kind: r.kind, label: r.label })),
@@ -523,6 +547,25 @@ export class Inference3DPanel {
         return redrawn;
     }
 
+    private graphicsStatusModel(): InferenceGraphicsStatus {
+        const version = this.scene !== null ? this.webglVersionValue : null;
+        const base = version === 2 ? "WebGL2" : version === 1 ? "WebGL1" : "2D fallback";
+        const label = this.contextLost && version !== null ? `${base} (context lost)` : base;
+        return {
+            webgl: this.webgl && this.scene !== null,
+            webglVersion: version,
+            contextLost: this.contextLost,
+            label,
+        };
+    }
+
+    private renderGraphicsStatus(): void {
+        const status = this.graphicsStatusModel();
+        this.graphicsStatusEl.textContent = status.label;
+        this.graphicsStatusEl.dataset.webglVersion = status.webglVersion !== null ? String(status.webglVersion) : "none";
+        this.graphicsStatusEl.dataset.contextLost = status.contextLost ? "true" : "false";
+    }
+
     private renderMotionNote(): void {
         this.motionNote.textContent = !this.webgl ? "" : this.reducedMotion() ? "Motion paused (reduced motion): pulses are shown as brightness." : "";
     }
@@ -549,6 +592,7 @@ export class Inference3DPanel {
         }
         // Without the canvas no view of the token alternatives is shown; with it back, the view chosen before is.
         this.contextLost = lost;
+        this.renderGraphicsStatus();
         this.applyRidge();
         // Nor is the linked plane outlined, so the legend does not explain an outline.
         this.showFocus(true);
@@ -669,7 +713,7 @@ export class Inference3DPanel {
 
     private render(input: Inference3DInput): void {
         this.indexEvents(input.all);
-        const model = derivePipeline(input.visible, { nowNs: input.nowNs, health: input.health, declaredLevels: input.declaredLevels, schedulers: input.schedulers, followLive: input.visible.length === input.all.length && input.follow !== false });
+        const model = derivePipelineAt(input.all, input.visible.length, { nowNs: input.nowNs, health: input.health, declaredLevels: input.declaredLevels, schedulers: input.schedulers, followLive: input.visible.length === input.all.length && input.follow !== false });
         this.model = model;
         this.visible = input.visible;
         this.rows = buildEntityRows(model, input.visible, input.relativeTime);
@@ -749,6 +793,8 @@ export class Inference3DPanel {
         this.active = false;
         this.scene?.dispose();
         this.scene = null;
+        this.webglVersionValue = null;
+        this.renderGraphicsStatus();
         if (window.__observatory3d) {
             delete window.__observatory3d;
         }

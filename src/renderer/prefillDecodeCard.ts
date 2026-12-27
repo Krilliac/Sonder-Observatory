@@ -5,7 +5,11 @@
  * Never invents missing measurements; absent rates read "—". Uses dedicated
  * classes (never `.per-producer`) so existing Overview card contracts stay intact.
  */
-import type { PrefillDecodeMetrics, RequestPhaseMetrics, TtftClassification } from "../query/prefillDecode";
+import type {
+    PrefillDecodeSummaryLike,
+    RequestPhaseMetrics,
+    TtftClassification,
+} from "../query/prefillDecode";
 import { h } from "./dom";
 import { fmtMs, fmtRate } from "./format";
 import "./prefillDecodeCard.css";
@@ -24,7 +28,12 @@ export interface RecentPhaseRow {
     model: string | null;
     prefillText: string;
     decodeText: string;
+    ttftMs: number | null;
     ttftText: string;
+    queueMs: number | null;
+    queueText: string | null;
+    excessMs: number | null;
+    excessText: string | null;
     ttftClass: TtftClassification;
     badgeLabel: string;
     reloadReason: string | null;
@@ -91,6 +100,8 @@ function recentRow(r: RequestPhaseMetrics): RecentPhaseRow {
           : "—";
     const decodeText = r.decodeTokPerSec !== null ? `${fmtRate(r.decodeTokPerSec)} tok/s` : "—";
     const ttftText = fmtMs(r.ttftMs);
+    const queueText = r.queueMs !== null ? fmtMs(r.queueMs) : null;
+    const excessText = r.overheadMs !== null ? fmtMs(r.overheadMs) : null;
     const badgeLabel =
         r.ttftClass === "reload" && r.loadMs !== null
             ? `Reload (${fmtMs(r.loadMs)})`
@@ -101,7 +112,12 @@ function recentRow(r: RequestPhaseMetrics): RecentPhaseRow {
         model: r.model,
         prefillText,
         decodeText,
+        ttftMs: r.ttftMs,
         ttftText,
+        queueMs: r.queueMs,
+        queueText,
+        excessMs: r.overheadMs,
+        excessText,
         ttftClass: r.ttftClass,
         badgeLabel,
         reloadReason: r.reloadReason,
@@ -109,7 +125,7 @@ function recentRow(r: RequestPhaseMetrics): RecentPhaseRow {
 }
 
 /** Pure model for the Prefill tok/s vs Decode tok/s breakdown inside the Token rate card. */
-export function prefillDecodeSplitModel(pd: PrefillDecodeMetrics): PrefillDecodeSplitModel {
+export function prefillDecodeSplitModel(pd: PrefillDecodeSummaryLike): PrefillDecodeSplitModel {
     const p = pd.prefill;
     const d = pd.decode;
     const hasPrefill = p.rateTokPerSec !== null || p.fullCacheHitRequests > 0;
@@ -122,6 +138,9 @@ export function prefillDecodeSplitModel(pd: PrefillDecodeMetrics): PrefillDecode
     }
     if (p.latency.p50Ms !== null) {
         prefillDetails.push(`p50 ${fmtMs(p.latency.p50Ms)}`);
+    }
+    if (p.totalPromptTokens > 0) {
+        prefillDetails.push(`${p.totalPromptTokens} prompt tok`);
     }
     if (p.totalEvaluatedTokens > 0) {
         prefillDetails.push(`${p.totalEvaluatedTokens} eval tok`);
@@ -151,7 +170,8 @@ export function prefillDecodeSplitModel(pd: PrefillDecodeMetrics): PrefillDecode
         decodeDetails.push("backend /metrics gauge");
     }
 
-    const recent = pd.requests
+    const rows = "kind" in pd ? pd.recentRequests : pd.requests;
+    const recent = rows
         .filter((r) => r.prefillTokPerSec !== null || r.decodeTokPerSec !== null || r.fullPromptCacheHit || r.ttftClass === "reload")
         .slice(-4)
         .reverse()
@@ -183,7 +203,7 @@ export function prefillDecodeSplitModel(pd: PrefillDecodeMetrics): PrefillDecode
 }
 
 /** Pure model for the Steady Prefill vs Model Reload TTFT breakdown inside the TTFT card. */
-export function ttftBreakdownModel(pd: PrefillDecodeMetrics): TtftBreakdownModel {
+export function ttftBreakdownModel(pd: PrefillDecodeSummaryLike): TtftBreakdownModel {
     const t = pd.ttft;
     if (t.classifiedCount === 0) {
         return {
@@ -245,7 +265,7 @@ export function ttftBreakdownModel(pd: PrefillDecodeMetrics): TtftBreakdownModel
 }
 
 /** Compact DOM block separating Prefill tok/s and Decode tok/s inside the Token rate card. */
-export function renderPrefillDecodeSplit(pd: PrefillDecodeMetrics): HTMLElement | null {
+export function renderPrefillDecodeSplit(pd: PrefillDecodeSummaryLike): HTMLElement | null {
     const model = prefillDecodeSplitModel(pd);
     if (!model.hasData) {
         return null;
@@ -266,12 +286,25 @@ export function renderPrefillDecodeSplit(pd: PrefillDecodeMetrics): HTMLElement 
             ? h(
                   "ul",
                   { class: "pd-recent", "aria-label": "Recent prefill and decode requests" },
-                  ...model.recent.map((r) =>
-                      h(
+                  ...model.recent.map((r) => {
+                      const timingParts: string[] = [];
+                      if (r.ttftMs !== null) {
+                          timingParts.push(`TTFT ${r.ttftText}`);
+                      }
+                      if (r.queueText !== null) {
+                          timingParts.push(`queue ${r.queueText}`);
+                      }
+                      if (r.excessText !== null) {
+                          timingParts.push(`excess ${r.excessText}`);
+                      }
+                      return h(
                           "li",
                           { class: "pd-recent-row", "data-ttft-class": r.ttftClass },
                           h("span", { class: "pd-recent-id mono", text: r.nodeId }),
                           h("span", { class: "pd-recent-rates mono", text: `P ${r.prefillText} · D ${r.decodeText}` }),
+                          timingParts.length > 0
+                              ? h("span", { class: "pd-recent-ttft mono", text: timingParts.join(" · ") })
+                              : null,
                           r.ttftClass !== "unknown"
                               ? h("span", {
                                     class: `pd-pill pd-pill-${ttftClassTone(r.ttftClass)}`,
@@ -279,8 +312,8 @@ export function renderPrefillDecodeSplit(pd: PrefillDecodeMetrics): HTMLElement 
                                     text: r.badgeLabel,
                                 })
                               : null,
-                      ),
-                  ),
+                      );
+                  }),
               )
             : null;
 
@@ -293,7 +326,7 @@ export function renderPrefillDecodeSplit(pd: PrefillDecodeMetrics): HTMLElement 
 }
 
 /** Compact DOM block separating Steady Prefill vs Model Reload inside the TTFT card. */
-export function renderTtftBreakdown(pd: PrefillDecodeMetrics): HTMLElement | null {
+export function renderTtftBreakdown(pd: PrefillDecodeSummaryLike): HTMLElement | null {
     const model = ttftBreakdownModel(pd);
     if (!model.hasData) {
         return null;

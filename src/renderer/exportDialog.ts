@@ -8,7 +8,10 @@
  * Native modal <dialog>: focus moves to the first format, Esc or Cancel
  * closes it, and focus returns to the control that opened it.
  */
+import { hasExportFilterCache } from "../export/filter";
 import { EXPORT_FORMAT_IDS, EXPORT_FORMATS, type ExportFormat } from "../export/save";
+import type { ObservatoryEvent } from "../protocol/events";
+import { EventFilterIndex, type EventFilterRange } from "../query/eventFilterIndex";
 import { h } from "./dom";
 
 export type ExportScope = "session" | "view";
@@ -19,7 +22,8 @@ export interface ExportChoice {
 }
 
 export interface ExportDialogOptions {
-    onExport: (choice: ExportChoice) => void;
+    onExport: (choice: ExportChoice, previewGeneration: number | null) => void;
+    onPreviewChange?: (count: number | null) => void;
 }
 
 const FORMAT_HELP: Record<ExportFormat, string> = {
@@ -29,11 +33,21 @@ const FORMAT_HELP: Record<ExportFormat, string> = {
     sobs: "the selected events as a recording that Observatory can open",
 };
 
+export interface ExportPreviewSource {
+    events: readonly ObservatoryEvent[];
+    range: EventFilterRange;
+    generation?: number;
+}
+
 export class ExportDialog {
     readonly element: HTMLDialogElement;
     private readonly formatInputs: HTMLInputElement[];
     private readonly scopeInputs: HTMLInputElement[];
     private readonly viewHint: HTMLElement;
+    private previewIndex: EventFilterIndex | null = null;
+    private lastPreviewCount: number | null = null;
+    private lastPreviewGeneration: number | null = null;
+    private submittedPreviewGeneration: number | null = null;
     private returnFocus: HTMLElement | null = null;
 
     constructor(doc: Document, private readonly options: ExportDialogOptions) {
@@ -76,8 +90,10 @@ export class ExportDialog {
         form.addEventListener("submit", (ev) => {
             ev.preventDefault();
             const choice = this.choice();
+            const previewGeneration = this.lastPreviewGeneration;
+            this.submittedPreviewGeneration = previewGeneration;
             this.close();
-            this.options.onExport(choice);
+            this.options.onExport(choice, previewGeneration);
         });
         this.element = h(
             "dialog",
@@ -102,12 +118,66 @@ export class ExportDialog {
         return this.element.open;
     }
 
+    /** Most recent zero-allocation preview count for the "Current view" range, or null when closed. */
+    get currentPreviewCount(): number | null {
+        return this.lastPreviewCount;
+    }
+
+    /** Session generation bound to the most recent preview count, or null when unavailable. */
+    get currentPreviewGeneration(): number | null {
+        return this.lastPreviewGeneration;
+    }
+
+    /** Session generation captured immediately before the most recent form submission. */
+    get lastSubmittedPreviewGeneration(): number | null {
+        return this.submittedPreviewGeneration;
+    }
+
+    /** True while the shared export filter index holds a warm snapshot/backing reference. */
+    get filterCacheWarm(): boolean {
+        return hasExportFilterCache();
+    }
+
+    /** Computes the selected export count without materializing an event array. */
+    previewCount(events: readonly ObservatoryEvent[], range: EventFilterRange = {}, generation?: number): number {
+        const index = (this.previewIndex ??= new EventFilterIndex());
+        const count = index.selectRange(events, range);
+        this.lastPreviewCount = count;
+        this.lastPreviewGeneration = typeof generation === "number" ? generation : null;
+        this.options.onPreviewChange?.(count);
+        return count;
+    }
+
+    /** Refreshes the open dialog's preview count and accessible hint for the active range and session generation. */
+    refreshPreview(viewDescription: string, preview: ExportPreviewSource): number {
+        const count = this.previewCount(preview.events, preview.range, preview.generation);
+        this.viewHint.textContent = `${viewDescription} (${count} matching event${count === 1 ? "" : "s"}).`;
+        this.element.setAttribute("data-preview-count", String(count));
+        this.element.setAttribute("data-filter-cache-warm", String(hasExportFilterCache()));
+        if (this.lastPreviewGeneration !== null) {
+            this.element.setAttribute("data-preview-generation", String(this.lastPreviewGeneration));
+        } else {
+            this.element.removeAttribute("data-preview-generation");
+        }
+        return count;
+    }
+
     /** Opens the dialog; `viewDescription` explains what "Current view" covers right now. */
-    open(viewDescription: string): void {
+    open(viewDescription: string, preview?: ExportPreviewSource): void {
         if (this.element.open) {
             return;
         }
-        this.viewHint.textContent = viewDescription;
+        if (preview) {
+            this.refreshPreview(viewDescription, preview);
+        } else {
+            this.lastPreviewCount = null;
+            this.lastPreviewGeneration = null;
+            this.element.removeAttribute("data-preview-count");
+            this.element.removeAttribute("data-preview-generation");
+            this.element.setAttribute("data-filter-cache-warm", String(hasExportFilterCache()));
+            this.viewHint.textContent = viewDescription;
+            this.options.onPreviewChange?.(null);
+        }
         const active = this.element.ownerDocument.activeElement;
         this.returnFocus = active instanceof HTMLElement ? active : null;
         this.element.showModal();
@@ -119,8 +189,24 @@ export class ExportDialog {
             return;
         }
         this.element.close();
+        this.releasePreview();
         this.returnFocus?.focus();
         this.returnFocus = null;
+    }
+
+    /** Releases the owned preview filter index cleanly when its UI owner closes or unmounts. */
+    dispose(): void {
+        this.releasePreview();
+    }
+
+    private releasePreview(): void {
+        this.previewIndex = null;
+        this.lastPreviewCount = null;
+        this.lastPreviewGeneration = null;
+        this.element.removeAttribute("data-preview-count");
+        this.element.removeAttribute("data-preview-generation");
+        this.element.setAttribute("data-filter-cache-warm", String(hasExportFilterCache()));
+        this.options.onPreviewChange?.(null);
     }
 
     choice(): ExportChoice {

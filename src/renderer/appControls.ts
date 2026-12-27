@@ -5,7 +5,17 @@
 import { describeRange, isFullRange, type ExportRange } from "../export/filter";
 import { EXPORT_FORMATS } from "../export/save";
 import type { ObservatoryEvent } from "../protocol/events";
-import type { EventClass } from "../query/classify";
+import { EVENT_CLASSES } from "../query/classify";
+import type { EventFilterClass } from "../query/eventFilterIndex";
+
+const VALID_EVENT_CLASS_SET: ReadonlySet<string> = new Set<string>(EVENT_CLASSES);
+
+function parseEventFilterClass(raw: string): EventFilterClass {
+    if (raw === "all" || raw === "prefill_decode" || VALID_EVENT_CLASS_SET.has(raw)) {
+        return raw as EventFilterClass;
+    }
+    return "all";
+}
 import type { ReplayCursor } from "../replay/controller";
 import { VIEWS, type ViewId } from "./appLayout";
 import { byId } from "./dom";
@@ -24,12 +34,13 @@ export interface AppControlHandlers {
     togglePlay(): void;
     setSpeed(speed: number): void;
     jumpToError(dir: 1 | -1): void;
+    jumpToNextMatch(): void;
     setFollowFromCheck(checked: boolean): void;
     scrubTo(value: number): void;
     toggleDock(): void;
     toggleMetrics(): void;
     setFilterText(text: string): void;
-    setFilterClass(cls: EventClass | "all"): void;
+    setFilterClass(cls: EventFilterClass): void;
     onTableKey(ev: KeyboardEvent): void;
     onTimelineKey(ev: KeyboardEvent): void;
     setView(view: ViewId): void;
@@ -98,6 +109,7 @@ export function bindAppControls(handlers: AppControlHandlers): void {
     });
     byId<HTMLButtonElement>("next-error-btn").addEventListener("click", () => handlers.jumpToError(1));
     byId<HTMLButtonElement>("prev-error-btn").addEventListener("click", () => handlers.jumpToError(-1));
+    byId<HTMLButtonElement>("next-match-btn").addEventListener("click", () => handlers.jumpToNextMatch());
     byId<HTMLInputElement>("follow-check").addEventListener("change", (ev) => {
         handlers.setFollowFromCheck((ev.target as HTMLInputElement).checked);
     });
@@ -110,7 +122,7 @@ export function bindAppControls(handlers: AppControlHandlers): void {
         handlers.setFilterText((ev.target as HTMLInputElement).value.trim().toLowerCase());
     });
     byId<HTMLSelectElement>("filter-class").addEventListener("change", (ev) => {
-        handlers.setFilterClass((ev.target as HTMLSelectElement).value as EventClass | "all");
+        handlers.setFilterClass(parseEventFilterClass((ev.target as HTMLSelectElement).value));
     });
     byId<HTMLDivElement>("table-wrap").addEventListener("keydown", (ev) => handlers.onTableKey(ev));
     byId<HTMLDivElement>("timeline").addEventListener("keydown", (ev) => handlers.onTimelineKey(ev));
@@ -143,12 +155,12 @@ export function bindAppControls(handlers: AppControlHandlers): void {
 }
 
 /** The range "Current view" exports: the event-table filters up to the replay cursor. */
-export function buildViewRange(cursor: ReplayCursor, filterClass: EventClass | "all", filterText: string): ExportRange {
+export function buildViewRange(cursor: ReplayCursor, filterClass: EventFilterClass, filterText: string): ExportRange {
     const last = cursor.visibleEvents().at(-1);
     return { cls: filterClass, text: filterText, toNs: last ? last.mono_ns : null };
 }
 
-export function formatViewRangeText(cursor: ReplayCursor, filterClass: EventClass | "all", filterText: string): string {
+export function formatViewRangeText(cursor: ReplayCursor, filterClass: EventFilterClass, filterText: string): string {
     const shown = cursor.visibleCount();
     const all = cursor.events.length;
     const pos = shown < all ? `events up to the replay cursor (${shown} of ${all})` : "all events (the cursor is at the end)";

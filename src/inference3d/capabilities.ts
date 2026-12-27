@@ -37,6 +37,7 @@ export interface StreamFacts {
     layerEvents: number;
     operatorEvents: number;
     probabilityEvents: number;
+    copyGateEvents: number;
     alternativeEvents: number;
     tokenUnitEvents: number;
     chunkEvents: number;
@@ -71,6 +72,7 @@ export function emptyFacts(stream: string, producer: string, nodeId: string): St
         layerEvents: 0,
         operatorEvents: 0,
         probabilityEvents: 0,
+        copyGateEvents: 0,
         alternativeEvents: 0,
         tokenUnitEvents: 0,
         chunkEvents: 0,
@@ -239,6 +241,10 @@ export function producerCapabilities(f: StreamFacts, health?: readonly { name: s
                             id === "probabilities" ? `${seen} token event(s) with ${code("probability")}` : `${seen} inference.sampling.candidates event(s)`,
                         ),
                     );
+                    break;
+                }
+                if (id === "probabilities" && f.copyGateEvents > 0) {
+                    panels.push(panel(id, "available", `${f.copyGateEvents} token event(s) with ${code("cplm_copy_gate")}`));
                     break;
                 }
                 const logits = anyHave(r, ["token_logits"]);

@@ -24,7 +24,7 @@ import { fmtBytes, xrayMappingSuffix, xrayMappingTitle, type XrayGpuAdapter } fr
 // The tone classes (.xray-cold ... .xray-full) of the flat Memory panel colour the legend and the table here too.
 import "../xray/xray.css";
 import { layoutKey, layoutModel, layoutModels, layoutModelsKey, type Bounds, type MemoryLayout } from "./layout";
-import { buildHistory, historySlotLayers, type ModelHistory, type Xray3dView3d } from "./history";
+import { historySlotLayers, updateHistory, verifyHistoryRowWithMerge, type HistoryRowMergeVerification, type HistoryState, type ModelHistory, type Xray3dView3d } from "./history";
 import { layoutHistory, type HistoryLayout } from "./historyLayout";
 import type { Xray3dHistoryHook } from "./historyHook";
 import { HistoryTable, rowId } from "./historyTable";
@@ -53,6 +53,7 @@ import {
     VIEW_STATUS_ID,
     type ViewDisabled,
 } from "./historyWords";
+import { xray3dStampAt, xray3dViewAt } from "../query/xray3dScrubIndex";
 import { buildXray3dView, xray3dStamp, type Xray3dModel, type Xray3dView } from "./model";
 import {
     buildRows,
@@ -159,6 +160,10 @@ export interface Xray3dCallbacks {
 export interface Xray3dInput {
     /** Events at or before the replay cursor, in replay order. */
     visible: readonly ObservatoryEvent[];
+    /** Optional full ordered store snapshot for O(log N) sparse scrub indexing. */
+    events?: readonly ObservatoryEvent[];
+    /** Optional cursor visible count paired with `events`. */
+    visibleCount?: number;
     /** `SessionStore.generation`: the same number for the same session however it grew, was trimmed or re-ordered; another number for another recording or session. */
     session: number;
     /** The focus shared with 3D Inference (`FocusLink` of the app shell); absent or null for none. */
@@ -366,11 +371,14 @@ export class Xray3dPanel {
     private firstVisible: ObservatoryEvent | null = null;
     private dirty = true;
     private view: Xray3dView = { present: false, models: [], gpu: [], processes: [], processOf: new Map(), events: new Map() };
-    /**
-     * The session last shown (`Xray3dInput.session`). Another number is another recording: the choice of "Show" and
+    /** The session last shown (`Xray3dInput.session`). Another number is another recording: the choice of "Show" and
      * what it remembers do not carry over to it. Null before the first update.
      */
     private session: number | null = null;
+    /** `Xray3dInput.session` currently being rendered, available inside `resolveView()` before `this.session` commits. */
+    private renderSession = 0;
+    private readonly firstEventIds = new WeakMap<ObservatoryEvent, number>();
+    private nextFirstEventId = 1;
     /** "One model": the model shown. Null in "All models" (`shown` has them) and with no model at the cursor. */
     private model: Xray3dModel | null = null;
     /** The model the user picked; kept while absent, so it comes back when the cursor returns to it. */
@@ -480,6 +488,16 @@ export class Xray3dPanel {
         if (!this.tableObserver) {
             this.measureTable();
         }
+    };
+    private readonly onFontsLoaded = (): void => {
+        if (!this.active) {
+            return;
+        }
+        this.keyBox = null;
+        this.keyBoxFor = "";
+        this.labelWidths.clear();
+        this.labelStamp = "";
+        this.scene?.invalidateLabels();
     };
 
     constructor(cb: Xray3dCallbacks) {
@@ -721,9 +739,10 @@ export class Xray3dPanel {
         this.motion?.addEventListener?.("change", this.onMotionChange);
         document.addEventListener("visibilitychange", this.onVisibilityChange);
         window.addEventListener("resize", this.onWindowResize);
+        document.fonts?.addEventListener?.("loadingdone", this.onFontsLoaded);
         this.renderMotionNote();
         const historyHook: Xray3dHistoryHook = {
-            view: () => this.viewNow,
+            view: () => (this.scene ? this.scene.currentView : this.viewNow),
             widths: () => (this.viewNow === "history" ? (this.hist?.rows.map((r) => r.width) ?? []) : []),
             rows: () => (this.viewNow === "history" ? (this.hist?.rows.length ?? 0) : 0),
             samples: () => (this.viewNow === "history" ? (this.hist?.samples ?? 0) : 0),
@@ -837,7 +856,10 @@ export class Xray3dPanel {
      * was trimmed, or got an event that sorts first, is the same recording.
      */
     update(input: Xray3dInput): void {
-        const stamp = xray3dStamp(input.visible);
+        const indexed = input.events !== undefined && input.visibleCount !== undefined;
+        const stamp = indexed
+            ? xray3dStampAt(input.events!, input.visibleCount!)
+            : xray3dStamp(input.visible);
         const first = input.visible[0] ?? null;
         const another = this.session !== null && input.session !== this.session;
         // The focus is part of what makes an update new: by its revision where the caller gives one.
@@ -861,6 +883,7 @@ export class Xray3dPanel {
         this.stamp = stamp;
         this.visible = input.visible;
         this.firstVisible = first;
+        this.renderSession = input.session;
         if (another) {
             // Another recording. The choice "All models" was made for the other one: here the view starts on
             // one model, as a new tab does, and a recording with one model has no line about a second one.
@@ -869,9 +892,14 @@ export class Xray3dPanel {
             this.seenSeveral = false;
             this.filterKey = null;
             this.selected = byName(this.selected);
+            this.histCache = null;
+            this.histFor = "";
+            this.histState = null;
         }
         try {
-            this.view = buildXray3dView(input.visible);
+            this.view = indexed
+                ? xray3dViewAt(input.events!, input.visibleCount!)
+                : buildXray3dView(input.visible);
             this.loaded = this.view.present ? loadedModels(input.visible) : [];
             if (received) {
                 this.receiveFocus();
@@ -1044,9 +1072,14 @@ export class Xray3dPanel {
         this.placeFocus();
         if (this.scene && this.viewNow === "history") {
             this.scene.setView("history");
-            this.showHistoryScene();
+            const activeView = this.scene.currentView;
+            this.viewNow = activeView;
+            if (activeView === "history") {
+                this.showHistoryScene();
+            }
         } else if (this.scene) {
             this.scene.setView("map");
+            this.viewNow = this.scene.currentView;
             const tones = new Uint8Array(this.rows.length);
             const faulted: number[] = [];
             const gpuBlocks: { index: number; share: number }[] = [];
@@ -1221,6 +1254,19 @@ export class Xray3dPanel {
         this.emitHistoryEvidence();
     }
 
+    private firstEventIdentity(first: ObservatoryEvent | null): number {
+        if (first === null) {
+            return 0;
+        }
+        let id = this.firstEventIds.get(first);
+        if (id === undefined) {
+            id = this.nextFirstEventId;
+            this.nextFirstEventId += 1;
+            this.firstEventIds.set(first, id);
+        }
+        return id;
+    }
+
     /**
      * Decides what is drawn (`viewNow`) and why History is not, when it is not: it shows one model at a time, and
      * needs a per-layer sample of that model in view. The history is derived only while History is shown.
@@ -1231,11 +1277,22 @@ export class Xray3dPanel {
         this.hist = null;
         this.histLayout = null;
         if (this.viewChosen === "history" && disabled === null && model !== null) {
-            const key = `${this.stamp ?? ""}|${model.key}|${this.visible.length}`;
+            const firstId = this.firstEventIdentity(this.firstVisible);
+            const key = `${this.renderSession}|${firstId}|${this.stamp ?? ""}|${model.key}|${this.visible.length}`;
             if (key !== this.histFor || this.histCache === null) {
-                this.histFor = key;
-                const built = buildHistory(this.visible, model);
-                this.histCache = { history: built, layout: layoutHistory(built) };
+                try {
+                    const updated = updateHistory(this.histState, this.visible, model, {
+                        session: this.renderSession,
+                    });
+                    const built = updated.history;
+                    const layout = layoutHistory(built);
+                    this.histState = updated.state;
+                    this.histCache = { history: built, layout };
+                    this.histFor = key;
+                } catch (err) {
+                    this.histState = null;
+                    throw err;
+                }
             }
             if (this.histCache.history.rows.length === 0) {
                 disabled = "no-samples";
@@ -1249,6 +1306,8 @@ export class Xray3dPanel {
     }
 
     private histCache: { history: ModelHistory; layout: HistoryLayout } | null = null;
+    private histState: HistoryState | null = null;
+    private histRowVerification: { eventId: string; result: HistoryRowMergeVerification | null } | null = null;
 
     /**
      * The "View" control at the cursor: which option is shown, why History is disabled (the line under the control,
@@ -1256,8 +1315,9 @@ export class Xray3dPanel {
      * chosen and cannot be shown with data away. Written only when one of these changed.
      */
     private renderView(disabled: ViewDisabled): void {
+        const effectiveView = this.scene ? this.scene.currentView : this.viewNow;
         const status = this.viewChosen === "history" && disabled === "no-samples" ? VIEW_STATUS_AWAY : "";
-        const stamp = `${this.viewNow}${disabled ?? ""}${status}`;
+        const stamp = `${effectiveView}\u0001${this.scene ? "scene" : "none"}\u0001${disabled ?? ""}\u0001${status}`;
         if (stamp === this.viewStamp) {
             return;
         }
@@ -1276,8 +1336,18 @@ export class Xray3dPanel {
         }
         const refocus = disabled !== null && document.activeElement === history;
         history.disabled = disabled !== null;
-        map.checked = this.viewNow === "map";
-        history.checked = this.viewNow === "history";
+        map.checked = effectiveView === "map";
+        history.checked = effectiveView === "history";
+        this.viewGroup.dataset.sceneView = effectiveView;
+        this.viewGroup.setAttribute(
+            "aria-description",
+            effectiveView === "history" ? "History view active" : "Map view active",
+        );
+        map.parentElement?.setAttribute("data-active-view", effectiveView === "map" ? "true" : "false");
+        label.setAttribute("data-active-view", effectiveView === "history" ? "true" : "false");
+        if (effectiveView !== "history") {
+            this.historyTable.hidden = true;
+        }
         label.classList.toggle("disabled", disabled !== null);
         let line = "";
         if (disabled === null) {
@@ -1839,7 +1909,15 @@ export class Xray3dPanel {
             const words = this.words().table;
             text = words.count !== "" && this.tableOverflows && words.rows.some((r) => r.bytes !== null) ? `${words.count}${words.scrollCue}` : words.count;
         } else {
-            text = tableCountText(this.rows.length, this.layout.mode === "layers" ? "layers" : "tensors", this.shownSort().key !== "file", this.tableOverflows, hasPlacementColumn(this.rows));
+            const tableSeq = this.layout.mode === "tensors" && this.model !== null ? this.model.tableSeq : null;
+            text = tableCountText(
+                this.rows.length,
+                this.layout.mode === "layers" ? "layers" : "tensors",
+                this.shownSort().key !== "file",
+                this.tableOverflows,
+                hasPlacementColumn(this.rows),
+                tableSeq,
+            );
         }
         if (this.tableCount.textContent !== text) {
             this.tableCount.textContent = text;
@@ -1874,7 +1952,7 @@ export class Xray3dPanel {
     private renderSelectionHistory(hist: ModelHistory): void {
         const sel = this.histSel;
         const found = this.histSelected();
-        const stamp = sel === null ? "none" : found === null ? `gone|${sel.eventId}` : `${sel.eventId}|${found.slot}|${found.row.width}|${found.row.shares.join(",")}|${found.row.marks.join(",")}`;
+        const stamp = sel === null ? "none" : found === null ? `gone|${sel.eventId}` : `${sel.eventId}|${found.slot}|${found.row.width}|${found.row.shares.join(",")}|${found.row.marks.join(",")}|${this.histRowVerification?.eventId === sel.eventId ? (this.histRowVerification.result ? `${this.histRowVerification.result.matches}:${this.histRowVerification.result.sampleCount}` : "none") : ""}`;
         if (stamp === this.selectionStamp) {
             return;
         }
@@ -1897,10 +1975,27 @@ export class Xray3dPanel {
         } else {
             open.disabled = true;
         }
+        const verify = h("button", { type: "button", class: "small", text: "Verify row", "data-testid": "x3d-verify-row" });
+        verify.addEventListener("click", () => {
+            const result = verifyHistoryRowWithMerge(hist, found.row);
+            this.histRowVerification = { eventId: sel.eventId, result };
+            this.renderSelectionHistory(hist);
+        });
+        const verification = this.histRowVerification?.eventId === sel.eventId ? this.histRowVerification.result : undefined;
+        const verifyNote = verification
+            ? h("span", {
+                class: "muted small mono",
+                role: "status",
+                "data-testid": "x3d-row-verification",
+                text: verification.matches
+                    ? `mergeSamples ok (${verification.sampleCount} samples)`
+                    : `mergeSamples mismatch (shares=${verification.shareMismatches} faults=${verification.faultMismatches} unk=${verification.unknownMismatches} marks=${verification.markMismatches})`,
+            })
+            : null;
         this.selection.replaceChildren(
             h("p", {}, h("strong", { class: "x3d-selected-name", text: words.head }), ` \u00b7 ${words.facts.join(" \u00b7 ")}`),
             h("p", { class: "muted small", text: allLayersText(hist, found.row) }),
-            h("p", { class: "x3d-selection-actions" }, h("span", { class: "muted small", text: "Evidence: " }), open, clear),
+            h("p", { class: "x3d-selection-actions" }, h("span", { class: "muted small", text: "Evidence: " }), open, verify, verifyNote, clear),
         );
     }
 
@@ -1932,6 +2027,9 @@ export class Xray3dPanel {
      */
     private selectHistory(pick: { eventId: string; slot: number | null } | null, from: "scene" | "table"): void {
         const hist = this.hist;
+        if (this.histSel?.eventId !== pick?.eventId) {
+            this.histRowVerification = null;
+        }
         this.histSel = pick;
         if (hist === null) {
             return;
@@ -2128,15 +2226,18 @@ export class Xray3dPanel {
             this.keyBoxFor = size;
             if (this.viewNow === "history") {
                 // The key stands over the foot of the canvas: the whole surface and its labels are framed above it.
-                this.scene?.setBottomInset(height - this.keyBox.top + 4);
-                return this.placeLabels(labels, width, height);
+                if (this.scene?.setBottomInset(height - this.keyBox.top + 4)) {
+                    // Wait for the freshly projected frame requested by setBottomInset rather than stamping stale labels.
+                    return;
+                }
+            } else {
+                // A key that wraps (the marks beside the tones in a narrow canvas) covers more of the scene's foot: the
+                // scene is framed above the rows after the first. One row is one entry's height.
+                const style = getComputedStyle(key);
+                const rows = key.clientHeight - (parseFloat(style.paddingTop) || 0) - (parseFloat(style.paddingBottom) || 0);
+                const row = this.keyItems[0]?.item.offsetHeight ?? 0;
+                this.scene?.setBottomInset(row > 0 && rows - row >= row / 2 ? rows - row : 0);
             }
-            // A key that wraps (the marks beside the tones in a narrow canvas) covers more of the scene's foot: the
-            // scene is framed above the rows after the first. One row is one entry's height.
-            const style = getComputedStyle(key);
-            const rows = key.clientHeight - (parseFloat(style.paddingTop) || 0) - (parseFloat(style.paddingBottom) || 0);
-            const row = this.keyItems[0]?.item.offsetHeight ?? 0;
-            this.scene?.setBottomInset(row > 0 && rows - row >= row / 2 ? rows - row : 0);
         }
         if (this.showState.mode === "all" && !key.hidden && this.keyBox) {
             avoid = [this.keyBox];
@@ -2171,11 +2272,13 @@ export class Xray3dPanel {
         this.motion?.removeEventListener?.("change", this.onMotionChange);
         document.removeEventListener("visibilitychange", this.onVisibilityChange);
         window.removeEventListener("resize", this.onWindowResize);
+        document.fonts?.removeEventListener?.("loadingdone", this.onFontsLoaded);
         this.tableObserver?.disconnect();
         this.focusRow.dispose();
         this.active = false;
         this.scene?.dispose();
         this.scene = null;
+        this.viewStamp = "";
         if (window.__observatoryXray3d) {
             delete window.__observatoryXray3d;
         }

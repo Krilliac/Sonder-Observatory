@@ -362,9 +362,14 @@ for (const font of ["system", "wide"] as const) {
             await showHistory(page);
             await drawn(page);
             expect(await canvasBox(page)).toEqual(before);
+            // Wait for fonts to settle before capturing the pre-scrub frame counter so post-scrub waits observe a fresh frame.
+            await page.evaluate(() => document.fonts.ready);
+            const framesBeforeScrub = await map(page, (h) => h.frameStats()?.frames ?? 0);
             await scrubTo(page, 600);
             await expect.poll(() => hist(page, (h) => h.samples())).toBeLessThan(60);
             expect(await canvasBox(page)).toEqual(before);
+            await expect.poll(() => map(page, (h) => h.frameStats()?.frames ?? 0)).toBeGreaterThan(framesBeforeScrub);
+            await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
             await expect.poll(() => hist(page, (h) => h.labels().length)).toBeGreaterThan(0);
             const result = await memory(page).locator(".x3d-label").evaluateAll((els) => {
                 const wrap = els[0]?.parentElement?.getBoundingClientRect();

@@ -306,9 +306,9 @@ test.describe("app bar", () => {
 });
 
 test.describe("app bar with long status text", () => {
-    /** Widths around each tier of the bar: one row (1440 to 1520; the condensed band ends at 1519), two rows (1439, 1360, 1359, 1280, 1024), narrow (420). */
+    /** Widths around each tier of the bar: one row (1360 to 1520; compact band 1360 to 1599), two rows (1359, 1280, 1024), narrow (420). */
     const WIDTHS = [1520, 1519, 1440, 1439, 1360, 1359, 1280, 1024, 420] as const;
-    /** Widths where the pills must be readable, not clipped to their padding (the one-row bar at 1440 included). */
+    /** Widths where the pills must be readable, not clipped to their padding (the one-row bar at 1360+ included). */
     const READABLE_PILL_WIDTHS: readonly number[] = [1520, 1519, 1440, 1439, 1360, 1359, 1280, 1024];
 
     for (const width of WIDTHS) {
@@ -331,6 +331,8 @@ test.describe("app bar with long status text", () => {
             if (READABLE_PILL_WIDTHS.includes(width)) {
                 await expectPillsReadable(page);
             }
+            const expectedActionsGap = width >= 1360 && width <= 1599 ? "4px" : width <= 900 ? "4px" : "6px";
+            await expect(page.locator("#shell .actions")).toHaveCSS("column-gap", expectedActionsGap);
             for (const selector of ["#conn-chip", "#source-badge", "#capture-badge", "#mode-badge", "#file-open", "#save-btn", "#shortcuts-btn"]) {
                 await expect(page.locator(selector), `${selector} is hidden`).toBeVisible();
                 const b = await box(page, selector);
@@ -369,6 +371,8 @@ test.describe("app bar with long status text", () => {
                 await shot(page, testInfo, `layout-appbar-partly-connected-${width}`);
                 expectStatusClearOfActions(await barGeometry(page));
                 await expectPillsReadable(page);
+                await expect(page.locator("#shell .actions")).toHaveCSS("column-gap", "4px");
+                expect((await box(page, ".topbar")).height).toBeLessThanOrEqual(BUDGET.topbarHeightWide);
             });
         }
     });

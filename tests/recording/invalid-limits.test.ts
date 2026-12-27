@@ -3,7 +3,7 @@ import vm from "node:vm";
 import { describe, expect, it } from "vitest";
 import { CompareController } from "../../src/compare/controller";
 import { parseNdjson } from "../../src/recording/ndjson";
-import { loadRecording, RECORDING_FORMAT } from "../../src/recording/sobs";
+import { buildManifest, loadRecording, RECORDING_FORMAT } from "../../src/recording/sobs";
 import { loadRecordingChunked, loadRecordingStream } from "../../src/renderer/chunkedLoad";
 import { MAX_LIVE_REJECTED_KEPT, SessionStore } from "../../src/replay/session";
 
@@ -76,7 +76,7 @@ describe("L06-2A: hostile invalid-only and manifest-flooded recordings", () => {
 
     it("converts repeated manifest lines past line 1 into bounded counted rejections", async () => {
         const manifestCount = 20_000;
-        const line = `${JSON.stringify({ format: RECORDING_FORMAT })}\n`;
+        const line = `${JSON.stringify(buildManifest([]))}\n`;
         const text = line.repeat(manifestCount);
 
         const parsed = parseNdjson(text, {

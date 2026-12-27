@@ -124,20 +124,21 @@ describe("producer-scoped request identity on immutable marked and unmarked inpu
         checkRows(selected, beforeLifecycle, []);
         store.append([queued]);
         const beforeConflict = store.events;
-        checkRows(selected, beforeConflict, [queued], [root]);
+        checkRows(selected, beforeConflict, [beforeConflict[1]!], [beforeConflict[0]!]);
         store.append([selected, conflict]);
-        checkRows(selected, store.events, [queued, conflict]);
+        const afterConflict = store.events;
+        checkRows(selected, afterConflict, [afterConflict[1]!, afterConflict[3]!]);
         for (const input of [beforeLifecycle, Object.freeze([...beforeLifecycle])]) {
             checkRows(selected, input, []);
         }
         for (const input of [beforeConflict, Object.freeze([...beforeConflict])]) {
-            checkRows(selected, input, [queued], [root]);
+            checkRows(selected, input, [beforeConflict[1]!], [beforeConflict[0]!]);
         }
-        const visible = store.events.slice(0, 2);
-        checkRows(selected, visible, [queued], [root]);
+        const visible = afterConflict.slice(0, 2);
+        checkRows(selected, visible, [beforeConflict[1]!], [beforeConflict[0]!]);
         store.reset("file", "synthetic replacement without lifecycle");
         store.append([root, selected]);
         checkRows(selected, store.events, []);
-        checkRows(selected, beforeConflict, [queued], [root]);
+        checkRows(selected, beforeConflict, [beforeConflict[1]!], [beforeConflict[0]!]);
     });
 });

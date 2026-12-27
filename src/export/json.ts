@@ -1,5 +1,5 @@
 /** JSON export of findings and metrics (machine-readable, stable key order). */
-import type { Report, ReportGpuSummary } from "./report";
+import type { Report, ReportGpuSummary, ReportSharedPrefixSummary } from "./report";
 
 export interface JsonExport {
     format: Report["format"];
@@ -10,6 +10,8 @@ export interface JsonExport {
     findings: Report["findings"];
     /** Present when exported events include GPU/UMA device or backend GPU telemetry (Wave 2+). */
     gpu?: ReportGpuSummary;
+    /** Present when exported events include shared-prefix KV coalescing or CPLM telemetry. */
+    sharedPrefix?: ReportSharedPrefixSummary;
 }
 
 export function toJsonExportObject(report: Report): JsonExport {
@@ -21,6 +23,7 @@ export function toJsonExportObject(report: Report): JsonExport {
         metrics: report.metrics,
         findings: report.findings,
         ...(report.gpu ? { gpu: report.gpu } : {}),
+        ...(report.sharedPrefix ? { sharedPrefix: report.sharedPrefix } : {}),
     };
 }
 

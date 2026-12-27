@@ -232,12 +232,18 @@ export interface LoadedChange {
  *
  * Allocates one small object per model; nothing per event.
  */
-export function createLoadedModels() {
-    const byStream = new Map<string, Map<string, LoadedModel>>();
+export interface LoadedModelsState {
+    byStream: Map<string, Map<string, LoadedModel>>;
+    unloaded: Map<string, Set<string>>;
+    unloadedIds: Map<string, Set<string>>;
+}
+
+export function createLoadedModels(state?: LoadedModelsState) {
+    const byStream = state?.byStream ?? new Map<string, Map<string, LoadedModel>>();
     /** Per stream, the names unloaded and not loaded again: a late timing of such a model makes no model. */
-    const unloaded = new Map<string, Set<string>>();
+    const unloaded = state?.unloaded ?? new Map<string, Set<string>>();
     /** Per stream, the model instance IDs a `model.unload` was seen for and no load since. */
-    const unloadedIds = new Map<string, Set<string>>();
+    const unloadedIds = state?.unloadedIds ?? new Map<string, Set<string>>();
     const mark = (into: Map<string, Set<string>>, stream: string, value: string): void => {
         let set = into.get(stream);
         if (!set) {
@@ -265,6 +271,7 @@ export function createLoadedModels() {
         evidence: [e.event_id],
     });
     return {
+        checkpoint(): LoadedModelsState { return { byStream, unloaded, unloadedIds }; },
         /** A `model.load.completed` event. Reads nothing from a load that reports the model as not resident. */
         load(e: ObservatoryEvent, stream: string): LoadedChange {
             const name = text(e.attributes.model);
@@ -445,9 +452,14 @@ const MODEL_EVENTS = new Set([
  * of src/xray3d/model.ts: a model file is told by X-ray's instance and mapping number, a link event without a
  * mapping number is read for the mappings of that name, and a file mapped again replaces its unmapped namesake.
  */
-export function createMemoryLinks() {
-    const states = new Map<string, LinkState>();
-    let present = false;
+export interface MemoryLinksState {
+    states: Map<string, LinkState>;
+    present: boolean;
+}
+
+export function createMemoryLinks(state?: MemoryLinksState) {
+    const states = state?.states ?? new Map<string, LinkState>();
+    let present = state?.present ?? false;
     const mappingOf = (a: Record<string, unknown>): number | null => {
         const m = a.mapping;
         return typeof m === "number" && Number.isInteger(m) && m >= 1 ? m : null;
@@ -459,6 +471,7 @@ export function createMemoryLinks() {
         s.synthetic = e.producer.synthetic === true;
     };
     return {
+        checkpoint(): MemoryLinksState { return { states, present }; },
         /** Any event; only `xray.*` events are read. */
         note(e: ObservatoryEvent): void {
             const t = e.event_type;
@@ -478,7 +491,9 @@ export function createMemoryLinks() {
                 let read = false;
                 for (const s of states.values()) {
                     if (s.instance === instance && s.mapping !== null && s.file === file && s.model === model) {
-                        note(s, e, a);
+                        const next = { ...s };
+                        states.set(s.key, next);
+                        note(next, e, a);
                         read = true;
                     }
                 }
@@ -492,6 +507,8 @@ export function createMemoryLinks() {
                 s = { key, instance, node: e.producer.node_id, synthetic: false, model, file, mapping, siModel: null, siInstance: null, modelInstanceId: null, unmapped: false };
                 states.set(key, s);
             }
+            s = { ...s };
+            states.set(key, s);
             note(s, e, a);
             if (t === "xray.model.unmapped") {
                 s.unmapped = true;
