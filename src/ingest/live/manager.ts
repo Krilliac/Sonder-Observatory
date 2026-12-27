@@ -30,6 +30,8 @@ import { LiveIngestClient, type LiveIngestStatus } from "./client";
 import { DEFAULT_DISCOVERY_TIMEOUT_MS, classifyProducerUrl, corsHint, fetchDiscovery, selectStream } from "./discovery";
 import { isLoopbackHost, resolveEndpoint, type TransportPreference } from "./endpoint";
 import {
+    cloneBackendPreemptionDiagnostics,
+    cloneBatchPlannerDiagnostics,
     cloneToolCallingPosture,
     fetchProducerHealth,
     fetchProducerModels,
@@ -582,7 +584,7 @@ export function cloneBackend(b: HealthBackend): HealthBackend {
                 ? {
                       diagnostics: {
                           ...(diag.cplm ? { cplm: { ...diag.cplm } } : {}),
-                          ...(diag.batchPlanner ? { batchPlanner: { ...diag.batchPlanner } } : {}),
+                          ...(diag.batchPlanner ? { batchPlanner: cloneBatchPlannerDiagnostics(diag.batchPlanner) } : {}),
                           ...(diag.fusedQ4CpuMoeSwiglu ? { fusedQ4CpuMoeSwiglu: { ...diag.fusedQ4CpuMoeSwiglu } } : {}),
                           ...(diag.fusedQ8LmHead ? { fusedQ8LmHead: { ...diag.fusedQ8LmHead } } : {}),
                           ...(diag.treeDraftVerify ? { treeDraftVerify: { ...diag.treeDraftVerify } } : {}),
@@ -590,7 +592,7 @@ export function cloneBackend(b: HealthBackend): HealthBackend {
                           ...(diag.prefixCoalescer ? { prefixCoalescer: { ...diag.prefixCoalescer } } : {}),
                           ...(diag.swaRollback ? { swaRollback: { ...diag.swaRollback } } : {}),
                           ...(diag.moeRoutingTelemetry ? { moeRoutingTelemetry: cloneMoeRoutingTelemetry(diag.moeRoutingTelemetry) } : {}),
-                          ...(diag.preemption ? { preemption: { ...diag.preemption } } : {}),
+                          ...(diag.preemption ? { preemption: cloneBackendPreemptionDiagnostics(diag.preemption) } : {}),
                           ...(diag.suffixCost ? { suffixCost: { ...diag.suffixCost } } : {}),
                           ...(diag.concurrentSpecCostGate
                               ? { concurrentSpecCostGate: { ...diag.concurrentSpecCostGate } }

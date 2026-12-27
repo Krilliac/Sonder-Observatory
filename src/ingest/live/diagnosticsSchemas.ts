@@ -1248,11 +1248,104 @@ export const SHARED_SECRET_VALUE_PATTERNS: readonly RegExp[] = [
 const ACCEL_SECRET_PATTERNS: readonly RegExp[] = SHARED_SECRET_VALUE_PATTERNS;
 // eslint-disable-next-line no-control-regex
 const UNSAFE_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+// eslint-disable-next-line no-control-regex
+const UNSAFE_C0_C1_CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
+const UNICODE_BIDI_OVERRIDE_RE = /[\u202a-\u202e\u2066-\u2069]/;
+const PROTOCOL_RELATIVE_URL_RE = /(?:^|\s)\/\/[A-Za-z0-9.-]+\//;
+const BACKSLASH_PATH_RE = /^\\\\|\\[A-Za-z0-9._-]+/;
+const TILDE_HOME_PATH_RE = /(?:^|\s)~[\\/]/;
+const POSIX_ROOT_DIR_PATH_RE =
+    /(?:^|[^A-Za-z0-9_])\/(?:home|Users|root|etc|var|tmp|opt|usr|mnt|proc|sys|dev|srv|private|Volumes)(?:\/|$)/i;
+const POSIX_TWO_SEG_PATH_RE = /(?:^|[^A-Za-z0-9_])\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+/;
+const INLINE_SECRET_ASSIGN_RE =
+    /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|bearer[_-]?token|token|client[_-]?secret|private[_-]?key|password|passwd|secret)\s*[:=]/i;
 const MAX_ACCEL_HEADLINE_LEN = 400;
 const MAX_ACCEL_NPU_LEN = 240;
 const MAX_ACCEL_REASON_LEN = 128;
 const MAX_POOL_CAPABILITIES = 16;
 const MAX_POOL_CAPABILITY_LEN = 200;
+
+/**
+ * Exact 12-value SI `SpecSuspendReason` enum table (`0..11` in
+ * `src/backends/llamacpp/speculation_transition.hpp:50-81`).
+ */
+export const SPEC_SUSPEND_REASONS = [
+    "none",
+    "multi_request_batch",
+    "pending_request",
+    "exclusive_pending",
+    "cancelled",
+    "architecture_unsupported",
+    "mtp_state_drifted",
+    "budget_too_small",
+    "cooldown_active",
+    "verify_cost_regression",
+    "slot_invalidated",
+    "history_out_of_sync",
+] as const;
+export type SpecSuspendReason = (typeof SPEC_SUSPEND_REASONS)[number] | "unknown";
+const SPEC_SUSPEND_REASON_SET: ReadonlySet<string> = new Set<string>([...SPEC_SUSPEND_REASONS, "unknown"]);
+
+/** Strict closed validator for SI `SpecSuspendReason` (exact string or `0..11` uint8 code). */
+export function readSpecSuspendReason(value: unknown): SpecSuspendReason | null {
+    if (typeof value === "number") {
+        if (Number.isSafeInteger(value) && value >= 0 && value < SPEC_SUSPEND_REASONS.length) {
+            return SPEC_SUSPEND_REASONS[value === 0 ? 0 : value]!;
+        }
+        return null;
+    }
+    if (typeof value === "string" && SPEC_SUSPEND_REASON_SET.has(value)) {
+        return value as SpecSuspendReason;
+    }
+    return null;
+}
+
+/** Exact SI `BuildBatchPlannerDiagnosticsJson` `last_victim_action` enum (`wave15k_diag_helpers.hpp:100-103`). */
+export const PREEMPTION_VICTIM_ACTIONS = ["spill", "recompute"] as const;
+export type PreemptionVictimAction = (typeof PREEMPTION_VICTIM_ACTIONS)[number];
+const PREEMPTION_VICTIM_ACTION_SET: ReadonlySet<string> = new Set<string>(PREEMPTION_VICTIM_ACTIONS);
+
+/** Strict closed validator for SI `last_victim_action` (`"spill" | "recompute"`). */
+export function readPreemptionVictimAction(value: unknown): PreemptionVictimAction | null {
+    return typeof value === "string" && PREEMPTION_VICTIM_ACTION_SET.has(value)
+        ? (value as PreemptionVictimAction)
+        : null;
+}
+
+/**
+ * Scrubbed safe diagnostic reason validator (strictly string-only): trims valid
+ * reason strings (`1..maxLen`) and rejects non-strings, C0/C1 control chars,
+ * ANSI escapes, Unicode BiDi overrides, URLs, Windows/UNC/POSIX/tilde host
+ * paths, and secret tokens/assignments.
+ */
+export function scrubDiagnosticReason(value: unknown, maxLen: number = MAX_ACCEL_REASON_LEN): string | null {
+    if (
+        typeof value !== "string" ||
+        UNSAFE_C0_C1_CONTROL_RE.test(value) ||
+        UNICODE_BIDI_OVERRIDE_RE.test(value)
+    ) {
+        return null;
+    }
+    const trimmed = value.trim();
+    if (trimmed.length === 0 || trimmed.length > maxLen) {
+        return null;
+    }
+    if (
+        RAW_URL_RE.test(trimmed) ||
+        PROTOCOL_RELATIVE_URL_RE.test(trimmed) ||
+        WINDOWS_DRIVE_PATH_RE.test(trimmed) ||
+        BACKSLASH_PATH_RE.test(trimmed) ||
+        TILDE_HOME_PATH_RE.test(trimmed) ||
+        POSIX_ROOT_DIR_PATH_RE.test(trimmed) ||
+        POSIX_TWO_SEG_PATH_RE.test(trimmed) ||
+        POSIX_THREE_SEG_PATH_RE.test(trimmed) ||
+        INLINE_SECRET_ASSIGN_RE.test(trimmed) ||
+        ACCEL_SECRET_PATTERNS.some((re) => re.test(trimmed))
+    ) {
+        return null;
+    }
+    return trimmed;
+}
 
 function isScrubbedSafeText(value: unknown, maxLen: number): value is string {
     if (typeof value !== "string" || value.length > maxLen) {

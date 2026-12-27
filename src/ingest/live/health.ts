@@ -50,10 +50,13 @@ import {
     parseW2RepackPlanReceipt,
     parseW2RepackPlanReceiptEnvelope,
     readDevicePolicy,
+    readPreemptionVictimAction,
     readRichgateSchema,
+    readSpecSuspendReason,
     readTree2BudgetSchema,
     readTree2DraftSchema,
     readTree2LazySchema,
+    scrubDiagnosticReason,
     type DevicePolicy,
     type HealthFusedQ8LmHeadDiagnostics,
     type HealthLazyTree2Counters,
@@ -64,6 +67,7 @@ import {
     type KvRotationDiagnostics,
     type LastPrefixCheckpointEvent,
     type PredictionRepromptStatus,
+    type PreemptionVictimAction,
     type RichgateSchema,
     type RuntimeAccelerationStatus,
     type TaskScheduleSummary,
@@ -115,10 +119,13 @@ export {
     parseW2RepackPlanReceipt,
     parseW2RepackPlanReceiptEnvelope,
     readDevicePolicy,
+    readPreemptionVictimAction,
     readRichgateSchema,
+    readSpecSuspendReason,
     readTree2BudgetSchema,
     readTree2DraftSchema,
     readTree2LazySchema,
+    scrubDiagnosticReason,
     type DevicePolicy,
     type HealthFusedQ8LmHeadDiagnostics,
     type HealthLazyTree2Counters,
@@ -133,6 +140,7 @@ export {
     type NpuWarmupState,
     type NpuWarmupTarget,
     type PredictionRepromptStatus,
+    type PreemptionVictimAction,
     type RichgateSchema,
     type RuntimeAccelerationStatus,
     type TaskScheduleSummary,
@@ -225,6 +233,7 @@ export interface HealthBackendPreemptionDiagnostics {
     lastPreemptionRecomputeCostUs: number | null;
     lastPreemptionSpillCostUs: number | null;
     lastPreemptionUsedSpill: boolean | null;
+    lastVictimAction?: PreemptionVictimAction;
 }
 
 /** Closed read-only snapshot from SI `SuffixMatcher.cost_stats` (Wave-15K / lane07 orphan #13). */
@@ -285,6 +294,15 @@ export interface HealthBatchPlannerDiagnostics {
     estimatorDecodeSamples?: number | null;
     estimatorMixedSamples?: number | null;
     estimatorLastObservedMs?: number | null;
+    estimatorBaseMs?: number | null;
+    estimatorMsPerDecodeToken?: number | null;
+    estimatorMsPerKvKtoken?: number | null;
+    specBatchSuspends?: number | null;
+    specPermanentlyDisabled?: boolean | null;
+    specPermanentlyDisabledSlots?: number | null;
+    specLowConcurrencySteps?: number | null;
+    specReactivationCount?: number | null;
+    specLastSuspendReason?: string | null;
 }
 
 export interface HealthFusedQ4CpuMoeDiagnostics {
@@ -789,7 +807,7 @@ export function parseDeviceHealthSnapshot(value: unknown): HealthDeviceHealthSna
     return {
         device,
         healthy,
-        reason: boundedText(ownProp(value, "reason")),
+        reason: scrubDiagnosticReason(ownProp(value, "reason"), MAX_TEXT_LEN),
         rawStatus,
         faultCount,
         ...(overflowLatched !== null ? { overflowLatched } : {}),
@@ -811,6 +829,7 @@ export function parseBackendPreemptionDiagnostics(value: unknown): HealthBackend
     const lastPreemptionRecomputeCostUs = finiteNonNeg(ownProp(value, "last_preemption_recompute_cost_us"));
     const lastPreemptionSpillCostUs = finiteNonNeg(ownProp(value, "last_preemption_spill_cost_us"));
     const lastPreemptionUsedSpill = optBool(ownProp(value, "last_preemption_used_spill"));
+    const lastVictimAction = readPreemptionVictimAction(ownProp(value, "last_victim_action"));
     const hasAny =
         activePreemptions !== null ||
         preemptionSpills !== null ||
@@ -821,7 +840,8 @@ export function parseBackendPreemptionDiagnostics(value: unknown): HealthBackend
         preemptionProtectedBypasses !== null ||
         lastPreemptionRecomputeCostUs !== null ||
         lastPreemptionSpillCostUs !== null ||
-        lastPreemptionUsedSpill !== null;
+        lastPreemptionUsedSpill !== null ||
+        lastVictimAction !== null;
     if (!hasAny) {
         return null;
     }
@@ -836,6 +856,179 @@ export function parseBackendPreemptionDiagnostics(value: unknown): HealthBackend
         lastPreemptionRecomputeCostUs,
         lastPreemptionSpillCostUs,
         lastPreemptionUsedSpill,
+        ...(lastVictimAction !== null ? { lastVictimAction } : {}),
+    };
+}
+
+/** Deep-clones `HealthBackendPreemptionDiagnostics`, omitting undefined or invalid optional fields. */
+export function cloneBackendPreemptionDiagnostics(
+    p: HealthBackendPreemptionDiagnostics,
+): HealthBackendPreemptionDiagnostics {
+    const completedPreemptions = nonNegInt(p.completedPreemptions);
+    const lastVictimAction = readPreemptionVictimAction(p.lastVictimAction);
+    return {
+        activePreemptions: nonNegInt(p.activePreemptions),
+        preemptionSpills: nonNegInt(p.preemptionSpills),
+        preemptionRecomputes: nonNegInt(p.preemptionRecomputes),
+        ...(completedPreemptions !== null ? { completedPreemptions } : {}),
+        preemptionBudgetExceeded: nonNegInt(p.preemptionBudgetExceeded),
+        preemptionRequeueLimitHits: nonNegInt(p.preemptionRequeueLimitHits),
+        preemptionProtectedBypasses: nonNegInt(p.preemptionProtectedBypasses),
+        lastPreemptionRecomputeCostUs: finiteNonNeg(p.lastPreemptionRecomputeCostUs),
+        lastPreemptionSpillCostUs: finiteNonNeg(p.lastPreemptionSpillCostUs),
+        lastPreemptionUsedSpill: optBool(p.lastPreemptionUsedSpill),
+        ...(lastVictimAction !== null ? { lastVictimAction } : {}),
+    };
+}
+
+function nonNegIntAlias(obj: Record<string, unknown>, primaryKey: string, aliasKey: string): number | null {
+    const hasPrimary = Object.hasOwn(obj, primaryKey);
+    const hasAlias = Object.hasOwn(obj, aliasKey);
+    if (!hasPrimary && !hasAlias) {
+        return null;
+    }
+    const primary = hasPrimary ? nonNegInt(ownProp(obj, primaryKey)) : null;
+    const alias = hasAlias ? nonNegInt(ownProp(obj, aliasKey)) : null;
+    if ((hasPrimary && primary === null) || (hasAlias && alias === null)) {
+        return null;
+    }
+    if (hasPrimary && hasAlias && primary !== alias) {
+        return null;
+    }
+    return (hasPrimary ? primary : alias)!;
+}
+
+function parseSpecLastSuspendReason(raw: unknown): string | null {
+    return typeof raw === "number" ? readSpecSuspendReason(raw) : scrubDiagnosticReason(raw);
+}
+
+/**
+ * Parses SI `backends[].runtime.diagnostics.batch_planner` with strict
+ * `Object.hasOwn` lookups, `-0 -> +0` normalization, strict `optBool`, and
+ * scrubbed safe-string validation for `spec_last_suspend_reason` while
+ * preserving full backwards compatibility with legacy 14-key and Wave-15U
+ * 18-key payloads.
+ */
+export function parseBatchPlannerDiagnostics(value: unknown): HealthBatchPlannerDiagnostics | null {
+    if (!isObject(value)) {
+        return null;
+    }
+    const bp = value;
+    const estimatorTotalSamples = nonNegInt(ownProp(bp, "estimator_total_samples"));
+    const estimatorDecodeSamples = nonNegInt(ownProp(bp, "estimator_decode_samples"));
+    const estimatorMixedSamples = nonNegInt(ownProp(bp, "estimator_mixed_samples"));
+    const estimatorLastObservedMs = finiteNonNeg(ownProp(bp, "estimator_last_observed_ms"));
+    const estimatorBaseMs = finiteNonNeg(ownProp(bp, "estimator_base_ms"));
+    const estimatorMsPerDecodeToken = finiteNonNeg(ownProp(bp, "estimator_ms_per_decode_token"));
+    const estimatorMsPerKvKtoken = finiteNonNeg(ownProp(bp, "estimator_ms_per_kv_ktoken"));
+
+    const specBatchSuspends = nonNegInt(ownProp(bp, "spec_batch_suspends"));
+    const hasPermAlias = Object.hasOwn(bp, "spec_permanently_disabled");
+    const hasPermSlots = Object.hasOwn(bp, "spec_permanently_disabled_slots");
+    const rawPermAliasVal = hasPermAlias ? ownProp(bp, "spec_permanently_disabled") : undefined;
+    const rawPermBool = hasPermAlias ? optBool(rawPermAliasVal) : null;
+    const rawPermAliasSlots = hasPermAlias && rawPermBool === null ? nonNegInt(rawPermAliasVal) : null;
+    const rawPermSlots = hasPermSlots ? nonNegInt(ownProp(bp, "spec_permanently_disabled_slots")) : null;
+    let specPermanentlyDisabled: boolean | null = null;
+    let specPermanentlyDisabledSlots: number | null = null;
+    if (hasPermAlias && hasPermSlots) {
+        if (rawPermBool !== null && rawPermSlots !== null && rawPermBool === (rawPermSlots > 0)) {
+            specPermanentlyDisabled = rawPermBool;
+            specPermanentlyDisabledSlots = rawPermSlots;
+        } else if (rawPermAliasSlots !== null && rawPermSlots !== null && rawPermAliasSlots === rawPermSlots) {
+            specPermanentlyDisabledSlots = rawPermSlots;
+            specPermanentlyDisabled = rawPermSlots > 0;
+        }
+    } else if (hasPermAlias) {
+        if (rawPermBool !== null) {
+            specPermanentlyDisabled = rawPermBool;
+        } else if (rawPermAliasSlots !== null) {
+            specPermanentlyDisabledSlots = rawPermAliasSlots;
+            specPermanentlyDisabled = rawPermAliasSlots > 0;
+        }
+    } else if (rawPermSlots !== null) {
+        specPermanentlyDisabledSlots = rawPermSlots;
+        specPermanentlyDisabled = rawPermSlots > 0;
+    }
+
+    const specLowConcurrencySteps = nonNegIntAlias(bp, "spec_max_low_concurrency_steps", "spec_low_concurrency_steps");
+    const specReactivationCount = nonNegIntAlias(bp, "spec_reactivations", "spec_reactivation_count");
+    const specLastSuspendReason = parseSpecLastSuspendReason(ownProp(bp, "spec_last_suspend_reason"));
+
+    return {
+        plannedSteps: nonNegInt(ownProp(bp, "planned_steps")),
+        observedSteps: nonNegInt(ownProp(bp, "observed_steps")),
+        floorBoundSteps: nonNegInt(ownProp(bp, "floor_bound_steps")),
+        starvationFloorSteps: nonNegInt(ownProp(bp, "starvation_floor_steps")),
+        minChunkFloorSteps: nonNegInt(ownProp(bp, "min_chunk_floor_steps")),
+        retrySteps: nonNegInt(ownProp(bp, "retry_steps")),
+        abortedPlans: nonNegInt(ownProp(bp, "aborted_plans")),
+        lastPredictedStepMs: finiteNonNeg(ownProp(bp, "last_predicted_step_ms")),
+        lastObservedStepMs: finiteNonNeg(ownProp(bp, "last_observed_step_ms")),
+        lastTargetItlMs: finiteNonNeg(ownProp(bp, "last_target_itl_ms")),
+        lastEffectiveBudget: nonNegInt(ownProp(bp, "last_effective_budget")),
+        lastPrefillBudget: nonNegInt(ownProp(bp, "last_prefill_budget")),
+        lastUsedCostEstimator: optBool(ownProp(bp, "last_used_cost_estimator")),
+        lastUsedFallbackDefault: optBool(ownProp(bp, "last_used_fallback_default")),
+        ...(estimatorTotalSamples !== null ? { estimatorTotalSamples } : {}),
+        ...(estimatorDecodeSamples !== null ? { estimatorDecodeSamples } : {}),
+        ...(estimatorMixedSamples !== null ? { estimatorMixedSamples } : {}),
+        ...(estimatorLastObservedMs !== null ? { estimatorLastObservedMs } : {}),
+        ...(estimatorBaseMs !== null ? { estimatorBaseMs } : {}),
+        ...(estimatorMsPerDecodeToken !== null ? { estimatorMsPerDecodeToken } : {}),
+        ...(estimatorMsPerKvKtoken !== null ? { estimatorMsPerKvKtoken } : {}),
+        ...(specBatchSuspends !== null ? { specBatchSuspends } : {}),
+        ...(specPermanentlyDisabled !== null ? { specPermanentlyDisabled } : {}),
+        ...(specPermanentlyDisabledSlots !== null ? { specPermanentlyDisabledSlots } : {}),
+        ...(specLowConcurrencySteps !== null ? { specLowConcurrencySteps } : {}),
+        ...(specReactivationCount !== null ? { specReactivationCount } : {}),
+        ...(specLastSuspendReason !== null ? { specLastSuspendReason } : {}),
+    };
+}
+
+/** Deep-clones `HealthBatchPlannerDiagnostics`, omitting undefined or invalid optional fields cleanly. */
+export function cloneBatchPlannerDiagnostics(bp: HealthBatchPlannerDiagnostics): HealthBatchPlannerDiagnostics {
+    const estimatorTotalSamples = nonNegInt(bp.estimatorTotalSamples);
+    const estimatorDecodeSamples = nonNegInt(bp.estimatorDecodeSamples);
+    const estimatorMixedSamples = nonNegInt(bp.estimatorMixedSamples);
+    const estimatorLastObservedMs = finiteNonNeg(bp.estimatorLastObservedMs);
+    const estimatorBaseMs = finiteNonNeg(bp.estimatorBaseMs);
+    const estimatorMsPerDecodeToken = finiteNonNeg(bp.estimatorMsPerDecodeToken);
+    const estimatorMsPerKvKtoken = finiteNonNeg(bp.estimatorMsPerKvKtoken);
+    const specBatchSuspends = nonNegInt(bp.specBatchSuspends);
+    const specPermanentlyDisabled = optBool(bp.specPermanentlyDisabled);
+    const specPermanentlyDisabledSlots = nonNegInt(bp.specPermanentlyDisabledSlots);
+    const specLowConcurrencySteps = nonNegInt(bp.specLowConcurrencySteps);
+    const specReactivationCount = nonNegInt(bp.specReactivationCount);
+    const specLastSuspendReason = parseSpecLastSuspendReason(bp.specLastSuspendReason);
+    return {
+        plannedSteps: nonNegInt(bp.plannedSteps),
+        observedSteps: nonNegInt(bp.observedSteps),
+        floorBoundSteps: nonNegInt(bp.floorBoundSteps),
+        starvationFloorSteps: nonNegInt(bp.starvationFloorSteps),
+        minChunkFloorSteps: nonNegInt(bp.minChunkFloorSteps),
+        retrySteps: nonNegInt(bp.retrySteps),
+        abortedPlans: nonNegInt(bp.abortedPlans),
+        lastPredictedStepMs: finiteNonNeg(bp.lastPredictedStepMs),
+        lastObservedStepMs: finiteNonNeg(bp.lastObservedStepMs),
+        lastTargetItlMs: finiteNonNeg(bp.lastTargetItlMs),
+        lastEffectiveBudget: nonNegInt(bp.lastEffectiveBudget),
+        lastPrefillBudget: nonNegInt(bp.lastPrefillBudget),
+        lastUsedCostEstimator: optBool(bp.lastUsedCostEstimator),
+        lastUsedFallbackDefault: optBool(bp.lastUsedFallbackDefault),
+        ...(estimatorTotalSamples !== null ? { estimatorTotalSamples } : {}),
+        ...(estimatorDecodeSamples !== null ? { estimatorDecodeSamples } : {}),
+        ...(estimatorMixedSamples !== null ? { estimatorMixedSamples } : {}),
+        ...(estimatorLastObservedMs !== null ? { estimatorLastObservedMs } : {}),
+        ...(estimatorBaseMs !== null ? { estimatorBaseMs } : {}),
+        ...(estimatorMsPerDecodeToken !== null ? { estimatorMsPerDecodeToken } : {}),
+        ...(estimatorMsPerKvKtoken !== null ? { estimatorMsPerKvKtoken } : {}),
+        ...(specBatchSuspends !== null ? { specBatchSuspends } : {}),
+        ...(specPermanentlyDisabled !== null ? { specPermanentlyDisabled } : {}),
+        ...(specPermanentlyDisabledSlots !== null ? { specPermanentlyDisabledSlots } : {}),
+        ...(specLowConcurrencySteps !== null ? { specLowConcurrencySteps } : {}),
+        ...(specReactivationCount !== null ? { specReactivationCount } : {}),
+        ...(specLastSuspendReason !== null ? { specLastSuspendReason } : {}),
     };
 }
 
@@ -1161,32 +1354,9 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
     }
 
     const rawPlanner = ownProp(raw, "batch_planner");
-    if (isObject(rawPlanner)) {
-        const bp = rawPlanner;
-        const estimatorTotalSamples = nonNegInt(ownProp(bp, "estimator_total_samples"));
-        const estimatorDecodeSamples = nonNegInt(ownProp(bp, "estimator_decode_samples"));
-        const estimatorMixedSamples = nonNegInt(ownProp(bp, "estimator_mixed_samples"));
-        const estimatorLastObservedMs = finiteNonNeg(ownProp(bp, "estimator_last_observed_ms"));
-        diagnostics.batchPlanner = {
-            plannedSteps: nonNegInt(ownProp(bp, "planned_steps")),
-            observedSteps: nonNegInt(ownProp(bp, "observed_steps")),
-            floorBoundSteps: nonNegInt(ownProp(bp, "floor_bound_steps")),
-            starvationFloorSteps: nonNegInt(ownProp(bp, "starvation_floor_steps")),
-            minChunkFloorSteps: nonNegInt(ownProp(bp, "min_chunk_floor_steps")),
-            retrySteps: nonNegInt(ownProp(bp, "retry_steps")),
-            abortedPlans: nonNegInt(ownProp(bp, "aborted_plans")),
-            lastPredictedStepMs: nonNegNum(ownProp(bp, "last_predicted_step_ms")),
-            lastObservedStepMs: nonNegNum(ownProp(bp, "last_observed_step_ms")),
-            lastTargetItlMs: nonNegNum(ownProp(bp, "last_target_itl_ms")),
-            lastEffectiveBudget: nonNegInt(ownProp(bp, "last_effective_budget")),
-            lastPrefillBudget: nonNegInt(ownProp(bp, "last_prefill_budget")),
-            lastUsedCostEstimator: optBool(ownProp(bp, "last_used_cost_estimator")),
-            lastUsedFallbackDefault: optBool(ownProp(bp, "last_used_fallback_default")),
-            ...(estimatorTotalSamples !== null ? { estimatorTotalSamples } : {}),
-            ...(estimatorDecodeSamples !== null ? { estimatorDecodeSamples } : {}),
-            ...(estimatorMixedSamples !== null ? { estimatorMixedSamples } : {}),
-            ...(estimatorLastObservedMs !== null ? { estimatorLastObservedMs } : {}),
-        };
+    const batchPlanner = parseBatchPlannerDiagnostics(rawPlanner);
+    if (batchPlanner !== null) {
+        diagnostics.batchPlanner = batchPlanner;
         hasAny = true;
     }
 
