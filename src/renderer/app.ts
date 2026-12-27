@@ -7,12 +7,13 @@ import type { ProducerEndpointInput } from "../ingest/live/manager";
 import type { ObservatoryEvent } from "../protocol/events";
 import { classifyEvent, eventSearchText, isErrorEvent } from "../query/classify";
 import type { EventFilterClass } from "../query/eventFilterIndex";
-import { isPrefillDecodeEvent } from "../query/prefillDecode";
+import { isPrefillDecodeEvent, type PrefillDecodeMetrics } from "../query/prefillDecode";
 import { executionRouteAt } from "../query/executionRouteIndex";
 import type { Metrics } from "../query/metrics";
 import { metricsAt, verifyTokenMetricsParity, type TokenMetricsParityResult } from "../query/metricsIndex";
 import { xray3dPreparationStats } from "../query/xray3dScrubIndex";
-import { prefillDecodeCardAt } from "../query/prefillDecodeIndex";
+import { prefillDecodeAt, prefillDecodeCardAt } from "../query/prefillDecodeIndex";
+import { historyParseCount } from "../xray3d/history";
 import { stripSeries } from "../query/series";
 import { ReplayCursor } from "../replay/controller";
 import { streamKey } from "../replay/order";
@@ -73,6 +74,7 @@ export interface DeveloperRenderDiagnostics {
     readonly timelineMode: TimelineRenderMode;
     readonly compareUnitDelta: { readonly changedCount: number; readonly orderChanged: boolean } | null;
     readonly historyCopies: number;
+    readonly xray3dHistoryParseCount: number;
 }
 
 export interface ExportFilterDiagnostics {
@@ -395,14 +397,20 @@ export class ObservatoryApp {
         this.render();
     }
 
-    /** Read-only developer render diagnostics (tracks closed timeline renderer mode, compare unit delta, and history copies). */
+    /** Read-only developer render diagnostics (tracks closed timeline renderer mode, compare unit delta, history copies, and X-ray history parse count). */
     get developerRenderDiagnostics(): DeveloperRenderDiagnostics {
         return {
             generation: this.timelineModeGeneration,
             timelineMode: this.timelineMode,
             compareUnitDelta: this.viewTabs?.compareUnitDelta ?? null,
             historyCopies: this.store.historyCopies,
+            xray3dHistoryParseCount: historyParseCount(),
         };
+    }
+
+    /** On-demand read-only Prefill/Decode metrics snapshot for the active store up to `count` events. */
+    prefillDecodeSnapshotAt(count?: number): PrefillDecodeMetrics {
+        return prefillDecodeAt(this.store.events, count);
     }
 
     /** Producer-scoped, restart-generation-aware snapshot of in-flight requests at the current replay cursor. */

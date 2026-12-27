@@ -55,6 +55,7 @@ export interface ViewTabsHooks {
         readonly timelineMode: string;
         readonly compareUnitDelta?: { readonly changedCount: number; readonly orderChanged: boolean } | null;
         readonly historyCopies?: number;
+        readonly xray3dHistoryParseCount?: number;
     };
     getActiveRequestsSnapshot?(): ActiveRequestsSnapshot;
     getXray3dPrepStats?(): {

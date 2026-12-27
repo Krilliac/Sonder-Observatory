@@ -293,6 +293,202 @@ export function parseLazyTree2Diagnostics(value: unknown): HealthLazyTree2Counte
     };
 }
 
+/** Optional fused Q8_0 `lm_head` logits-summary diagnostics (legacy 3/4-key & Wave-15S 9/10-key per-path). */
+export interface HealthFusedQ8LmHeadDiagnostics {
+    enabled: boolean | null;
+    calls: number | null;
+    hits: number | null;
+    fallbacks: number | null;
+    topkGumbelCalls?: number;
+    topkGumbelHits?: number;
+    topkGumbelFallbacks?: number;
+    wave15iCalls?: number;
+    wave15iHits?: number;
+    wave15iFallbacks?: number;
+}
+
+const FUSED_Q8_LM_HEAD_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+    "enabled",
+    "calls",
+    "attempts",
+    "hits",
+    "fallbacks",
+    "topk_gumbel_calls",
+    "topk_gumbel_hits",
+    "topk_gumbel_fallbacks",
+    "wave15i_calls",
+    "wave15i_hits",
+    "wave15i_fallbacks",
+]);
+
+const FUSED_Q8_LM_HEAD_PER_PATH_KEYS = [
+    "topk_gumbel_calls",
+    "topk_gumbel_hits",
+    "topk_gumbel_fallbacks",
+    "wave15i_calls",
+    "wave15i_hits",
+    "wave15i_fallbacks",
+] as const;
+
+/**
+ * Closed-key validator for SI `fused_q8_lm_head` diagnostics.
+ * Accepts legacy 3/4-key payloads (`enabled`, `calls`/`attempts`, `hits`, `fallbacks`)
+ * and Wave-15S 9/10-key per-path payloads (adding the 6 `topk_gumbel_*` / `wave15i_*`
+ * counters as an all-or-nothing group). Rejects unknown keys, Symbol keys,
+ * non-enumerable own keys, `__proto__`, negative/float/non-safe values, and
+ * mismatched `calls` vs `attempts`. Does NOT require cross-counter equality
+ * because SI reads independent `std::memory_order_relaxed` atomics.
+ */
+export function parseFusedQ8LmHeadDiagnostics(value: unknown): HealthFusedQ8LmHeadDiagnostics | null {
+    if (!isObj(value) || !hasOnlyClosedEnumerableKeys(value, FUSED_Q8_LM_HEAD_ALLOWED_KEYS)) {
+        return null;
+    }
+    let enabled: boolean | null = null;
+    if (Object.hasOwn(value, "enabled")) {
+        const rawEnabled = own(value, "enabled");
+        if (rawEnabled === null) {
+            enabled = null;
+        } else if (typeof rawEnabled === "boolean") {
+            enabled = rawEnabled;
+        } else {
+            return null;
+        }
+    }
+    const rawCallsVal = own(value, "calls");
+    const rawAttemptsVal = own(value, "attempts");
+    const hasCalls = rawCallsVal !== undefined && rawCallsVal !== null;
+    const hasAttempts = rawAttemptsVal !== undefined && rawAttemptsVal !== null;
+    if (Object.hasOwn(value, "calls") && rawCallsVal === undefined) {
+        return null;
+    }
+    if (Object.hasOwn(value, "attempts") && rawAttemptsVal === undefined) {
+        return null;
+    }
+    const rawCalls = hasCalls ? nonNegSafeInt(rawCallsVal) : null;
+    const rawAttempts = hasAttempts ? nonNegSafeInt(rawAttemptsVal) : null;
+    if ((hasCalls && rawCalls === null) || (hasAttempts && rawAttempts === null)) {
+        return null;
+    }
+    if (rawCalls !== null && rawAttempts !== null && rawCalls !== rawAttempts) {
+        return null;
+    }
+    const calls = rawCalls ?? rawAttempts;
+
+    const rawHitsVal = own(value, "hits");
+    const rawFallbacksVal = own(value, "fallbacks");
+    if (Object.hasOwn(value, "hits") && rawHitsVal === undefined) {
+        return null;
+    }
+    if (Object.hasOwn(value, "fallbacks") && rawFallbacksVal === undefined) {
+        return null;
+    }
+    const hasHits = rawHitsVal !== undefined && rawHitsVal !== null;
+    const hasFallbacks = rawFallbacksVal !== undefined && rawFallbacksVal !== null;
+    const hits = hasHits ? nonNegSafeInt(rawHitsVal) : null;
+    const fallbacks = hasFallbacks ? nonNegSafeInt(rawFallbacksVal) : null;
+    if ((hasHits && hits === null) || (hasFallbacks && fallbacks === null)) {
+        return null;
+    }
+
+    let perPathPresent = 0;
+    for (const key of FUSED_Q8_LM_HEAD_PER_PATH_KEYS) {
+        if (Object.hasOwn(value, key)) {
+            perPathPresent += 1;
+        }
+    }
+    if (perPathPresent > 0 && perPathPresent < FUSED_Q8_LM_HEAD_PER_PATH_KEYS.length) {
+        return null;
+    }
+    if (perPathPresent === FUSED_Q8_LM_HEAD_PER_PATH_KEYS.length) {
+        if (calls === null || hits === null || fallbacks === null) {
+            return null;
+        }
+        const topkGumbelCalls = nonNegSafeInt(own(value, "topk_gumbel_calls"));
+        const topkGumbelHits = nonNegSafeInt(own(value, "topk_gumbel_hits"));
+        const topkGumbelFallbacks = nonNegSafeInt(own(value, "topk_gumbel_fallbacks"));
+        const wave15iCalls = nonNegSafeInt(own(value, "wave15i_calls"));
+        const wave15iHits = nonNegSafeInt(own(value, "wave15i_hits"));
+        const wave15iFallbacks = nonNegSafeInt(own(value, "wave15i_fallbacks"));
+        if (
+            topkGumbelCalls === null ||
+            topkGumbelHits === null ||
+            topkGumbelFallbacks === null ||
+            wave15iCalls === null ||
+            wave15iHits === null ||
+            wave15iFallbacks === null
+        ) {
+            return null;
+        }
+        return {
+            enabled,
+            calls,
+            hits,
+            fallbacks,
+            topkGumbelCalls,
+            topkGumbelHits,
+            topkGumbelFallbacks,
+            wave15iCalls,
+            wave15iHits,
+            wave15iFallbacks,
+        };
+    }
+
+    if (enabled === null && calls === null && hits === null && fallbacks === null) {
+        return null;
+    }
+    return { enabled, calls, hits, fallbacks };
+}
+
+/** Exact closed 5-key SI `tree_draft_verify` relaxed-atomic diagnostics (Wave-15S). */
+export interface HealthTreeDraftVerifyDiagnostics {
+    calls: number;
+    invalidFallbacks: number;
+    acceptedDraws: number;
+    resampledDraws: number;
+    totalAttempts: number;
+}
+
+const TREE_DRAFT_VERIFY_KEYS: ReadonlySet<string> = new Set([
+    "calls",
+    "invalid_fallbacks",
+    "accepted_draws",
+    "resampled_draws",
+    "total_attempts",
+]);
+
+/**
+ * Exact closed 5-key validator for SI `tree_draft_verify` diagnostics.
+ * Rejects missing keys, unknown keys, Symbol keys, non-enumerable own keys,
+ * negatives, floats, `NaN`, booleans, strings, and unsafe integers.
+ * Does NOT enforce cross-counter equality across the 5 relaxed atomics.
+ */
+export function parseTreeDraftVerifyDiagnostics(value: unknown): HealthTreeDraftVerifyDiagnostics | null {
+    if (!isObj(value) || !hasExactClosedEnumerableKeys(value, TREE_DRAFT_VERIFY_KEYS)) {
+        return null;
+    }
+    const calls = nonNegSafeInt(own(value, "calls"));
+    const invalidFallbacks = nonNegSafeInt(own(value, "invalid_fallbacks"));
+    const acceptedDraws = nonNegSafeInt(own(value, "accepted_draws"));
+    const resampledDraws = nonNegSafeInt(own(value, "resampled_draws"));
+    const totalAttempts = nonNegSafeInt(own(value, "total_attempts"));
+    if (
+        calls === null ||
+        invalidFallbacks === null ||
+        acceptedDraws === null ||
+        resampledDraws === null ||
+        totalAttempts === null
+    ) {
+        return null;
+    }
+    return {
+        calls,
+        invalidFallbacks,
+        acceptedDraws,
+        resampledDraws,
+        totalAttempts,
+    };
+}
+
 /** Strict closed parser for SI `kv_rotation` health diagnostics. */
 export function parseKvRotation(value: unknown): KvRotationDiagnostics | null {
     if (!isObj(value)) {

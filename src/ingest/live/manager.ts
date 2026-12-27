@@ -496,6 +496,7 @@ function cloneBackend(b: HealthBackend): HealthBackend {
                           ...(diag.batchPlanner ? { batchPlanner: { ...diag.batchPlanner } } : {}),
                           ...(diag.fusedQ4CpuMoeSwiglu ? { fusedQ4CpuMoeSwiglu: { ...diag.fusedQ4CpuMoeSwiglu } } : {}),
                           ...(diag.fusedQ8LmHead ? { fusedQ8LmHead: { ...diag.fusedQ8LmHead } } : {}),
+                          ...(diag.treeDraftVerify ? { treeDraftVerify: { ...diag.treeDraftVerify } } : {}),
                           ...(diag.swaRollback ? { swaRollback: { ...diag.swaRollback } } : {}),
                           ...(diag.moeRoutingTelemetry ? { moeRoutingTelemetry: { ...diag.moeRoutingTelemetry } } : {}),
                           ...(diag.preemption ? { preemption: { ...diag.preemption } } : {}),
@@ -531,6 +532,8 @@ function cloneHealth(h: ProducerHealth): ProducerHealth {
         ...(h.gpuPool !== undefined ? { gpuPool: h.gpuPool ? cloneGpuPool(h.gpuPool) : null } : {}),
         ...(h.combinedGpuVramMib !== undefined ? { combinedGpuVramMib: h.combinedGpuVramMib } : {}),
         ...(h.warmup !== undefined ? { warmup: { ...h.warmup, targets: [...h.warmup.targets] } } : {}),
+        ...(h.fusedQ8LmHead !== undefined ? { fusedQ8LmHead: { ...h.fusedQ8LmHead } } : {}),
+        ...(h.treeDraftVerify !== undefined ? { treeDraftVerify: { ...h.treeDraftVerify } } : {}),
     };
 }
 
@@ -543,6 +546,8 @@ function cloneNode(n: ProducerNode): ProducerNode {
         backends: n.backends.map(cloneBackend),
         models: n.models.map((m) => ({ ...m })),
         ...(n.warmup !== undefined ? { warmup: { ...n.warmup, targets: [...n.warmup.targets] } } : {}),
+        ...(n.fusedQ8LmHead !== undefined ? { fusedQ8LmHead: { ...n.fusedQ8LmHead } } : {}),
+        ...(n.treeDraftVerify !== undefined ? { treeDraftVerify: { ...n.treeDraftVerify } } : {}),
     };
 }
 
@@ -654,7 +659,7 @@ export class LiveConnectionManager {
         pendingCount: number;
         generation: number;
     } | null {
-        const coalescer = this.coalescedSink?.coalescer ?? null;
+        const coalescer = this.frameCoalescer;
         if (coalescer === null) {
             return null;
         }

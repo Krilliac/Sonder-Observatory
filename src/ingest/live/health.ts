@@ -34,6 +34,7 @@ import {
     isLowerSha256Hex,
     parseAccelerationStatus,
     parseAccelerationStatusEnvelope,
+    parseFusedQ8LmHeadDiagnostics,
     parseIgpuSchedulePlan,
     parseKvHintInspectReceipt,
     parseKvHintInspectReceiptEnvelope,
@@ -43,6 +44,7 @@ import {
     parsePredictionRepromptEnvelope,
     parsePredictionRepromptStatus,
     parseTaskScheduleSummary,
+    parseTreeDraftVerifyDiagnostics,
     parseW2RepackBundleStatus,
     parseW2RepackPlanReceipt,
     parseW2RepackPlanReceiptEnvelope,
@@ -52,7 +54,9 @@ import {
     readTree2DraftSchema,
     readTree2LazySchema,
     type DevicePolicy,
+    type HealthFusedQ8LmHeadDiagnostics,
     type HealthLazyTree2Counters,
+    type HealthTreeDraftVerifyDiagnostics,
     type IgpuSchedulePlan,
     type KvHintInspectReceipt,
     type KvRotationDiagnostics,
@@ -92,6 +96,7 @@ export {
     W2_REPACK_PLAN_RECEIPT_SCHEMA,
     parseAccelerationStatus,
     parseAccelerationStatusEnvelope,
+    parseFusedQ8LmHeadDiagnostics,
     parseIgpuSchedulePlan,
     parseKvHintInspectReceipt,
     parseKvHintInspectReceiptEnvelope,
@@ -102,6 +107,7 @@ export {
     parsePredictionRepromptEnvelope,
     parsePredictionRepromptStatus,
     parseTaskScheduleSummary,
+    parseTreeDraftVerifyDiagnostics,
     parseW2RepackBundleStatus,
     parseW2RepackPlanReceipt,
     parseW2RepackPlanReceiptEnvelope,
@@ -111,8 +117,10 @@ export {
     readTree2DraftSchema,
     readTree2LazySchema,
     type DevicePolicy,
+    type HealthFusedQ8LmHeadDiagnostics,
     type HealthLazyTree2Counters,
     type HealthNpuWarmup,
+    type HealthTreeDraftVerifyDiagnostics,
     type IgpuSchedulePlan,
     type KvHintInspectReceipt,
     type KvRotationDiagnostics,
@@ -272,14 +280,6 @@ export interface HealthFusedQ4CpuMoeDiagnostics {
     fallbackReason: string | null;
 }
 
-/** Optional fused Q8_0 `lm_head` logits-summary diagnostics (Wave-25 Seam 3). */
-export interface HealthFusedQ8LmHeadDiagnostics {
-    enabled: boolean | null;
-    calls: number | null;
-    hits: number | null;
-    fallbacks: number | null;
-}
-
 /** Bounded nonnegative RAM/VRAM byte footprint reported under `models[].footprint` (Wave-25 Seam 5). */
 export interface HealthModelFootprint {
     ram: number | null;
@@ -319,6 +319,7 @@ export interface HealthBackendDiagnostics {
     batchPlanner?: HealthBatchPlannerDiagnostics;
     fusedQ4CpuMoeSwiglu?: HealthFusedQ4CpuMoeDiagnostics;
     fusedQ8LmHead?: HealthFusedQ8LmHeadDiagnostics;
+    treeDraftVerify?: HealthTreeDraftVerifyDiagnostics;
     w2Repack?: HealthW2RepackDiagnostics;
     swaRollback?: HealthSwaRollbackDiagnostics;
     moeRoutingTelemetry?: HealthMoeRoutingTelemetry;
@@ -436,6 +437,10 @@ export interface ProducerHealth {
     kvHintInspect?: KvHintInspectReceipt;
     /** Optional content-free `sonder.inference.w2_repack_plan_receipt/1` snapshot. */
     w2TierPlan?: W2RepackPlanReceipt;
+    /** Optional forwarded top-level `fused_q8_lm_head` diagnostics (SI Wave-15S). */
+    fusedQ8LmHead?: HealthFusedQ8LmHeadDiagnostics;
+    /** Optional forwarded top-level `tree_draft_verify` diagnostics (SI Wave-15S). */
+    treeDraftVerify?: HealthTreeDraftVerifyDiagnostics;
 }
 
 export interface ProducerNode {
@@ -471,6 +476,10 @@ export interface ProducerNode {
     kvHintInspect?: KvHintInspectReceipt;
     /** Optional content-free `sonder.inference.w2_repack_plan_receipt/1` snapshot. */
     w2TierPlan?: W2RepackPlanReceipt;
+    /** Optional top-level `fused_q8_lm_head` diagnostics (SI Wave-15S). */
+    fusedQ8LmHead?: HealthFusedQ8LmHeadDiagnostics;
+    /** Optional top-level `tree_draft_verify` diagnostics (SI Wave-15S). */
+    treeDraftVerify?: HealthTreeDraftVerifyDiagnostics;
 }
 
 export const MAX_HEALTH_BYTES = 64 * 1024;
@@ -748,44 +757,6 @@ export function parseDynamicKvCapacity(value: unknown): HealthDynamicKvCapacity 
         overBudgetBlocks,
         resizeCount,
     };
-}
-
-/** Parses optional fused Q8_0 `lm_head` logits-summary diagnostics (accepts SI `calls` and/or Runtime `attempts`). */
-export function parseFusedQ8LmHeadDiagnostics(value: unknown): HealthFusedQ8LmHeadDiagnostics | null {
-    if (!isObject(value)) {
-        return null;
-    }
-    const enabled = optBool(ownProp(value, "enabled"));
-    const hasCalls = ownProp(value, "calls") !== undefined && ownProp(value, "calls") !== null;
-    const hasAttempts = ownProp(value, "attempts") !== undefined && ownProp(value, "attempts") !== null;
-    const rawCalls = nonNegInt(ownProp(value, "calls"));
-    const rawAttempts = nonNegInt(ownProp(value, "attempts"));
-    if (hasCalls && rawCalls === null) {
-        return null;
-    }
-    if (hasAttempts && rawAttempts === null) {
-        return null;
-    }
-    if (rawCalls !== null && rawAttempts !== null && rawCalls !== rawAttempts) {
-        return null;
-    }
-    const calls = rawCalls ?? rawAttempts;
-    const rawHits = ownProp(value, "hits");
-    const rawFallbacks = ownProp(value, "fallbacks");
-    const hasHits = rawHits !== undefined && rawHits !== null;
-    const hasFallbacks = rawFallbacks !== undefined && rawFallbacks !== null;
-    const hits = nonNegInt(rawHits);
-    const fallbacks = nonNegInt(rawFallbacks);
-    if (hasHits && hits === null) {
-        return null;
-    }
-    if (hasFallbacks && fallbacks === null) {
-        return null;
-    }
-    if (enabled === null && calls === null && hits === null && fallbacks === null) {
-        return null;
-    }
-    return { enabled, calls, hits, fallbacks };
 }
 
 const W2_REPACK_ALLOWED_KEYS = new Set([
@@ -1125,6 +1096,12 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
         hasAny = true;
     }
 
+    const treeDraftVerify = parseTreeDraftVerifyDiagnostics(ownProp(raw, "tree_draft_verify"));
+    if (treeDraftVerify !== null) {
+        diagnostics.treeDraftVerify = treeDraftVerify;
+        hasAny = true;
+    }
+
     const w2Repack = parseW2RepackDiagnostics(ownProp(raw, "w2_repack"));
     if (w2Repack !== undefined) {
         diagnostics.w2Repack = w2Repack;
@@ -1397,6 +1374,14 @@ export function parseHealth(value: unknown): ProducerHealth | null {
     if (w2TierPlan !== null) {
         out.w2TierPlan = w2TierPlan;
     }
+    const fusedQ8LmHead = parseFusedQ8LmHeadDiagnostics(ownProp(value, "fused_q8_lm_head"));
+    if (fusedQ8LmHead !== null) {
+        out.fusedQ8LmHead = fusedQ8LmHead;
+    }
+    const treeDraftVerify = parseTreeDraftVerifyDiagnostics(ownProp(value, "tree_draft_verify"));
+    if (treeDraftVerify !== null) {
+        out.treeDraftVerify = treeDraftVerify;
+    }
     return out;
 }
 
@@ -1445,6 +1430,8 @@ export function parseNode(value: unknown): ProducerNode | null {
     const predictionRepromptStatus = parsePredictionRepromptStatus(ownProp(value, "prediction_reprompt_status"));
     const kvHintInspect = parseKvHintInspectReceipt(ownProp(value, "kv_hint_inspect"));
     const w2TierPlan = parseW2RepackPlanReceipt(ownProp(value, "w2_tier_plan"));
+    const fusedQ8LmHead = parseFusedQ8LmHeadDiagnostics(ownProp(value, "fused_q8_lm_head"));
+    const treeDraftVerify = parseTreeDraftVerifyDiagnostics(ownProp(value, "tree_draft_verify"));
     return {
         schema,
         nodeId: boundedText(value.node_id),
@@ -1468,6 +1455,8 @@ export function parseNode(value: unknown): ProducerNode | null {
         ...(predictionRepromptStatus !== null ? { predictionRepromptStatus } : {}),
         ...(kvHintInspect !== null ? { kvHintInspect } : {}),
         ...(w2TierPlan !== null ? { w2TierPlan } : {}),
+        ...(fusedQ8LmHead !== null ? { fusedQ8LmHead } : {}),
+        ...(treeDraftVerify !== null ? { treeDraftVerify } : {}),
     };
 }
 
