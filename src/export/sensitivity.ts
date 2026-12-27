@@ -11,6 +11,7 @@ import {
     PROVIDER_BINDING_IDS,
     PROVIDER_BINDING_TIERS,
     PROVIDER_BINDING_TOKEN_RE,
+    SHARED_SECRET_VALUE_PATTERNS,
     TASK_SCHEDULE_SUMMARY_KEYS,
     TASK_SCHEDULE_SUMMARY_SCHEMA,
     isCanonicalU64DecimalString,
@@ -329,19 +330,7 @@ const RECEIPT_DIGEST_KEYS: ReadonlySet<string> = new Set([
 ]);
 const STRICT_CANONICAL_RECEIPT_DIGEST = /^(?:sha256:)?[0-9a-f]{64}$/i;
 
-const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
-    /\bBearer\s+(?!\[redacted\])[A-Za-z0-9._~+/=-]{8,}/i,
-    /\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}\b/,
-    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
-    /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b/,
-    /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/,
-    /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
-    /\bAIza[0-9A-Za-z_-]{30,}\b/,
-    /\bAKIA[0-9A-Z]{16}\b/,
-    /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/,
-    /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
-    /\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@[^\s/]+/i,
-];
+export const SECRET_VALUE_PATTERNS: readonly RegExp[] = SHARED_SECRET_VALUE_PATTERNS;
 
 const SCAN_MAX_DEPTH = Math.max(MAX_ATTRIBUTE_DEPTH, 16);
 const SCAN_MAX_NODES = Math.max(MAX_ATTRIBUTE_NODES, 1024);
@@ -369,7 +358,7 @@ function normalizeKey(key: string): string {
 }
 
 function containsSecretValue(value: string): boolean {
-    if (value.length < 12 || isRedacted(value)) {
+    if (value.length < 9 || isRedacted(value)) {
         return false;
     }
     return SECRET_VALUE_PATTERNS.some((re) => re.test(value));

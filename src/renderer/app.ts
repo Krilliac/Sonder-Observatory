@@ -71,6 +71,13 @@ export type TimelineRenderMode = "unrendered" | "svg" | "canvas";
 export interface DeveloperRenderDiagnostics {
     readonly generation: number;
     readonly timelineMode: TimelineRenderMode;
+    readonly compareUnitDelta: { readonly changedCount: number; readonly orderChanged: boolean } | null;
+    readonly historyCopies: number;
+}
+
+export interface ExportFilterDiagnostics {
+    readonly cacheWarm: boolean;
+    readonly lastSubmittedPreviewGeneration: number | null;
 }
 
 export interface AppOptions {
@@ -246,6 +253,7 @@ export class ObservatoryApp {
             getActiveRequestsSnapshot: () => this.activeRequestsSnapshot,
             getXray3dPrepStats: () => this.developerXray3dPrepStats,
             getExportFilterCacheWarm: () => this.exportFilterCacheWarm,
+            getExportFilterDiagnostics: () => this.exportFilterDiagnostics,
             runExportSensitivityParityCheck: () => this.runExportSensitivityParityCheck(),
             runTokenMetricsParityCheck: () => this.runTokenMetricsParityCheck(),
             healthByInstance: () => this.live.healthByInstance(),
@@ -387,9 +395,14 @@ export class ObservatoryApp {
         this.render();
     }
 
-    /** Read-only developer render diagnostics (tracks closed timeline renderer mode for the active recording). */
+    /** Read-only developer render diagnostics (tracks closed timeline renderer mode, compare unit delta, and history copies). */
     get developerRenderDiagnostics(): DeveloperRenderDiagnostics {
-        return { generation: this.timelineModeGeneration, timelineMode: this.timelineMode };
+        return {
+            generation: this.timelineModeGeneration,
+            timelineMode: this.timelineMode,
+            compareUnitDelta: this.viewTabs?.compareUnitDelta ?? null,
+            historyCopies: this.store.historyCopies,
+        };
     }
 
     /** Producer-scoped, restart-generation-aware snapshot of in-flight requests at the current replay cursor. */
@@ -397,9 +410,16 @@ export class ObservatoryApp {
         return this.activeRequestsState;
     }
 
+    /** Read-only export filter cache warmth and last submitted preview generation from `ExportDialog`. */
+    get exportFilterDiagnostics(): ExportFilterDiagnostics {
+        const cacheWarm = this.exportDialog ? this.exportDialog.filterCacheWarm : hasExportFilterCache();
+        const lastSubmittedPreviewGeneration = this.exportDialog?.lastSubmittedPreviewGeneration ?? null;
+        return { cacheWarm, lastSubmittedPreviewGeneration };
+    }
+
     /** True while the shared export filter cache holds a warm backing array or snapshot. */
     get exportFilterCacheWarm(): boolean {
-        return hasExportFilterCache();
+        return this.exportDialog ? this.exportDialog.filterCacheWarm : hasExportFilterCache();
     }
 
     /** Read-only snapshot of 3D Memory scrub preparation counters. */

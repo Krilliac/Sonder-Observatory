@@ -11,6 +11,7 @@
  * connection id, built once and patched in place, so buttons stay the same
  * elements (focus and a slow mouse click survive) while counters change.
  */
+import type { KvHintInspectReceipt, W2RepackPlanReceipt } from "../ingest/live/diagnosticsSchemas";
 import type { HealthGpuDevice, HealthNpuWarmup, IgpuSchedulePlan } from "../ingest/live/health";
 import { describeStatus, producerState, type ProducerState, type StatusTone, type StatusView } from "../ingest/live/status";
 import type { ProducerConnection } from "../ingest/live/manager";
@@ -106,6 +107,10 @@ export interface ProducerCardModel {
     nodeHardware: ProducerNodeSummary | null;
     /** Optional compact backend diagnostics summary (`fused Q4`, `SWA rollback`, `planner`, `CPLM vocab`, `preemptions`). */
     backendDiagnostics?: [string, string][];
+    /** Optional structured KV-hint (`DFT`/`MTP`) inspect receipt for rich operator badges. */
+    kvHintInspect?: KvHintInspectReceipt | null;
+    /** Optional structured W2 tier-plan receipt for execution-tier and isolation badges. */
+    w2TierPlan?: W2RepackPlanReceipt | null;
     /** Card actions, by state. */
     actions: ("disconnect" | "reconnect" | "edit" | "remove")[];
     /**
@@ -431,6 +436,18 @@ export function producerNodeSummary(c: ProducerConnection): ProducerNodeSummary 
     };
 }
 
+export function producerKvHintInspect(c: ProducerConnection): KvHintInspectReceipt | null {
+    const pr = c.node?.predictionRepromptStatus;
+    const accel = c.node?.accelerationStatus;
+    return c.health?.kvHintInspect ?? c.node?.kvHintInspect ?? pr?.kvHintInspect ?? accel?.sonderInference.kvHintInspect ?? null;
+}
+
+export function producerW2TierPlan(c: ProducerConnection): W2RepackPlanReceipt | null {
+    const pr = c.node?.predictionRepromptStatus;
+    const accel = c.node?.accelerationStatus;
+    return c.health?.w2TierPlan ?? c.node?.w2TierPlan ?? pr?.w2TierPlan ?? accel?.sonderInference.w2TierPlan ?? null;
+}
+
 /**
  * Builds compact `[label, value]` backend diagnostic rows from health snapshots
  * (fused Q4 MoE, SWA rollback, batch planner, CPLM touched vocab, and scheduler
@@ -468,18 +485,15 @@ export function producerBackendDiagnostics(c: ProducerConnection): [string, stri
             rows.push(["w2_bundle", `${b.status} · ${fmt} · ${b.had32Groups} groups · ${b.wireBytes} B · ${tier}`]);
         }
     };
-    const appendKvHintAndW2TierRows = (
-        pr: NonNullable<ProducerConnection["node"]>["predictionRepromptStatus"],
-        accel: NonNullable<ProducerConnection["node"]>["accelerationStatus"],
-    ): void => {
-        const kv = c.health?.kvHintInspect ?? c.node?.kvHintInspect ?? pr?.kvHintInspect ?? accel?.sonderInference.kvHintInspect ?? null;
+    const appendKvHintAndW2TierRows = (): void => {
+        const kv = producerKvHintInspect(c);
         if (kv) {
             const summary = kv.found
                 ? `hit · ${kv.tokenCount} tok · ${kv.payloadBytes} B · DFT ${kv.dftStateBlobBytes} B · MTP ${kv.mtpPendingHLen} · reuse ${kv.reuseCount} · ${kv.softLeaseActive ? "lease active" : "no lease"} · pins ${kv.pinCount}/${kv.pinnedEntries}`
                 : `miss · ${kv.pinnedEntries} pinned`;
             rows.push(["kv_hint_inspect", summary]);
         }
-        const tp = c.health?.w2TierPlan ?? c.node?.w2TierPlan ?? pr?.w2TierPlan ?? accel?.sonderInference.w2TierPlan ?? null;
+        const tp = producerW2TierPlan(c);
         if (tp) {
             rows.push([
                 "w2_tier_plan",
@@ -490,7 +504,7 @@ export function producerBackendDiagnostics(c: ProducerConnection): [string, stri
     const health = c.health;
     if (!health) {
         appendPredictionRepromptRows(c.node?.predictionRepromptStatus);
-        appendKvHintAndW2TierRows(c.node?.predictionRepromptStatus, c.node?.accelerationStatus);
+        appendKvHintAndW2TierRows();
         return rows.length > 0 ? rows : undefined;
     }
     for (const b of health.backends) {
@@ -837,7 +851,7 @@ export function producerBackendDiagnostics(c: ProducerConnection): [string, stri
     }
     const predReprompt = health.predictionRepromptStatus ?? c.node?.predictionRepromptStatus;
     appendPredictionRepromptRows(predReprompt);
-    appendKvHintAndW2TierRows(predReprompt, accel);
+    appendKvHintAndW2TierRows();
     const modelFootprints: string[] = [];
     for (const m of health.models) {
         const fp = m.footprint;
@@ -981,6 +995,8 @@ export function producerCardModel(c: ProducerConnection, closed = false): Produc
     });
     const npuWarmup = producerNpuWarmup(c);
     const backendDiagnostics = producerBackendDiagnostics(c);
+    const kvHintInspect = producerKvHintInspect(c);
+    const w2TierPlan = producerW2TierPlan(c);
     return {
         id: c.id,
         producer: identity?.name ?? "",
@@ -1008,6 +1024,8 @@ export function producerCardModel(c: ProducerConnection, closed = false): Produc
         synthetic: identity?.synthetic === true || c.node?.synthetic === true,
         nodeHardware: producerNodeSummary(c),
         ...(backendDiagnostics ? { backendDiagnostics } : {}),
+        ...(kvHintInspect ? { kvHintInspect } : {}),
+        ...(w2TierPlan ? { w2TierPlan } : {}),
         actions,
     };
 }
@@ -1340,7 +1358,7 @@ export class ProducersPanel {
         setText(p.url, m.url);
         setAttr(p.url, "title", m.url);
         this.patchNodeHardware(p, m.nodeHardware);
-        this.patchBackendDiagnostics(p, m.backendDiagnostics);
+        this.patchBackendDiagnostics(p, m.backendDiagnostics, m.kvHintInspect ?? null, m.w2TierPlan ?? null);
         for (const [name, value] of m.counters) {
             let dd = p.counterValues.get(name);
             if (!dd) {
@@ -1361,7 +1379,12 @@ export class ProducersPanel {
         }
     }
 
-    private patchBackendDiagnostics(p: CardParts, rows: readonly [string, string][] | undefined): void {
+    private patchBackendDiagnostics(
+        p: CardParts,
+        rows: readonly [string, string][] | undefined,
+        kvHintInspect: KvHintInspectReceipt | null,
+        w2TierPlan: W2RepackPlanReceipt | null,
+    ): void {
         if (!rows || rows.length === 0) {
             p.diagBox.hidden = true;
             p.diagBox.replaceChildren();
@@ -1392,16 +1415,89 @@ export class ProducersPanel {
                               : isW2TierPlan
                                 ? "producer-w2-tier-plan"
                                 : undefined;
+                const dd = h("dd", {
+                    class:
+                        isKvHintInspect || isW2TierPlan
+                            ? "mono producer-diag-value producer-diag-structured"
+                            : "mono producer-diag-value",
+                    "data-diag": label,
+                    ...(testId ? { "data-testid": testId } : {}),
+                    text: value,
+                });
+                if (isKvHintInspect && kvHintInspect) {
+                    const residency = kvHintInspect.found ? "found" : "miss";
+                    const pills = h(
+                        "div",
+                        { class: "producer-diag-pills" },
+                        h("span", {
+                            class: "producer-hw-pill producer-diag-badge",
+                            "data-testid": "producer-kv-hint-residency-badge",
+                            "data-residency": residency,
+                            "data-tone": kvHintInspect.found ? "ok" : "warn",
+                            text: residency,
+                        }),
+                        " ",
+                        h("span", { class: "producer-hw-pill mono", text: `DFT ${kvHintInspect.dftStateBlobBytes} B` }),
+                        " ",
+                        h("span", { class: "producer-hw-pill mono", text: `MTP ${kvHintInspect.mtpPendingHLen}` }),
+                        " ",
+                        h("span", {
+                            class: "producer-hw-pill",
+                            text: kvHintInspect.softLeaseActive ? "soft-lease active" : "no soft-lease",
+                        }),
+                        " ",
+                        h("span", {
+                            class: "producer-hw-pill mono",
+                            text: `pins ${kvHintInspect.pinCount}/${kvHintInspect.pinnedEntries}`,
+                        }),
+                    );
+                    dd.append(" ", pills);
+                } else if (isW2TierPlan && w2TierPlan) {
+                    const isProtected = w2TierPlan.trainingActive === true;
+                    const isAuxEligible =
+                        !isProtected && w2TierPlan.meets2048Floor && w2TierPlan.igpuIsolatedVerified;
+                    const isolationState = isProtected
+                        ? "protected"
+                        : isAuxEligible
+                          ? "aux-eligible"
+                          : "cpu-only";
+                    const isolationLabel = isProtected
+                        ? "0.0 MiB GPU protected"
+                        : isAuxEligible
+                          ? "aux-eligible"
+                          : "CPU fallback";
+                    const isolationTone = isProtected ? "warn" : isAuxEligible ? "ok" : "idle";
+                    const floorText = w2TierPlan.meets2048Floor ? ">= 2,048 floor" : "< 2,048 floor";
+                    const pills = h(
+                        "div",
+                        { class: "producer-diag-pills" },
+                        h("span", {
+                            class: "producer-hw-pill producer-diag-badge",
+                            "data-testid": "producer-w2-isolation-badge",
+                            "data-isolation": isolationState,
+                            "data-tone": isolationTone,
+                            text: isolationLabel,
+                        }),
+                        " ",
+                        h("span", { class: "producer-hw-pill mono", text: w2TierPlan.executionTier }),
+                        " ",
+                        h("span", {
+                            class: "producer-hw-pill mono",
+                            text: `${w2TierPlan.format} · ${w2TierPlan.blocks} blk · ${w2TierPlan.had32Groups.toLocaleString("en-US")} Had32 (${floorText})`,
+                        }),
+                        " ",
+                        h("span", {
+                            class: "producer-hw-pill mono",
+                            text: `CCD1 ${w2TierPlan.estimatedCcd1Us}µs / iGPU ${w2TierPlan.estimatedIgpuUs}µs`,
+                        }),
+                    );
+                    dd.append(" ", pills);
+                }
                 return h(
                     "div",
                     { class: "producer-diag-item" },
                     h("dt", { text: label }),
-                    h("dd", {
-                        class: "mono producer-diag-value",
-                        "data-diag": label,
-                        ...(testId ? { "data-testid": testId } : {}),
-                        text: value,
-                    }),
+                    dd,
                 );
             }),
         );

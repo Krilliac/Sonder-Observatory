@@ -936,7 +936,7 @@ const LOWER_HEX_12_RE = /^[0-9a-f]{12}$/;
 const RAW_URL_RE = /\b(?:https?|ftp|file|ssh|ws|wss):\/\//i;
 const WINDOWS_DRIVE_PATH_RE = /[A-Za-z]:[\\/]/;
 const POSIX_THREE_SEG_PATH_RE = /(?:^|[^A-Za-z0-9_])\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+/;
-const ACCEL_SECRET_PATTERNS: readonly RegExp[] = [
+export const SHARED_SECRET_VALUE_PATTERNS: readonly RegExp[] = [
     /(?<![A-Za-z0-9])Bearer\s+(?!\[redacted\])[A-Za-z0-9._~+/=-]{8,}/i,
     /(?<![A-Za-z0-9])Basic\s+[A-Za-z0-9+/]{12,}={0,2}/,
     /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
@@ -948,7 +948,9 @@ const ACCEL_SECRET_PATTERNS: readonly RegExp[] = [
     /(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}/i,
     /(?<![A-Za-z0-9])xox[baprs]-[0-9A-Za-z-]{10,}/i,
     /(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
+    /(?<![A-Za-z0-9])[a-z][a-z0-9+.-]{0,31}:\/\/[^/\s:@]+:[^/\s@]+@[^\s/]+/i,
 ];
+const ACCEL_SECRET_PATTERNS: readonly RegExp[] = SHARED_SECRET_VALUE_PATTERNS;
 // eslint-disable-next-line no-control-regex
 const UNSAFE_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const MAX_ACCEL_HEADLINE_LEN = 400;

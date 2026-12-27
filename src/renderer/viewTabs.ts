@@ -50,7 +50,12 @@ export interface ViewTabsHooks {
     getTheme?(): ThemeController | null;
     getDesignTokens?(): object | null;
     runThemeContrastCheck?(): ThemeContrastReport | null;
-    getRenderDiagnostics?(): { readonly generation: number; readonly timelineMode: string };
+    getRenderDiagnostics?(): {
+        readonly generation: number;
+        readonly timelineMode: string;
+        readonly compareUnitDelta?: { readonly changedCount: number; readonly orderChanged: boolean } | null;
+        readonly historyCopies?: number;
+    };
     getActiveRequestsSnapshot?(): ActiveRequestsSnapshot;
     getXray3dPrepStats?(): {
         readonly preparedViews: number;
@@ -59,6 +64,10 @@ export interface ViewTabsHooks {
         readonly cappedHistories: number;
     };
     getExportFilterCacheWarm?(): boolean;
+    getExportFilterDiagnostics?(): {
+        readonly cacheWarm: boolean;
+        readonly lastSubmittedPreviewGeneration: number | null;
+    };
     runExportSensitivityParityCheck?(): Promise<ExportSensitivityParityCheck> | ExportSensitivityParityCheck;
     runTokenMetricsParityCheck?(): Promise<TokenMetricsParityResult> | TokenMetricsParityResult;
     healthByInstance(): { map: Map<string, readonly HealthBackend[]>; levels: Map<string, string>; schedulers?: Map<string, HealthScheduler>; stamp: string };
@@ -107,6 +116,7 @@ export class ViewTabsController {
     /** Explicit diagnostics-boundary snapshot of incremental bookmark index stats (per-generation deltas). */
     private diagIndexGeneration = -1;
     private diagDetachBaseline = 0;
+    private diagHistoryCopiesBaseline = 0;
     private diagIndexBaseline: {
         prefillDecode: DiagnosticIndexCounters;
         sharedPrefix: DiagnosticIndexCounters;
@@ -203,6 +213,11 @@ export class ViewTabsController {
             },
             relativeTime: (event) => fmtRelNs(this.hooks.getCursor().relativeTime(event)),
         });
+    }
+
+    /** Most recent Compare unit-group delta when the lazy Compare tab has loaded. */
+    get compareUnitDelta(): { changedCount: number; orderChanged: boolean } | null {
+        return this.compareLazy.value?.controller.lastUnitDelta ?? null;
     }
 
     private link(): FocusLink {
@@ -760,6 +775,7 @@ export class ViewTabsController {
         if (store.generation !== this.diagIndexGeneration) {
             this.diagIndexGeneration = store.generation;
             this.diagDetachBaseline = store.snapshotDetaches;
+            this.diagHistoryCopiesBaseline = store.historyCopies;
             const pdBase = prefillDecodeIndexStats();
             const spBase = sharedPrefixIndexStats();
             const anBase = readRegisteredIndexStats("analysis");
@@ -871,7 +887,15 @@ export class ViewTabsController {
             }),
         ];
         const renderDiag = this.hooks.getRenderDiagnostics?.() ?? null;
-        const renderDiagStamp = renderDiag ? `${renderDiag.generation}:${renderDiag.timelineMode}` : "";
+        const compareUnitDelta = renderDiag?.compareUnitDelta !== undefined ? renderDiag.compareUnitDelta : this.compareUnitDelta;
+        const historyCopies = renderDiag?.historyCopies ?? store.historyCopies;
+        const historyCopiesDelta = Math.max(0, historyCopies - this.diagHistoryCopiesBaseline);
+        const compareDeltaStamp = compareUnitDelta
+            ? `${compareUnitDelta.changedCount}:${compareUnitDelta.orderChanged}`
+            : "none";
+        const renderDiagStamp = renderDiag
+            ? `${renderDiag.generation}:${renderDiag.timelineMode}:${compareDeltaStamp}:${historyCopies}:${historyCopiesDelta}`
+            : `${compareDeltaStamp}:${historyCopies}:${historyCopiesDelta}`;
         const activeReq = this.hooks.getActiveRequestsSnapshot?.() ?? null;
         const activeReqProducers = activeReq ? new Set(activeReq.items.map((item) => item.producer)).size : 0;
         const activeReqMaxGen = activeReq
@@ -884,8 +908,10 @@ export class ViewTabsController {
         const xray3dPrepStamp = xray3dPrep
             ? `${xray3dPrep.preparedViews}:${xray3dPrep.readyHits}:${xray3dPrep.sparseBuilds}:${xray3dPrep.cappedHistories}`
             : "";
-        const exportCacheWarm = this.hooks.getExportFilterCacheWarm?.() ?? null;
-        const exportCacheStamp = exportCacheWarm === null ? "" : String(exportCacheWarm);
+        const exportDiag = this.hooks.getExportFilterDiagnostics?.() ?? null;
+        const exportCacheWarm = exportDiag ? exportDiag.cacheWarm : (this.hooks.getExportFilterCacheWarm?.() ?? null);
+        const exportSubmittedGen = exportDiag?.lastSubmittedPreviewGeneration ?? null;
+        const exportCacheStamp = `${exportCacheWarm === null ? "" : String(exportCacheWarm)}:${exportSubmittedGen === null ? "none" : String(exportSubmittedGen)}`;
         const cursor = this.hooks.getCursor();
         const statsStamp = this.diagIndexStats
             .map((s) => `${s.id}:${s.builds}/${s.transfers}/${s.reads}/${s.events}/${s.rewinds}`)
@@ -919,6 +945,62 @@ export class ViewTabsController {
                   ),
               )
             : null;
+        const compareUnitDeltaSection = h(
+            "section",
+            {
+                id: "diagnostics-compare-unit-delta",
+                class: "panel diagnostics-compare-unit-delta-panel",
+                "data-testid": "diagnostics-compare-unit-delta",
+                "data-changed-count": compareUnitDelta ? String(compareUnitDelta.changedCount) : "none",
+                "data-order-changed": compareUnitDelta ? String(compareUnitDelta.orderChanged) : "none",
+                "aria-label": "Compare unit delta diagnostics",
+            },
+            h("p", {
+                class: "muted small mono",
+                role: "status",
+                text: compareUnitDelta
+                    ? `Compare unit delta: ${compareUnitDelta.changedCount} changed · order ${compareUnitDelta.orderChanged ? "changed" : "unchanged"}`
+                    : "Compare unit delta: none",
+            }),
+        );
+        const historyCopiesSection = h(
+            "section",
+            {
+                id: "diagnostics-history-copies",
+                class: "panel diagnostics-history-copies-panel",
+                "data-testid": "diagnostics-history-copies",
+                "data-history-copies": String(historyCopies),
+                "data-history-copies-delta": String(historyCopiesDelta),
+                "data-snapshot-detaches": String(detachDelta),
+                "data-generation": String(store.generation),
+                "aria-label": "Session history copy diagnostics",
+            },
+            h("p", {
+                class: "muted small mono",
+                role: "status",
+                text: `History copies: ${historyCopies} (gen delta ${historyCopiesDelta}) · snapshot detaches: ${detachDelta} · gen ${store.generation}`,
+            }),
+        );
+        const exportFilterSection =
+            exportDiag !== null || exportCacheWarm !== null
+                ? h(
+                      "section",
+                      {
+                          id: "diagnostics-export-filter",
+                          class: "panel diagnostics-export-filter-panel",
+                          "data-testid": "diagnostics-export-filter",
+                          ...(exportCacheWarm !== null ? { "data-filter-cache-warm": String(exportCacheWarm) } : {}),
+                          "data-last-submitted-preview-generation":
+                              exportSubmittedGen !== null ? String(exportSubmittedGen) : "none",
+                          "aria-label": "Export filter diagnostics",
+                      },
+                      h("p", {
+                          class: "muted small mono",
+                          role: "status",
+                          text: `Export filter: cache ${exportCacheWarm ? "warm" : "cold"} · last submitted gen ${exportSubmittedGen !== null ? exportSubmittedGen : "none"}`,
+                      }),
+                  )
+                : null;
         const activeRequestsSection = activeReq
             ? h(
                   "section",
@@ -972,6 +1054,9 @@ export class ViewTabsController {
                 getEvents: () => this.hooks.getStore().events,
             }),
             ...(renderModeSection ? [renderModeSection] : []),
+            compareUnitDeltaSection,
+            historyCopiesSection,
+            ...(exportFilterSection ? [exportFilterSection] : []),
             ...(activeRequestsSection ? [activeRequestsSection] : []),
             ...(xray3dPrepSection ? [xray3dPrepSection] : []),
             ...(contrastSection ? [contrastSection] : []),

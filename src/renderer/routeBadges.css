@@ -576,3 +576,37 @@
     background: color-mix(in srgb, var(--semantic-error) 12%, var(--color-surface));
     color: var(--color-textError);
 }
+
+.producer-diag-structured {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    min-width: 0;
+}
+
+.producer-diag-pills {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1);
+}
+
+.producer-diag-badge {
+    font-weight: var(--font-weight-medium);
+}
+
+.producer-diag-badge[data-tone="ok"] {
+    border-color: color-mix(in srgb, var(--semantic-healthy) 55%, var(--color-border));
+    background: color-mix(in srgb, var(--semantic-healthy) 12%, var(--color-surface));
+    color: var(--color-textSuccess);
+}
+
+.producer-diag-badge[data-tone="warn"] {
+    border-color: color-mix(in srgb, var(--semantic-warning) 55%, var(--color-border));
+    background: color-mix(in srgb, var(--semantic-warning) 12%, var(--color-surface));
+    color: var(--color-textWarning);
+}
+
+.producer-diag-badge[data-tone="idle"] {
+    color: var(--color-muted);
+}
