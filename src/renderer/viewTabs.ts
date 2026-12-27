@@ -11,12 +11,14 @@ import type { Inference3DPanel } from "../inference3d/inference3dPanel";
 import type { HealthBackend, HealthScheduler, ProducerNode } from "../ingest/live/health";
 import type { ObservatoryEvent } from "../protocol/events";
 import { readRegisteredIndexStats } from "../query/indexStatsRegistry";
+import type { PrefillDecodeMetrics } from "../query/prefillDecode";
 import { prefillDecodeIndexStats } from "../query/prefillDecodeIndex";
 import type { TokenMetricsParityResult } from "../query/metricsIndex";
 import { sharedPrefixIndexStats } from "../query/sharedPrefix";
 import type { ReplayCursor } from "../replay/controller";
 import type { SessionStore } from "../replay/session";
 import { TopologyPanel } from "../topology";
+import type { HistoryWorkCounts } from "../xray3d/history";
 import type { Xray3dPanel } from "../xray3d/xray3dPanel";
 import { VIEWS, type ViewId } from "./appLayout";
 import { byId, h } from "./dom";
@@ -71,6 +73,25 @@ export interface ViewTabsHooks {
     };
     runExportSensitivityParityCheck?(): Promise<ExportSensitivityParityCheck> | ExportSensitivityParityCheck;
     runTokenMetricsParityCheck?(): Promise<TokenMetricsParityResult> | TokenMetricsParityResult;
+    getPerformanceDiagnostics?(count?: number): {
+        readonly render: {
+            readonly generation: number;
+            readonly timelineMode: string;
+            readonly compareUnitDelta?: { readonly changedCount: number; readonly orderChanged: boolean } | null;
+            readonly historyCopies?: number;
+            readonly xray3dHistoryParseCount?: number;
+        };
+        readonly prefillDecode: PrefillDecodeMetrics;
+        readonly xray3dPrep: {
+            readonly preparedViews: number;
+            readonly readyHits: number;
+            readonly sparseBuilds: number;
+            readonly cappedHistories: number;
+        };
+        readonly xray3dHistoryWork: HistoryWorkCounts;
+    };
+    exportRecordingNdjson?(createdAt?: Date): string;
+    getProducerDiagnosticsSummary?(): readonly { readonly id: string; readonly rows: readonly [string, string][] }[];
     healthByInstance(): { map: Map<string, readonly HealthBackend[]>; levels: Map<string, string>; schedulers?: Map<string, HealthScheduler>; stamp: string };
     /** Optional instance-keyed `/v1/sonder/node` lookup rejecting stale node documents on rollover. */
     nodeByInstance?(): { map: Map<string, ProducerNode>; stamp: string };
@@ -81,6 +102,44 @@ export interface ViewTabsHooks {
     onRender(): void;
     /** A render owed to live data: throttled, and held back while the page is hidden. */
     onLiveRender(): void;
+}
+
+function measureNdjsonSnapshot(text: string): { bytes: number; lines: number } {
+    let bytes = 0;
+    let lines = 0;
+    let lineHasContent = false;
+    for (let i = 0; i < text.length; i += 1) {
+        const code = text.charCodeAt(i);
+        if (code === 0x0a) {
+            bytes += 1;
+            if (lineHasContent) {
+                lines += 1;
+                lineHasContent = false;
+            }
+        } else if (code <= 0x7f) {
+            bytes += 1;
+            lineHasContent = true;
+        } else if (code <= 0x7ff) {
+            bytes += 2;
+            lineHasContent = true;
+        } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+            const next = text.charCodeAt(i + 1);
+            if (next >= 0xdc00 && next <= 0xdfff) {
+                bytes += 4;
+                i += 1;
+            } else {
+                bytes += 3;
+            }
+            lineHasContent = true;
+        } else {
+            bytes += 3;
+            lineHasContent = true;
+        }
+    }
+    if (lineHasContent) {
+        lines += 1;
+    }
+    return { bytes, lines };
 }
 
 function deltaCounters(
@@ -142,6 +201,12 @@ export class ViewTabsController {
     private lastTokenMetricsParity: TokenMetricsParityResult | null = null;
     private tokenMetricsParityError: string | null = null;
     private tokenMetricsParityRevision = 0;
+    private lastPerfSnapshot: ReturnType<NonNullable<ViewTabsHooks["getPerformanceDiagnostics"]>> | null = null;
+    private perfSnapshotError: string | null = null;
+    private perfSnapshotRevision = 0;
+    private ndjsonSnapshotStatus: { bytes: number; lines: number } | null = null;
+    private ndjsonSnapshotError: string | null = null;
+    private ndjsonSnapshotRevision = 0;
     /**
      * Session comparison tab (src/compare); the current session feeds it,
      * throttled while live. Loaded on first use (it and src/export are split
@@ -706,6 +771,130 @@ export class ViewTabsController {
         return section;
     }
 
+    private renderPerformanceSnapshotSection(): HTMLElement | null {
+        const capturePerf = this.hooks.getPerformanceDiagnostics;
+        if (!capturePerf) {
+            return null;
+        }
+        const button = h("button", {
+            type: "button",
+            class: "small",
+            text: "Capture performance snapshot",
+            "data-focus-key": "performance-snapshot-capture",
+            "data-testid": "performance-snapshot-capture-btn",
+        });
+        button.addEventListener("click", () => {
+            try {
+                this.lastPerfSnapshot = capturePerf();
+                this.perfSnapshotError = null;
+            } catch {
+                this.lastPerfSnapshot = null;
+                this.perfSnapshotError = "Performance snapshot: unavailable (capture failed)";
+            }
+            this.perfSnapshotRevision += 1;
+            this.diagStamp = "";
+            this.renderDiagnostics();
+        });
+        const section = h(
+            "section",
+            {
+                id: "diagnostics-performance-section",
+                class: "panel diagnostics-performance-snapshot-panel",
+                "data-testid": "diagnostics-performance-section",
+                "aria-label": "Performance diagnostics snapshot",
+            },
+            h("div", { class: "panel-head" }, h("h3", { text: "Performance snapshot" }), button),
+        );
+        if (this.lastPerfSnapshot !== null) {
+            const hw = this.lastPerfSnapshot.xray3dHistoryWork;
+            const reqCount = this.lastPerfSnapshot.prefillDecode.requests.length;
+            section.append(
+                h("p", {
+                    class: "muted small mono",
+                    role: "status",
+                    "data-testid": "diagnostics-performance-snapshot",
+                    "data-ok": "true",
+                    "data-events-scanned": String(hw.eventsScanned),
+                    "data-rows-built": String(hw.rowsBuilt),
+                    "data-requests": String(reqCount),
+                    text: `X-ray history work: ${hw.eventsScanned} scanned · ${hw.rowsBuilt} rows built · ${reqCount} request(s)`,
+                }),
+            );
+        } else if (this.perfSnapshotError !== null) {
+            section.append(
+                h("p", {
+                    class: "muted small mono",
+                    role: "status",
+                    "data-testid": "diagnostics-performance-snapshot",
+                    "data-ok": "false",
+                    text: this.perfSnapshotError,
+                }),
+            );
+        }
+        return section;
+    }
+
+    private renderNdjsonSnapshotSection(): HTMLElement | null {
+        const exportNdjson = this.hooks.exportRecordingNdjson;
+        if (!exportNdjson) {
+            return null;
+        }
+        const button = h("button", {
+            type: "button",
+            class: "small",
+            text: "Verify NDJSON snapshot",
+            "data-focus-key": "ndjson-snapshot-verify",
+            "data-testid": "ndjson-snapshot-verify-btn",
+        });
+        button.addEventListener("click", () => {
+            try {
+                const ndjson = exportNdjson();
+                this.ndjsonSnapshotStatus = measureNdjsonSnapshot(ndjson);
+                this.ndjsonSnapshotError = null;
+            } catch {
+                this.ndjsonSnapshotStatus = null;
+                this.ndjsonSnapshotError = "NDJSON snapshot: unavailable (export failed)";
+            }
+            this.ndjsonSnapshotRevision += 1;
+            this.diagStamp = "";
+            this.renderDiagnostics();
+        });
+        const section = h(
+            "section",
+            {
+                id: "diagnostics-ndjson-snapshot",
+                class: "panel diagnostics-ndjson-snapshot-panel",
+                "data-testid": "diagnostics-ndjson-snapshot",
+                "aria-label": "NDJSON snapshot diagnostics",
+            },
+            h("div", { class: "panel-head" }, h("h3", { text: "NDJSON snapshot" }), button),
+        );
+        if (this.ndjsonSnapshotStatus !== null) {
+            section.append(
+                h("p", {
+                    class: "muted small mono",
+                    role: "status",
+                    "data-testid": "ndjson-snapshot-result",
+                    "data-ok": "true",
+                    "data-bytes": String(this.ndjsonSnapshotStatus.bytes),
+                    "data-lines": String(this.ndjsonSnapshotStatus.lines),
+                    text: `NDJSON snapshot: ok · ${this.ndjsonSnapshotStatus.lines} line(s) · ${this.ndjsonSnapshotStatus.bytes} bytes`,
+                }),
+            );
+        } else if (this.ndjsonSnapshotError !== null) {
+            section.append(
+                h("p", {
+                    class: "muted small mono",
+                    role: "status",
+                    "data-testid": "ndjson-snapshot-result",
+                    "data-ok": "false",
+                    text: this.ndjsonSnapshotError,
+                }),
+            );
+        }
+        return section;
+    }
+
     private renderContrastDiagnosticsSection(): HTMLElement | null {
         const theme = this.hooks.getTheme?.() ?? null;
         const tokens = this.hooks.getDesignTokens?.() ?? null;
@@ -909,6 +1098,13 @@ export class ViewTabsController {
         const xray3dPrepStamp = xray3dPrep
             ? `${xray3dPrep.preparedViews}:${xray3dPrep.readyHits}:${xray3dPrep.sparseBuilds}:${xray3dPrep.cappedHistories}`
             : "";
+        const producerDiagSummary = this.hooks.getProducerDiagnosticsSummary?.() ?? null;
+        const producerDiagRowCount = producerDiagSummary
+            ? producerDiagSummary.reduce((total, entry) => total + entry.rows.length, 0)
+            : 0;
+        const producerDiagStamp = producerDiagSummary
+            ? `${producerDiagSummary.length}:${producerDiagRowCount}`
+            : "";
         const exportDiag = this.hooks.getExportFilterDiagnostics?.() ?? null;
         const exportCacheWarm = exportDiag ? exportDiag.cacheWarm : (this.hooks.getExportFilterCacheWarm?.() ?? null);
         const exportSubmittedGen = exportDiag?.lastSubmittedPreviewGeneration ?? null;
@@ -917,7 +1113,7 @@ export class ViewTabsController {
         const statsStamp = this.diagIndexStats
             .map((s) => `${s.id}:${s.builds}/${s.transfers}/${s.reads}/${s.events}/${s.rewinds}`)
             .join(",");
-        const stamp = `${this.findingsVersion}|${this.diag.revision}|${store.synthetic}|${cursor.originNs}|${statsStamp}|${renderDiagStamp}|${activeReqStamp}|${xray3dPrepStamp}|${exportCacheStamp}|${this.sensitivityParityRevision}|${this.tokenMetricsParityRevision}`;
+        const stamp = `${this.findingsVersion}|${this.diag.revision}|${store.synthetic}|${cursor.originNs}|${statsStamp}|${renderDiagStamp}|${activeReqStamp}|${xray3dPrepStamp}|${producerDiagStamp}|${exportCacheStamp}|${this.sensitivityParityRevision}|${this.tokenMetricsParityRevision}|${this.perfSnapshotRevision}|${this.ndjsonSnapshotRevision}`;
         if (stamp === this.diagStamp) {
             return;
         }
@@ -1025,6 +1221,26 @@ export class ViewTabsController {
         const contrastSection = this.renderContrastDiagnosticsSection();
         const sensitivityParitySection = this.renderSensitivityParitySection();
         const tokenMetricsParitySection = this.renderTokenMetricsParitySection();
+        const perfSnapshotSection = this.renderPerformanceSnapshotSection();
+        const ndjsonSnapshotSection = this.renderNdjsonSnapshotSection();
+        const producerSummarySection = producerDiagSummary
+            ? h(
+                  "section",
+                  {
+                      id: "diagnostics-producer-summary",
+                      class: "panel diagnostics-producer-summary-panel",
+                      "data-testid": "diagnostics-producer-summary",
+                      "data-producer-count": String(producerDiagSummary.length),
+                      "data-row-count": String(producerDiagRowCount),
+                      "aria-label": "Producer diagnostics summary",
+                  },
+                  h("p", {
+                      class: "muted small mono",
+                      role: "status",
+                      text: `Producer diagnostics: ${producerDiagSummary.length} producer${producerDiagSummary.length === 1 ? "" : "s"} · ${producerDiagRowCount} row${producerDiagRowCount === 1 ? "" : "s"}`,
+                  }),
+              )
+            : null;
         const xray3dPrepSection = xray3dPrep
             ? h(
                   "section",
@@ -1060,9 +1276,12 @@ export class ViewTabsController {
             ...(exportFilterSection ? [exportFilterSection] : []),
             ...(activeRequestsSection ? [activeRequestsSection] : []),
             ...(xray3dPrepSection ? [xray3dPrepSection] : []),
+            ...(perfSnapshotSection ? [perfSnapshotSection] : []),
+            ...(producerSummarySection ? [producerSummarySection] : []),
             ...(contrastSection ? [contrastSection] : []),
             ...(sensitivityParitySection ? [sensitivityParitySection] : []),
             ...(tokenMetricsParitySection ? [tokenMetricsParitySection] : []),
+            ...(ndjsonSnapshotSection ? [ndjsonSnapshotSection] : []),
         );
         this.diagRevision = this.diag.revision;
         if (focused) {

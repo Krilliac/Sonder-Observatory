@@ -13,7 +13,7 @@ import type { Metrics } from "../query/metrics";
 import { metricsAt, verifyTokenMetricsParity, type TokenMetricsParityResult } from "../query/metricsIndex";
 import { xray3dPreparationStats } from "../query/xray3dScrubIndex";
 import { prefillDecodeAt, prefillDecodeCardAt } from "../query/prefillDecodeIndex";
-import { historyParseCount } from "../xray3d/history";
+import { historyParseCount, historyWorkCounts, type HistoryWorkCounts } from "../xray3d/history";
 import { stripSeries } from "../query/series";
 import { serializeRecording } from "../recording/sobs";
 import { ReplayCursor } from "../replay/controller";
@@ -259,6 +259,9 @@ export class ObservatoryApp {
             getExportFilterDiagnostics: () => this.exportFilterDiagnostics,
             runExportSensitivityParityCheck: () => this.runExportSensitivityParityCheck(),
             runTokenMetricsParityCheck: () => this.runTokenMetricsParityCheck(),
+            getPerformanceDiagnostics: (count?: number) => this.capturePerformanceDiagnostics(count),
+            exportRecordingNdjson: (createdAt?: Date) => this.exportRecordingNdjson(createdAt),
+            getProducerDiagnosticsSummary: () => this.producerDiagnosticsSummary(),
             healthByInstance: () => this.live.healthByInstance(),
             nodeByInstance: () => this.live.nodeByInstance(),
             setHighlighted: (ids) => {
@@ -419,11 +422,13 @@ export class ObservatoryApp {
         render: DeveloperRenderDiagnostics;
         prefillDecode: PrefillDecodeMetrics;
         xray3dPrep: Readonly<typeof xray3dPreparationStats>;
+        xray3dHistoryWork: HistoryWorkCounts;
     } {
         return {
             render: this.developerRenderDiagnostics,
             prefillDecode: this.prefillDecodeSnapshotAt(count),
             xray3dPrep: this.developerXray3dPrepStats,
+            xray3dHistoryWork: historyWorkCounts(),
         };
     }
 

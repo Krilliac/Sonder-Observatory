@@ -142,6 +142,9 @@ export function layerRunNumbers(layers: readonly LayerEntity[]): Map<string, num
         }
         runs.set(key, ids);
     }
+    if (runs.keysInOrder().length === 0) {
+        return new Map();
+    }
     const out = new Map<string, number>();
     for (const l of named) {
         const ids = runs.get(tupleKey(l.stream, l.model!))!;
@@ -367,9 +370,13 @@ export class PipelineTable<T> {
     /** On-demand ordered key snapshot backed by directory slots (zero hot-path overhead). */
     keysInOrder(): string[] {
         const out: string[] = [];
+        if (this.count === 0) return out;
         for (let slot = 0; slot < this.directory.size; slot += 1) {
             const key = this.keyAt(slot);
-            if (key !== undefined) out.push(key);
+            if (key !== undefined) {
+                out.push(key);
+                if (out.length === this.count) break;
+            }
         }
         return out;
     }

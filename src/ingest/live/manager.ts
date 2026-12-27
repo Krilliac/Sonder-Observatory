@@ -498,7 +498,7 @@ function cloneMoeRoutingTelemetry(m: HealthMoeRoutingTelemetry): HealthMoeRoutin
 function cloneModelSummary(m: HealthModelSummary): HealthModelSummary {
     return {
         ...m,
-        ...(m.footprint !== undefined ? { footprint: { ...m.footprint } } : {}),
+        ...(m.footprint != null ? { footprint: { ...m.footprint } } : {}),
     };
 }
 

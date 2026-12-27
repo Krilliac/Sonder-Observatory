@@ -782,6 +782,15 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
             if (parts.length === 0 && bp.plannedSteps !== null) {
                 parts.push(`${bp.plannedSteps} planned`);
             }
+            if (bp.estimatorTotalSamples !== undefined && bp.estimatorTotalSamples !== null) {
+                const msPart =
+                    bp.estimatorLastObservedMs !== undefined && bp.estimatorLastObservedMs !== null
+                        ? ` · ${bp.estimatorLastObservedMs.toFixed(2)} ms`
+                        : "";
+                parts.push(
+                    `est ${bp.estimatorTotalSamples} (${bp.estimatorDecodeSamples ?? 0} dec / ${bp.estimatorMixedSamples ?? 0} mix${msPart})`,
+                );
+            }
             if (parts.length > 0) {
                 pushRow(`${prefix}planner`, parts.join(" · "));
             }

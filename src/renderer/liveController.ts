@@ -722,7 +722,7 @@ export class LiveController {
                                   : "",
                               d.swaRollback ? `s:${d.swaRollback.rollbackChecks ?? ""}/${d.swaRollback.rollbackRejections ?? ""}` : "",
                               d.batchPlanner
-                                  ? `p:${d.batchPlanner.plannedSteps ?? ""}/${d.batchPlanner.floorBoundSteps ?? ""}/${d.batchPlanner.retrySteps ?? ""}/${d.batchPlanner.abortedPlans ?? ""}`
+                                  ? `p:${d.batchPlanner.plannedSteps ?? ""}/${d.batchPlanner.floorBoundSteps ?? ""}/${d.batchPlanner.retrySteps ?? ""}/${d.batchPlanner.abortedPlans ?? ""}/${d.batchPlanner.estimatorTotalSamples ?? ""}/${d.batchPlanner.estimatorDecodeSamples ?? ""}/${d.batchPlanner.estimatorMixedSamples ?? ""}/${d.batchPlanner.estimatorLastObservedMs ?? ""}`
                                   : "",
                               d.cplm
                                   ? `c:${d.cplm.totalTouchedVocab ?? ""}/${d.cplm.maxTouchedVocab ?? ""}/${d.cplm.lastTouchedVocab ?? ""}/${d.cplm.lexReceiptSha256 ?? ""}/${d.cplm.richgateActive ?? ""}/${d.cplm.richgateSchema ?? ""}/${d.cplm.richgateSha256 ?? ""}`

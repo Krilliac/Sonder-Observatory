@@ -277,6 +277,10 @@ export interface HealthBatchPlannerDiagnostics {
     lastPrefillBudget: number | null;
     lastUsedCostEstimator: boolean | null;
     lastUsedFallbackDefault: boolean | null;
+    estimatorTotalSamples?: number | null;
+    estimatorDecodeSamples?: number | null;
+    estimatorMixedSamples?: number | null;
+    estimatorLastObservedMs?: number | null;
 }
 
 export interface HealthFusedQ4CpuMoeDiagnostics {
@@ -1041,6 +1045,10 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
     const rawPlanner = ownProp(raw, "batch_planner");
     if (isObject(rawPlanner)) {
         const bp = rawPlanner;
+        const estimatorTotalSamples = nonNegInt(ownProp(bp, "estimator_total_samples"));
+        const estimatorDecodeSamples = nonNegInt(ownProp(bp, "estimator_decode_samples"));
+        const estimatorMixedSamples = nonNegInt(ownProp(bp, "estimator_mixed_samples"));
+        const estimatorLastObservedMs = finiteNonNeg(ownProp(bp, "estimator_last_observed_ms"));
         diagnostics.batchPlanner = {
             plannedSteps: nonNegInt(ownProp(bp, "planned_steps")),
             observedSteps: nonNegInt(ownProp(bp, "observed_steps")),
@@ -1056,6 +1064,10 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
             lastPrefillBudget: nonNegInt(ownProp(bp, "last_prefill_budget")),
             lastUsedCostEstimator: optBool(ownProp(bp, "last_used_cost_estimator")),
             lastUsedFallbackDefault: optBool(ownProp(bp, "last_used_fallback_default")),
+            ...(estimatorTotalSamples !== null ? { estimatorTotalSamples } : {}),
+            ...(estimatorDecodeSamples !== null ? { estimatorDecodeSamples } : {}),
+            ...(estimatorMixedSamples !== null ? { estimatorMixedSamples } : {}),
+            ...(estimatorLastObservedMs !== null ? { estimatorLastObservedMs } : {}),
         };
         hasAny = true;
     }
