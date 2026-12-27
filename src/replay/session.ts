@@ -406,8 +406,50 @@ function validateOwnDataKeys(value: object, skipArrayLength: boolean): string[] 
     return enumerableKeys;
 }
 
-function cloneAndFreezeValue<T>(value: T, depth: number, seen: WeakMap<object, unknown>): T {
-    if (value === null || value === undefined || typeof value === "boolean" || typeof value === "string" || typeof value === "number") {
+/**
+ * Bounded canonical storage for repeated immutable primitive values. Each event
+ * still owns its own cloned records and arrays. Sharing equal string primitives
+ * preserves Object.is, descriptors and JSON values while avoiding duplicate
+ * decoded request, producer and attribute strings across adjacent events.
+ */
+class IngestStringPool {
+    private readonly values = new Map<string, string>();
+
+    intern(value: string): string {
+        if (value.length === 0 || value.length > 128) {
+            return value;
+        }
+        const previous = this.values.get(value);
+        if (previous !== undefined) {
+            return previous;
+        }
+        if (this.values.size === 1024) {
+            this.values.clear();
+        }
+        this.values.set(value, value);
+        return value;
+    }
+}
+
+/**
+ * Unforgeable marker set of plain-JSON objects and arrays deep-frozen by
+ * `SessionStore.append()`. Consumers (`Pipeline`, `Compare`) can safely reuse
+ * these immutable subtrees in O(1) without re-cloning or re-walking them.
+ */
+const storeFrozenJson = new WeakSet<object>();
+
+/** Returns true iff `value` is a pure-JSON object/array deep-frozen by `SessionStore`. */
+export function isStoreFrozenJson(value: unknown): boolean {
+    return value !== null && typeof value === "object" && storeFrozenJson.has(value);
+}
+
+function cloneAndFreezeValue<T>(
+    value: T, depth: number, seen: WeakMap<object, unknown>, ancestors: WeakSet<object>, strings: IngestStringPool,
+): T {
+    if (typeof value === "string") {
+        return strings.intern(value) as T;
+    }
+    if (value === null || value === undefined || typeof value === "boolean" || typeof value === "number") {
         // Non-finite numbers (NaN, ±Infinity, -0) are immutable primitives exercised by
         // existing Object.is differential suites; OBS-F01 export snapshots still reject them.
         return value;
@@ -415,53 +457,72 @@ function cloneAndFreezeValue<T>(value: T, depth: number, seen: WeakMap<object, u
     if (typeof value !== "object") {
         throw new TypeError(`Event payload contains unsupported non-JSON value (${typeof value})`);
     }
+    if (ancestors.has(value)) {
+        throw new TypeError("Event payload contains a circular reference");
+    }
     const existing = seen.get(value);
     if (existing !== undefined) {
         return existing as T;
     }
     if (depth > MAX_INGEST_CLONE_DEPTH) {
         // Never freeze or retain the caller's live mutable reference beyond the depth cap.
-        return Object.freeze(Array.isArray(value) ? [] : Object.create(null)) as T;
+        const cap = Object.freeze(Array.isArray(value) ? [] : Object.create(null));
+        storeFrozenJson.add(cap);
+        return cap as T;
     }
     if (Array.isArray(value)) {
         const len = value.length;
         validateOwnDataKeys(value, true);
         const copy = new Array<unknown>(len);
         seen.set(value, copy);
-        for (let i = 0; i < len; i += 1) {
-            const desc = Object.getOwnPropertyDescriptor(value, String(i));
-            if (desc !== undefined) {
-                if (desc.get !== undefined || desc.set !== undefined) {
-                    throw new TypeError(`Event payload contains an accessor property at index ${i}`);
+        ancestors.add(value);
+        try {
+            for (let i = 0; i < len; i += 1) {
+                const desc = Object.getOwnPropertyDescriptor(value, String(i));
+                if (desc !== undefined) {
+                    if (desc.get !== undefined || desc.set !== undefined) {
+                        throw new TypeError(`Event payload contains an accessor property at index ${i}`);
+                    }
+                    copy[i] = cloneAndFreezeValue(desc.value, depth + 1, seen, ancestors, strings);
                 }
-                copy[i] = cloneAndFreezeValue(desc.value, depth + 1, seen);
             }
+            Object.freeze(copy);
+            storeFrozenJson.add(copy);
+            return copy as T;
+        } finally {
+            ancestors.delete(value);
         }
-        return Object.freeze(copy) as T;
     }
     if (isPlainRecord(value)) {
         const proto = Object.getPrototypeOf(value);
         const keys = validateOwnDataKeys(value, false);
         const copy: Record<string, unknown> = proto === null ? Object.create(null) : {};
         seen.set(value, copy);
-        for (let i = 0; i < keys.length; i += 1) {
-            const k = keys[i]!;
-            const desc = Object.getOwnPropertyDescriptor(value, k);
-            if (desc === undefined) {
-                continue;
+        ancestors.add(value);
+        try {
+            for (let i = 0; i < keys.length; i += 1) {
+                const k = keys[i]!;
+                const desc = Object.getOwnPropertyDescriptor(value, k);
+                if (desc === undefined) {
+                    continue;
+                }
+                if (desc.get !== undefined || desc.set !== undefined) {
+                    throw new TypeError(`Event payload contains an accessor property "${k}"`);
+                }
+                const cloned = cloneAndFreezeValue(desc.value, depth + 1, seen, ancestors, strings);
+                Object.defineProperty(copy, k, {
+                    value: cloned,
+                    enumerable: true,
+                    configurable: true,
+                    writable: true,
+                });
             }
-            if (desc.get !== undefined || desc.set !== undefined) {
-                throw new TypeError(`Event payload contains an accessor property "${k}"`);
-            }
-            const cloned = cloneAndFreezeValue(desc.value, depth + 1, seen);
-            Object.defineProperty(copy, k, {
-                value: cloned,
-                enumerable: true,
-                configurable: true,
-                writable: true,
-            });
+            Object.freeze(copy);
+            storeFrozenJson.add(copy);
+            return copy as T;
+        } finally {
+            ancestors.delete(value);
         }
-        return Object.freeze(copy) as T;
     }
     const ctor = value.constructor?.name ?? "non-plain object";
     throw new TypeError(`Event payload contains unsupported non-JSON object (${ctor})`);
@@ -472,11 +533,11 @@ function cloneAndFreezeValue<T>(value: T, depth: number, seen: WeakMap<object, u
  * record at ingestion so post-`append()` mutations to caller objects cannot alter
  * stored history or poison incremental bookmark caches (OBS-01, OBS-F02, OBS-F03).
  */
-function cloneAndFreezeEvent(event: ObservatoryEvent): ObservatoryEvent {
+function cloneAndFreezeEvent(event: ObservatoryEvent, strings: IngestStringPool): ObservatoryEvent {
     if (event === null || typeof event !== "object" || Array.isArray(event)) {
         throw new TypeError("Event must be a plain JSON object");
     }
-    return cloneAndFreezeValue(event, 0, new WeakMap<object, unknown>());
+    return cloneAndFreezeValue(event, 0, new WeakMap<object, unknown>(), new WeakSet<object>(), strings);
 }
 
 /**
@@ -538,6 +599,7 @@ export class SessionStore {
     private eventSizes: number[] = [];
     private retainedBytesCount = 0;
     private seen = new Set<string>();
+    private strings = new IngestStringPool();
     private streams = new Map<string, StreamSequences>();
     private sequenceKey = createSequenceKeys();
     private scratchFresh: ObservatoryEvent[] = [];
@@ -644,6 +706,7 @@ export class SessionStore {
         this.duplicates = 0;
         this.droppedByRetention = 0;
         this.seen = new Set();
+        this.strings = new IngestStringPool();
         this.streams = new Map();
         this.sequenceKey = createSequenceKeys();
         this.scratchFresh.length = 0;
@@ -734,7 +797,7 @@ export class SessionStore {
             // A loop, not push(...events): spreading overflows the call stack for
             // very large recordings (~120k+ items in Chromium).
             for (let idx = 0; idx < events.length; idx += 1) {
-                const owned = cloneAndFreezeEvent(events[idx]!);
+                const owned = cloneAndFreezeEvent(events[idx]!, this.strings);
                 if (this.seen.has(owned.event_id) || batchSeen.has(owned.event_id)) {
                     batchDuplicates += 1;
                     continue;

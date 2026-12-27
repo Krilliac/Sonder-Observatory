@@ -17,6 +17,7 @@ interface CheckpointState<TIndex> {
     processed: number;
     checkpoints: { count: number; index: TIndex }[];
     checkpointsBuilt: boolean;
+    cursor?: { count: number; index: TIndex } | null;
     stride: number;
     bad: boolean;
     busy: boolean;
@@ -124,8 +125,11 @@ export function createHistoryCheckpointQuery<
                         else hi = mid;
                     }
                     const checkpoint = state.checkpoints[lo]!;
-                    index = checkpoint.index.fork();
-                    processed = checkpoint.count;
+                    const cursor = state.cursor;
+                    const anchor = cursor && cursor.count <= limit && cursor.count >= checkpoint.count
+                        ? cursor : checkpoint;
+                    index = anchor.index.fork();
+                    processed = anchor.count;
                     stats.rewinds += 1;
                     stats.restores += 1;
                 }
@@ -147,6 +151,9 @@ export function createHistoryCheckpointQuery<
                 const result = index.report(option);
                 if (!rewind) {
                     state.processed = limit;
+                    state.cursor = null;
+                } else {
+                    state.cursor = { count: limit, index };
                 }
                 stats.reads += 1;
                 stats.events += limit - start;

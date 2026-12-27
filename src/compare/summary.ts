@@ -118,6 +118,13 @@ export interface UnitGroupDelta {
 }
 
 const publishedGroupRows = new WeakMap<UnitGroup, OrderedPages<UnitStats>>();
+const groupPredecessors = new WeakMap<UnitGroup, WeakRef<UnitGroup>>();
+
+/** Compatibility metadata for callers following consecutive publications. */
+export function unitGroupDelta(group: UnitGroup): UnitGroupDelta | undefined {
+    const previous = groupPredecessors.get(group)?.deref();
+    return previous ? unitGroupChange(previous, group) : undefined;
+}
 const pageMetricMasks = new WeakMap<readonly UnitStats[], number>();
 const publishedMetricMasks = new WeakMap<UnitGroup, number>();
 const groupKeyTests = new WeakMap<UnitGroup, { keys: Set<string>; pages: WeakMap<readonly UnitStats[], boolean> }>();
@@ -279,7 +286,7 @@ interface UnitAccumulator {
     events: number;
     requests: number;
     failedRequests: number;
-    ttfts: number[] | null;
+    ttfts: number[] | OrderedPages<number> | null;
     decodeTokens: number;
     decodeSeconds: number;
     promptSum: number;
@@ -358,6 +365,8 @@ function addRequestToAcc(acc: UnitAccumulator, r: RequestFacts): void {
     if (r.ttftMs !== null) {
         if (!acc.ttfts) {
             acc.ttfts = [r.ttftMs];
+        } else if (acc.ttfts instanceof OrderedPages) {
+            acc.ttfts.set(acc.ttfts.length, r.ttftMs);
         } else {
             acc.ttfts.push(r.ttftMs);
         }
@@ -386,7 +395,7 @@ function addRequestToAcc(acc: UnitAccumulator, r: RequestFacts): void {
 function finalizeUnit(key: string, label: string, acc: UnitAccumulator): UnitStats {
     let ttftMs: number | null = null;
     let ttftP95Ms: number | null = null;
-    const ttfts = acc.ttfts;
+    const ttfts = acc.ttfts instanceof OrderedPages ? acc.ttfts.toArray() : acc.ttfts;
     if (ttfts !== null && ttfts.length > 0) {
         if (ttfts.length === 1) {
             ttftMs = ttfts[0]!;
@@ -418,6 +427,65 @@ function finalizeUnit(key: string, label: string, acc: UnitAccumulator): UnitSta
         cacheHitRate: acc.hits + acc.misses > 0 ? acc.hits / (acc.hits + acc.misses) : null,
         errors: acc.errors,
     };
+}
+
+const inferredTurnUnits = new WeakMap<UnitStats, Map<number, UnitStats>>();
+const inferredTurnLeaves = new WeakMap<readonly UnitStats[], readonly UnitStats[]>();
+
+/** Inferred turns share request rows and construct their public record on observation. */
+class InferredTurnPages extends OrderedPages<UnitStats> {
+    constructor(private readonly facts: OrderedPages<RequestFacts>, private readonly rows: OrderedPages<UnitStats>) {
+        super();
+    }
+
+    override get length(): number { return this.rows.length; }
+
+    override get(index: number): UnitStats | undefined {
+        const source = this.rows.get(index);
+        if (!source) return undefined;
+        let positions = inferredTurnUnits.get(source);
+        const previous = positions?.get(index);
+        if (previous) return previous;
+        const acc = createAccumulator();
+        acc.firstNs = source.firstNs;
+        acc.events = source.events;
+        acc.retries = source.retries;
+        acc.hits = source.cacheHits;
+        acc.misses = source.cacheMisses;
+        acc.errors = source.errors;
+        acc.budgetPeak = source.budgetPeakFraction;
+        addRequestToAcc(acc, this.facts.get(index)!);
+        const key = `#${index + 1}`;
+        const unit = Object.freeze(finalizeUnit(key, key, acc));
+        if (!positions) inferredTurnUnits.set(source, positions = new Map());
+        positions.set(index, unit);
+        return unit;
+    }
+
+    override fork(): OrderedPages<UnitStats> { return new InferredTurnPages(this.facts, this.rows); }
+
+    override toArray(): UnitStats[] { return Array.from(this); }
+
+    override *pages(): IterableIterator<readonly UnitStats[]> {
+        let start = 0;
+        for (const source of this.rows.pages()) {
+            let leaf = inferredTurnLeaves.get(source);
+            if (!leaf) {
+                leaf = source.map((_, offset) => this.get(start + offset)!);
+                inferredTurnLeaves.set(source, leaf);
+            }
+            yield leaf;
+            start += source.length;
+        }
+    }
+
+    override *[Symbol.iterator](): IterableIterator<UnitStats> {
+        for (let index = 0; index < this.length; index += 1) yield this.get(index)!;
+    }
+
+    override changedIndices(previous: OrderedPages<UnitStats>, visit: (index: number) => void, limit = this.length): void {
+        this.rows.changedIndices(previous instanceof InferredTurnPages ? previous.rows : previous, visit, limit);
+    }
 }
 
 function sortUnitsIfNeeded(units: UnitStats[]): UnitStats[] {
@@ -1076,8 +1144,8 @@ interface EventValues {
 
 interface AttributionBuckets {
     events: EventBucket;
-    runs: Map<string | null, EventBucket>;
-    turns: Map<string | null, EventBucket>;
+    runs: AttributionParts;
+    turns: AttributionParts;
 }
 
 interface RequestBucket extends AttributionBuckets {
@@ -1108,6 +1176,7 @@ function createEventBucket(): EventBucket {
 function createIndexedAccumulator(): IndexedAccumulator {
     return {
         ...createAccumulator(),
+        ttfts: new OrderedPages<number>(),
         firstIndex: Number.POSITIVE_INFINITY,
         budgetPeakIndex: Number.POSITIVE_INFINITY,
     };
@@ -1154,13 +1223,36 @@ function mergeBucketIntoAcc(acc: IndexedAccumulator, bucket: EventBucket): void 
     }
 }
 
-function addToSubBucket(map: Map<string | null, EventBucket>, key: string | null, monoNs: number, index: number, values: EventValues): void {
-    let piece = map.get(key);
-    if (!piece) {
-        piece = createEventBucket();
-        map.set(key, piece);
+/** Homogeneous attribution shares the request total until a second key appears. */
+class AttributionParts {
+    private key: string | null | undefined;
+    private parts: Map<string | null, EventBucket> | undefined;
+
+    constructor(private readonly aggregate: EventBucket) {}
+
+    add(key: string | null, monoNs: number, index: number, values: EventValues): void {
+        if (this.key === undefined) this.key = key;
+        if (!this.parts && key === this.key) return;
+        if (!this.parts) this.parts = new Map([[this.key!, { ...this.aggregate }]]);
+        let piece = this.parts.get(key);
+        if (!piece) {
+            piece = createEventBucket();
+            this.parts.set(key, piece);
+        }
+        addEventToBucket(piece, monoNs, index, values);
     }
-    addEventToBucket(piece, monoNs, index, values);
+
+    fork(aggregate: EventBucket): AttributionParts {
+        const copy = new AttributionParts(aggregate);
+        copy.key = this.key;
+        if (this.parts) copy.parts = new Map([...this.parts].map(([key, value]) => [key, { ...value }]));
+        return copy;
+    }
+
+    *[Symbol.iterator](): IterableIterator<[string | null, EventBucket]> {
+        if (this.parts) yield* this.parts;
+        else if (this.key !== undefined) yield [this.key, this.aggregate];
+    }
 }
 
 /** Segments are shared by checkpoints until their first write. */
@@ -1202,8 +1294,6 @@ class SegmentedMap<K, V> {
         for (const segment of this.segments) if (segment) yield* segment;
     }
 }
-
-const emptyLooseBuckets = new SegmentedMap<string | null, EventBucket>();
 
 class RequestTable {
     private chunks: RequestBucket[][];
@@ -1265,7 +1355,7 @@ function emptyFactFold(): FactFold {
 }
 
 function cloneAccumulator(acc: IndexedAccumulator): IndexedAccumulator {
-    return { ...acc, ttfts: acc.ttfts?.slice() ?? null };
+    return { ...acc, ttfts: acc.ttfts instanceof OrderedPages ? acc.ttfts.fork() : acc.ttfts?.slice() ?? null };
 }
 
 function forkEventFold(fold: EventFold): EventFold {
@@ -1319,7 +1409,9 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
     private budget: number | null = null;
     private anyTurn = false;
     private sessionIds = new Set<string>();
-    private streams = new SegmentedMap<string, RequestBucket>();
+    // Prefix branches share append-only identity metadata. Rows and their
+    // mutable reductions remain owned by the bounded RequestTable prefix.
+    private streams = new Map<string, number>();
     private requests = new RequestTable();
     private dirty = new Set<number>();
     private looseEvents = createEventBucket();
@@ -1329,7 +1421,7 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
     private owned = new Set<number>();
     private order = new OrderedPages<number>();
     private positions = new OrderedPages<number>();
-    private ids = new SegmentedMap<string, readonly number[]>();
+    private ids = new Map<string, readonly number[]>();
     private eventPrefix = emptyEventFold();
     private factPrefix = emptyFactFold();
     private eventCount = 0;
@@ -1351,6 +1443,7 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
     private requestDirty = new Set<number>();
     private requestOrderChanged = false;
     private reportedAt = -1;
+    private previousGroups: Record<AlignMode, UnitGroup> | undefined;
     private startedInferred = false;
 
     canAdoptReplay(): boolean {
@@ -1367,9 +1460,9 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
         copy.budget = this.budget;
         copy.anyTurn = this.anyTurn;
         copy.sessionIds = new Set(this.sessionIds);
-        copy.streams = this.streams.fork();
+        copy.streams = this.streams;
         copy.requests = this.requests.fork();
-        copy.ids = this.ids.fork();
+        copy.ids = this.ids;
         copy.order = this.order.fork();
         copy.positions = this.positions.fork();
         copy.looseEvents = { ...this.looseEvents };
@@ -1393,6 +1486,7 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
         copy.rowsStart = this.rowsStart;
         copy.startedInferred = this.startedInferred;
         copy.reportedAt = this.reportedAt;
+        copy.previousGroups = this.previousGroups;
         this.owned.clear();
         return copy;
     }
@@ -1400,15 +1494,15 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
     private own(slot: number): RequestBucket {
         let bucket = this.requests.get(slot);
         if (!this.owned.has(slot)) {
+            const events = { ...bucket.events };
             bucket = {
                 ...bucket,
                 input: bucket.input.slice(),
-                events: { ...bucket.events },
-                runs: new Map([...bucket.runs].map(([key, value]) => [key, { ...value }])),
-                turns: new Map([...bucket.turns].map(([key, value]) => [key, { ...value }])),
+                events,
+                runs: bucket.runs.fork(events),
+                turns: bucket.turns.fork(events),
             };
             this.requests.set(slot, bucket);
-            this.streams.set(tupleKey("request", bucket.stream, bucket.requestId), bucket);
             this.owned.add(slot);
         }
         return bucket;
@@ -1486,12 +1580,12 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
             }
         }
         for (const id of affectedIds) {
-            const slots = (this.ids.get(id) ?? []).filter((slot) => this.requests.get(slot).fact !== null);
+            const slots = (this.ids.get(id) ?? []).filter((slot) => slot < this.requests.length && this.requests.get(slot).fact !== null);
             slots.sort((a, b) => this.positions.get(a)! - this.positions.get(b)!);
             const occurrences = new Map<string, number>();
             for (const slot of slots) {
                 const bucket = this.own(slot);
-                const fact = { ...bucket.fact! };
+                const fact = slots.length > 1 ? { ...bucket.fact! } : bucket.fact!;
                 if (slots.length > 1) {
                     const producer = bucket.producer;
                     const key = tupleKey("req-slot", producer.name, producer.node_id, id);
@@ -1523,6 +1617,7 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
             this.anyTurn = true;
             this.eventDirty = 0;
             this.factDirty = 0;
+            this.groupsReset = true;
         }
         const lookup = cacheLookup(event);
         const values: EventValues = {
@@ -1538,14 +1633,18 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
         if (requestId !== null) {
             const stream = keys.stream(event);
             const key = keys.request(stream, requestId);
-            let request = this.streams.get(key);
+            const knownSlot = this.streams.get(key);
+            let request = knownSlot !== undefined && knownSlot < this.requests.length
+                ? this.requests.get(knownSlot) : undefined;
             if (!request) {
+                const counters = createEventBucket();
                 request = {
                     slot: this.requests.length, stream, requestId, producer: event.producer,
-                    input: [], fact: null, events: createEventBucket(), runs: new Map(), turns: new Map(),
+                    input: [], fact: null, events: counters,
+                    runs: new AttributionParts(counters), turns: new AttributionParts(counters),
                 };
                 this.requests.set(request.slot, request);
-                this.streams.set(key, request);
+                this.streams.set(key, request.slot);
                 this.owned.add(request.slot);
             } else request = this.own(request.slot);
             request.input.push(event);
@@ -1554,9 +1653,9 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
             bucket = request;
         }
         if (bucket) {
+            bucket.runs.add(str(event.run_id), event.mono_ns, index, values);
+            bucket.turns.add(turn, event.mono_ns, index, values);
             addEventToBucket(bucket.events, event.mono_ns, index, values);
-            addToSubBucket(bucket.runs, str(event.run_id), event.mono_ns, index, values);
-            addToSubBucket(bucket.turns, turn, event.mono_ns, index, values);
         } else {
             addEventToBucket(this.looseEvents, event.mono_ns, index, values);
             this.addLoose(this.looseRuns, str(event.run_id), event, index, values);
@@ -1588,11 +1687,6 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
         }
         if (!this.anyTurn) {
             if (position === undefined) fold.turnUnattributed += bucket.events.events;
-            else {
-                const key = `#${position + 1}`;
-                mergeBucketIntoAcc(writableAccumulator(fold.turns, key), bucket.events);
-                this.turnDirty.add(key);
-            }
         } else {
             for (const [explicit, piece] of bucket.turns) {
                 const key = explicit ?? fact?.turn ?? null;
@@ -1612,7 +1706,7 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
             addRequestToAcc(writableAccumulator(fold.runs, fact.runId), fact);
             this.runDirty.add(fact.runId);
         }
-        const key = this.anyTurn ? fact.turn : `#${position + 1}`;
+        const key = this.anyTurn ? fact.turn : null;
         if (key !== null) {
             addRequestToAcc(writableAccumulator(fold.turns, key), fact);
             this.turnDirty.add(key);
@@ -1770,7 +1864,9 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
             this.rowsStart = this.order.length;
         }
         const runUnits = this.units(events.runs, this.looseRuns, facts.runs, this.runMemo, false);
-        const turnUnits = this.units(events.turns, this.anyTurn ? this.looseTurns : emptyLooseBuckets, facts.turns, this.turnMemo, true);
+        const turnUnits = this.anyTurn
+            ? this.units(events.turns, this.looseTurns, facts.turns, this.turnMemo, true)
+            : new InferredTurnPages(this.publishedRequests.fork(), this.requestRows.fork());
         this.requestDirty.clear();
         this.requestOrderChanged = false;
         this.groupsReset = false;
@@ -1779,7 +1875,7 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
         if (!publish) return undefined;
         const totals = finalizeUnit("session", "Session", combinedAccumulator(this.totals, facts.totals));
         totals.costBudgetFraction = this.budget !== null && totals.costUsd !== null ? totals.costUsd / this.budget : null;
-        return {
+        const result = {
             eventCount: this.count, synthetic: this.synthetic, sessionIds: [...this.sessionIds],
             requests: this.publishedRequests.toArray(),
             totals, costBudgetUsd: this.budget,
@@ -1793,6 +1889,11 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
             },
             findings: [],
         };
+        if (this.previousGroups) {
+            for (const mode of ALIGN_MODES) groupPredecessors.set(result.groups[mode], new WeakRef(this.previousGroups[mode]));
+        }
+        this.previousGroups = result.groups;
+        return result;
     }
 }
 

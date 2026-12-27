@@ -240,6 +240,17 @@ export interface HealthModelSummary {
     footprint?: HealthModelFootprint;
 }
 
+/** Bounded speculative verifier distribution metrics (SI `llamacpp_core_backend.cpp:1263-1270`). */
+export interface HealthSpeculativeDistribution {
+    verifierMode: string;
+    sampleCount: number;
+    windowCapacity: number;
+    meanExpectedAcceptance: number;
+    meanTvDistance: number;
+    observedAcceptRate: number;
+    finite: boolean;
+}
+
 export interface HealthBackendDiagnostics {
     cplm?: HealthCplmDiagnostics;
     batchPlanner?: HealthBatchPlannerDiagnostics;
@@ -251,6 +262,7 @@ export interface HealthBackendDiagnostics {
     suffixCost?: HealthSuffixCostDiagnostics;
     kvRotation?: KvRotationDiagnostics;
     lastPrefixCheckpointEvent?: LastPrefixCheckpointEvent;
+    speculativeDistribution?: HealthSpeculativeDistribution;
 }
 
 export interface HealthBackendRuntime {
@@ -708,6 +720,50 @@ export function parseModelFootprint(value: unknown): HealthModelFootprint | null
     return { ram, vram };
 }
 
+/**
+ * Parses SI `speculative_distribution` health metrics with exact closed keys.
+ * Returns `null` when absent or malformed while preserving measured `0` values.
+ */
+export function parseSpeculativeDistribution(value: unknown): HealthSpeculativeDistribution | null {
+    if (!isObject(value)) {
+        return null;
+    }
+    const verifierMode = boundedText(ownProp(value, "verifier_mode"));
+    const sampleCount = nonNegInt(ownProp(value, "sample_count"));
+    const windowCapacity = nonNegInt(ownProp(value, "window_capacity"));
+    const finite = optBool(ownProp(value, "finite"));
+    if (verifierMode === null || sampleCount === null || windowCapacity === null || finite === null) {
+        return null;
+    }
+    const rawExp = ownProp(value, "mean_expected_acceptance");
+    const rawTvd = ownProp(value, "mean_tv_distance");
+    const rawObs = ownProp(value, "observed_accept_rate");
+    const parseRate = (raw: unknown): number | null => {
+        if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+            return raw === 0 ? 0 : raw;
+        }
+        if (!finite && (raw === null || raw === undefined)) {
+            return 0;
+        }
+        return null;
+    };
+    const meanExpectedAcceptance = parseRate(rawExp);
+    const meanTvDistance = parseRate(rawTvd);
+    const observedAcceptRate = parseRate(rawObs);
+    if (meanExpectedAcceptance === null || meanTvDistance === null || observedAcceptRate === null) {
+        return null;
+    }
+    return {
+        verifierMode,
+        sampleCount,
+        windowCapacity,
+        meanExpectedAcceptance,
+        meanTvDistance,
+        observedAcceptRate,
+        finite,
+    };
+}
+
 function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | undefined {
     if (!isObject(rawRuntime) || !isObject(rawRuntime.diagnostics)) {
         return undefined;
@@ -847,6 +903,12 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
     const fusedQ8LmHead = parseFusedQ8LmHeadDiagnostics(ownProp(raw, "fused_q8_lm_head"));
     if (fusedQ8LmHead !== null) {
         diagnostics.fusedQ8LmHead = fusedQ8LmHead;
+        hasAny = true;
+    }
+
+    const speculativeDistribution = parseSpeculativeDistribution(ownProp(raw, "speculative_distribution"));
+    if (speculativeDistribution !== null) {
+        diagnostics.speculativeDistribution = speculativeDistribution;
         hasAny = true;
     }
 

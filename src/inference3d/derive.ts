@@ -47,7 +47,10 @@ import {
     MAX_RIDGE_REQUESTS,
     TOKEN_RIDGE_ROWS,
 } from "./model";
+import { isStoreFrozenJson } from "../replay/session";
 import { tokenRidgeRows } from "./tokenRidge";
+import { PipelineOrder } from "./persistentOrder";
+import { PipelineMembership } from "./persistentMembership";
 
 export const RATE_WINDOW_MS = 5000;
 /** Most recent output events kept as chunk particles / live output rows. */
@@ -127,7 +130,7 @@ export function layerOrder(a: LayerEntity, b: LayerEntity): number {
  * run, from 1 in `layerOrder`: what tells the runs apart in words. A plane of a name with one run is not in it.
  */
 export function layerRunNumbers(layers: readonly LayerEntity[]): Map<string, number> {
-    const runs = new Map<string, string[]>();
+    const runs = new PipelineTable<string[]>();
     const named = layers.filter((l) => l.model !== null).sort(layerOrder);
     for (const l of named) {
         const key = tupleKey(l.stream, l.model!);
@@ -295,6 +298,8 @@ interface RidgeGroup {
      * the same session starts again at 0. See `ridgeAdd`.
      */
     entries: Map<string, TokenRidgeEntry>;
+    revision?: ObservatoryEvent;
+    revisionCount?: number;
 }
 
 interface RequestWork {
@@ -355,6 +360,8 @@ class PipelineTable<T> {
         return slot === undefined ? undefined : this.pages[Math.floor(slot / PIPELINE_TABLE_PAGE)]?.[slot % PIPELINE_TABLE_PAGE]?.[1];
     }
     has(key: string): boolean { return this.get(key) !== undefined; }
+    ordinal(key: string): number | undefined { return this.directory.get(key); }
+    keyAt(slot: number): string | undefined { return this.pages[Math.floor(slot / PIPELINE_TABLE_PAGE)]?.[slot % PIPELINE_TABLE_PAGE]?.[0]; }
     set(key: string, value: T): this {
         let slot = this.directory.get(key);
         if (slot === undefined) { slot = this.directory.size; this.directory.set(key, slot); }
@@ -370,6 +377,27 @@ class PipelineTable<T> {
         page![offset] = [key, value];
         return this;
     }
+    delete(key: string): boolean {
+        const slot = this.directory.get(key);
+        if (slot === undefined || this.get(key) === undefined) return false;
+        const pageIndex = Math.floor(slot / PIPELINE_TABLE_PAGE);
+        if (!this.owned.has(pageIndex)) {
+            this.pages[pageIndex] = this.pages[pageIndex]!.slice();
+            this.owned.add(pageIndex);
+        }
+        this.pages[pageIndex]![slot % PIPELINE_TABLE_PAGE] = undefined;
+        this.count -= 1;
+        return true;
+    }
+    *entries(): IterableIterator<[string, T]> {
+        for (const page of this.pages) if (page) for (const entry of page) if (entry) yield [entry[0], entry[1]];
+    }
+    *keys(): IterableIterator<string> { for (const [key] of this.entries()) yield key; }
+    *values(): IterableIterator<T> { for (const [, value] of this.entries()) yield value; }
+    [Symbol.iterator](): IterableIterator<[string, T]> { return this.entries(); }
+    forEach(callback: (value: T, key: string, map: PipelineTable<T>) => void, thisArg?: unknown): void {
+        for (const [key, value] of this.entries()) callback.call(thisArg, value, key, this);
+    }
     fork(): PipelineTable<T> {
         this.owned.clear();
         return new PipelineTable(this.directory, this.pages.slice(), this.count);
@@ -377,117 +405,122 @@ class PipelineTable<T> {
 }
 
 function freezePipelineValue(value: unknown): void {
-    if (value === null || typeof value !== "object" || Object.isFrozen(value)) return;
+    if (value === null || typeof value !== "object" || isStoreFrozenJson(value) || Object.isFrozen(value)) return;
     for (const child of Object.values(value)) freezePipelineValue(child);
     Object.freeze(value);
 }
 
-
-/**
- * Takes exclusive ownership of a detached publication map. The backing map must
- * never be mutated after this call; values are frozen by the caller. Main-thread
- * only, like the pipeline index. Read methods keep Map prototype and order while
- * mutators (including borrowed Map mutators) cannot reach the hidden backing map.
- */
-function readonlyPipelineMap<K, V>(backing: Map<K, V>): ReadonlyMap<K, V> {
-    const rejectMutation = (): never => { throw new TypeError("Published pipeline map is read-only"); };
-    const readers = {
-        get: backing.get.bind(backing),
-        has: backing.has.bind(backing),
-        entries: backing.entries.bind(backing),
-        keys: backing.keys.bind(backing),
-        values: backing.values.bind(backing),
-        forEach: (callback: (value: V, key: K, map: ReadonlyMap<K, V>) => void, thisArg?: unknown): void => {
-            backing.forEach((value, key) => callback.call(thisArg, value, key, view));
-        },
-    };
-    const view: ReadonlyMap<K, V> = new Proxy(backing, {
-        get(target, key) {
-            if (key === "set" || key === "delete" || key === "clear") return rejectMutation;
-            if (key === Symbol.iterator) return readers.entries;
-            if (key === "get" || key === "has" || key === "entries" || key === "keys" ||
-                key === "values" || key === "forEach") return readers[key];
-            return Reflect.get(target, key, target);
-        },
-        set: rejectMutation,
-        defineProperty: rejectMutation,
-        deleteProperty: rejectMutation,
-    });
-    return Object.freeze(view);
+/** All immutable Map facades share readers; each source retains only its backing and proxy. */
+const pipelineMapBackings = new WeakMap<object, ReadonlyMap<unknown, unknown>>();
+const pipelineMapTarget = Object.freeze(new Map<unknown, unknown>());
+function pipelineMapBacking(view: object): ReadonlyMap<unknown, unknown> {
+    const backing = pipelineMapBackings.get(view);
+    if (!backing) throw new TypeError("Invalid pipeline map receiver");
+    return backing;
+}
+const rejectPipelineMapMutation = (): never => { throw new TypeError("Published pipeline map is read-only"); };
+const pipelineMapReaders = {
+    get(this: object, key: unknown): unknown { return pipelineMapBacking(this).get(key); },
+    has(this: object, key: unknown): boolean { return pipelineMapBacking(this).has(key); },
+    entries(this: object): MapIterator<[unknown, unknown]> { return pipelineMapBacking(this).entries(); },
+    keys(this: object): MapIterator<unknown> { return pipelineMapBacking(this).keys(); },
+    values(this: object): MapIterator<unknown> { return pipelineMapBacking(this).values(); },
+    forEach(this: object, callback: (value: unknown, key: unknown, map: object) => void, thisArg?: unknown): void {
+        pipelineMapBacking(this).forEach((value, key) => callback.call(thisArg, value, key, this));
+    },
+};
+const pipelineMapHandler: ProxyHandler<Map<unknown, unknown>> = {
+    get(target, key, receiver) {
+        if (key === "size") return pipelineMapBacking(receiver).size;
+        if (key === "set" || key === "delete" || key === "clear") return rejectPipelineMapMutation;
+        if (key === Symbol.iterator) return pipelineMapReaders.entries;
+        if (key === "get" || key === "has" || key === "entries" || key === "keys" || key === "values" || key === "forEach") return pipelineMapReaders[key];
+        return Reflect.get(target, key, target);
+    },
+    set: rejectPipelineMapMutation, defineProperty: rejectPipelineMapMutation, deleteProperty: rejectPipelineMapMutation,
+};
+function readonlyPipelineMap<K, V>(backing: ReadonlyMap<K, V> | PipelineTable<V>): ReadonlyMap<K, V> {
+    const view = new Proxy(pipelineMapTarget, pipelineMapHandler);
+    pipelineMapBackings.set(view, backing as ReadonlyMap<unknown, unknown>);
+    return view as ReadonlyMap<K, V>;
 }
 
-interface RequestContribution {
-    work: RequestWork;
-    entity: RequestEntity;
-    order: number;
-    lane: string;
-    source: Lane["modelSource"];
-    producer: string;
-    role: string;
-    device: string | null;
-    active: boolean;
-    state: RequestEntity["state"];
-    stage: StageId;
-    start: number;
-    last: number;
-    end: number;
-    completedWithoutAlternatives: boolean;
+class RequestContribution {
+    constructor(
+        private readonly work: RequestWork,
+        readonly order: number,
+        readonly lane: string,
+        readonly source: Lane["modelSource"],
+    ) {}
+    get entity(): RequestEntity { return this.work.entity; }
+    get producer(): string { return this.entity.producer; }
+    get role(): string { return this.entity.role ?? "unstated"; }
+    get device(): string | null { return this.work.deviceId; }
+    get active(): boolean { return this.entity.state === "active"; }
+    get state(): RequestEntity["state"] { return this.entity.state; }
+    get stage(): StageId { return this.entity.stage; }
+    get start(): number { return this.entity.startNs; }
+    get last(): number { return this.entity.lastNs; }
+    get end(): number { return this.entity.endNs ?? this.entity.lastNs; }
+    get completedWithoutAlternatives(): boolean { return this.work.probabilityEvents > 0 && this.work.alternativeEvents === 0; }
 }
 interface LaneContribution {
     lane: Lane;
     active: number;
-    recent: RequestContribution[];
-    producers: Map<string, number[]>;
-    roles: Map<string, number[]>;
-    devices: Map<string, number[]>;
-    sources: Map<Lane["modelSource"], number[]>;
-}
-function insertRequest<T>(list: T[], item: T, compare: (a: T, b: T) => number): void {
-    let lo = 0;
-    let hi = list.length;
-    while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if (compare(list[mid]!, item) <= 0) lo = mid + 1;
-        else hi = mid;
-    }
-    list.splice(lo, 0, item);
+    recent: PipelineOrder<RequestContribution>;
+    producers: Map<string, PipelineMembership>;
+    roles: Map<string, PipelineMembership>;
+    devices: Map<string, PipelineMembership>;
+    sources: Map<Lane["modelSource"], PipelineMembership>;
+    repairRecent: boolean;
+    repairRecentBound: RequestContribution | null;
 }
 const activeOrder = (a: RequestContribution, b: RequestContribution): number =>
-    b.last - a.last || b.start - a.start || b.work.entity.id.localeCompare(a.work.entity.id);
+    b.last - a.last || b.start - a.start || b.entity.id.localeCompare(a.entity.id);
 const finishedOrder = (a: RequestContribution, b: RequestContribution): number =>
-    b.end - a.end || a.start - b.start || a.work.entity.id.localeCompare(b.work.entity.id);
-const ordinalOrder = (a: number, b: number): number => a - b;
-function changeMembership(map: Map<string, number[]>, value: string, order: number, add: boolean): void {
-    const entries = map.get(value);
+    b.end - a.end || a.start - b.start || a.entity.id.localeCompare(b.entity.id);
+function changeMembership(map: Map<string, PipelineMembership>, value: string, order: number, add: boolean): void {
+    let entries = map.get(value);
     if (add) {
-        if (entries) insertRequest(entries, order, ordinalOrder);
-        else map.set(value, [order]);
+        if (!entries) { entries = new PipelineMembership(); map.set(value, entries); }
+        entries.add(order);
     } else if (entries) {
-        entries.splice(entries.indexOf(order), 1);
-        if (entries.length === 0) map.delete(value);
+        entries.delete(order);
+        if (entries.size === 0) map.delete(value);
     }
 }
+const recentOrder = (a: RequestContribution, b: RequestContribution): number => b.last - a.last || a.order - b.order;
 /** Cursor-owned projections. Only the requests changed by a fold alter these indexes. */
 class PipelineRequestProjection {
     private entries = new PipelineTable<RequestContribution>();
     private lanes = new Map<string, LaneContribution>();
-    private active: RequestContribution[] = [];
-    private finished: RequestContribution[] = [];
+    private active = new PipelineOrder(activeOrder);
+    private finished = new PipelineOrder(finishedOrder);
+    private activeTotal = 0;
+    private finishedTotal = 0;
+    private repairActive = false;
+    private repairFinished = false;
+    constructor(private readonly activeLimit: number, private readonly finishedLimit: number) {}
     readonly stages = new Map<StageId, number>();
     readonly completed = new Map<string, { requests: number; withoutAlternatives: number }>();
     cancelled = 0;
     fork(): PipelineRequestProjection {
-        const next = new PipelineRequestProjection();
+        const next = new PipelineRequestProjection(this.activeLimit, this.finishedLimit);
         next.entries = this.entries.fork();
-        next.active = this.active.slice();
-        next.finished = this.finished.slice();
+        next.active = this.active.fork();
+        next.finished = this.finished.fork();
+        next.activeTotal = this.activeTotal;
+        next.finishedTotal = this.finishedTotal;
+        next.repairActive = this.repairActive;
+        next.repairFinished = this.repairFinished;
         for (const [key, value] of this.stages) next.stages.set(key, value);
         for (const [key, value] of this.completed) next.completed.set(key, { ...value });
         next.cancelled = this.cancelled;
-        const copyMembers = <K>(map: Map<K, number[]>): Map<K, number[]> =>
-            new Map([...map].map(([key, value]) => [key, value.slice()]));
+        const copyMembers = <K>(map: Map<K, PipelineMembership>): Map<K, PipelineMembership> =>
+            new Map([...map].map(([key, value]) => [key, value.fork()]));
         for (const [key, value] of this.lanes) next.lanes.set(key, {
-            lane: { ...value.lane }, active: value.active, recent: value.recent.slice(),
+            lane: { ...value.lane }, active: value.active, recent: value.recent.fork(), repairRecent: value.repairRecent,
+            repairRecentBound: value.repairRecentBound,
             producers: copyMembers(value.producers), roles: copyMembers(value.roles),
             devices: copyMembers(value.devices), sources: copyMembers(value.sources),
         });
@@ -501,41 +534,56 @@ class PipelineRequestProjection {
         const lane = `${entity.nodeId}\u0000${model}`;
         entity.laneKey = lane;
         entity.model = model;
-        const detached = copyPipelineValue(entity);
-        freezePipelineValue(detached);
-        const entry: RequestContribution = {
-            work, entity: detached, order, lane, source, producer: entity.producer, role: entity.role ?? "unstated",
-            device: work.deviceId, active: entity.state === "active", state: entity.state,
-            stage: entity.stage, start: entity.startNs, last: entity.lastNs,
-            end: entity.endNs ?? entity.lastNs,
-            completedWithoutAlternatives: work.probabilityEvents > 0 && work.alternativeEvents === 0,
-        };
+        freezePipelineValue(entity);
+        const entry = new RequestContribution(work, order, lane, source);
         this.entries.set(entity.id, entry);
         this.change(entry, true);
     }
     private change(entry: RequestContribution, add: boolean): void {
         const delta = add ? 1 : -1;
-        const entity = entry.work.entity;
+        const entity = entry.entity;
         let lane = this.lanes.get(entry.lane);
         if (!lane) {
             lane = {
                 lane: { key: entry.lane, nodeId: entity.nodeId, model: entity.model, modelSource: entry.source,
                     producers: [], roles: [], deviceIds: [], index: 0, nodeIndex: 0, requests: 0 },
-                active: 0, recent: [], producers: new Map(), roles: new Map(), devices: new Map(), sources: new Map(),
+                active: 0, recent: new PipelineOrder(recentOrder), repairRecent: false, repairRecentBound: null,
+                producers: new Map(), roles: new Map(), devices: new Map(), sources: new Map(),
             };
             this.lanes.set(entry.lane, lane);
         }
         lane.lane.requests += delta;
         lane.active += entry.active ? delta : 0;
-        if (add) insertRequest(lane.recent, entry, (a, b) => b.last - a.last || a.order - b.order);
-        else lane.recent.splice(lane.recent.indexOf(entry), 1);
+        if (add) {
+            lane.recent.add(entry);
+            if (lane.recent.size > 1) lane.recent.delete(lane.recent.last!);
+            if (lane.repairRecentBound && recentOrder(entry, lane.repairRecentBound) <= 0) {
+                lane.repairRecent = false;
+                lane.repairRecentBound = null;
+            }
+        } else if (lane.recent.has(entry)) {
+            lane.recent.delete(entry);
+            lane.repairRecent = true;
+            if (!lane.repairRecentBound || recentOrder(entry, lane.repairRecentBound) < 0) lane.repairRecentBound = entry;
+        }
         changeMembership(lane.producers, entry.producer, entry.order, add);
         changeMembership(lane.roles, entry.role, entry.order, add);
         if (entry.device) changeMembership(lane.devices, entry.device, entry.order, add);
         changeMembership(lane.sources, entry.source, entry.order, add);
         const list = entry.active ? this.active : this.finished;
-        if (add) insertRequest(list, entry, entry.active ? activeOrder : finishedOrder);
-        else list.splice(list.indexOf(entry), 1);
+        if (entry.active) this.activeTotal += delta;
+        else this.finishedTotal += delta;
+        if (add) {
+            list.add(entry);
+            const limit = entry.active ? this.activeLimit : this.finishedLimit;
+            if (list.size > limit) list.delete(list.last!);
+        } else if (list.has(entry)) {
+            list.delete(entry);
+            if (entry.active) this.repairActive = true;
+            else this.repairFinished = true;
+        }
+        if (this.active.size === this.activeTotal) this.repairActive = false;
+        if (this.finished.size === this.finishedTotal) this.repairFinished = false;
         this.stages.set(entry.stage, (this.stages.get(entry.stage) ?? 0) + delta);
         if (entry.state === "cancelled") this.cancelled += delta;
         if (entry.state === "completed") {
@@ -549,13 +597,31 @@ class PipelineRequestProjection {
         maxLanes = Number.isNaN(maxLanes) ? 0 : maxLanes;
         maxActive = Number.isNaN(maxActive) ? 0 : maxActive;
         maxFinished = Number.isNaN(maxFinished) ? 0 : maxFinished;
-        const orderedKeys = (map: Map<string, number[]>): string[] =>
-            [...map].sort((a, b) => a[1][0]! - b[1][0]!).map(([key]) => key);
+        const trim = (list: PipelineOrder<RequestContribution>, entry: RequestContribution, limit: number): void => {
+            list.add(entry);
+            if (list.size > limit) list.delete(list.last!);
+        };
+        if (this.repairActive || this.repairFinished || [...this.lanes.values()].some((lane) => lane.repairRecent)) {
+            if (this.repairActive) this.active = new PipelineOrder(activeOrder);
+            if (this.repairFinished) this.finished = new PipelineOrder(finishedOrder);
+            for (const lane of this.lanes.values()) if (lane.repairRecent) lane.recent = new PipelineOrder(recentOrder);
+            for (const entry of this.entries.values()) {
+                if (entry.active && this.repairActive) trim(this.active, entry, this.activeLimit);
+                if (!entry.active && this.repairFinished) trim(this.finished, entry, this.finishedLimit);
+                const lane = this.lanes.get(entry.lane)!;
+                if (lane.repairRecent) trim(lane.recent, entry, 1);
+            }
+            this.repairActive = false;
+            this.repairFinished = false;
+            for (const lane of this.lanes.values()) { lane.repairRecent = false; lane.repairRecentBound = null; }
+        }
+        const orderedKeys = (map: Map<string, PipelineMembership>): string[] =>
+            [...map].sort((a, b) => a[1].first! - b[1].first!).map(([key]) => key);
         const candidates = [...this.lanes.values()].filter((value) => value.lane.requests > 0);
         let kept = candidates;
         if (kept.length > maxLanes) kept = candidates.slice().sort((a, b) =>
             (b.active > 0 ? 1 : 0) - (a.active > 0 ? 1 : 0) || b.active - a.active ||
-            b.recent[0]!.last - a.recent[0]!.last || b.lane.requests - a.lane.requests ||
+            b.recent.first!.last - a.recent.first!.last || b.lane.requests - a.lane.requests ||
             a.lane.nodeId.localeCompare(b.lane.nodeId) || a.lane.model.localeCompare(b.lane.model)).slice(0, maxLanes);
         const lanes = kept.map((value) => {
             let source: Lane["modelSource"] = "unknown";
@@ -563,9 +629,9 @@ class PipelineRequestProjection {
             let last = -1;
             for (const [key, entries] of value.sources) {
                 if (key !== "unknown" && key !== "model_instance_id") {
-                    if (entries[0]! < first) { first = entries[0]!; source = key; }
-                } else if (first === Infinity && entries[entries.length - 1]! > last) {
-                    last = entries[entries.length - 1]!; source = key;
+                    if (entries.first! < first) { first = entries.first!; source = key; }
+                } else if (first === Infinity && entries.last! > last) {
+                    last = entries.last!; source = key;
                 }
             }
             return { ...value.lane, modelSource: source, producers: orderedKeys(value.producers),
@@ -574,7 +640,7 @@ class PipelineRequestProjection {
         const nodes = [...new Set(lanes.map((lane) => lane.nodeId))];
         const keys = new Set(lanes.map((lane) => lane.key));
         lanes.forEach((lane, index) => { lane.index = index; lane.nodeIndex = nodes.indexOf(lane.nodeId); });
-        const select = (list: RequestContribution[], limit: number): RequestEntity[] => {
+        const select = (list: PipelineOrder<RequestContribution>, limit: number): RequestEntity[] => {
             const selected: RequestEntity[] = [];
             for (const entry of list) {
                 if (selected.length >= limit) break;
@@ -582,11 +648,20 @@ class PipelineRequestProjection {
             }
             return selected;
         };
-        const active = select(this.active, maxActive);
-        const finished = select(this.finished, maxFinished);
+        let activeOrderView = this.active;
+        let finishedOrderView = this.finished;
+        if (kept.length < candidates.length) {
+            activeOrderView = new PipelineOrder(activeOrder);
+            finishedOrderView = new PipelineOrder(finishedOrder);
+            for (const entry of this.entries.values()) if (keys.has(entry.lane)) {
+                trim(entry.active ? activeOrderView : finishedOrderView, entry, entry.active ? maxActive : maxFinished);
+            }
+        }
+        const active = select(activeOrderView, maxActive);
+        const finished = select(finishedOrderView, maxFinished);
         const requests = [...active, ...finished].sort((a, b) => a.startNs - b.startNs || a.id.localeCompare(b.id));
         return { lanes, nodes, requests, omittedLanes: candidates.length - lanes.length,
-            omittedActive: this.active.length - active.length, omittedFinished: this.finished.length - finished.length };
+            omittedActive: this.activeTotal - active.length, omittedFinished: this.finishedTotal - finished.length };
     }
 }
 
@@ -595,8 +670,9 @@ interface RateTimes { pages: number[][]; length: number; ordered: boolean; }
 
 interface PipelineAccumulatorState {
     projection: PipelineRequestProjection;
-    modelDependents: Map<string, Set<string>>;
-    requestDependencies: Map<string, string[]>;
+    modelDependents: Map<string, PipelineMembership>;
+    requestDependencies: PipelineTable<string[]>;
+    dependencyLists: Map<string, Map<string, string[]>>;
     facts: Map<string, StreamFacts>;
     requests: PipelineTable<RequestWork>;
     latestRequestByBase: PipelineTable<{ id: string; generation: number }>;
@@ -627,7 +703,7 @@ interface PipelineAccumulatorState {
     newestRidgeKey: string | null;
     ridgeFacts: PipelineTable<TokenRidgeFacts>;
     ridgePublished: Map<string, TokenRidgeSource>;
-    ridgeNative: Map<string, TokenRidgeFacts>;
+    ridgeMemo: Map<ObservatoryEvent, { key: string; position: number; source: TokenRidgeSource }>;
     layerOwner: Map<string,LoadedModel>;
     nameKeyed: Set<LoadedModel>;
     loaded: ReturnType<ReturnType<typeof createLoadedModels>["checkpoint"]>;
@@ -635,11 +711,13 @@ interface PipelineAccumulatorState {
     memoryHasNamedLinks: boolean;
     rateTimes: Map<object, RateTimes>;
     lastNs: number | null;
+    applied: number;
 }
 
-/** Clone graph values while retaining prototypes, Map order and internal aliases. */
+/** Clone graph values while retaining prototypes, Map order, internal aliases, and reusing SessionStore deep-frozen JSON. */
 function copyPipelineValue<T>(value: T, seen = new Map<object, unknown>()): T {
     if (value === null || typeof value !== "object") return value;
+    if (isStoreFrozenJson(value)) return value;
     const known = seen.get(value);
     if (known !== undefined) return known as T;
     if (value instanceof Map) {
@@ -670,18 +748,48 @@ function copyPipelineValue<T>(value: T, seen = new Map<object, unknown>()): T {
 
 function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumulatorState) {
     let lastNs = held?.lastNs ?? null;
+    let applied = held?.applied ?? 0;
     const identityKeys = createIdentityKeys();
     let facts = held ? held.facts : new Map<string, StreamFacts>();
     /** All request entities by canonical entity id (including distinct generations of a reused request_id). */
     const requests = held ? held.requests : new PipelineTable<RequestWork>();
-    const projection = held ? held.projection : new PipelineRequestProjection();
+    const projection = held ? held.projection : new PipelineRequestProjection(
+        Math.max(0, Math.floor(options.maxActive ?? MAX_ACTIVE_REQUESTS)),
+        Math.max(0, Math.floor(options.maxFinished ?? MAX_FINISHED)));
     const dirtyRequests = new Set<string>();
-    const modelDependents = held?.modelDependents ?? new Map<string, Set<string>>();
-    const requestDependencies = held?.requestDependencies ?? new Map<string, string[]>();
-    const dirtyModel = (key: string): void => {
-        for (const request of modelDependents.get(key) ?? []) dirtyRequests.add(request);
+    const modelDependents = held?.modelDependents ?? new Map<string, PipelineMembership>();
+    const requestDependencies = held?.requestDependencies ?? new PipelineTable<string[]>();
+    const dependencyLists = held?.dependencyLists ?? new Map<string, Map<string, string[]>>();
+    const canonicalDependencies = (dependencies: string[]): string[] => {
+        const first = dependencies[0]!;
+        const second = dependencies[1] ?? "";
+        let lists = dependencyLists.get(first);
+        const known = lists?.get(second);
+        if (known) return known;
+        if (!lists) {
+            lists = new Map();
+            dependencyLists.set(first, lists);
+            if (dependencyLists.size > 256) dependencyLists.delete(dependencyLists.keys().next().value!);
+        }
+        lists.set(second, dependencies);
+        if (lists.size > 8) lists.delete(lists.keys().next().value!);
+        return dependencies;
     };
-    /** Latest entity id for each canonical (stream, request_id) base key. */
+    const dependencyKeys = new Map<string, string>();
+    for (const key of modelDependents.keys()) dependencyKeys.set(key, key);
+    const dependencyKey = (key: string): string => {
+        const known = dependencyKeys.get(key);
+        if (known !== undefined) return known;
+        dependencyKeys.set(key, key);
+        return key;
+    };
+    const dirtyModel = (key: string): void => {
+        for (const ordinal of modelDependents.get(key) ?? []) {
+            const request = requests.keyAt(ordinal);
+            if (request !== undefined) dirtyRequests.add(request);
+        }
+    };
+    /** Only reopened requests need an id distinct from their base key. */
     const latestRequestByBase = held ? held.latestRequestByBase : new PipelineTable<{ id: string; generation: number }>();
     const sessionModel = held ? held.sessionModel : new Map<string, string>();
     const instanceModel = held ? held.instanceModel : new Map<string, string>();
@@ -780,6 +888,15 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
                 }
             }
         }
+        if (reqKey !== null) {
+            const entry = ridgeGroups.get(reqKey)?.entries.get(suffix);
+            if (entry && (entry.token === token || entry.token.eventId === token.eventId)) {
+                const group = mutableRidgeGroup(reqKey)!;
+                if (entry.token !== token) group.entries.set(suffix, { token, capturePolicy: entry.capturePolicy });
+                group.revision = e;
+                group.revisionCount = applied;
+            }
+        }
         publishedTokens.delete(token);
         return token;
     };
@@ -791,7 +908,17 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
      */
     const ridgeGroups = held ? held.ridgeGroups : new Map<string, RidgeGroup>();
     const ridgePublished = held ? held.ridgePublished : new Map<string, TokenRidgeSource>();
+    const ridgeMemo = held?.ridgeMemo ?? new Map<ObservatoryEvent, { key: string; position: number; source: TokenRidgeSource }>();
     const dirtyRidgeGroups = new Set<string>();
+    const ownedRidgeGroups = new Set<string>();
+    const mutableRidgeGroup = (key: string): RidgeGroup | undefined => {
+        const old = ridgeGroups.get(key);
+        if (!old || ownedRidgeGroups.has(key)) return old;
+        const next = { requestId: old.requestId, entries: new Map(old.entries), revision: old.revision, revisionCount: old.revisionCount };
+        ridgeGroups.set(key, next);
+        ownedRidgeGroups.add(key);
+        return next;
+    };
     /** Key of the group that got the newest candidates event. (Cast: it is assigned in `ridgeAdd`, which flow analysis does not see.) */
     let newestRidgeKey = held ? held.newestRidgeKey : null as string | null;
     /**
@@ -809,7 +936,6 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
      * has output or candidates events.
      */
     const ridgeFacts = held ? held.ridgeFacts : new PipelineTable<TokenRidgeFacts>();
-    const ridgeNative = held ? held.ridgeNative : new Map<string, TokenRidgeFacts>();
     const dirtyRidgeFacts = new Set<string>();
     const ridgeFactsFor = (key: string): TokenRidgeFacts => {
         dirtyRidgeFacts.add(key);
@@ -823,7 +949,10 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
     };
     const ridgeAdd = (key: string, requestId: string, e: ObservatoryEvent, token: TokenCandidates, capturePolicy: string | null): void => {
         dirtyRidgeGroups.add(key);
-        const group: RidgeGroup = ridgeGroups.get(key) ?? { requestId, entries: new Map() };
+        const group: RidgeGroup = mutableRidgeGroup(key) ?? { requestId, entries: new Map() };
+        ownedRidgeGroups.add(key);
+        group.revision = e;
+        group.revisionCount = applied;
         // Re-inserted so the map's order is "least recently updated first".
         ridgeGroups.delete(key);
         ridgeGroups.set(key, group);
@@ -1325,9 +1454,6 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
                 requests.set(activeKey, w);
                 ownedRequests.add(activeKey);
                 dirtyRequests.add(activeKey);
-                if (!latest) {
-                    latestRequestByBase.set(baseKey, { id: activeKey, generation: 0 });
-                }
             }
         }
         const rw = requestKey !== null ? requests.get(requestKey) : undefined;
@@ -1527,7 +1653,6 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
         for (const key of dirtyRidgeFacts) {
             const value = ridgeFacts.get(key)!;
             Object.freeze(value);
-            ridgeNative.set(key, value);
         }
         dirtyRidgeFacts.clear();
         const refresh = (key: string): void => {
@@ -1536,34 +1661,48 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
             projection.note(work, model.model, model.source);
             for (const dependency of requestDependencies.get(key) ?? []) {
                 const users = modelDependents.get(dependency)!;
-                users.delete(key);
+                users.delete(requests.ordinal(key)!);
                 if (users.size === 0) modelDependents.delete(dependency);
             }
             const dependencies: string[] = [];
             if (!work.routeModel && !work.outcomeModel && !work.requestedModel) {
                 const session = scopedSessionKey(work.entity.stream, work.sessionId);
-                dependencies.push(tupleKey("pipeline-session", session));
+                dependencies.push(dependencyKey(tupleKey("pipeline-session", session)));
                 if (!sessionModel.has(session) && work.modelInstanceId) {
-                    dependencies.push(tupleKey("pipeline-instance", tupleKey("model-instance", work.entity.stream, work.modelInstanceId)));
+                    dependencies.push(dependencyKey(tupleKey("pipeline-instance", tupleKey("model-instance", work.entity.stream, work.modelInstanceId))));
                 }
             }
             if (dependencies.length === 0) requestDependencies.delete(key);
-            else requestDependencies.set(key, dependencies);
+            else requestDependencies.set(key, canonicalDependencies(dependencies));
             for (const dependency of dependencies) {
                 let users = modelDependents.get(dependency);
-                if (!users) { users = new Set(); modelDependents.set(dependency, users); }
-                users.add(key);
+                if (!users) { users = new PipelineMembership(); modelDependents.set(dependency, users); }
+                users.add(requests.ordinal(key)!);
             }
         };
-        for (const key of dirtyRequests) { refresh(key); dirtyRidgeGroups.add(key); }
+        for (const key of dirtyRequests) {
+            refresh(key);
+            if (ridgePublished.get(key)?.requestEntityId !== (requests.get(key)?.entity.id ?? null)) dirtyRidgeGroups.add(key);
+        }
         dirtyRequests.clear();
+        ownedRequests.clear();
         for (const key of dirtyRidgeGroups) {
             const group = ridgeGroups.get(key);
             if (!group) continue;
+            const requestEntityId = requests.get(key)?.entity.id ?? null;
+            const memo = group.revision ? ridgeMemo.get(group.revision) : undefined;
+            if (memo?.key === key && memo.position === group.revisionCount && memo.source.requestEntityId === requestEntityId) {
+                ridgePublished.set(key, memo.source);
+                continue;
+            }
             const entries = copyPipelineValue(group.entries);
             for (const entry of entries.values()) freezePipelineValue(entry);
-            ridgePublished.set(key, Object.freeze({ requestId: group.requestId,
-                requestEntityId: requests.get(key)?.entity.id ?? null, entries: readonlyPipelineMap(entries) }));
+            const source = Object.freeze({ requestId: group.requestId, requestEntityId, entries: readonlyPipelineMap(entries) });
+            ridgePublished.set(key, source);
+            if (group.revision) {
+                ridgeMemo.set(group.revision, { key, position: group.revisionCount!, source });
+                if (ridgeMemo.size > MAX_RIDGE_REQUESTS * 2) ridgeMemo.delete(ridgeMemo.keys().next().value!);
+            }
         }
         dirtyRidgeGroups.clear();
     };
@@ -1888,7 +2027,7 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
         synthetic,
         windowMs: RATE_WINDOW_MS,
     });
-    const detachedFacts = new Map(ridgeNative);
+    const detachedFacts = readonlyPipelineMap<string, TokenRidgeFacts>(ridgeFacts.fork());
     publication.lanes = lanes;
     publication.nodes = nodes;
     publication.chunks = chunks;
@@ -1899,7 +2038,7 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
     publication.requests = requestList;
     publication.tokens = tokens;
     publication.tokenRidge = tokenRidge;
-    publication.tokenRidgeFacts = readonlyPipelineMap(detachedFacts);
+    publication.tokenRidgeFacts = detachedFacts;
     publication.tokenRidgeSources = readonlyPipelineMap(tokenRidgeSources);
     return publication;
     } finally {
@@ -1926,8 +2065,6 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
             }
         }
         const rest = copyPipelineValue({
-            modelDependents,
-            requestDependencies,
             facts,
             sessionModel,
             instanceModel,
@@ -1952,7 +2089,6 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
             tokenCount,
             synthetic,
             tokenByKey,
-            ridgeGroups,
             newestRidgeKey,
             layerOwner,
             nameKeyed,
@@ -1961,6 +2097,7 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
             memoryHasNamedLinks,
             rateTimes,
             lastNs,
+            applied,
         }, sharedPages);
         rest.memory.states = memoryEntries;
         return {
@@ -1970,11 +2107,20 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
             ridgeFacts: sharedFacts,
             latestRequestByBase: sharedLatest,
             ridgePublished: new Map(ridgePublished),
-            ridgeNative: new Map(ridgeNative),
+            ridgeMemo,
+            ridgeGroups: new Map([...ridgeGroups].map(([key, group]) => [key, {
+                requestId: group.requestId,
+                entries: ridgePublished.get(key)!.entries as Map<string, TokenRidgeEntry>,
+                revision: group.revision,
+                revisionCount: group.revisionCount,
+            }])),
+            modelDependents: new Map([...modelDependents].map(([key, value]) => [key, value.fork()])),
+            requestDependencies: requestDependencies.fork(),
+            dependencyLists,
         };
     };
     return {
-        apply(event: ObservatoryEvent): void { apply(event); lastNs = event.mono_ns; },
+        apply(event: ObservatoryEvent): void { apply(event); lastNs = event.mono_ns; applied += 1; },
         flush,
         report,
         checkpoint,

@@ -5,6 +5,7 @@
  * carries aria-current and aria-expanded for its evidence list);
  * ArrowUp/ArrowDown move the selection and Escape clears it.
  */
+import type { ObservatoryEvent } from "../protocol/events";
 import type { FindingsController, FindingsPage } from "./controller";
 import type { Finding, Severity } from "./types";
 
@@ -75,6 +76,8 @@ export interface FindingsPanelOptions {
     synthetic?: boolean;
     /** Optional read-only bookmark index counters sampled at the diagnostics snapshot boundary. */
     indexStats?: readonly DiagnosticIndexStat[];
+    /** Optional lazy accessor for retained events used ONLY by on-demand burst verification. */
+    getEvents?: () => readonly ObservatoryEvent[];
 }
 
 function evidenceId(f: Finding): string {
@@ -107,7 +110,41 @@ function evidenceList(f: Finding, controller: FindingsController, opts: Findings
         button.addEventListener("click", () => { controller.inspectEvidence(id); opts.onChange(); });
         list.append(h("li", {}, button));
     }
-    return h("div", {}, pager(state, "evidence", (index) => controller.setEvidencePage(index), opts), list);
+    const verifyControls: Node[] = [];
+    if (opts.getEvents) {
+        const verifyBtn = h("button", {
+            type: "button",
+            class: "small",
+            text: "Verify bursts",
+            "data-focus-key": `verify-bursts:${f.id}`,
+            "data-testid": "diag-verify-bursts",
+        });
+        verifyBtn.addEventListener("click", () => {
+            controller.verifySelectedBursts(opts.getEvents!());
+            opts.onChange();
+        });
+        verifyControls.push(verifyBtn);
+    }
+    const verification = controller.burstVerification();
+    if (verification && verification.findingId === f.id) {
+        const mismatchSuffix = verification.mismatchCount > 0 ? ` · mismatch=${verification.mismatchCount}` : "";
+        const missingSuffix = verification.missingEvidenceCount > 0 ? ` · missing=${verification.missingEvidenceCount}` : "";
+        verifyControls.push(
+            h("span", {
+                class: "muted small mono",
+                role: "status",
+                "data-testid": "diag-burst-verification",
+                text: `bursts=${verification.burstCount} matched=${verification.matchedCount}/${f.evidenceEventIds.length} (count>=${verification.count}, ${verification.windowMs}ms)${mismatchSuffix}${missingSuffix}`,
+            }),
+        );
+    }
+    return h(
+        "div",
+        {},
+        pager(state, "evidence", (index) => controller.setEvidencePage(index), opts),
+        verifyControls.length > 0 ? h("div", { class: "panel-head diag-burst-check" }, ...verifyControls) : null,
+        list,
+    );
 }
 
 function renderIndexStats(stats: readonly DiagnosticIndexStat[] | undefined): HTMLElement | null {

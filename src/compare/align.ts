@@ -101,11 +101,63 @@ export function alignmentDelta(alignment: Alignment): AlignmentDelta | undefined
     return alignmentDeltas.get(alignment);
 }
 
+const deferredOnlyB = new WeakSet<UnitStats>();
+
+/** Canonical tail slots retain their unit and expose the ordinary pair on read. */
+function publishPairs(backing: AlignedPair[], project: (unit: UnitStats) => AlignedPair): AlignedPair[] {
+    const target = backing.slice();
+    const ready = new Uint8Array(target.length);
+    const indexOf = (key: PropertyKey): number => {
+        if (typeof key !== "string") return -1;
+        const index = Number(key);
+        return Number.isInteger(index) && index >= 0 && index < target.length && String(index) === key ? index : -1;
+    };
+    const materialize = (index: number): void => {
+        if (ready[index]) return;
+        ready[index] = 1;
+        const unit = target[index] as unknown as UnitStats;
+        if (deferredOnlyB.has(unit)) target[index] = project(unit);
+    };
+    return new Proxy(target, {
+        get(array, key, receiver) {
+            const index = indexOf(key);
+            if (index >= 0 && Object.hasOwn(array, key)) materialize(index);
+            return Reflect.get(array, key, receiver);
+        },
+        getOwnPropertyDescriptor(array, key) {
+            const index = indexOf(key);
+            if (index >= 0 && Object.hasOwn(array, key)) materialize(index);
+            return Reflect.getOwnPropertyDescriptor(array, key);
+        },
+        set(array, key, value) {
+            const index = indexOf(key);
+            if (index >= 0) ready[index] = 1;
+            return Reflect.set(array, key, value);
+        },
+        defineProperty(array, key, descriptor) {
+            const index = indexOf(key);
+            if (index >= 0) {
+                if (!Object.hasOwn(descriptor, "value") && !Object.hasOwn(descriptor, "get") && !Object.hasOwn(descriptor, "set") && Object.hasOwn(array, key)) materialize(index);
+                ready[index] = 1;
+            }
+            return Reflect.defineProperty(array, key, descriptor);
+        },
+    });
+}
+
 /** The cursor keeps group slots aligned while their keys are stable. */
 export class AlignmentCursor {
     private a: UnitGroup | undefined;
     private b: UnitGroup | undefined;
     private value: Alignment | undefined;
+    private backing: AlignedPair[] = [];
+    private readonly storedPair = (a: UnitStats | null, b: UnitStats | null): AlignedPair => {
+        if (!a && b) {
+            deferredOnlyB.add(b);
+            return b as unknown as AlignedPair;
+        }
+        return this.sharedPair(a, b);
+    };
     private aSlots = new Int32Array();
     private bSlots = new Int32Array();
     private aPositions = new Map<string, number>();
@@ -142,13 +194,13 @@ export class AlignmentCursor {
         const db = b !== this.b && this.b ? unitGroupChange(this.b, b, position ? length : right.length) : undefined;
         if (previous && (a === this.a || da) && (b === this.b || db)) {
             if (position && previous.matchedBy === "position") {
-                const pairs = previous.pairs.slice(0, length);
+                const pairs = this.backing.slice(0, length);
                 const dirty = new Set([...(da?.indices ?? []), ...(db?.indices ?? [])]);
                 for (const index of dirty) {
-                    if (index < length) pairs[index] = this.sharedPair(left.get(index) ?? null, right.get(index) ?? null);
+                    if (index < length) pairs[index] = this.storedPair(left.get(index) ?? null, right.get(index) ?? null);
                 }
                 for (let i = previous.pairs.length; i < length; i += 1) {
-                    if (!dirty.has(i)) pairs[i] = this.sharedPair(left.get(i) ?? null, right.get(i) ?? null);
+                    if (!dirty.has(i)) pairs[i] = this.storedPair(left.get(i) ?? null, right.get(i) ?? null);
                 }
                 return this.publish(a, b, { mode: a.mode, matchedBy: "position", pairs, inferred }, [...dirty]);
             }
@@ -158,7 +210,7 @@ export class AlignmentCursor {
                 const added = Math.max(0, right.length - this.bSlots.length);
                 if (removed <= this.tailBOnly &&
                     (!added || (this.tailAnchor === left.length - 1 && this.canAppend(right)))) {
-                    const pairs = previous.pairs.slice(0, previous.pairs.length - removed);
+                    const pairs = this.backing.slice(0, previous.pairs.length - removed);
                     const dirty = new Set<number>();
                     for (const index of da?.indices ?? []) {
                         const slot = this.aSlots[index];
@@ -170,9 +222,10 @@ export class AlignmentCursor {
                     }
                     for (const slot of dirty) {
                         const old = pairs[slot]!;
-                        const ua = old.a && left.get(this.aPositions.get(old.a.key)!)!;
-                        const ub = old.b && right.get(this.bPositions.get(old.b.key)!)!;
-                        pairs[slot] = this.sharedPair(ua, ub);
+                        const oldB = deferredOnlyB.has(old as unknown as UnitStats) ? old as unknown as UnitStats : old.b;
+                        const ua = old.a ? left.get(this.aPositions.get(old.a.key)!)! : null;
+                        const ub = oldB ? right.get(this.bPositions.get(oldB.key)!)! : null;
+                        pairs[slot] = this.storedPair(ua, ub);
                     }
                     if (removed) this.bSlots = this.bSlots.slice(0, right.length);
                     if (added) {
@@ -182,7 +235,7 @@ export class AlignmentCursor {
                             const unit = right.get(i)!;
                             slots[i] = pairs.length;
                             dirty.add(pairs.length);
-                            pairs.push(this.sharedPair(null, unit));
+                            pairs.push(this.storedPair(null, unit));
                             this.bPositions.set(unit.key, i);
                         }
                         this.bSlots = slots;
@@ -202,11 +255,11 @@ export class AlignmentCursor {
             const pairs: AlignedPair[] = [];
             const length = Math.max(left.length, right.length);
             for (let i = 0; i < length; i += 1) {
-                pairs.push(this.sharedPair(left.get(i) ?? null, right.get(i) ?? null));
+                pairs.push(this.storedPair(left.get(i) ?? null, right.get(i) ?? null));
             }
             return this.publish(a, b, { mode: a.mode, matchedBy: "position", pairs, inferred });
         }
-        const value = alignWith(a, b, this.sharedPair);
+        const value = alignWith(a, b, this.storedPair);
         this.aPositions = new Map();
         this.bPositions = new Map();
         for (let i = 0; i < left.length; i += 1) this.aPositions.set(left.get(i)!.key, i);
@@ -217,7 +270,8 @@ export class AlignmentCursor {
         this.bSlots.fill(-1);
         value.pairs.forEach((pair, index) => {
             if (pair.a) this.aSlots[this.aPositions.get(pair.a.key)!] = index;
-            if (pair.b) this.bSlots[this.bPositions.get(pair.b.key)!] = index;
+            const ub = deferredOnlyB.has(pair as unknown as UnitStats) ? pair as unknown as UnitStats : pair.b;
+            if (ub) this.bSlots[this.bPositions.get(ub.key)!] = index;
         });
         this.tailAnchor = -1;
         for (const unit of right) {
@@ -246,7 +300,10 @@ export class AlignmentCursor {
         }
         this.a = a;
         this.b = b;
-        this.value = alignment;
-        return alignment;
+        this.backing = alignment.pairs;
+        this.value = { ...alignment, pairs: publishPairs(this.backing, (unit) => this.sharedPair(null, unit)) };
+        const delta = alignmentDeltas.get(alignment);
+        if (delta) alignmentDeltas.set(this.value, delta);
+        return this.value;
     }
 }

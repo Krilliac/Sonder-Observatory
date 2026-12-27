@@ -91,6 +91,7 @@ export class ViewTabsController {
     private diagRevision = -1;
     /** Explicit diagnostics-boundary snapshot of incremental bookmark index stats (per-generation deltas). */
     private diagIndexGeneration = -1;
+    private diagDetachBaseline = 0;
     private diagIndexBaseline: {
         prefillDecode: DiagnosticIndexCounters;
         sharedPrefix: DiagnosticIndexCounters;
@@ -585,6 +586,7 @@ export class ViewTabsController {
         const store = this.hooks.getStore();
         if (store.generation !== this.diagIndexGeneration) {
             this.diagIndexGeneration = store.generation;
+            this.diagDetachBaseline = store.snapshotDetaches;
             const pdBase = prefillDecodeIndexStats();
             const spBase = sharedPrefixIndexStats();
             const anBase = readRegisteredIndexStats("analysis");
@@ -615,6 +617,7 @@ export class ViewTabsController {
                 sanitizeDiagnosticIndexStat("gpuReport", deltaCounters(gpBase, gpBase)),
                 sanitizeDiagnosticIndexStat("xray3dScrub", deltaCounters(x3Base, x3Base)),
                 sanitizeDiagnosticIndexStat("sensitivity", deltaCounters(snBase, snBase)),
+                sanitizeDiagnosticIndexStat("snapshotDetaches", { builds: 0, reads: 0, events: 0, transfers: 0, declined: 0, rewinds: 0, faults: 0, lastDelta: 0 }),
             ];
         }
         const userChanged = this.diag.revision !== this.diagRevision;
@@ -666,6 +669,7 @@ export class ViewTabsController {
             xray3dScrub: x3Now,
             sensitivity: snNow,
         };
+        const detachDelta = Math.max(0, store.snapshotDetaches - this.diagDetachBaseline);
         this.diagIndexStats = [
             sanitizeDiagnosticIndexStat("prefillDecode", deltaCounters(pdNow, base.prefillDecode)),
             sanitizeDiagnosticIndexStat("sharedPrefix", deltaCounters(spNow, base.sharedPrefix)),
@@ -676,6 +680,16 @@ export class ViewTabsController {
             sanitizeDiagnosticIndexStat("gpuReport", deltaCounters(gpNow, base.gpuReport)),
             sanitizeDiagnosticIndexStat("xray3dScrub", deltaCounters(x3Now, base.xray3dScrub)),
             sanitizeDiagnosticIndexStat("sensitivity", deltaCounters(snNow, base.sensitivity)),
+            sanitizeDiagnosticIndexStat("snapshotDetaches", {
+                builds: 0,
+                reads: 0,
+                events: detachDelta,
+                transfers: 0,
+                declined: 0,
+                rewinds: 0,
+                faults: 0,
+                lastDelta: 0,
+            }),
         ];
         const cursor = this.hooks.getCursor();
         const statsStamp = this.diagIndexStats
@@ -696,6 +710,7 @@ export class ViewTabsController {
                 onChange: () => this.hooks.onRender(),
                 synthetic: store.synthetic,
                 indexStats: this.diagIndexStats,
+                getEvents: () => this.hooks.getStore().events,
             }),
             ...(contrastSection ? [contrastSection] : []),
         );

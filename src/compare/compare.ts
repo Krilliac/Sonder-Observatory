@@ -87,7 +87,7 @@ export function compareAnalyses(a: SessionAnalysis, b: SessionAnalysis, mode: Al
 
 /** An ordinary mutable array whose entries are constructed when first observed. */
 function lazyArray<S, T>(source: readonly S[], project: (item: S, index: number) => T, onMutation?: () => void): T[] {
-    const target = source.slice() as unknown as T[];
+    const target = new Array<T>(source.length).fill(undefined as T);
     const ready = new Uint8Array(source.length);
     const indexOf = (property: PropertyKey): number => {
         if (typeof property !== "string") return -1;
@@ -292,8 +292,8 @@ export class ComparisonCursor {
         }
         const canonical = this.alignments[mode].read(a.groups[mode], b.groups[mode]);
         const rowDeltas = this.rowDeltas;
-        const presenceState = { valid: true };
-        const invalidate = () => { presenceState.valid = false; };
+        const presenceRef: { current: AlignedMetricPresence | undefined } = { current: undefined };
+        const invalidate = () => { if (presenceRef.current) presenceRef.current.valid = false; };
         let rowsEdited = false;
         const invalidateRows = () => { rowsEdited = true; };
         let readWindow: readonly ComparisonPanelRow[] | undefined;
@@ -383,8 +383,7 @@ export class ComparisonCursor {
         const presence: AlignedMetricPresence = {
             alignment,
             pairs: alignment.pairs,
-            get valid(): boolean { return presenceState.valid; },
-            set valid(value: boolean) { presenceState.valid = value; },
+            valid: true,
             readMask: () => {
                 if (!maskRead) {
                     maskRead = true;
@@ -395,6 +394,7 @@ export class ComparisonCursor {
                 return metricMask;
             },
         };
+        presenceRef.current = presence;
         alignedMetricPresence.set(comparison, presence);
         const windowCursor = this.windows[mode];
         let shownMetrics: readonly MetricKey[] | undefined;

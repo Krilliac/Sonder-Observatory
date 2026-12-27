@@ -2410,6 +2410,100 @@ function fastIngest(s: FastHistoryInternal, data: readonly ObservatoryEvent[], s
  * - untrusted plain array with any interior mutation or missing lineage proof
  * - stale or poisoned `_internal` state (watermark poisoned to `-1` before rethrowing on errors)
  */
+const historyPins = new WeakMap<ModelHistory, HistoryPin>();
+
+export interface HistoryRowMergeVerification {
+    readonly from: number;
+    readonly to: number;
+    readonly sampleCount: number;
+    readonly matches: boolean;
+    readonly shareMismatches: number;
+    readonly faultMismatches: number;
+    readonly unknownMismatches: number;
+    readonly markMismatches: number;
+}
+
+function sameNullableNumber(a: number | null | undefined, b: number | null | undefined): boolean {
+    if (a === null || a === undefined || b === null || b === undefined) {
+        return (a ?? null) === (b ?? null);
+    }
+    if (Object.is(a, b)) {
+        return true;
+    }
+    return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 1e-12;
+}
+
+/**
+ * On-demand verification of one cached History row by recomputing its oldest-first
+ * sample slice through `mergeSamples`. Returns null when the row bounds are empty,
+ * reversed, or do not belong to `history`. Ordinary scrubbing stays on the dyadic cache.
+ */
+export function verifyHistoryRowWithMerge(history: ModelHistory, row: HistoryRow): HistoryRowMergeVerification | null {
+    const pin = historyPins.get(history);
+    if (!pin || history.slots <= 0) {
+        return null;
+    }
+    const from = row.from;
+    const to = row.to;
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to < from || to >= pin.n || to >= pin.group.kept.length) {
+        return null;
+    }
+    const samples: HistorySample[] = [];
+    for (let i = from; i <= to; i += 1) {
+        const entry = pin.group.kept[i]!;
+        if (entry.shares.length !== history.slots) {
+            return null;
+        }
+        const paired = pin.traced && entry.paired && entry.faultsEventIndex < pin.count;
+        const shares = new Array<number | null>(history.slots);
+        for (let slot = 0; slot < history.slots; slot += 1) {
+            const raw = entry.shares[slot];
+            shares[slot] = typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+        }
+        samples.push({
+            eventId: entry.event.event_id,
+            faultsEventId: paired && entry.faultsEvent ? entry.faultsEvent.event_id : null,
+            ns: entry.event.mono_ns,
+            ordinal: i,
+            shares,
+            faults: paired ? entry.deltas : null,
+            tickFaults: null,
+        });
+    }
+    if (samples.length === 0) {
+        return null;
+    }
+    const recomputed = mergeSamples(samples, history.slots);
+    let shareMismatches = 0;
+    let faultMismatches = 0;
+    let unknownMismatches = 0;
+    let markMismatches = 0;
+    for (let slot = 0; slot < history.slots; slot += 1) {
+        if (!sameNullableNumber(recomputed.shares[slot], row.shares[slot])) {
+            shareMismatches += 1;
+        }
+        if (!sameNullableNumber(recomputed.faults[slot], row.faults[slot])) {
+            faultMismatches += 1;
+        }
+        if ((recomputed.unknown[slot] ?? 0) !== (row.unknown[slot] ?? 0)) {
+            unknownMismatches += 1;
+        }
+        if (recomputed.marks[slot] !== row.marks[slot]) {
+            markMismatches += 1;
+        }
+    }
+    return {
+        from,
+        to,
+        sampleCount: samples.length,
+        matches: shareMismatches === 0 && faultMismatches === 0 && unknownMismatches === 0 && markMismatches === 0,
+        shareMismatches,
+        faultMismatches,
+        unknownMismatches,
+        markMismatches,
+    };
+}
+
 export function updateHistory(
     prev: HistoryState | null,
     events: readonly ObservatoryEvent[],
@@ -2483,6 +2577,7 @@ export function updateHistory(
             events: pin,
         };
         const history = new Proxy(target, HISTORY_PROXY_HANDLER) as unknown as ModelHistory;
+        historyPins.set(history, pin);
         const state: HistoryState = {
             modelKey: key,
             session,

@@ -28,6 +28,8 @@ import { BoundedBuffer, type OverflowPolicy } from "./buffer";
 import {
     parseIgpuSchedulePlan,
     parseIgpuSchedulePlanEnvelope,
+    parsePrepackerStatus,
+    parsePrepackerStatusEnvelope,
     parseTaskScheduleSummary,
     parseTaskScheduleSummaryEnvelope,
 } from "./diagnosticsSchemas";
@@ -823,6 +825,14 @@ export class LiveIngestClient {
             }
             if (Object.hasOwn(ev.attributes, "igpu_schedule_plan") && parseIgpuSchedulePlan(ev.attributes.igpu_schedule_plan) === null) {
                 this.reject({ line, reason: "invalid igpu_schedule_plan attribute (closed schema required)", raw });
+                continue;
+            }
+            if (ev.event_type === "runtime.prepacker.status" && parsePrepackerStatusEnvelope(ev.attributes) === null) {
+                this.reject({ line, reason: "invalid runtime.prepacker.status attributes (closed schema required)", raw });
+                continue;
+            }
+            if (Object.hasOwn(ev.attributes, "prepacker_status") && parsePrepackerStatus(ev.attributes.prepacker_status) === null) {
+                this.reject({ line, reason: "invalid prepacker_status attribute (closed schema required)", raw });
                 continue;
             }
             yield { event: ev, rawChars: !adapter && values.length === 1 ? raw.length : 0 };

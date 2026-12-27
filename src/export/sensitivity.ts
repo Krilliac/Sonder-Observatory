@@ -13,7 +13,6 @@ import {
     PROVIDER_BINDING_TOKEN_RE,
     TASK_SCHEDULE_SUMMARY_KEYS,
     TASK_SCHEDULE_SUMMARY_SCHEMA,
-    TREE2_BUDGET_SCHEMA,
     isCanonicalU64DecimalString,
     isLowerSha256Hex,
     isValidPrefixCheckpointFieldValue,
@@ -21,10 +20,13 @@ import {
     parseIgpuSchedulePlanEnvelope,
     parseKvRotation,
     parseLastPrefixCheckpointEvent,
+    parsePrepackerStatus,
+    parsePrepackerStatusEnvelope,
     parseTaskScheduleSummary,
     parseTaskScheduleSummaryEnvelope,
     readDevicePolicy,
     readRichgateSchema,
+    readTree2BudgetSchema,
     readTree2DraftSchema,
 } from "../ingest/live/diagnosticsSchemas";
 import {
@@ -609,7 +611,7 @@ function inspectEventSensitivity(
                 return;
             }
             if (k === "tree2_budget_schema") {
-                if (parentKey !== "cplm" || str !== TREE2_BUDGET_SCHEMA || !isSafeStructuralStringValue(str)) {
+                if (parentKey !== "cplm" || readTree2BudgetSchema(str) === null || !isSafeStructuralStringValue(str)) {
                     unrecognizedText = true;
                 }
                 return;
@@ -766,6 +768,17 @@ function inspectEventSensitivity(
             unrecognizedText = true;
         }
         if (
+            !flaggedKnownTextOrTool &&
+            inAttributesTree &&
+            k === "prepacker_status" &&
+            !isRedacted(v)
+        ) {
+            if (parsePrepackerStatus(v) !== null) {
+                return;
+            }
+            unrecognizedText = true;
+        }
+        if (
             !unrecognizedText &&
             !flaggedKnownTextOrTool &&
             inAttributesTree &&
@@ -833,6 +846,12 @@ function inspectEventSensitivity(
             depth === 0
         ) {
             if (parseIgpuSchedulePlanEnvelope(value) !== null) {
+                return;
+            }
+            unrecognizedText = true;
+        }
+        if (e.event_type === "runtime.prepacker.status" && inAttributesRoot && depth === 0) {
+            if (parsePrepackerStatusEnvelope(value) !== null) {
                 return;
             }
             unrecognizedText = true;

@@ -437,11 +437,19 @@ export function producerNodeSummary(c: ProducerConnection): ProducerNodeSummary 
  * preemptions). Returns `undefined` when no diagnostics are present.
  */
 export function producerBackendDiagnostics(c: ProducerConnection): [string, string][] | undefined {
+    const rows: [string, string][] = [];
+    const cursorDiag = c.lastCursorDiagnostic;
+    if (cursorDiag !== undefined && cursorDiag !== null) {
+        const hasCursor = cursorDiag !== "absent" || c.status.lastEventId !== null;
+        rows.push([
+            "cursor diag",
+            `${cursorDiag} · cursor:${hasCursor ? "present" : "absent"} · resume:${c.status.resumeRequested ? "yes" : "no"}`,
+        ]);
+    }
     const health = c.health;
     if (!health) {
-        return undefined;
+        return rows.length > 0 ? rows : undefined;
     }
-    const rows: [string, string][] = [];
     for (const b of health.backends) {
         const d = b.runtime?.diagnostics;
         if (!d) {
@@ -588,6 +596,13 @@ export function producerBackendDiagnostics(c: ProducerConnection): [string, stri
             if (parts.length > 0) {
                 rows.push([`${prefix}prefix ckpt`, parts.join(" · ")]);
             }
+        }
+        const specDist = d.speculativeDistribution;
+        if (specDist) {
+            const summary = specDist.finite
+                ? `${specDist.verifierMode} · ${specDist.sampleCount}/${specDist.windowCapacity} samples · exp ${(specDist.meanExpectedAcceptance * 100).toFixed(1)}% vs obs ${(specDist.observedAcceptRate * 100).toFixed(1)}% · TVD ${specDist.meanTvDistance.toFixed(3)}`
+                : `${specDist.verifierMode} · ${specDist.sampleCount}/${specDist.windowCapacity} samples · non-finite`;
+            rows.push([`${prefix}speculative dist`, summary]);
         }
         const moe = d.moeRoutingTelemetry;
         if (moe) {

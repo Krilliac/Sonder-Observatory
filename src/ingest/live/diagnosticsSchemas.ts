@@ -39,7 +39,15 @@ export type Tree2DraftSchema = typeof TREE2_DRAFT_SCHEMA;
 
 /** Closed TREE2 budget controller schema version (Wave-15L / lane07 Seam 1). */
 export const TREE2_BUDGET_SCHEMA = "cplm_tree2_budget_controller_v1";
-export type Tree2BudgetSchema = typeof TREE2_BUDGET_SCHEMA;
+export const TREE2_BUDGET_SCHEMAS: ReadonlySet<string> = new Set([
+    "cplm_tree2_budget_controller_v1",
+    "cplm_tree2_budget_controller_2x12_v1",
+    "cplm_tree2_budget_9f_v1",
+]);
+export type Tree2BudgetSchema =
+    | "cplm_tree2_budget_controller_v1"
+    | "cplm_tree2_budget_controller_2x12_v1"
+    | "cplm_tree2_budget_9f_v1";
 
 /** Closed KV rotation verdict vocabulary (Wave-15L / lane07 Seam 4). */
 export const KV_ROTATION_SUPPORTS = new Set([
@@ -82,7 +90,7 @@ export interface LastPrefixCheckpointEvent {
 
 const MAX_UINT64 = 18446744073709551615n;
 const CANONICAL_U64_DECIMAL_RE = /^(?:0|[1-9][0-9]{0,19})$/;
-export const PREFIX_CHECKPOINT_DETAIL_RE = /^capture(?: [a-z_]+=[0-9]{1,20}){0,16}$/;
+export const PREFIX_CHECKPOINT_DETAIL_RE = /^(?:capture|captured|hit_slot|hit_host|miss|evicted|spilled|restored)(?: [a-z_]+=[0-9]{1,20}){0,16}$/;
 
 /** Closed tier vocabulary allowed under `session.started` `provider_bindings` (`text_capture === "none"`). */
 export const PROVIDER_BINDING_TIERS: ReadonlySet<string> = new Set([
@@ -156,7 +164,7 @@ export function readTree2DraftSchema(value: unknown): Tree2DraftSchema | null {
 
 /** Strict exact closed validator for CPLM `tree2_budget_schema` (no trimming). */
 export function readTree2BudgetSchema(value: unknown): Tree2BudgetSchema | null {
-    return value === TREE2_BUDGET_SCHEMA ? TREE2_BUDGET_SCHEMA : null;
+    return typeof value === "string" && TREE2_BUDGET_SCHEMAS.has(value) ? (value as Tree2BudgetSchema) : null;
 }
 
 /** Strict closed parser for SI `kv_rotation` health diagnostics. */
@@ -545,4 +553,127 @@ export function parseIgpuSchedulePlanEnvelope(attrs: unknown): IgpuSchedulePlan 
         return parseIgpuSchedulePlan(own(attrs, "igpu_schedule_plan"));
     }
     return parseIgpuSchedulePlan(attrs);
+}
+
+/** Closed `sonder.runtime.prepacker_status/1` diagnostic schema (Wave-15N / lane07 Seam 7). */
+export const PREPACKER_STATUS_SCHEMA = "sonder.runtime.prepacker_status/1";
+
+export const PREPACKER_STATUS_VALUES = new Set([
+    "cold",
+    "warm",
+    "reused",
+    "invalidated",
+    "disabled",
+    "error",
+] as const);
+export type PrepackerStatusValue = "cold" | "warm" | "reused" | "invalidated" | "disabled" | "error";
+
+export const PREPACKER_STATUS_KEYS: ReadonlySet<string> = new Set([
+    "schema",
+    "status",
+    "file_count",
+    "wire_bytes",
+    "block_count",
+    "dirty_blocks",
+    "cold_reads",
+    "hot_reads",
+    "prefix_sha256",
+    "link_domain_closed",
+]);
+
+export interface PrepackerStatus {
+    schema: typeof PREPACKER_STATUS_SCHEMA;
+    status: PrepackerStatusValue;
+    fileCount: number;
+    wireBytes: number;
+    blockCount: number;
+    dirtyBlocks: number;
+    coldReads: number;
+    hotReads: number;
+    prefixSha256: string | null;
+    linkDomainClosed: boolean;
+}
+
+/**
+ * Closed validator for content-free `sonder.runtime.prepacker_status/1` payloads.
+ * Rejects any unknown key (including raw file paths), counts outside bounds
+ * (`block_count <= 16`, `dirty_blocks <= 16`), and invalid SHA-256 digests.
+ */
+export function parsePrepackerStatus(value: unknown): PrepackerStatus | null {
+    if (!isObj(value)) {
+        return null;
+    }
+    const keys = Object.keys(value);
+    if (keys.length !== PREPACKER_STATUS_KEYS.size) {
+        return null;
+    }
+    for (const key of keys) {
+        if (!PREPACKER_STATUS_KEYS.has(key)) {
+            return null;
+        }
+    }
+    if (own(value, "schema") !== PREPACKER_STATUS_SCHEMA) {
+        return null;
+    }
+    const status = own(value, "status");
+    if (typeof status !== "string" || !PREPACKER_STATUS_VALUES.has(status as PrepackerStatusValue)) {
+        return null;
+    }
+    const fileCount = nonNegSafeInt(own(value, "file_count"));
+    const wireBytes = nonNegSafeInt(own(value, "wire_bytes"));
+    const blockCount = nonNegSafeInt(own(value, "block_count"));
+    const dirtyBlocks = nonNegSafeInt(own(value, "dirty_blocks"));
+    const coldReads = nonNegSafeInt(own(value, "cold_reads"));
+    const hotReads = nonNegSafeInt(own(value, "hot_reads"));
+    const rawSha = own(value, "prefix_sha256");
+    const linkDomainClosed = own(value, "link_domain_closed");
+    if (
+        fileCount === null ||
+        wireBytes === null ||
+        blockCount === null ||
+        blockCount > 16 ||
+        dirtyBlocks === null ||
+        dirtyBlocks > 16 ||
+        dirtyBlocks > blockCount ||
+        coldReads === null ||
+        hotReads === null ||
+        typeof linkDomainClosed !== "boolean"
+    ) {
+        return null;
+    }
+    let prefixSha256: string | null;
+    if (rawSha === null) {
+        prefixSha256 = null;
+    } else if (isLowerSha256Hex(rawSha)) {
+        prefixSha256 = rawSha;
+    } else {
+        return null;
+    }
+    return {
+        schema: PREPACKER_STATUS_SCHEMA,
+        status: status as PrepackerStatusValue,
+        fileCount,
+        wireBytes,
+        blockCount,
+        dirtyBlocks,
+        coldReads,
+        hotReads,
+        prefixSha256,
+        linkDomainClosed,
+    };
+}
+
+/**
+ * Validates `runtime.prepacker.status` attributes in either wrapped form
+ * (`{ prepacker_status: {...10 fields...} }`) or flat 10-field attributes.
+ */
+export function parsePrepackerStatusEnvelope(value: unknown): PrepackerStatus | null {
+    if (!isObj(value)) {
+        return null;
+    }
+    const keys = Object.keys(value);
+    if (keys.length === 1 && keys[0] === "prepacker_status") {
+        return parsePrepackerStatus(own(value, "prepacker_status"));
+    }
+    return parsePrepackerStatus(value);
 }

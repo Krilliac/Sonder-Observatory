@@ -42,7 +42,7 @@ import {
     type ProducerHealth,
     type ProducerNode,
 } from "./health";
-import { NO_CREDENTIALS, NO_REDIRECTS, describeHttpFailure, isRedirect, type FetchLike } from "./transports";
+import { NO_CREDENTIALS, NO_REDIRECTS, describeHttpFailure, isRedirect, type FetchLike, type SseCursorDiagnostic } from "./transports";
 import { createCoalescedLiveSink, type CoalescedLiveSinkHandle } from "./session";
 import { DIRTY_ALL, decodeDirtyPaintMask, type AdaptiveLiveFrameCoalescerOptions } from "./frameCoalescer";
 
@@ -94,6 +94,8 @@ export interface ProducerConnection {
      * not advertised or not yet fetched.
      */
     node?: ProducerNode | null;
+    /** Bounded internal SSE reconnect cursor diagnosis from the owned client (never exposes raw cursor IDs). */
+    lastCursorDiagnostic?: SseCursorDiagnostic | null;
     status: LiveIngestStatus;
 }
 
@@ -493,7 +495,21 @@ function cloneBackend(b: HealthBackend): HealthBackend {
                           ...(diag.cplm ? { cplm: { ...diag.cplm } } : {}),
                           ...(diag.batchPlanner ? { batchPlanner: { ...diag.batchPlanner } } : {}),
                           ...(diag.fusedQ4CpuMoeSwiglu ? { fusedQ4CpuMoeSwiglu: { ...diag.fusedQ4CpuMoeSwiglu } } : {}),
+                          ...(diag.fusedQ8LmHead ? { fusedQ8LmHead: { ...diag.fusedQ8LmHead } } : {}),
                           ...(diag.swaRollback ? { swaRollback: { ...diag.swaRollback } } : {}),
+                          ...(diag.moeRoutingTelemetry ? { moeRoutingTelemetry: { ...diag.moeRoutingTelemetry } } : {}),
+                          ...(diag.preemption ? { preemption: { ...diag.preemption } } : {}),
+                          ...(diag.suffixCost ? { suffixCost: { ...diag.suffixCost } } : {}),
+                          ...(diag.kvRotation ? { kvRotation: { ...diag.kvRotation } } : {}),
+                          ...(diag.lastPrefixCheckpointEvent
+                              ? {
+                                    lastPrefixCheckpointEvent: {
+                                        ...diag.lastPrefixCheckpointEvent,
+                                        fields: { ...diag.lastPrefixCheckpointEvent.fields },
+                                    },
+                                }
+                              : {}),
+                          ...(diag.speculativeDistribution ? { speculativeDistribution: { ...diag.speculativeDistribution } } : {}),
                       },
                   }
                 : {}),
@@ -555,6 +571,7 @@ function snapshot(entry: Entry): ProducerConnection {
         identity: connection.identity ? { ...connection.identity } : null,
         health: connection.health ? frozenChild(entry, "health", connection.health, cloneHealth) : null,
         ...(connection.node !== undefined ? { node: connection.node ? frozenChild(entry, "node", connection.node, cloneNode) : null } : {}),
+        ...(connection.lastCursorDiagnostic !== undefined ? { lastCursorDiagnostic: connection.lastCursorDiagnostic } : {}),
         status: { ...connection.status },
     };
 }
@@ -874,6 +891,7 @@ export class LiveConnectionManager {
                     this.flushBeforeRead();
                     // The status listener was detached before stop(), so take the post-flush status from the client.
                     entry.connection.status = client.status;
+                    entry.connection.lastCursorDiagnostic = client.lastCursorDiagnostic;
                 } else {
                     entry.connection.status = { ...entry.connection.status, state: "closed", retryInMs: null };
                 }
@@ -1086,9 +1104,10 @@ export class LiveConnectionManager {
             },
         });
         entry.client = client;
+        entry.connection.lastCursorDiagnostic = null;
         let prevState: string = "idle";
         const handleStatus = (status: import("./client").LiveIngestStatus): void => {
-            if (this.isOwnedActive(entry)) {
+            if (this.isOwnedActive(entry) && entry.client === client) {
                 if (status.state === "failed" || status.state === "closed") {
                     this.stopHealthPoll(entry, true);
                     entry.nodeRefresh = undefined;
@@ -1110,6 +1129,7 @@ export class LiveConnectionManager {
                 }
                 prevState = status.state;
                 entry.connection.status = status;
+                entry.connection.lastCursorDiagnostic = client.lastCursorDiagnostic;
                 this.notify();
             }
         };

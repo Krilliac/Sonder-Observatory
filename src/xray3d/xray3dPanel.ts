@@ -24,7 +24,7 @@ import { fmtBytes, xrayMappingSuffix, xrayMappingTitle, type XrayGpuAdapter } fr
 // The tone classes (.xray-cold ... .xray-full) of the flat Memory panel colour the legend and the table here too.
 import "../xray/xray.css";
 import { layoutKey, layoutModel, layoutModels, layoutModelsKey, type Bounds, type MemoryLayout } from "./layout";
-import { historySlotLayers, updateHistory, type HistoryState, type ModelHistory, type Xray3dView3d } from "./history";
+import { historySlotLayers, updateHistory, verifyHistoryRowWithMerge, type HistoryRowMergeVerification, type HistoryState, type ModelHistory, type Xray3dView3d } from "./history";
 import { layoutHistory, type HistoryLayout } from "./historyLayout";
 import type { Xray3dHistoryHook } from "./historyHook";
 import { HistoryTable, rowId } from "./historyTable";
@@ -1307,6 +1307,7 @@ export class Xray3dPanel {
 
     private histCache: { history: ModelHistory; layout: HistoryLayout } | null = null;
     private histState: HistoryState | null = null;
+    private histRowVerification: { eventId: string; result: HistoryRowMergeVerification | null } | null = null;
 
     /**
      * The "View" control at the cursor: which option is shown, why History is disabled (the line under the control,
@@ -1951,7 +1952,7 @@ export class Xray3dPanel {
     private renderSelectionHistory(hist: ModelHistory): void {
         const sel = this.histSel;
         const found = this.histSelected();
-        const stamp = sel === null ? "none" : found === null ? `gone|${sel.eventId}` : `${sel.eventId}|${found.slot}|${found.row.width}|${found.row.shares.join(",")}|${found.row.marks.join(",")}`;
+        const stamp = sel === null ? "none" : found === null ? `gone|${sel.eventId}` : `${sel.eventId}|${found.slot}|${found.row.width}|${found.row.shares.join(",")}|${found.row.marks.join(",")}|${this.histRowVerification?.eventId === sel.eventId ? (this.histRowVerification.result ? `${this.histRowVerification.result.matches}:${this.histRowVerification.result.sampleCount}` : "none") : ""}`;
         if (stamp === this.selectionStamp) {
             return;
         }
@@ -1974,10 +1975,27 @@ export class Xray3dPanel {
         } else {
             open.disabled = true;
         }
+        const verify = h("button", { type: "button", class: "small", text: "Verify row", "data-testid": "x3d-verify-row" });
+        verify.addEventListener("click", () => {
+            const result = verifyHistoryRowWithMerge(hist, found.row);
+            this.histRowVerification = { eventId: sel.eventId, result };
+            this.renderSelectionHistory(hist);
+        });
+        const verification = this.histRowVerification?.eventId === sel.eventId ? this.histRowVerification.result : undefined;
+        const verifyNote = verification
+            ? h("span", {
+                class: "muted small mono",
+                role: "status",
+                "data-testid": "x3d-row-verification",
+                text: verification.matches
+                    ? `mergeSamples ok (${verification.sampleCount} samples)`
+                    : `mergeSamples mismatch (shares=${verification.shareMismatches} faults=${verification.faultMismatches} unk=${verification.unknownMismatches} marks=${verification.markMismatches})`,
+            })
+            : null;
         this.selection.replaceChildren(
             h("p", {}, h("strong", { class: "x3d-selected-name", text: words.head }), ` \u00b7 ${words.facts.join(" \u00b7 ")}`),
             h("p", { class: "muted small", text: allLayersText(hist, found.row) }),
-            h("p", { class: "x3d-selection-actions" }, h("span", { class: "muted small", text: "Evidence: " }), open, clear),
+            h("p", { class: "x3d-selection-actions" }, h("span", { class: "muted small", text: "Evidence: " }), open, verify, verifyNote, clear),
         );
     }
 
@@ -2009,6 +2027,9 @@ export class Xray3dPanel {
      */
     private selectHistory(pick: { eventId: string; slot: number | null } | null, from: "scene" | "table"): void {
         const hist = this.hist;
+        if (this.histSel?.eventId !== pick?.eventId) {
+            this.histRowVerification = null;
+        }
         this.histSel = pick;
         if (hist === null) {
             return;
