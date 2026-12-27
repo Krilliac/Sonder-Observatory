@@ -11,7 +11,7 @@ import type { EventFilterClass } from "../query/eventFilterIndex";
 import { isPrefillDecodeEvent, type PrefillDecodeMetrics } from "../query/prefillDecode";
 import { executionRouteAt } from "../query/executionRouteIndex";
 import type { HistoryBookmarkStats } from "../query/historyBookmark";
-import type { Metrics } from "../query/metrics";
+import { normalizeMetricProvenance, type Metrics, type Provenance } from "../query/metrics";
 import { metricsAt, verifyTokenMetricsParity, type TokenMetricsParityResult } from "../query/metricsIndex";
 import { xray3dPreparationStats } from "../query/xray3dScrubIndex";
 import { prefillDecodeAt, prefillDecodeCardAt } from "../query/prefillDecodeIndex";
@@ -440,14 +440,19 @@ export class ObservatoryApp {
         xray3dHistoryWork: HistoryWorkCounts;
         reportIndex: Readonly<HistoryBookmarkStats>;
         exportSensitivityIndex: Readonly<HistoryBookmarkStats>;
+        prefillProvenance: Provenance;
+        decodeProvenance: Provenance;
     } {
+        const prefillDecode = this.prefillDecodeSnapshotAt(count);
         return {
             render: this.developerRenderDiagnostics,
-            prefillDecode: this.prefillDecodeSnapshotAt(count),
+            prefillDecode,
             xray3dPrep: this.developerXray3dPrepStats,
             xray3dHistoryWork: historyWorkCounts(),
             reportIndex: reportIndexStats(),
             exportSensitivityIndex: exportSensitivityIndexStats(),
+            prefillProvenance: normalizeMetricProvenance(prefillDecode.prefill.provenance),
+            decodeProvenance: normalizeMetricProvenance(prefillDecode.decode.provenance),
         };
     }
 

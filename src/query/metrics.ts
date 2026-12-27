@@ -85,6 +85,11 @@ export type {
 
 export type Provenance = "measured" | "backend-reported" | "derived" | "estimated" | "unavailable";
 
+/** Maps a token or phase provenance label onto the canonical `Provenance` vocabulary. */
+export function normalizeMetricProvenance(source: TokenProvenance): Provenance {
+    return source === "mixed" ? "derived" : source;
+}
+
 /** How a RequestSpan's start timestamp was established. */
 export type RequestStartSource = "started" | "queued" | "reported-duration" | "outcome-only";
 

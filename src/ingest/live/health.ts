@@ -312,6 +312,11 @@ export interface HealthModelSummary {
     id: string;
     backend: string | null;
     footprint?: HealthModelFootprint;
+    resident?: boolean;
+    contextLength?: number;
+    configuredCtx?: number;
+    fittedCtx?: number;
+    promptInjectedToolsReady?: boolean;
 }
 
 /** Bounded speculative verifier distribution metrics (SI `llamacpp_core_backend.cpp:1263-1270`). */
@@ -356,6 +361,7 @@ export interface HealthBackendDiagnostics {
 
 export interface HealthBackendRuntime {
     diagnostics?: HealthBackendDiagnostics;
+    context?: { configuredCtx: number | null; fittedCtx: number | null };
 }
 
 export interface HealthBackend {
@@ -512,6 +518,8 @@ export interface ProducerNode {
 export const MAX_HEALTH_BYTES = 64 * 1024;
 export const MAX_NODE_BYTES = 128 * 1024;
 export const HEALTH_TIMEOUT_MS = 4000;
+export const MAX_MODEL_CONTEXT_TOKENS = 16_777_216;
+const MAX_MODELS = 64;
 const MAX_GPUS = 64;
 const MAX_RECOMMENDED_DEVICES = 32;
 const MAX_CAPABILITIES = 64;
@@ -540,6 +548,17 @@ function ownProp(obj: Record<string, unknown>, key: string): unknown {
 
 function nonNegInt(v: unknown): number | null {
     return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? (v === 0 ? 0 : v) : null;
+}
+
+/** Strict positive safe-integer token context guard (`1..MAX_MODEL_CONTEXT_TOKENS`). */
+export function positiveCtxInt(value: unknown): number | null {
+    return typeof value === "number" &&
+        Number.isFinite(value) &&
+        Number.isSafeInteger(value) &&
+        value > 0 &&
+        value <= MAX_MODEL_CONTEXT_TOKENS
+        ? value
+        : null;
 }
 
 const SHA256_HEX_RE = /^(?:sha256:)?([0-9a-f]{64})$/i;
@@ -944,10 +963,23 @@ export function parseSpeculativeDistribution(value: unknown): HealthSpeculativeD
 }
 
 function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | undefined {
-    if (!isObject(rawRuntime) || !isObject(rawRuntime.diagnostics)) {
+    if (!isObject(rawRuntime)) {
         return undefined;
     }
-    const raw = rawRuntime.diagnostics;
+    const rawCtx = ownProp(rawRuntime, "context");
+    let context: { configuredCtx: number | null; fittedCtx: number | null } | undefined;
+    if (isObject(rawCtx)) {
+        const configuredCtx = positiveCtxInt(ownProp(rawCtx, "configured_ctx"));
+        const fittedCtx = positiveCtxInt(ownProp(rawCtx, "fitted_ctx"));
+        if (configuredCtx !== null || fittedCtx !== null) {
+            context = { configuredCtx, fittedCtx };
+        }
+    }
+    const rawDiag = ownProp(rawRuntime, "diagnostics");
+    if (!isObject(rawDiag)) {
+        return context ? { context } : undefined;
+    }
+    const raw = rawDiag;
     const diagnostics: HealthBackendDiagnostics = {};
     let hasAny = false;
 
@@ -1185,7 +1217,13 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
         hasAny = true;
     }
 
-    return hasAny ? { diagnostics } : undefined;
+    if (!hasAny && !context) {
+        return undefined;
+    }
+    return {
+        ...(hasAny ? { diagnostics } : {}),
+        ...(context ? { context } : {}),
+    };
 }
 
 function parseBackends(value: unknown): HealthBackend[] {
@@ -1208,23 +1246,168 @@ function parseBackends(value: unknown): HealthBackend[] {
     return backends;
 }
 
+function parseModelSummary(m: unknown, requireNonEmptyId: boolean): HealthModelSummary | null {
+    if (!isObject(m)) {
+        return null;
+    }
+    const rawId = ownProp(m, "id");
+    if (typeof rawId !== "string" || (requireNonEmptyId && rawId.length === 0)) {
+        return null;
+    }
+    const rawSonder = ownProp(m, "sonder");
+    const sonder = isObject(rawSonder) ? rawSonder : null;
+    const rawSonderRuntime = sonder ? ownProp(sonder, "runtime") : undefined;
+    const rawSonderCtx = isObject(rawSonderRuntime) ? ownProp(rawSonderRuntime, "context") : undefined;
+    const sonderCtx = isObject(rawSonderCtx) ? rawSonderCtx : null;
+    const rawToolPosture = sonder ? ownProp(sonder, "tool_calling_posture") : undefined;
+    const toolPosture = isObject(rawToolPosture) ? rawToolPosture : null;
+
+    const rawBackend = ownProp(m, "backend") ?? (sonder ? ownProp(sonder, "backend") : undefined);
+    const footprint = parseModelFootprint(ownProp(m, "footprint") ?? (sonder ? ownProp(sonder, "footprint") : undefined));
+    const resident = optBool(ownProp(m, "resident")) ?? (sonder ? optBool(ownProp(sonder, "resident")) : null);
+    const contextLength =
+        positiveCtxInt(ownProp(m, "context_length")) ?? (sonder ? positiveCtxInt(ownProp(sonder, "context_length")) : null);
+    const configuredCtx =
+        positiveCtxInt(ownProp(m, "configured_ctx")) ??
+        (sonder ? positiveCtxInt(ownProp(sonder, "configured_ctx")) : null) ??
+        (sonderCtx ? positiveCtxInt(ownProp(sonderCtx, "configured_ctx")) : null);
+    const fittedCtx =
+        positiveCtxInt(ownProp(m, "fitted_ctx")) ??
+        (sonder ? positiveCtxInt(ownProp(sonder, "fitted_ctx")) : null) ??
+        (sonderCtx ? positiveCtxInt(ownProp(sonderCtx, "fitted_ctx")) : null);
+    const promptInjectedToolsReady =
+        optBool(ownProp(m, "prompt_injected_tools_ready")) ??
+        (sonder ? optBool(ownProp(sonder, "prompt_injected_tools_ready")) : null) ??
+        (toolPosture ? optBool(ownProp(toolPosture, "server_prompt_injected_tools")) : null);
+
+    return {
+        id: rawId,
+        backend: typeof rawBackend === "string" ? rawBackend : null,
+        ...(footprint !== null ? { footprint } : {}),
+        ...(resident !== null ? { resident } : {}),
+        ...(contextLength !== null ? { contextLength } : {}),
+        ...(configuredCtx !== null ? { configuredCtx } : {}),
+        ...(fittedCtx !== null ? { fittedCtx } : {}),
+        ...(promptInjectedToolsReady !== null ? { promptInjectedToolsReady } : {}),
+    };
+}
+
 function parseModels(value: unknown): HealthModelSummary[] {
     if (!Array.isArray(value)) {
         return [];
     }
-    return value
-        .filter(isObject)
-        .flatMap((m) => {
-            if (typeof m.id !== "string") {
-                return [];
-            }
-            const footprint = parseModelFootprint(ownProp(m, "footprint"));
-            return [{
-                id: m.id,
-                backend: typeof m.backend === "string" ? m.backend : null,
-                ...(footprint !== null ? { footprint } : {}),
-            }];
-        });
+    const models: HealthModelSummary[] = [];
+    for (const m of value) {
+        if (models.length >= MAX_MODELS) {
+            break;
+        }
+        const parsed = parseModelSummary(m, false);
+        if (parsed !== null) {
+            models.push(parsed);
+        }
+    }
+    return models;
+}
+
+/** Parses an OpenAI/SI `GET /v1/models` catalog document (`{ object: "list", data: [...] }`). */
+export function parseModelsCatalog(value: unknown): HealthModelSummary[] {
+    if (!isObject(value)) {
+        return [];
+    }
+    const data = ownProp(value, "data");
+    if (!Array.isArray(data)) {
+        return [];
+    }
+    const models: HealthModelSummary[] = [];
+    for (const item of data) {
+        if (models.length >= MAX_MODELS) {
+            break;
+        }
+        const parsed = parseModelSummary(item, true);
+        if (parsed !== null) {
+            models.push(parsed);
+        }
+    }
+    return models;
+}
+
+function copyModelSummary(m: HealthModelSummary): HealthModelSummary {
+    return {
+        id: m.id,
+        backend: m.backend,
+        ...(m.footprint !== undefined ? { footprint: { ...m.footprint } } : {}),
+        ...(m.resident !== undefined ? { resident: m.resident } : {}),
+        ...(m.contextLength !== undefined ? { contextLength: m.contextLength } : {}),
+        ...(m.configuredCtx !== undefined ? { configuredCtx: m.configuredCtx } : {}),
+        ...(m.fittedCtx !== undefined ? { fittedCtx: m.fittedCtx } : {}),
+        ...(m.promptInjectedToolsReady !== undefined ? { promptInjectedToolsReady: m.promptInjectedToolsReady } : {}),
+    };
+}
+
+/** Enriches `baseModels` with `/v1/models` catalog fields and appends unseen models (immutable, capped at `MAX_MODELS`). */
+export function mergeModelsCatalog(
+    baseModels: readonly HealthModelSummary[],
+    catalogModels: readonly HealthModelSummary[],
+): HealthModelSummary[] {
+    const byId = new Map<string, HealthModelSummary>();
+    for (const cat of catalogModels) {
+        if (!byId.has(cat.id)) {
+            byId.set(cat.id, cat);
+        }
+    }
+    const out: HealthModelSummary[] = [];
+    const seen = new Set<string>();
+    for (const base of baseModels) {
+        if (out.length >= MAX_MODELS) {
+            break;
+        }
+        seen.add(base.id);
+        const cat = byId.get(base.id);
+        if (!cat) {
+            out.push(copyModelSummary(base));
+            continue;
+        }
+        const merged: HealthModelSummary = {
+            id: base.id,
+            backend: base.backend !== null ? base.backend : cat.backend,
+        };
+        const footprint = base.footprint ?? cat.footprint;
+        if (footprint !== undefined) {
+            merged.footprint = { ...footprint };
+        }
+        const resident = cat.resident ?? base.resident;
+        if (resident !== undefined) {
+            merged.resident = resident;
+        }
+        const contextLength = cat.contextLength ?? base.contextLength;
+        if (contextLength !== undefined) {
+            merged.contextLength = contextLength;
+        }
+        const configuredCtx = cat.configuredCtx ?? base.configuredCtx;
+        if (configuredCtx !== undefined) {
+            merged.configuredCtx = configuredCtx;
+        }
+        const fittedCtx = cat.fittedCtx ?? base.fittedCtx;
+        if (fittedCtx !== undefined) {
+            merged.fittedCtx = fittedCtx;
+        }
+        const promptInjectedToolsReady = cat.promptInjectedToolsReady ?? base.promptInjectedToolsReady;
+        if (promptInjectedToolsReady !== undefined) {
+            merged.promptInjectedToolsReady = promptInjectedToolsReady;
+        }
+        out.push(merged);
+    }
+    for (const cat of catalogModels) {
+        if (out.length >= MAX_MODELS) {
+            break;
+        }
+        if (seen.has(cat.id)) {
+            continue;
+        }
+        seen.add(cat.id);
+        out.push(copyModelSummary(cat));
+    }
+    return out;
 }
 
 /** Parses `gpus[]` from `/v1/sonder/health` or `/v1/sonder/node` (`gpu_inventory_json`). */
@@ -1670,8 +1853,7 @@ function validateNodeFetchUrl(rawUrl: string): URL | null {
     }
 }
 
-/** Resolves a discovery `links.health` against the discovery URL; null unless same-origin and policy-valid. */
-export function healthUrl(discoveryUrl: string, link: unknown): string | null {
+function sameOriginPolicyUrl(discoveryUrl: string, link: unknown): string | null {
     if (typeof link !== "string" || link === "") {
         return null;
     }
@@ -1688,6 +1870,16 @@ export function healthUrl(discoveryUrl: string, link: unknown): string | null {
     } catch {
         return null;
     }
+}
+
+/** Resolves a discovery `links.health` against the discovery URL; null unless same-origin and policy-valid. */
+export function healthUrl(discoveryUrl: string, link: unknown): string | null {
+    return sameOriginPolicyUrl(discoveryUrl, link);
+}
+
+/** Resolves a discovery `links.models` against the discovery URL; null unless same-origin and policy-valid. */
+export function modelsUrl(discoveryUrl: string, link: unknown): string | null {
+    return sameOriginPolicyUrl(discoveryUrl, link);
 }
 
 /**
@@ -1744,6 +1936,49 @@ export async function fetchProducerHealth(
         }
         const read = await readBoundedText(response, MAX_HEALTH_BYTES);
         return read.ok ? parseHealth(JSON.parse(read.text)) : null;
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/** Fetches `links.models` (`GET /v1/models`) with strict policy validation, no redirects, no credentials, bounded size, and silent failure. */
+export async function fetchProducerModels(
+    url: string,
+    options: { token?: string; fetch?: FetchLike; timeoutMs?: number } = {},
+): Promise<HealthModelSummary[] | null> {
+    let validatedHref: string;
+    try {
+        const parsed = new URL(url);
+        if (!isHttpUrl(parsed) || endpointPolicyViolation(parsed) !== null) {
+            return null;
+        }
+        validatedHref = parsed.href;
+    } catch {
+        return null;
+    }
+    const fetchImpl: FetchLike = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? HEALTH_TIMEOUT_MS);
+    const headers: Record<string, string> = { Accept: "application/json", "Cache-Control": "no-store" };
+    if (options.token !== undefined) {
+        headers.Authorization = `Bearer ${options.token}`;
+    }
+    try {
+        const response = await fetchImpl(validatedHref, {
+            headers,
+            signal: controller.signal,
+            cache: "no-store",
+            credentials: NO_CREDENTIALS,
+            redirect: NO_REDIRECTS,
+        });
+        if (isRedirect(response) || !response.ok) {
+            await response.body?.cancel().catch(() => undefined);
+            return null;
+        }
+        const read = await readBoundedText(response, MAX_HEALTH_BYTES);
+        return read.ok ? parseModelsCatalog(JSON.parse(read.text)) : null;
     } catch {
         return null;
     } finally {

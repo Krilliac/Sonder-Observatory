@@ -18,7 +18,7 @@ import type {
     KvHintInspectReceipt,
     W2RepackPlanReceipt,
 } from "../ingest/live/diagnosticsSchemas";
-import type { HealthGpuDevice, HealthNpuWarmup, IgpuSchedulePlan } from "../ingest/live/health";
+import { positiveCtxInt, type HealthGpuDevice, type HealthNpuWarmup, type IgpuSchedulePlan } from "../ingest/live/health";
 import { describeStatus, producerState, type ProducerState, type StatusTone, type StatusView } from "../ingest/live/status";
 import type { ProducerConnection } from "../ingest/live/manager";
 import { connectionAdvice } from "./connectionPanel";
@@ -1105,6 +1105,49 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
     if (modelFootprints.length > 0) {
         pushRow("model footprint", modelFootprints.slice(0, 3).join(", "));
     }
+    const modelContexts: string[] = [];
+    for (const m of health.models) {
+        const fit = positiveCtxInt(m.fittedCtx);
+        const cfg = positiveCtxInt(m.configuredCtx);
+        const ctxLen = positiveCtxInt(m.contextLength);
+        let ctxLabel: string | null = null;
+        if (fit !== null && cfg !== null) {
+            ctxLabel = `${fit.toLocaleString("en-US")} fitted / ${cfg.toLocaleString("en-US")} configured`;
+        } else if (fit !== null) {
+            ctxLabel = `${fit.toLocaleString("en-US")} fitted`;
+        } else if (cfg !== null) {
+            ctxLabel = `${cfg.toLocaleString("en-US")} configured`;
+        } else if (ctxLen !== null) {
+            ctxLabel = `${ctxLen.toLocaleString("en-US")} ctx`;
+        }
+        if (ctxLabel !== null) {
+            const toolsSuffix = m.promptInjectedToolsReady === true ? " · prompt-tools ready" : "";
+            modelContexts.push(`${m.id} (${ctxLabel}${toolsSuffix})`);
+        }
+    }
+    if (modelContexts.length === 0) {
+        for (const b of health.backends) {
+            const rctx = b.runtime?.context;
+            if (!rctx) {
+                continue;
+            }
+            const fit = positiveCtxInt(rctx.fittedCtx);
+            const cfg = positiveCtxInt(rctx.configuredCtx);
+            if (fit === null && cfg === null) {
+                continue;
+            }
+            const ctxLabel =
+                fit !== null && cfg !== null
+                    ? `${fit.toLocaleString("en-US")} fitted / ${cfg.toLocaleString("en-US")} configured`
+                    : fit !== null
+                      ? `${fit.toLocaleString("en-US")} fitted`
+                      : `${cfg!.toLocaleString("en-US")} configured`;
+            modelContexts.push(`${b.name} (${ctxLabel})`);
+        }
+    }
+    if (modelContexts.length > 0) {
+        pushRow("model context", modelContexts.slice(0, 3).join(", "));
+    }
     const dh = health.deviceHealth ?? c.node?.deviceHealth;
     if (dh) {
         const parts: string[] = [`${dh.device} ${dh.healthy ? "healthy" : "unhealthy"}`];
@@ -1143,6 +1186,8 @@ export interface ProducerDiagnosticsSummaryEntry {
     rows: [string, string][];
     cplmResidentPayloadBytes?: number;
     fusedQ4ExecutedCount?: number;
+    fittedCtx?: number;
+    configuredCtx?: number;
 }
 
 function isNonNegativeSafeInt(value: unknown): value is number {
@@ -1199,11 +1244,47 @@ export function buildProducerDiagnosticsSummary(
                 }
             }
         }
+        let fittedCtx: number | undefined;
+        let configuredCtx: number | undefined;
+        for (const m of conn.health?.models ?? []) {
+            const mFit = positiveCtxInt(m.fittedCtx);
+            const mCfg = positiveCtxInt(m.configuredCtx);
+            if (mFit !== null || mCfg !== null) {
+                if (mFit !== null) {
+                    fittedCtx = mFit;
+                }
+                if (mCfg !== null) {
+                    configuredCtx = mCfg;
+                }
+                break;
+            }
+        }
+        if (fittedCtx === undefined && configuredCtx === undefined) {
+            for (const b of conn.health?.backends ?? []) {
+                const rctx = b.runtime?.context;
+                if (!rctx) {
+                    continue;
+                }
+                const bFit = positiveCtxInt(rctx.fittedCtx);
+                const bCfg = positiveCtxInt(rctx.configuredCtx);
+                if (bFit !== null || bCfg !== null) {
+                    if (bFit !== null) {
+                        fittedCtx = bFit;
+                    }
+                    if (bCfg !== null) {
+                        configuredCtx = bCfg;
+                    }
+                    break;
+                }
+            }
+        }
         out.push({
             id: conn.id,
             rows,
             ...(hasCplmResidentPayloadBytes ? { cplmResidentPayloadBytes } : {}),
             ...(hasFusedQ4ExecutedCount ? { fusedQ4ExecutedCount } : {}),
+            ...(fittedCtx !== undefined ? { fittedCtx } : {}),
+            ...(configuredCtx !== undefined ? { configuredCtx } : {}),
         });
     }
     return out;

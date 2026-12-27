@@ -740,7 +740,10 @@ export class LiveController {
                               .filter(Boolean)
                               .join("&")
                         : "";
-                    return `${b.name}=${b.capabilities.join("+")}${diagKey ? `{${diagKey}}` : ""}`;
+                    const rctx = b.runtime?.context;
+                    const ctxKey = rctx ? `ctx:${rctx.fittedCtx ?? ""}/${rctx.configuredCtx ?? ""}` : "";
+                    const combinedKey = [diagKey, ctxKey].filter(Boolean).join("&");
+                    return `${b.name}=${b.capabilities.join("+")}${combinedKey ? `{${combinedKey}}` : ""}`;
                 });
                 return `${k}:${parts.join(",")}`;
             })
@@ -768,6 +771,20 @@ export class LiveController {
                 }
                 const kvCap = h.residency?.dynamicKvCapacity;
                 const ts = h.taskScheduleSummary;
+                const modelCtxStamp = h.models
+                    .filter(
+                        (m) =>
+                            m.configuredCtx !== undefined ||
+                            m.fittedCtx !== undefined ||
+                            m.contextLength !== undefined ||
+                            m.resident !== undefined ||
+                            m.promptInjectedToolsReady !== undefined,
+                    )
+                    .map(
+                        (m) =>
+                            `${m.id}:${m.resident ?? ""}/${m.contextLength ?? ""}/${m.configuredCtx ?? ""}/${m.fittedCtx ?? ""}/${m.promptInjectedToolsReady ?? ""}`,
+                    )
+                    .join(",");
                 return [
                     kvCap
                         ? `kv:${kvCap.usedBlocks ?? ""}/${kvCap.totalBlocks ?? ""}/${kvCap.freeBlocks ?? ""}/${kvCap.budgetBytes ?? ""}/${kvCap.overBudgetBlocks ?? ""}/${kvCap.resizeCount ?? ""}`
@@ -777,6 +794,7 @@ export class LiveController {
                     h.deviceHealth
                         ? `dh:${h.deviceHealth.device}/${h.deviceHealth.healthy}/${h.deviceHealth.faultCount}/${h.deviceHealth.overflowLatched ?? ""}/${h.deviceHealth.reason ?? ""}`
                         : "",
+                    modelCtxStamp ? `mc:${modelCtxStamp}` : "",
                 ]
                     .filter(Boolean)
                     .join(",");

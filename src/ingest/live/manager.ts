@@ -21,7 +21,7 @@
  * ws(s) stream is refused.
  */
 import type { ProducerDiscovery } from "../../protocol/discovery";
-import type { ObservatoryEvent } from "../../protocol/events";
+import type { ObservatoryEvent, ProducerRole } from "../../protocol/events";
 import { producerInstance } from "../../query/attributes";
 import type { SessionStore } from "../../replay/session";
 import type { WebSocketFactory } from "../../transport/live";
@@ -31,8 +31,11 @@ import { DEFAULT_DISCOVERY_TIMEOUT_MS, classifyProducerUrl, corsHint, fetchDisco
 import { isLoopbackHost, resolveEndpoint, type TransportPreference } from "./endpoint";
 import {
     fetchProducerHealth,
+    fetchProducerModels,
     fetchProducerNode,
     healthUrl,
+    mergeModelsCatalog,
+    modelsUrl,
     nodeUrl,
     type HealthBackend,
     type HealthGpuDevice,
@@ -141,7 +144,7 @@ export interface LiveConnectionManagerOptions {
 }
 
 /** Well-known local producers (contract section 6 default ports). */
-export const LOCAL_PRESETS: readonly { label: string; url: string; role: "runtime" | "inference" | "fixture" | "system" }[] = [
+export const LOCAL_PRESETS: readonly { label: string; url: string; role: ProducerRole }[] = [
     { label: "Sonder Runtime (local)", url: "http://127.0.0.1:11435", role: "runtime" },
     { label: "Sonder-Inference (local)", url: "http://127.0.0.1:11437", role: "inference" },
     { label: "Sonder X-ray (local)", url: "http://127.0.0.1:11439", role: "system" },
@@ -423,6 +426,7 @@ interface Entry {
     /** Health re-poll state (live connections with a `links.health`); null until the first fetch is scheduled. */
     healthPoll?: {
         url: string;
+        modelsUrl?: string;
         token: string | undefined;
         failures: number;
         inFlight: boolean;
@@ -557,6 +561,7 @@ export function cloneBackend(b: HealthBackend): HealthBackend {
         return { ...b, capabilities: [...b.capabilities] };
     }
     const diag = b.runtime.diagnostics;
+    const ctx = b.runtime.context;
     return {
         ...b,
         capabilities: [...b.capabilities],
@@ -589,6 +594,7 @@ export function cloneBackend(b: HealthBackend): HealthBackend {
                       },
                   }
                 : {}),
+            ...(ctx ? { context: { ...ctx } } : {}),
         },
     };
 }
@@ -1139,7 +1145,13 @@ export class LiveConnectionManager {
             };
             entry.connection.discovery = fetched.discovery;
             entry.connection.identity = identityFromDiscovery(fetched.discovery);
-            void this.loadHealth(entry, classified.discoveryUrl!, fetched.discovery.links?.health, token);
+            void this.loadHealth(
+                entry,
+                classified.discoveryUrl!,
+                fetched.discovery.links?.health,
+                token,
+                fetched.discovery.links?.models,
+            );
             void this.loadNode(entry, classified.discoveryUrl!, fetched.discovery.links?.node, token);
             const selected = selectStream(fetched.discovery, classified.discoveryUrl!, {
                 transport: input.transport,
@@ -1277,13 +1289,31 @@ export class LiveConnectionManager {
         }
     }
 
-    /** Fetches the optional health document; failures are silent (in-stream backend.registered still works). */
-    private async loadHealth(entry: Entry, discoveryUrl: string, link: unknown, token: string | undefined): Promise<void> {
+    /** Fetches the optional health document (and optional same-origin `/v1/models` catalog); failures are silent. */
+    private async loadHealth(
+        entry: Entry,
+        discoveryUrl: string,
+        link: unknown,
+        token: string | undefined,
+        modelsLink?: unknown,
+    ): Promise<void> {
         const url = healthUrl(discoveryUrl, link);
         if (url === null) {
             return;
         }
-        entry.healthPoll = { url, token, failures: 0, inFlight: false, timer: null, expiryTimer: null, decided: false, lastRedecideAt: null, lastKey: "" };
+        const resolvedModelsUrl = modelsUrl(discoveryUrl, modelsLink);
+        entry.healthPoll = {
+            url,
+            ...(resolvedModelsUrl !== null ? { modelsUrl: resolvedModelsUrl } : {}),
+            token,
+            failures: 0,
+            inFlight: false,
+            timer: null,
+            expiryTimer: null,
+            decided: false,
+            lastRedecideAt: null,
+            lastKey: "",
+        };
         await this.pollHealth(entry);
     }
 
@@ -1299,8 +1329,16 @@ export class LiveConnectionManager {
         poll.inFlight = true;
         poll.timer = null;
         let health: ProducerHealth | null;
+        const fetchOpts = { token: poll.token, fetch: this.options.fetch, timeoutMs: this.options.discoveryTimeoutMs };
         try {
-            health = await fetchProducerHealth(poll.url, { token: poll.token, fetch: this.options.fetch, timeoutMs: this.options.discoveryTimeoutMs });
+            const [fetchedHealth, catalogModels] = await Promise.all([
+                fetchProducerHealth(poll.url, fetchOpts),
+                poll.modelsUrl ? fetchProducerModels(poll.modelsUrl, fetchOpts) : Promise.resolve(null),
+            ]);
+            health = fetchedHealth;
+            if (health !== null && catalogModels !== null && catalogModels.length > 0) {
+                health.models = mergeModelsCatalog(health.models, catalogModels);
+            }
         } finally {
             poll.inFlight = false;
         }

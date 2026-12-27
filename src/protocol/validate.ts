@@ -11,6 +11,7 @@ import {
     PRODUCER_REQUIRED_FIELDS,
     SAMPLING_LEVELS,
     SCHEMA_ID,
+    type NullableIdField,
     type ObservatoryEvent,
 } from "./events";
 
@@ -372,7 +373,7 @@ export function validateEvent(value: unknown): ValidationResult {
     }
 
     for (let i = 0; i < NULLABLE_ID_FIELDS.length; i += 1) {
-        const key = NULLABLE_ID_FIELDS[i]!;
+        const key: NullableIdField = NULLABLE_ID_FIELDS[i]!;
         const field = value[key];
         if (field !== undefined && field !== null) {
             if (typeof field !== "string") {
