@@ -12,7 +12,56 @@
 import { THEME_NAMES, validateThemeContrast, type ThemeContrastReport, type ThemeName } from "../design/tokens";
 
 export type { ThemeName } from "../design/tokens";
-export { validateThemeContrast, type ThemeContrastReport } from "../design/tokens";
+export { validateThemeContrast, type ThemeContrastFailure, type ThemeContrastReport } from "../design/tokens";
+
+export interface FormattedContrastFailure {
+    readonly role: string;
+    readonly ratioText: string;
+    readonly thresholdText: string;
+    readonly reason: "low-contrast" | "invalid-color" | "missing-token";
+    readonly text: string;
+}
+
+export interface FormattedContrastDiagnostics {
+    readonly theme: ThemeName;
+    readonly ok: boolean;
+    readonly checked: number;
+    readonly totalFailures: number;
+    readonly truncated: boolean;
+    readonly summary: string;
+    readonly items: readonly FormattedContrastFailure[];
+}
+
+/** Projects a `ThemeContrastReport` into a bounded, accessible diagnostic list. */
+export function formatThemeContrastDiagnostics(
+    report: ThemeContrastReport,
+    maxFailures = 16,
+): FormattedContrastDiagnostics {
+    const cap = Math.max(0, Math.floor(maxFailures));
+    const shown = report.failures.slice(0, cap);
+    const items: FormattedContrastFailure[] = shown.map((f) => {
+        const ratioText = f.ratio !== null && Number.isFinite(f.ratio) ? `${f.ratio.toFixed(2)}:1` : "n/a";
+        const thresholdText = `${f.threshold}:1`;
+        const text =
+            f.reason === "low-contrast"
+                ? `${f.role}: ${ratioText} (requires ${thresholdText})`
+                : `${f.role}: ${f.reason} (requires ${thresholdText})`;
+        return Object.freeze({ role: f.role, ratioText, thresholdText, reason: f.reason, text });
+    });
+    const totalFailures = report.failures.length;
+    const summary = report.ok
+        ? `Theme "${report.theme}" contrast OK (${report.checked}/${report.checked} pairs pass WCAG targets).`
+        : `Theme "${report.theme}" contrast: ${totalFailures} of ${report.checked} pair(s) failed WCAG targets.`;
+    return Object.freeze({
+        theme: report.theme,
+        ok: report.ok,
+        checked: report.checked,
+        totalFailures,
+        truncated: totalFailures > items.length,
+        summary,
+        items: Object.freeze(items),
+    });
+}
 
 export const THEME_STORAGE_KEY = "sonder-observatory.theme";
 

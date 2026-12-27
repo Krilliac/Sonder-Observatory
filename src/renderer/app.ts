@@ -27,7 +27,7 @@ import {
     type ViewId,
 } from "./appLayout";
 import { ConnectionPanel } from "./connectionPanel";
-import { byId } from "./dom";
+import { byId, h } from "./dom";
 import { EventTable } from "./eventTable";
 import { ExportDialog, type ExportChoice } from "./exportDialog";
 import { fmtRelNs } from "./format";
@@ -51,7 +51,13 @@ import { mountSplitter } from "./splitter";
 import { mountOverflowFade } from "./tabFade";
 import type { SessionStatus } from "./sessionStatus";
 import { currentSessionStatus, renderHeaderStatus, renderWarningsRegion } from "./statusChrome";
-import { safeStorage, type ThemeController } from "./theme";
+import {
+    emptyActiveRequestsSnapshot,
+    formatActiveRequestsSummary,
+    projectActiveRequests,
+    type ActiveRequestsSnapshot,
+} from "./activeRequests";
+import { safeStorage, type ThemeContrastReport, type ThemeController } from "./theme";
 import { readDockPref, resolveDockSize, scrubberValueText, withDockChoice, writeDockPref, type DockPref, type DockSize } from "./timeDock";
 import { eventPosition, getEventIndex, TRACKS } from "./timelineModel";
 import { TimelineView } from "./timelineView";
@@ -67,6 +73,8 @@ export interface DeveloperRenderDiagnostics {
 
 export interface AppOptions {
     theme?: ThemeController;
+    /** Loaded design tokens JSON for on-demand `ThemeController.validateContrast` diagnostics. */
+    designTokens?: object;
     /** Per-viewer conveniences (recent endpoints, sidebar, splitter); null disables them. */
     storage?: Storage | null;
 }
@@ -99,6 +107,10 @@ export class ObservatoryApp {
     private readonly playback = new FrameLoop((now) => this.tick(now), this.renderEnv);
     private readonly storage: Storage | null;
     private readonly theme: ThemeController | null;
+    private readonly designTokens: object | null;
+    private activeRequestsState: ActiveRequestsSnapshot = emptyActiveRequestsSnapshot();
+    private activeRequestsKey = "";
+    private activeRequestsEl: HTMLElement | null = null;
     /** Live producers (src/ingest/live/manager.ts) and query-connect confirmation. */
     private readonly live: LiveController;
     /** Recording/fixture loading, chunked progress, cancel, and drop-zone wiring. */
@@ -170,6 +182,7 @@ export class ObservatoryApp {
         this.root = root;
         this.panels = [...panels];
         this.theme = options.theme ?? null;
+        this.designTokens = options.designTokens ?? null;
         this.storage = options.storage !== undefined ? options.storage : safeStorage();
         this.live = new LiveController(this.store, {
             // The cursor follows the store on the next render (syncCursor): reading
@@ -224,6 +237,8 @@ export class ObservatoryApp {
             getSelectedId: () => this.selectedId,
             isFollow: () => this.follow,
             describeSource: () => this.describeSource(),
+            getTheme: () => this.theme,
+            getDesignTokens: () => this.designTokens,
             healthByInstance: () => this.live.healthByInstance(),
             nodeByInstance: () => this.live.nodeByInstance(),
             setHighlighted: (ids) => {
@@ -317,6 +332,7 @@ export class ObservatoryApp {
             this.timelineView?.invalidatePalette();
             this.timeStrip?.invalidatePalette();
             this.viewTabs.invalidatePalette();
+            this.viewTabs.refreshContrastDiagnosticsIfOpen();
             this.render();
         });
         this.live.subscribe();
@@ -345,6 +361,19 @@ export class ObservatoryApp {
     /** Read-only developer render diagnostics (tracks closed timeline renderer mode for the active recording). */
     get developerRenderDiagnostics(): DeveloperRenderDiagnostics {
         return { generation: this.timelineModeGeneration, timelineMode: this.timelineMode };
+    }
+
+    /** Producer-scoped, restart-generation-aware snapshot of in-flight requests at the current replay cursor. */
+    get activeRequestsSnapshot(): ActiveRequestsSnapshot {
+        return this.activeRequestsState;
+    }
+
+    /** Explicit on-demand WCAG contrast check for the active theme (never called inside hot render loops). */
+    runThemeContrastCheck(): ThemeContrastReport | null {
+        if (!this.theme || !this.designTokens) {
+            return null;
+        }
+        return this.viewTabs.runContrastCheck();
     }
 
     /** Loads recording text as a file source (desktop native open and recent menu). */
@@ -890,6 +919,7 @@ export class ObservatoryApp {
         this.liveRenders.noteRendered();
         this.syncCursor();
         const visible = this.cursor.visibleEvents();
+        this.refreshActiveRequests(visible);
         // Equal to deriveMetrics(visible), from the incremental index.
         const metrics = this.cursor.metrics();
         // One status per render: the header chips and the onboarding line both read it.
@@ -1058,6 +1088,40 @@ export class ObservatoryApp {
      * LIVE_PANEL_REFRESH_MS, and never while the user has focus, a text
      * selection or a pressed pointer in it, because a rebuild replaces its DOM.
      */
+    private refreshActiveRequests(visible: readonly ObservatoryEvent[]): void {
+        const cursorMonoNs = this.follow ? null : visible.length === 0 ? -1 : this.cursor.originNs + this.cursor.position;
+        const key = `${this.store.generation}|${this.store.version}|${visible.length}|${cursorMonoNs ?? "all"}`;
+        if (key === this.activeRequestsKey) {
+            return;
+        }
+        this.activeRequestsKey = key;
+        this.activeRequestsState = projectActiveRequests(this.store, cursorMonoNs, visible.length);
+    }
+
+    private syncActiveRequestsReadout(panel: HTMLElement): void {
+        const summary = formatActiveRequestsSummary(this.activeRequestsState);
+        if (summary === "") {
+            if (this.activeRequestsEl && this.activeRequestsEl.parentNode === panel) {
+                this.activeRequestsEl.remove();
+            }
+            return;
+        }
+        const el = (this.activeRequestsEl ??= h("p", {
+            id: "active-requests-status",
+            class: "muted small active-requests-status",
+            role: "status",
+            "aria-live": "polite",
+        }));
+        if (el.textContent !== summary) {
+            el.textContent = summary;
+        }
+        el.dataset.activeCount = String(this.activeRequestsState.totalActive);
+        el.dataset.storeGeneration = String(this.activeRequestsState.storeGeneration);
+        if (el.parentNode !== panel) {
+            panel.prepend(el);
+        }
+    }
+
     private renderInspectorPanel(): void {
         const stamp = `${this.selectedId ?? ""}|${this.cursor.originNs}|${this.store.source}|${this.store.generation}`;
         const panel = byId("inspector");
@@ -1065,6 +1129,7 @@ export class ObservatoryApp {
         const changed = stamp !== this.inspectorStamp;
         const stale = version !== this.inspectorVersion;
         if (!changed && !stale) {
+            this.syncActiveRequestsReadout(panel);
             return;
         }
         const selection = document.getSelection();
@@ -1103,5 +1168,6 @@ export class ObservatoryApp {
                 requestLifecycle: (e) => selectRequestLifecycleForEvent(this.store.requestLifecycles, e),
             }),
         );
+        this.syncActiveRequestsReadout(panel);
     }
 }

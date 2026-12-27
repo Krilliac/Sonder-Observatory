@@ -430,15 +430,18 @@ describe("SessionStore append-only snapshot view (no O(N) clone on pure append)"
         store.append([ev("p0-3", 5, 6000)]);
         expect(store.gaps).toHaveLength(3);
 
-        // Throwing getter during append clears scratch and releases inAppend lock for later appends.
+        // Hostile getter during append is rejected before invocation, clearing scratch and releasing inAppend lock.
+        let getterCalled = 0;
         const boom = ev("boom-ev", 10, 10_000);
         Object.defineProperty(boom.attributes, "bad", {
             enumerable: true,
             get() {
+                getterCalled += 1;
                 throw new Error("boom getter");
             },
         });
-        expect(() => store.append([e0, ev("ok-before-boom", 4, 3500), boom])).toThrow("boom getter");
+        expect(() => store.append([e0, ev("ok-before-boom", 4, 3500), boom])).toThrow(/accessor property "bad"/);
+        expect(getterCalled).toBe(0);
         const afterBoom = ev("after-boom", 6, 7000);
         store.append([afterBoom]);
         expect(store.events.some((e) => e.event_id === "after-boom")).toBe(true);

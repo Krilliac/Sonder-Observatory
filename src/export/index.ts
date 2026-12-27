@@ -16,6 +16,7 @@ import { type ReportInput } from "./report";
 import { buildReportForExportRender } from "./reportSelection";
 import { saveText, suggestedFileName, type ExportFormat, type SaveOptions, type SaveResult } from "./save";
 import { assessExportSensitivity, SensitiveExportError, type ExportSensitivity } from "./sensitivity";
+import { snapshotAndValidateExportInput } from "./snapshot";
 import { renderSobs } from "./sobs";
 
 export * from "./filter";
@@ -29,6 +30,7 @@ export { renderHtml, REPORT_CSP } from "./html";
 export { renderJson, toJsonExportObject, type JsonExport } from "./json";
 export { renderMarkdown, mdEscape, type MarkdownOptions } from "./markdown";
 export { renderSobs, type SobsExportOptions } from "./sobs";
+export { InvalidExportInputError, snapshotAndValidateExportInput, snapshotExportableSession } from "./snapshot";
 export { renderTimelineSvg, renderTopologySvg, resolveColor } from "./svg";
 export { metricRows } from "./summary";
 
@@ -110,26 +112,29 @@ function hasNewSensitivityCategory(initial: ExportSensitivity, recheck: ExportSe
  * Renders and saves (native dialog on desktop, download in a browser). Null if
  * cancelled or nothing to export. Throws SensitiveExportError, before
  * rendering or writing anything, for a sensitive export that was not acknowledged.
- * Always runs a pure uncached sensitivity scan at the write boundary (OBS-01).
+ * Takes one validated immutable pure-JSON snapshot at the write boundary so
+ * sensitivity scanning and serialization read the exact same data (OBS-01, OBS-F01).
  */
 export async function exportSession(format: ExportFormat, input: ReportInput, options: ExportOptions = {}): Promise<SaveResult | null> {
-    if (input.events.length === 0) {
+    const snapshot = snapshotAndValidateExportInput(input);
+    if (snapshot.events.length === 0) {
         return null;
     }
-    const assessment = assessExportSensitivity(input.events, input.range);
+    const assessment = assessExportSensitivity(snapshot.events, snapshot.range);
     if (assessment.sensitive && options.acknowledgeSensitive !== true) {
         throw new SensitiveExportError(assessment);
     }
-    const out = renderExport(format, input);
+    const out = renderExport(format, snapshot);
     return saveText(out.fileName, out.content, format, options);
 }
 
 /**
  * exportSession() with the warning step: when the export is sensitive,
  * `confirm` is awaited (e.g. confirmSensitiveExport) and nothing is written
- * unless it resolves true. Immediately after `await confirm(...)`, re-scans
- * synchronously with zero awaits before rendering; returns null if newly
- * sensitive data or categories appeared during confirmation (OBS-01).
+ * unless it resolves true. Immediately after `await confirm(...)`, takes a
+ * fresh validated immutable snapshot and re-scans synchronously with zero
+ * awaits before rendering from that exact post-confirm snapshot; returns null
+ * if newly sensitive data or categories appeared during confirmation (OBS-01, OBS-F01).
  */
 export async function exportWithConfirmation(
     format: ExportFormat,
@@ -137,20 +142,27 @@ export async function exportWithConfirmation(
     confirm: (assessment: ExportSensitivity) => Promise<boolean>,
     options: SaveOptions = {},
 ): Promise<SaveResult | null> {
-    if (input.events.length === 0) {
+    const snapshot1 = snapshotAndValidateExportInput(input);
+    if (snapshot1.events.length === 0) {
         return null;
     }
-    const initial = assessExportSensitivity(input.events, input.range);
+    const initial = assessExportSensitivity(snapshot1.events, snapshot1.range);
+    let finalSnapshot = snapshot1;
     if (initial.sensitive) {
         const accepted = await confirm(initial);
         if (!accepted) {
             return null;
         }
-        const recheck = assessExportSensitivity(input.events, input.range);
+        const snapshot2 = snapshotAndValidateExportInput(input);
+        if (snapshot2.events.length === 0) {
+            return null;
+        }
+        const recheck = assessExportSensitivity(snapshot2.events, snapshot2.range);
         if (hasNewSensitivityCategory(initial, recheck)) {
             return null;
         }
+        finalSnapshot = snapshot2;
     }
-    const out = renderExport(format, input);
+    const out = renderExport(format, finalSnapshot);
     return saveText(out.fileName, out.content, format, options);
 }

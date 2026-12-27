@@ -959,6 +959,19 @@ function topologyRowOrder(a: { firstMonoNs: number; id: string }, b: { firstMono
 }
 
 /** The current sorted rows plus the histories needed to publish an older prefix. */
+export interface TopologyRowsDelta {
+    previous: WeakRef<readonly unknown[]>;
+    indices: readonly number[];
+    orderChanged: boolean;
+}
+
+const topologyRowDeltas = new WeakMap<object, TopologyRowsDelta>();
+
+/** Internal dirty slots without retaining an earlier publication's row array. */
+export function topologyRowsDelta(rows: readonly unknown[]): TopologyRowsDelta | undefined {
+    return topologyRowDeltas.get(rows);
+}
+
 class TopologyRows<T extends { firstMonoNs: number; id: string }> {
     readonly order: TopologyVersion<T>[][] = [];
     private readonly byId = new Map<string, TopologyVersion<T>[]>();
@@ -990,6 +1003,9 @@ class TopologyRows<T extends { firstMonoNs: number; id: string }> {
     }
 
     flush(): void {
+        const previous = this.current;
+        const orderChanged = this.orderDirty;
+        const indices: number[] = [];
         if (this.orderDirty) {
             this.order.sort((a, b) => topologyRowOrder(a[0]!.value, b[0]!.value));
             this.current = this.order.map((versions, slot) => {
@@ -1000,10 +1016,15 @@ class TopologyRows<T extends { firstMonoNs: number; id: string }> {
         } else if (this.dirty.size > 0) {
             this.current = this.current.slice();
             for (const versions of this.dirty) {
-                this.current[this.slots.get(versions)!] = this.publish(versions.at(-1)!);
+                const slot = this.slots.get(versions)!;
+                this.current[slot] = this.publish(versions.at(-1)!);
+                indices.push(slot);
             }
         }
-        if (this.dirty.size > 0) Object.freeze(this.current);
+        if (this.dirty.size > 0) {
+            Object.freeze(this.current);
+            topologyRowDeltas.set(this.current, { previous: new WeakRef(previous), indices, orderChanged });
+        }
         this.dirty.clear();
     }
 

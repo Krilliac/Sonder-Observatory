@@ -301,7 +301,7 @@ describe("Wave-15J Daybreak OBS-01/OBS-02, Seam 8, lane06 accelerators, and Orph
             expect(dl5.saved).toHaveLength(0);
         });
 
-        it("Round-2: does not freeze caller references beyond clone depth cap and clones Date instances", () => {
+        it("Round-2: does not freeze caller references beyond clone depth cap and rejects mutable Date instances (OBS-F02)", () => {
             const deepLeaf: Record<string, unknown> = { marker: "live" };
             let cur: Record<string, unknown> = deepLeaf;
             for (let d = 0; d < 40; d += 1) {
@@ -310,18 +310,15 @@ describe("Wave-15J Daybreak OBS-01/OBS-02, Seam 8, lane06 accelerators, and Orph
             const stamp = new Date("2026-12-26T22:00:00.000Z");
             const store = new SessionStore({ maxLiveEvents: 16, maxLiveBytes: 1024 * 1024 });
             store.reset("live", "deep-clone-cap");
-            store.append([makeEvent(1, "request.started", { tree: cur, stamp })]);
+            store.append([makeEvent(1, "request.started", { tree: cur })]);
 
             expect(Object.isFrozen(deepLeaf)).toBe(false);
             deepLeaf.marker = "caller-mutated";
             expect(deepLeaf.marker).toBe("caller-mutated");
 
-            const storedStamp = store.events[0]!.attributes.stamp as Date;
-            expect(storedStamp).toBeInstanceOf(Date);
-            expect(storedStamp).not.toBe(stamp);
-            expect(storedStamp.getTime()).toBe(stamp.getTime());
-            stamp.setUTCFullYear(2000);
-            expect(storedStamp.getUTCFullYear()).toBe(2026);
+            // Wave-24 Daybreak OBS-F02: mutable Date instances are rejected at ingest atomically.
+            expect(() => store.append([makeEvent(2, "request.started", { stamp })])).toThrow(TypeError);
+            expect(store.events).toHaveLength(1);
         });
     });
 

@@ -108,6 +108,10 @@ export class TopologyPanel {
         return this.graph;
     }
 
+    getSelection(): TopologySelection | null {
+        return this.selection;
+    }
+
     render(): void {
         const graph = this.timeline.graphAt(this.at);
         this.graph = graph;

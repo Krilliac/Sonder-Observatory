@@ -13,8 +13,12 @@ import {
     PROVIDER_BINDING_TOKEN_RE,
     TASK_SCHEDULE_SUMMARY_KEYS,
     TASK_SCHEDULE_SUMMARY_SCHEMA,
+    TREE2_BUDGET_SCHEMA,
+    isCanonicalU64DecimalString,
     isLowerSha256Hex,
     isValidPrefixCheckpointFieldValue,
+    parseKvRotation,
+    parseLastPrefixCheckpointEvent,
     parseTaskScheduleSummary,
     readDevicePolicy,
     readRichgateSchema,
@@ -470,6 +474,12 @@ function isValidProviderBindingsObject(value: unknown): boolean {
             }
             continue;
         }
+        if (k === "omitted_fallback_count") {
+            if (typeof entryVal !== "number" || !Number.isFinite(entryVal) || !Number.isSafeInteger(entryVal) || entryVal < 0) {
+                return false;
+            }
+            continue;
+        }
         if (PROVIDER_BINDING_TIERS.has(k)) {
             if (!isValidProviderBindingToken(entryVal)) {
                 return false;
@@ -578,11 +588,25 @@ function inspectEventSensitivity(
                 return;
             }
             if (PREFIX_CHECKPOINT_KEYS.has(k)) {
-                unrecognizedText = true;
+                if (!isCanonicalU64DecimalString(str)) {
+                    unrecognizedText = true;
+                }
                 return;
             }
             if (k === "tree2_draft_schema") {
                 if (readTree2DraftSchema(str) === null || !isSafeStructuralStringValue(str)) {
+                    unrecognizedText = true;
+                }
+                return;
+            }
+            if (k === "tree2_draft_sha256" || k === "tree2_budget_sha256") {
+                if (parentKey !== "cplm" || !isLowerSha256Hex(str) || !isSafeStructuralStringValue(str)) {
+                    unrecognizedText = true;
+                }
+                return;
+            }
+            if (k === "tree2_budget_schema") {
+                if (parentKey !== "cplm" || str !== TREE2_BUDGET_SCHEMA || !isSafeStructuralStringValue(str)) {
                     unrecognizedText = true;
                 }
                 return;
@@ -682,10 +706,32 @@ function inspectEventSensitivity(
             !unrecognizedText &&
             !flaggedKnownTextOrTool &&
             inAttributesTree &&
-            k === "tree2_draft_active" &&
+            (k === "tree2_draft_active" || k === "tree2_budget_active") &&
             !isRedacted(v) &&
             typeof v !== "boolean"
         ) {
+            unrecognizedText = true;
+        }
+        if (
+            !flaggedKnownTextOrTool &&
+            inAttributesTree &&
+            k === "kv_rotation" &&
+            !isRedacted(v)
+        ) {
+            if (parseKvRotation(v) !== null) {
+                return;
+            }
+            unrecognizedText = true;
+        }
+        if (
+            !flaggedKnownTextOrTool &&
+            inAttributesTree &&
+            k === "last_prefix_checkpoint_event" &&
+            !isRedacted(v)
+        ) {
+            if (parseLastPrefixCheckpointEvent(v) !== null) {
+                return;
+            }
             unrecognizedText = true;
         }
         const enteringRootProviderBindings = inAttributesRoot && depth === 0 && k === "provider_bindings";

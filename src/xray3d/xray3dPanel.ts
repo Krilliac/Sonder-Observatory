@@ -742,7 +742,7 @@ export class Xray3dPanel {
         document.fonts?.addEventListener?.("loadingdone", this.onFontsLoaded);
         this.renderMotionNote();
         const historyHook: Xray3dHistoryHook = {
-            view: () => this.viewNow,
+            view: () => (this.scene ? this.scene.currentView : this.viewNow),
             widths: () => (this.viewNow === "history" ? (this.hist?.rows.map((r) => r.width) ?? []) : []),
             rows: () => (this.viewNow === "history" ? (this.hist?.rows.length ?? 0) : 0),
             samples: () => (this.viewNow === "history" ? (this.hist?.samples ?? 0) : 0),
@@ -1072,9 +1072,14 @@ export class Xray3dPanel {
         this.placeFocus();
         if (this.scene && this.viewNow === "history") {
             this.scene.setView("history");
-            this.showHistoryScene();
+            const activeView = this.scene.currentView;
+            this.viewNow = activeView;
+            if (activeView === "history") {
+                this.showHistoryScene();
+            }
         } else if (this.scene) {
             this.scene.setView("map");
+            this.viewNow = this.scene.currentView;
             const tones = new Uint8Array(this.rows.length);
             const faulted: number[] = [];
             const gpuBlocks: { index: number; share: number }[] = [];
@@ -1309,8 +1314,9 @@ export class Xray3dPanel {
      * chosen and cannot be shown with data away. Written only when one of these changed.
      */
     private renderView(disabled: ViewDisabled): void {
+        const effectiveView = this.scene ? this.scene.currentView : this.viewNow;
         const status = this.viewChosen === "history" && disabled === "no-samples" ? VIEW_STATUS_AWAY : "";
-        const stamp = `${this.viewNow}${disabled ?? ""}${status}`;
+        const stamp = `${effectiveView}\u0001${this.scene ? "scene" : "none"}\u0001${disabled ?? ""}\u0001${status}`;
         if (stamp === this.viewStamp) {
             return;
         }
@@ -1329,8 +1335,18 @@ export class Xray3dPanel {
         }
         const refocus = disabled !== null && document.activeElement === history;
         history.disabled = disabled !== null;
-        map.checked = this.viewNow === "map";
-        history.checked = this.viewNow === "history";
+        map.checked = effectiveView === "map";
+        history.checked = effectiveView === "history";
+        this.viewGroup.dataset.sceneView = effectiveView;
+        this.viewGroup.setAttribute(
+            "aria-description",
+            effectiveView === "history" ? "History view active" : "Map view active",
+        );
+        map.parentElement?.setAttribute("data-active-view", effectiveView === "map" ? "true" : "false");
+        label.setAttribute("data-active-view", effectiveView === "history" ? "true" : "false");
+        if (effectiveView !== "history") {
+            this.historyTable.hidden = true;
+        }
         label.classList.toggle("disabled", disabled !== null);
         let line = "";
         if (disabled === null) {
@@ -2241,6 +2257,7 @@ export class Xray3dPanel {
         this.active = false;
         this.scene?.dispose();
         this.scene = null;
+        this.viewStamp = "";
         if (window.__observatoryXray3d) {
             delete window.__observatoryXray3d;
         }

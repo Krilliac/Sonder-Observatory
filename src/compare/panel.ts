@@ -10,7 +10,7 @@ import { RECORDING_EXTENSION } from "../recording/sobs";
 import { CHUNKED_LOAD_THRESHOLD_CHARS, loadRecordingChunked, loadRecordingStream } from "../renderer/chunkedLoad";
 import { h } from "../renderer/dom";
 import type { ObservatoryPanel, PanelContext } from "../renderer/panels";
-import type { Comparison } from "./compare";
+import { alignedRowDeltas, hasAlignedMetric, type Comparison } from "./compare";
 import { CompareController, type CompareControllerOptions, type LoadResult, type SideId } from "./controller";
 import { METRICS, type MetricDelta, type MetricKey } from "./delta";
 import { SEVERITY_TEXT, VERDICT_TEXT, describeAlignment, edgeText, formatDelta, formatValue, nodeText, presentDelta } from "./present";
@@ -524,19 +524,18 @@ function renderTotals(c: Comparison): HTMLElement[] {
 
 function renderRows(c: Comparison): HTMLElement[] {
     const defs = METRICS.map((m, index) => ({ m, index })).filter(({ m }) => ROW_METRICS.includes(m.key));
-    const shown = defs.filter(({ m }) =>
-        c.alignment.pairs.some((p) => (p.a !== null && p.a[m.key] !== null) || (p.b !== null && p.b[m.key] !== null)),
-    );
+    const shown = defs.filter(({ m }) => hasAlignedMetric(c, m.key));
     const rows = c.rows.slice(0, MAX_ROWS);
     const statusText = { matched: "matched", "only-a": "only in A", "only-b": "only in B" } as const;
-    const body = rows.map((r) =>
-        h(
+    const body = rows.map((r) => {
+        const metricDeltas = shown.length > 0 ? alignedRowDeltas(r) : [];
+        return h(
             "tr",
             { "data-status": r.status },
             h("th", { scope: "row", class: "mono", text: r.label }),
             h("td", { class: `compare-status status-${r.status}`, text: statusText[r.status] }),
             ...shown.map(({ m, index }) => {
-                const d = r.deltas[index]!;
+                const d = metricDeltas[index]!;
                 return h(
                     "td",
                     { class: "num", "data-metric": m.key, "data-verdict": d.verdict },
@@ -544,8 +543,8 @@ function renderRows(c: Comparison): HTMLElement[] {
                     d.verdict === "n/a" ? null : h("div", { class: `compare-delta verdict-${d.verdict}`, text: `${formatDelta(d)} · ${VERDICT_TEXT[d.verdict]}` }),
                 );
             }),
-        ),
-    );
+        );
+    });
     const out: HTMLElement[] = [
         heading(`Aligned by ${c.mode}`, "compare-rows-heading"),
         h("p", { class: "muted compare-alignment", text: describeAlignment(c.alignment) }),

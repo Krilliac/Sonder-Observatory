@@ -8,7 +8,7 @@
  *   or turn order inferred from request start order), the n-th unit of A is
  *   paired with the n-th unit of B.
  */
-import type { AlignMode, UnitGroup, UnitStats } from "./summary";
+import { unitGroupDelta, type AlignMode, type UnitGroup, type UnitStats } from "./summary";
 
 export type MatchedBy = "id" | "position";
 
@@ -81,4 +81,95 @@ export function alignUnits(a: UnitGroup, b: UnitGroup): Alignment {
         pairs.push(pairOf(a.units[i] ?? null, b.units[i] ?? null));
     }
     return { mode, matchedBy: "position", pairs, inferred };
+}
+
+/** Private alignment state for immutable summary publications from one controller. */
+export class AlignmentCursor {
+    private a: UnitGroup | undefined;
+    private b: UnitGroup | undefined;
+    private value: Alignment | undefined;
+    private aSlots = new Int32Array();
+    private bSlots = new Int32Array();
+    private firstA = new Map<string, number>();
+    private bPositions = new Map<string, number>();
+    private tailAnchor = -1;
+
+    read(a: UnitGroup, b: UnitGroup): Alignment {
+        if (a === this.a && b === this.b) return this.value!;
+        const da = a === this.a ? undefined : unitGroupDelta(a);
+        const db = b === this.b ? undefined : unitGroupDelta(b);
+        const previous = this.value;
+        const continuesA = a === this.a || (da !== undefined && da.previous === this.a && !da.orderChanged);
+        const continuesB = b === this.b || (db !== undefined && db.previous === this.b && !db.orderChanged);
+        if (previous && continuesA && continuesB && a.keySource === this.a!.keySource && b.keySource === this.b!.keySource) {
+            const sameA = a.units.length === this.a!.units.length;
+            const sameB = b.units.length === this.b!.units.length;
+            const position = previous.matchedBy === "position";
+            let appendB = sameA && b.units.length >= this.b!.units.length && (position || this.tailAnchor === a.units.length - 1);
+            if (appendB && !position) {
+                for (let i = this.b!.units.length; i < b.units.length; i += 1) {
+                    if (this.firstA.has(b.units[i]!.key)) appendB = false;
+                }
+            }
+            // Position matching can become id matching when the first shared key arrives.
+            const stablePosition = !position || previous.inferred || (sameA && sameB);
+            if (stablePosition && ((sameA && sameB) || appendB)) {
+                const pairs = previous.pairs.slice();
+                const dirty = new Set<number>();
+                for (const index of da?.indices ?? []) {
+                    const slot = this.aSlots[index];
+                    if (slot !== undefined && slot >= 0) dirty.add(slot);
+                }
+                for (const index of db?.indices ?? []) {
+                    const slot = this.bSlots[index];
+                    if (slot !== undefined && slot >= 0) dirty.add(slot);
+                }
+                for (const slot of dirty) {
+                    const old = pairs[slot]!;
+                    const ua = old.a === null ? null : a.units[this.firstA.get(old.a.key)!]!;
+                    const ub = old.b === null ? null : b.units[this.bPositions.get(old.b.key)!]!;
+                    pairs[slot] = pairOf(ua, ub);
+                }
+                if (!sameB) {
+                    const slots = new Int32Array(b.units.length);
+                    slots.fill(-1);
+                    slots.set(this.bSlots);
+                    for (let i = this.b!.units.length; i < b.units.length; i += 1) {
+                        const slot = position ? i : pairs.length;
+                        pairs[slot] = pairOf(position ? (a.units[i] ?? null) : null, b.units[i]!);
+                        slots[i] = slot;
+                        this.bPositions.set(b.units[i]!.key, i);
+                    }
+                    this.bSlots = slots;
+                }
+                this.a = a;
+                this.b = b;
+                return (this.value = { mode: a.mode, matchedBy: previous.matchedBy, pairs, inferred: previous.inferred });
+            }
+        }
+        return this.rebuild(a, b);
+    }
+
+    private rebuild(a: UnitGroup, b: UnitGroup): Alignment {
+        const value = alignUnits(a, b);
+        this.firstA = new Map(a.units.map((unit, index) => [unit.key, index]));
+        this.bPositions = new Map(b.units.map((unit, index) => [unit.key, index]));
+        this.aSlots = new Int32Array(a.units.length);
+        this.bSlots = new Int32Array(b.units.length);
+        this.aSlots.fill(-1);
+        this.bSlots.fill(-1);
+        value.pairs.forEach((pair, index) => {
+            if (pair.a) this.aSlots[this.firstA.get(pair.a.key)!] = index;
+            if (pair.b) this.bSlots[this.bPositions.get(pair.b.key)!] = index;
+        });
+        this.tailAnchor = -1;
+        for (const unit of b.units) {
+            const at = this.firstA.get(unit.key);
+            if (at !== undefined) this.tailAnchor = at;
+        }
+        this.a = a;
+        this.b = b;
+        this.value = value;
+        return value;
+    }
 }

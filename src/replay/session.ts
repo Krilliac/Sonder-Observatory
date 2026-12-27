@@ -381,12 +381,39 @@ function isPlainRecord(value: object): value is Record<string, unknown> {
     return proto === Object.prototype || proto === null;
 }
 
+function validateOwnDataKeys(value: object, skipArrayLength: boolean): string[] {
+    if (Object.getOwnPropertySymbols(value).length > 0) {
+        throw new TypeError("Event payload contains a symbol property");
+    }
+    const names = Object.getOwnPropertyNames(value);
+    const enumerableKeys: string[] = [];
+    for (let i = 0; i < names.length; i += 1) {
+        const k = names[i]!;
+        if (skipArrayLength && k === "length") {
+            continue;
+        }
+        const desc = Object.getOwnPropertyDescriptor(value, k);
+        if (desc === undefined) {
+            continue;
+        }
+        if (desc.get !== undefined || desc.set !== undefined) {
+            throw new TypeError(`Event payload contains an accessor property "${k}"`);
+        }
+        if (desc.enumerable) {
+            enumerableKeys.push(k);
+        }
+    }
+    return enumerableKeys;
+}
+
 function cloneAndFreezeValue<T>(value: T, depth: number, seen: WeakMap<object, unknown>): T {
-    if (value === null || typeof value !== "object") {
+    if (value === null || value === undefined || typeof value === "boolean" || typeof value === "string" || typeof value === "number") {
+        // Non-finite numbers (NaN, ±Infinity, -0) are immutable primitives exercised by
+        // existing Object.is differential suites; OBS-F01 export snapshots still reject them.
         return value;
     }
-    if (value instanceof Date) {
-        return new Date(value.getTime()) as T;
+    if (typeof value !== "object") {
+        throw new TypeError(`Event payload contains unsupported non-JSON value (${typeof value})`);
     }
     const existing = seen.get(value);
     if (existing !== undefined) {
@@ -398,35 +425,57 @@ function cloneAndFreezeValue<T>(value: T, depth: number, seen: WeakMap<object, u
     }
     if (Array.isArray(value)) {
         const len = value.length;
+        validateOwnDataKeys(value, true);
         const copy = new Array<unknown>(len);
         seen.set(value, copy);
         for (let i = 0; i < len; i += 1) {
-            if (i in value) {
-                copy[i] = cloneAndFreezeValue(value[i], depth + 1, seen);
+            const desc = Object.getOwnPropertyDescriptor(value, String(i));
+            if (desc !== undefined) {
+                if (desc.get !== undefined || desc.set !== undefined) {
+                    throw new TypeError(`Event payload contains an accessor property at index ${i}`);
+                }
+                copy[i] = cloneAndFreezeValue(desc.value, depth + 1, seen);
             }
         }
         return Object.freeze(copy) as T;
     }
     if (isPlainRecord(value)) {
         const proto = Object.getPrototypeOf(value);
+        const keys = validateOwnDataKeys(value, false);
         const copy: Record<string, unknown> = proto === null ? Object.create(null) : {};
         seen.set(value, copy);
-        const keys = Object.keys(value);
         for (let i = 0; i < keys.length; i += 1) {
             const k = keys[i]!;
-            copy[k] = cloneAndFreezeValue(value[k], depth + 1, seen);
+            const desc = Object.getOwnPropertyDescriptor(value, k);
+            if (desc === undefined) {
+                continue;
+            }
+            if (desc.get !== undefined || desc.set !== undefined) {
+                throw new TypeError(`Event payload contains an accessor property "${k}"`);
+            }
+            const cloned = cloneAndFreezeValue(desc.value, depth + 1, seen);
+            Object.defineProperty(copy, k, {
+                value: cloned,
+                enumerable: true,
+                configurable: true,
+                writable: true,
+            });
         }
         return Object.freeze(copy) as T;
     }
-    return value;
+    const ctor = value.constructor?.name ?? "non-plain object";
+    throw new TypeError(`Event payload contains unsupported non-JSON object (${ctor})`);
 }
 
 /**
- * Defensively deep-clones and recursively freezes an event record at ingestion
- * so post-`append()` mutations to caller objects cannot alter stored history
- * or poison incremental bookmark caches (Wave-22 Daybreak OBS-01).
+ * Defensively validates, deep-clones, and recursively freezes a pure-JSON event
+ * record at ingestion so post-`append()` mutations to caller objects cannot alter
+ * stored history or poison incremental bookmark caches (OBS-01, OBS-F02, OBS-F03).
  */
 function cloneAndFreezeEvent(event: ObservatoryEvent): ObservatoryEvent {
+    if (event === null || typeof event !== "object" || Array.isArray(event)) {
+        throw new TypeError("Event must be a plain JSON object");
+    }
     return cloneAndFreezeValue(event, 0, new WeakMap<object, unknown>());
 }
 
@@ -676,58 +725,68 @@ export class SessionStore {
             const enforceRecordingBudget = this.source === "file" || this.source === "fixture";
             // Stream keys are only needed once retention has evicted something.
             const watermarkKeys = this.evictedUpTo.size > 0 ? createIdentityKeys() : null;
+            // Buffer per-batch counters so a rejected non-JSON event leaves zero mutated store state (OBS-F02).
+            const batchSeen = new Set<string>();
+            let batchDuplicates = 0;
+            let batchDropped = 0;
+            let batchTruncated: RecordingTruncation | null = null;
+            let batchSynthetic = false;
             // A loop, not push(...events): spreading overflows the call stack for
             // very large recordings (~120k+ items in Chromium).
             for (let idx = 0; idx < events.length; idx += 1) {
-                const e = events[idx]!;
-                if (this.seen.has(e.event_id)) {
-                    this.duplicates += 1;
+                const owned = cloneAndFreezeEvent(events[idx]!);
+                if (this.seen.has(owned.event_id) || batchSeen.has(owned.event_id)) {
+                    batchDuplicates += 1;
                     continue;
                 }
                 if (watermarkKeys !== null) {
-                    const mark = this.evictedUpTo.get(watermarkKeys.stream(e));
-                    if (mark !== undefined && compareEvents(e, mark as ObservatoryEvent) <= 0) {
+                    const mark = this.evictedUpTo.get(watermarkKeys.stream(owned));
+                    if (mark !== undefined && compareEvents(owned, mark as ObservatoryEvent) <= 0) {
                         // At or before what retention already dropped from this
                         // producer: keeping it would reopen history that was
                         // already dropped from the view.
-                        this.droppedByRetention += 1;
+                        batchDropped += 1;
                         continue;
                     }
                 }
-                const size = estimateEventBytes(e);
+                const size = estimateEventBytes(owned);
                 if (enforceRecordingBudget) {
                     const countNow = previousLength + fresh.length;
                     const bytesNow = this.retainedBytesCount + freshBytes;
                     if (countNow >= this.maxRecordingEvents) {
-                        this.truncatedRecording ??= describeRecordingTruncation(
-                            "event-limit",
-                            this.maxRecordingEvents,
-                            countNow,
-                            bytesNow,
-                        );
+                        batchTruncated =
+                            this.truncatedRecording ??
+                            describeRecordingTruncation("event-limit", this.maxRecordingEvents, countNow, bytesNow);
                         break;
                     }
                     if (bytesNow + size > this.maxRecordingBytes) {
-                        this.truncatedRecording ??= describeRecordingTruncation(
-                            "heap-budget",
-                            this.maxRecordingBytes,
-                            countNow,
-                            bytesNow,
-                        );
+                        batchTruncated =
+                            this.truncatedRecording ??
+                            describeRecordingTruncation("heap-budget", this.maxRecordingBytes, countNow, bytesNow);
                         break;
                     }
                 }
-                const owned = cloneAndFreezeEvent(e);
-                this.seen.add(owned.event_id);
+                batchSeen.add(owned.event_id);
                 fresh.push(owned);
                 freshSizes.push(size);
                 freshBytes += size;
                 if (this.syntheticKnown === false && isSyntheticProducer(owned.producer)) {
-                    this.syntheticKnown = true;
+                    batchSynthetic = true;
                 }
                 if (!freshPolicy && declaresCapturePolicy(owned)) {
                     freshPolicy = true;
                 }
+            }
+            this.duplicates += batchDuplicates;
+            this.droppedByRetention += batchDropped;
+            if (batchTruncated !== null && this.truncatedRecording === null) {
+                this.truncatedRecording = batchTruncated;
+            }
+            for (const id of batchSeen) {
+                this.seen.add(id);
+            }
+            if (batchSynthetic) {
+                this.syntheticKnown = true;
             }
             const freshCount = fresh.length;
             if (freshCount === 0) {

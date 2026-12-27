@@ -12,7 +12,7 @@ import type { ObservatoryEvent } from "../protocol/events";
 import type { RecordingTruncation } from "../recording/limits";
 import { loadRecording, type LoadedRecording } from "../recording/sobs";
 import { isOrdered } from "../replay/lookup";
-import { compareAnalyses, type Comparison } from "./compare";
+import { ComparisonCursor, type Comparison } from "./compare";
 import { analyzeSession, analyzeSessionAtImmutable, type AlignMode, type SessionAnalysis } from "./summary";
 
 export type SideId = "a" | "b";
@@ -118,6 +118,7 @@ function normalizePrefixInput(count: number | undefined): number | undefined {
 }
 
 export class CompareController {
+    private readonly comparisonCursor = new ComparisonCursor();
     private sources: Record<SideId, SideSource> = { a: { kind: "empty" }, b: { kind: "current" } };
     private prefixCounts: Record<SideId, number | undefined> = { a: undefined, b: undefined };
     private errors: Record<SideId, string | null> = { a: null, b: null };
@@ -455,7 +456,7 @@ export class CompareController {
         if (c && c.a === a && c.b === b && c.mode === this.alignMode && c.aCount === aCount && c.bCount === bCount) {
             return c.value;
         }
-        const value = compareAnalyses(a, b, this.alignMode);
+        const value = this.comparisonCursor.read(a, b, this.alignMode);
         this.cachedComparison = { a, b, mode: this.alignMode, aCount, bCount, value };
         return value;
     }

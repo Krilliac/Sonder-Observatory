@@ -109,6 +109,21 @@ export interface UnitGroup {
     unattributedEvents: number;
 }
 
+export interface UnitGroupDelta {
+    previous: UnitGroup;
+    indices: readonly number[];
+    orderChanged: boolean;
+}
+
+const unitGroupDeltas = new WeakMap<UnitGroup, Omit<UnitGroupDelta, "previous"> & { previous: WeakRef<UnitGroup> }>();
+
+/** Internal publication metadata, kept outside the public result's own keys. */
+export function unitGroupDelta(group: UnitGroup): UnitGroupDelta | undefined {
+    const delta = unitGroupDeltas.get(group);
+    const previous = delta?.previous.deref();
+    return delta && previous ? { previous, indices: delta.indices, orderChanged: delta.orderChanged } : undefined;
+}
+
 export interface SessionAnalysis {
     eventCount: number;
     synthetic: boolean;
@@ -1199,7 +1214,15 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
     private publishedRequests: RequestFacts[] = [];
     private requestRows: UnitStats[] = [];
     private sortedRequestRows: UnitStats[] = [];
+    private requestOrderSorted = true;
     private rowsStart = 0;
+    private requestDirty = new Set<number>();
+    private requestOrderChanged = false;
+    private previousGroups: Record<AlignMode, UnitGroup> | undefined;
+    private changedRunIndices: number[] = [];
+    private changedTurnIndices: number[] = [];
+    private runOrderChanged = false;
+    private turnOrderChanged = false;
 
     fork(): SessionAnalysisIndex {
         this.flush();
@@ -1236,7 +1259,10 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
         copy.publishedRequests = this.publishedRequests;
         copy.requestRows = this.requestRows;
         copy.sortedRequestRows = this.sortedRequestRows;
+        copy.requestOrderSorted = this.requestOrderSorted;
         copy.rowsStart = this.rowsStart;
+        copy.requestOrderChanged = true;
+        copy.previousGroups = this.previousGroups;
         this.owned.clear();
         return copy;
     }
@@ -1289,6 +1315,7 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
                 changedOrder = true;
                 const old = this.order.indexOf(slot);
                 if (old >= 0) {
+                    this.requestOrderChanged = true;
                     this.order.splice(old, 1);
                     this.factDirty = Math.min(this.factDirty, old);
                     this.rowsStart = Math.min(this.rowsStart, old);
@@ -1301,6 +1328,7 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
                         if (this.compareSlots(this.order[mid]!, slot) < 0) lo = mid + 1;
                         else hi = mid;
                     }
+                    if (lo !== this.order.length) this.requestOrderChanged = true;
                     this.order.splice(lo, 0, slot);
                     this.factDirty = Math.min(this.factDirty, lo);
                     this.rowsStart = Math.min(this.rowsStart, lo);
@@ -1338,6 +1366,7 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
                     fact.label = `${id} (${producer.name}@${producer.node_id}${occurrence === 0 ? "" : ` #${occurrence + 1}`})`;
                 }
                 this.rowsStart = Math.min(this.rowsStart, this.positions[slot]!);
+                this.requestDirty.add(this.positions[slot]!);
                 bucket.published = Object.freeze(fact);
                 bucket.unit = undefined;
             }
@@ -1356,6 +1385,7 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
             this.anyTurn = true;
             this.eventDirty = 0;
             this.factDirty = 0;
+            this.groupsReset = true;
         }
         const lookup = cacheLookup(event);
         const values: EventValues = {
@@ -1455,7 +1485,17 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
     private units(events: SegmentedMap<string, IndexedAccumulator>, loose: SegmentedMap<string | null, EventBucket>, requests: SegmentedMap<string, IndexedAccumulator>, memo: SegmentedMap<string, UnitMemo>, turns: boolean): UnitStats[] {
         const previousUnits = turns ? this.turnUnits : this.runUnits;
         const dirty = turns ? this.turnDirty : this.runDirty;
-        if (this.groupsReset) for (const unit of previousUnits) dirty.add(unit.key);
+        const rebuilding = this.groupsReset;
+        if (rebuilding) for (const unit of previousUnits) dirty.add(unit.key);
+        const changed: number[] = [];
+        let orderChanged = false;
+        if (turns) {
+            this.changedTurnIndices = changed;
+            this.turnOrderChanged = false;
+        } else {
+            this.changedRunIndices = changed;
+            this.runOrderChanged = false;
+        }
         if (dirty.size === 0) return previousUnits;
         const units = previousUnits.slice();
         const compare = (a: UnitStats, b: UnitStats): number => a.firstNs - b.firstNs || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
@@ -1477,29 +1517,53 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
             if (!eventAcc && !looseAcc && !requestAcc) {
                 if (previous) {
                     const index = locate(previous.unit);
-                    if (units[index]?.key === key) units.splice(index, 1);
+                    if (units[index]?.key === key) {
+                        units.splice(index, 1);
+                        orderChanged = true;
+                    }
                     memo.delete(key);
                 }
                 continue;
             }
             const label = turns && this.anyTurn ? `turn ${key}` : key;
-            if (previous && previous.events === eventAcc && previous.loose === looseAcc && previous.requests === requestAcc && previous.unit.label === label) continue;
+            if (!rebuilding && previous && previous.events === eventAcc && previous.loose === looseAcc && previous.requests === requestAcc && previous.unit.label === label) continue;
             let merged = eventAcc;
             if (looseAcc) {
                 merged = eventAcc ? cloneAccumulator(eventAcc) : createIndexedAccumulator();
                 mergeBucketIntoAcc(merged, looseAcc);
             }
-            const unit = Object.freeze(finalizeUnit(key, label, combinedAccumulator(merged, requestAcc)));
+            let unit = Object.freeze(finalizeUnit(key, label, combinedAccumulator(merged, requestAcc)));
+            if (previous && Object.keys(unit).every((name) => Object.is(previous.unit[name as keyof UnitStats], unit[name as keyof UnitStats]))) {
+                unit = previous.unit;
+            }
+            memo.set(key, { events: eventAcc, loose: looseAcc, requests: requestAcc, unit });
+            if (!rebuilding && previous?.unit === unit) continue;
             if (previous) {
                 const index = locate(previous.unit);
-                if (units[index]?.key === key) units.splice(index, 1);
+                if (units[index]?.key === key && compare(previous.unit, unit) === 0) {
+                    units[index] = unit;
+                    changed.push(index);
+                    continue;
+                }
+                if (units[index]?.key === key) {
+                    units.splice(index, 1);
+                    orderChanged = true;
+                }
             }
-            units.splice(locate(unit), 0, unit);
-            memo.set(key, { events: eventAcc, loose: looseAcc, requests: requestAcc, unit });
+            const index = locate(unit);
+            if (index !== units.length) orderChanged = true;
+            units.splice(index, 0, unit);
+            changed.push(index);
         }
+        if (rebuilding) orderChanged = true;
         dirty.clear();
-        if (turns) this.turnUnits = units;
-        else this.runUnits = units;
+        if (turns) {
+            this.turnUnits = units;
+            this.turnOrderChanged = orderChanged;
+        } else {
+            this.runUnits = units;
+            this.runOrderChanged = orderChanged;
+        }
         return units;
     }
 
@@ -1537,10 +1601,18 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
         for (let i = this.factCount; i < this.order.length; i += 1) this.foldFact(facts, i);
         this.eventDirty = this.requests.length;
         this.factDirty = this.order.length;
+        const requestStart = this.rowsStart;
+        const previousRequests = this.sortedRequestRows;
+        const previousRequestOrderSorted = this.requestOrderSorted;
+        const requestIndices = [...this.requestDirty];
+        if (this.requestOrderChanged) {
+            requestIndices.length = 0;
+            for (let i = requestStart; i < this.order.length; i += 1) requestIndices.push(i);
+        }
         if (this.rowsStart < this.order.length || this.publishedRequests.length !== this.order.length) {
             const published = this.publishedRequests.slice();
             const rows = this.requestRows.slice();
-            for (let i = this.rowsStart; i < this.order.length; i += 1) {
+            for (const i of requestIndices) {
                 const bucket = this.requests.get(this.order[i]!);
                 published[i] = bucket.published!;
                 if (!bucket.unit) {
@@ -1555,7 +1627,16 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
             rows.length = this.order.length;
             this.publishedRequests = published;
             this.requestRows = rows;
-            this.sortedRequestRows = sortUnitsIfNeeded(rows.slice());
+            let ordered = this.requestOrderSorted;
+            for (const index of requestIndices) {
+                for (let i = Math.max(1, index); ordered && i <= Math.min(index + 1, rows.length - 1); i += 1) {
+                    const a = rows[i - 1]!;
+                    const b = rows[i]!;
+                    if (a.firstNs > b.firstNs || (a.firstNs === b.firstNs && a.key > b.key)) ordered = false;
+                }
+            }
+            this.sortedRequestRows = ordered ? rows : sortUnitsIfNeeded(rows.slice());
+            this.requestOrderSorted = ordered;
             this.rowsStart = this.order.length;
         }
         const totals = finalizeUnit("session", "Session", combinedAccumulator(this.totals, facts.totals));
@@ -1570,6 +1651,20 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
             },
             findings: [],
         };
+        if (this.previousGroups) {
+            let requestOrderChanged = this.requestOrderChanged || !previousRequestOrderSorted || !this.requestOrderSorted;
+            // Sorted request order normally follows start order. A moved or
+            // colliding key falls back to the full alignment path.
+            for (const i of requestIndices) {
+                if (i < previousRequests.length && previousRequests[i]!.key !== result.groups.request.units[i]!.key) requestOrderChanged = true;
+            }
+            unitGroupDeltas.set(result.groups.run, { previous: new WeakRef(this.previousGroups.run), indices: this.changedRunIndices, orderChanged: this.runOrderChanged });
+            unitGroupDeltas.set(result.groups.request, { previous: new WeakRef(this.previousGroups.request), indices: requestIndices, orderChanged: requestOrderChanged || result.groups.request.units.length < previousRequests.length });
+            unitGroupDeltas.set(result.groups.turn, { previous: new WeakRef(this.previousGroups.turn), indices: this.changedTurnIndices, orderChanged: this.turnOrderChanged });
+        }
+        this.previousGroups = result.groups;
+        this.requestDirty.clear();
+        this.requestOrderChanged = false;
         this.groupsReset = false;
         this.reportedAt = this.count;
         return result;

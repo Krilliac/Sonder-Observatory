@@ -22,15 +22,22 @@
 import {
     MOE_ROUTING_TELEMETRY_SCHEMA,
     TASK_SCHEDULE_SUMMARY_SCHEMA,
+    TREE2_BUDGET_SCHEMA,
     TREE2_DRAFT_SCHEMA,
     isLowerSha256Hex,
+    parseKvRotation,
+    parseLastPrefixCheckpointEvent,
     parseTaskScheduleSummary,
     readDevicePolicy,
     readRichgateSchema,
+    readTree2BudgetSchema,
     readTree2DraftSchema,
     type DevicePolicy,
+    type KvRotationDiagnostics,
+    type LastPrefixCheckpointEvent,
     type RichgateSchema,
     type TaskScheduleSummary,
+    type Tree2BudgetSchema,
     type Tree2DraftSchema,
 } from "./diagnosticsSchemas";
 import { readBoundedText } from "./discovery";
@@ -47,19 +54,26 @@ import { NO_CREDENTIALS, NO_REDIRECTS, isRedirect, type FetchLike } from "./tran
 export {
     MOE_ROUTING_TELEMETRY_SCHEMA,
     TASK_SCHEDULE_SUMMARY_SCHEMA,
+    TREE2_BUDGET_SCHEMA,
     TREE2_DRAFT_SCHEMA,
+    parseKvRotation,
+    parseLastPrefixCheckpointEvent,
     parseNpuWarmup,
     parseTaskScheduleSummary,
     readDevicePolicy,
     readRichgateSchema,
+    readTree2BudgetSchema,
     readTree2DraftSchema,
     type DevicePolicy,
     type HealthNpuWarmup,
+    type KvRotationDiagnostics,
+    type LastPrefixCheckpointEvent,
     type NpuWarmupErrorCategory,
     type NpuWarmupState,
     type NpuWarmupTarget,
     type RichgateSchema,
     type TaskScheduleSummary,
+    type Tree2BudgetSchema,
     type Tree2DraftSchema,
 };
 
@@ -74,6 +88,12 @@ export interface HealthCplmDiagnostics {
     richgateSha256?: string | null;
     tree2DraftActive?: boolean | null;
     tree2DraftSchema?: Tree2DraftSchema | null;
+    /** Validated strict un-trimmed 64-char lowercase hex SHA-256 digest of the TREE2 draft gate. */
+    tree2DraftSha256?: string | null;
+    tree2BudgetActive?: boolean | null;
+    tree2BudgetSchema?: Tree2BudgetSchema | null;
+    /** Validated strict un-trimmed 64-char lowercase hex SHA-256 digest of the TREE2 budget controller. */
+    tree2BudgetSha256?: string | null;
 }
 
 export interface HealthMoeTopExpert {
@@ -202,6 +222,8 @@ export interface HealthBackendDiagnostics {
     moeRoutingTelemetry?: HealthMoeRoutingTelemetry;
     preemption?: HealthBackendPreemptionDiagnostics;
     suffixCost?: HealthSuffixCostDiagnostics;
+    kvRotation?: KvRotationDiagnostics;
+    lastPrefixCheckpointEvent?: LastPrefixCheckpointEvent;
 }
 
 export interface HealthBackendRuntime {
@@ -624,6 +646,12 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
         const richgateSha256 = isLowerSha256Hex(rawRichgateSha) ? rawRichgateSha : null;
         const tree2DraftActive = optBool(ownProp(rawCplm, "tree2_draft_active"));
         const tree2DraftSchema = readTree2DraftSchema(ownProp(rawCplm, "tree2_draft_schema"));
+        const rawTree2DraftSha = ownProp(rawCplm, "tree2_draft_sha256");
+        const tree2DraftSha256 = isLowerSha256Hex(rawTree2DraftSha) ? rawTree2DraftSha : null;
+        const tree2BudgetActive = optBool(ownProp(rawCplm, "tree2_budget_active"));
+        const tree2BudgetSchema = readTree2BudgetSchema(ownProp(rawCplm, "tree2_budget_schema"));
+        const rawTree2BudgetSha = ownProp(rawCplm, "tree2_budget_sha256");
+        const tree2BudgetSha256 = isLowerSha256Hex(rawTree2BudgetSha) ? rawTree2BudgetSha : null;
         if (
             lexReceiptSha256 !== null ||
             totalTouchedVocab !== null ||
@@ -633,7 +661,11 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
             richgateSchema !== null ||
             richgateSha256 !== null ||
             tree2DraftActive !== null ||
-            tree2DraftSchema !== null
+            tree2DraftSchema !== null ||
+            tree2DraftSha256 !== null ||
+            tree2BudgetActive !== null ||
+            tree2BudgetSchema !== null ||
+            tree2BudgetSha256 !== null
         ) {
             diagnostics.cplm = {
                 lexReceiptSha256,
@@ -645,6 +677,10 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
                 ...(richgateSha256 !== null ? { richgateSha256 } : {}),
                 ...(tree2DraftActive !== null ? { tree2DraftActive } : {}),
                 ...(tree2DraftSchema !== null ? { tree2DraftSchema } : {}),
+                ...(tree2DraftSha256 !== null ? { tree2DraftSha256 } : {}),
+                ...(tree2BudgetActive !== null ? { tree2BudgetActive } : {}),
+                ...(tree2BudgetSchema !== null ? { tree2BudgetSchema } : {}),
+                ...(tree2BudgetSha256 !== null ? { tree2BudgetSha256 } : {}),
             };
             hasAny = true;
         }
@@ -699,6 +735,18 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
     const suffixCost = parseSuffixCostDiagnostics(ownProp(raw, "suffix_cost"));
     if (suffixCost !== null) {
         diagnostics.suffixCost = suffixCost;
+        hasAny = true;
+    }
+
+    const kvRotation = parseKvRotation(ownProp(raw, "kv_rotation"));
+    if (kvRotation !== null) {
+        diagnostics.kvRotation = kvRotation;
+        hasAny = true;
+    }
+
+    const lastPrefixCheckpointEvent = parseLastPrefixCheckpointEvent(ownProp(raw, "last_prefix_checkpoint_event"));
+    if (lastPrefixCheckpointEvent !== null) {
+        diagnostics.lastPrefixCheckpointEvent = lastPrefixCheckpointEvent;
         hasAny = true;
     }
 

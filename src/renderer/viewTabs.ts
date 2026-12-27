@@ -22,6 +22,21 @@ import { fmtRelNs } from "./format";
 import type { ObservatoryPanel, PanelContext } from "./panels";
 import { LazyPanel, paintLazyState } from "./lazyPanel";
 import { LIVE_PANEL_REFRESH_MS, refreshDue } from "./renderPolicy";
+import {
+    formatThemeContrastDiagnostics,
+    type FormattedContrastDiagnostics,
+    type ThemeContrastReport,
+    type ThemeController,
+} from "./theme";
+
+export interface TopologySnapshotSummary {
+    readonly generation: number;
+    readonly cursorTimeNs: number | null;
+    readonly nodeCount: number;
+    readonly edgeCount: number;
+    readonly unmappedEventCount: number;
+    readonly selectionKey: string | null;
+}
 
 export interface ViewTabsHooks {
     getStore(): SessionStore;
@@ -29,6 +44,8 @@ export interface ViewTabsHooks {
     getSelectedId(): string | null;
     isFollow(): boolean;
     describeSource(): string;
+    getTheme?(): ThemeController | null;
+    getDesignTokens?(): object | null;
     healthByInstance(): { map: Map<string, readonly HealthBackend[]>; levels: Map<string, string>; schedulers?: Map<string, HealthScheduler>; stamp: string };
     /** Optional instance-keyed `/v1/sonder/node` lookup rejecting stale node documents on rollover. */
     nodeByInstance?(): { map: Map<string, ProducerNode>; stamp: string };
@@ -88,6 +105,9 @@ export class ViewTabsController {
     private diagIndexStats: DiagnosticIndexStat[] = [];
     private readonly topology: TopologyPanel;
     private topologyDirty = true;
+    private topologyActionSeq = 0;
+    private topologySnapshotStatusEl: HTMLElement | null = null;
+    private lastContrastDiagnostics: FormattedContrastDiagnostics | null = null;
     /**
      * Session comparison tab (src/compare); the current session feeds it,
      * throttled while live. Loaded on first use (it and src/export are split
@@ -177,7 +197,53 @@ export class ViewTabsController {
     }
 
     mountTopology(): void {
-        byId("view-agents").append(this.topology.element);
+        const container = byId("view-agents");
+        const status = (this.topologySnapshotStatusEl ??= h("span", {
+            id: "topology-snapshot-status",
+            class: "muted small",
+            role: "status",
+            "aria-live": "polite",
+            text: "Published graph: not rendered",
+        }));
+        const inspectBtn = h("button", {
+            id: "topology-inspect-btn",
+            type: "button",
+            class: "small",
+            text: "Inspect published topology",
+        });
+        inspectBtn.addEventListener("click", () => {
+            void this.runTopologySnapshotAction(async (snapshot) => snapshot).then((fresh) => {
+                if (fresh !== null) {
+                    this.paintTopologySnapshotStatus(fresh);
+                }
+            });
+        });
+        const bar = h(
+            "div",
+            {
+                id: "topology-snapshot-bar",
+                class: "panel-head topology-snapshot-bar",
+            },
+            inspectBtn,
+            status,
+        );
+        container.append(this.topology.element, bar);
+    }
+
+    private paintTopologySnapshotStatus(summary: TopologySnapshotSummary | null): void {
+        const el = this.topologySnapshotStatusEl;
+        if (!el) {
+            return;
+        }
+        if (summary === null) {
+            el.textContent = "Published graph: unavailable";
+            el.removeAttribute("data-generation");
+            return;
+        }
+        const cursorText = summary.cursorTimeNs === null ? "live" : `${Math.round(summary.cursorTimeNs / 1e6)} ms`;
+        const selText = summary.selectionKey ? ` · sel ${summary.selectionKey}` : "";
+        el.textContent = `Published graph: ${summary.nodeCount} node(s), ${summary.edgeCount} edge(s) · gen ${summary.generation} · ${cursorText}${selText}`;
+        el.dataset.generation = String(summary.generation);
     }
 
     markDataChanged(): void {
@@ -374,7 +440,133 @@ export class ViewTabsController {
             this.topology.setEvents(this.hooks.getStore().events);
         }
         const cursor = this.hooks.getCursor();
-        this.topology.setTime(this.hooks.isFollow() ? null : cursor.originNs + cursor.position);
+        const cursorTimeNs = this.hooks.isFollow() ? null : cursor.originNs + cursor.position;
+        this.topology.setTime(cursorTimeNs);
+        this.syncPublishedTopology(cursorTimeNs);
+    }
+
+    private syncPublishedTopology(cursorTimeNs: number | null): TopologySnapshotSummary | null {
+        const graph = this.topology.getGraph();
+        if (graph === null) {
+            this.paintTopologySnapshotStatus(null);
+            return null;
+        }
+        const selection = this.topology.getSelection?.() ?? null;
+        const summary: TopologySnapshotSummary = Object.freeze({
+            generation: this.hooks.getStore().generation,
+            cursorTimeNs,
+            nodeCount: graph.nodes.length,
+            edgeCount: graph.edges.length,
+            unmappedEventCount: graph.unmappedEventIds.length,
+            selectionKey: selection ? `${selection.kind}:${selection.id}` : null,
+        });
+        this.paintTopologySnapshotStatus(summary);
+        return summary;
+    }
+
+    /**
+     * Reads the graph actually published by `TopologyPanel.getGraph()`, bound
+     * to the active store generation and replay cursor (Rank #12).
+     */
+    inspectPublishedTopology(): TopologySnapshotSummary | null {
+        const cursor = this.hooks.getCursor();
+        const cursorTimeNs = this.hooks.isFollow() ? null : cursor.originNs + cursor.position;
+        return this.syncPublishedTopology(cursorTimeNs);
+    }
+
+    /**
+     * Runs an asynchronous topology snapshot/export action and discards its
+     * result if the store generation or cursor moved while awaiting.
+     */
+    async runTopologySnapshotAction<T>(
+        action: (snapshot: TopologySnapshotSummary) => Promise<T>,
+    ): Promise<T | null> {
+        const snapshot = this.inspectPublishedTopology();
+        if (snapshot === null) {
+            return null;
+        }
+        const seq = ++this.topologyActionSeq;
+        const result = await action(snapshot);
+        const current = this.inspectPublishedTopology();
+        if (
+            seq !== this.topologyActionSeq ||
+            current === null ||
+            current.generation !== snapshot.generation ||
+            current.cursorTimeNs !== snapshot.cursorTimeNs
+        ) {
+            return null;
+        }
+        return result;
+    }
+
+    /** Explicit on-demand WCAG contrast check outside hot render loops (Rank #8). */
+    runContrastCheck(): ThemeContrastReport | null {
+        const theme = this.hooks.getTheme?.() ?? null;
+        const tokens = this.hooks.getDesignTokens?.() ?? null;
+        if (!theme || !tokens) {
+            return null;
+        }
+        const report = theme.validateContrast(tokens);
+        this.lastContrastDiagnostics = formatThemeContrastDiagnostics(report);
+        this.diagStamp = "";
+        this.renderDiagnostics();
+        return report;
+    }
+
+    /** Recomputes theme contrast diagnostics on theme switch only after the user opened the check. */
+    refreshContrastDiagnosticsIfOpen(): void {
+        if (this.lastContrastDiagnostics === null) {
+            return;
+        }
+        this.runContrastCheck();
+    }
+
+    private renderContrastDiagnosticsSection(): HTMLElement | null {
+        const theme = this.hooks.getTheme?.() ?? null;
+        const tokens = this.hooks.getDesignTokens?.() ?? null;
+        if (!theme || !tokens) {
+            return null;
+        }
+        const button = h("button", {
+            type: "button",
+            class: "small",
+            text: "Check theme contrast",
+            "data-focus-key": "theme-contrast-check",
+        });
+        button.addEventListener("click", () => {
+            this.runContrastCheck();
+        });
+        const section = h(
+            "section",
+            {
+                id: "theme-contrast-diagnostics",
+                class: "panel theme-contrast-panel",
+                "aria-label": "Theme contrast diagnostics",
+            },
+            h("div", { class: "panel-head" }, h("h3", { text: "Accessibility contrast" }), button),
+        );
+        const diag = this.lastContrastDiagnostics;
+        if (diag !== null) {
+            section.append(h("p", { class: "muted small", role: "status", text: diag.summary }));
+            if (diag.items.length > 0) {
+                section.append(
+                    h(
+                        "ul",
+                        { class: "contrast-failures", role: "list", "aria-label": "Failing contrast token pairs" },
+                        ...diag.items.map((item) => h("li", { class: "mono small", text: item.text })),
+                        ...(diag.truncated
+                            ? [
+                                  h("li", {
+                                      class: "muted small",
+                                      text: `… ${diag.totalFailures - diag.items.length} more failing pair(s) omitted`,
+                                  }),
+                              ]
+                            : []),
+                    ),
+                );
+            }
+        }
+        return section;
     }
 
     /**
@@ -497,6 +689,7 @@ export class ViewTabsController {
         const focused = container.contains(document.activeElement) ? (document.activeElement as HTMLElement) : null;
         const focusKey = focused?.dataset.focusKey ?? null;
         const origin = cursor.originNs;
+        const contrastSection = this.renderContrastDiagnosticsSection();
         container.replaceChildren(
             ...renderFindingsPanel(this.diag, {
                 relativeTime: (ns) => fmtRelNs(ns - origin),
@@ -504,6 +697,7 @@ export class ViewTabsController {
                 synthetic: store.synthetic,
                 indexStats: this.diagIndexStats,
             }),
+            ...(contrastSection ? [contrastSection] : []),
         );
         this.diagRevision = this.diag.revision;
         if (focused) {

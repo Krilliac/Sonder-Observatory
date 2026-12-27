@@ -518,6 +518,57 @@ export function producerBackendDiagnostics(c: ProducerConnection): [string, stri
             if (cplm.richgateSha256 != null) {
                 rows.push([`${prefix}richgate digest`, `${cplm.richgateSha256.slice(0, 12)}…`]);
             }
+            if (cplm.tree2DraftActive === true || cplm.tree2DraftSchema != null || cplm.tree2BudgetActive === true || cplm.tree2BudgetSchema != null) {
+                const draftLabel = cplm.tree2DraftSchema
+                    ? cplm.tree2DraftSchema.replace(/^cplm_tree2_draft_gate_/, "")
+                    : cplm.tree2DraftActive != null
+                      ? "active"
+                      : null;
+                const parts: string[] = [];
+                if (draftLabel !== null) {
+                    parts.push(cplm.tree2DraftActive === false ? `off (${draftLabel})` : draftLabel);
+                }
+                if (cplm.tree2BudgetActive === true || cplm.tree2BudgetSchema != null) {
+                    parts.push(cplm.tree2BudgetActive === false ? "budget off" : "budget");
+                }
+                if (parts.length > 0) {
+                    rows.push([`${prefix}TREE2`, parts.join(" · ")]);
+                }
+            }
+            if (cplm.tree2DraftSha256 != null) {
+                rows.push([`${prefix}TREE2 digest`, `${cplm.tree2DraftSha256.slice(0, 12)}…`]);
+            }
+            if (cplm.tree2BudgetSha256 != null) {
+                rows.push([`${prefix}TREE2 budget digest`, `${cplm.tree2BudgetSha256.slice(0, 12)}…`]);
+            }
+        }
+        const kvRot = d.kvRotation;
+        if (kvRot) {
+            rows.push([
+                `${prefix}KV rotation`,
+                kvRot.support === "supported" ? "supported" : `${kvRot.support} (${kvRot.reason})`,
+            ]);
+        }
+        const cpEvent = d.lastPrefixCheckpointEvent;
+        if (cpEvent) {
+            const parts: string[] = [];
+            const captured = cpEvent.fields["prefix_checkpoint.checkpoints_captured"];
+            const planned = cpEvent.fields["prefix_checkpoint.checkpoints_planned"];
+            const bytes = cpEvent.fields["prefix_checkpoint.captured_bytes"];
+            if (captured !== undefined && planned !== undefined) {
+                parts.push(`${captured}/${planned} captured`);
+            } else if (captured !== undefined) {
+                parts.push(`${captured} captured`);
+            }
+            if (bytes !== undefined) {
+                parts.push(`${bytes} B`);
+            }
+            if (cpEvent.elapsedMs !== null) {
+                parts.push(`${Math.round(cpEvent.elapsedMs * 10) / 10}ms`);
+            }
+            if (parts.length > 0) {
+                rows.push([`${prefix}prefix ckpt`, parts.join(" · ")]);
+            }
         }
         const moe = d.moeRoutingTelemetry;
         if (moe) {
