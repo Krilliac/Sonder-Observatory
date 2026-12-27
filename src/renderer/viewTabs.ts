@@ -3,7 +3,7 @@
  * Diagnostics findings, Agents topology, and registered extra overview panels.
  */
 import type { ComparePanel } from "../compare/panel";
-import { findingsSignature, FindingsController, renderFindingsPanel, sanitizeDiagnosticIndexStat, type DiagnosticIndexCounters, type DiagnosticIndexStat } from "../diagnostics";
+import { findingsSignature, FindingsController, renderFindingsPanel, runDiagnostics, sanitizeDiagnosticIndexStat, type DiagnosticIndexCounters, type DiagnosticIndexStat } from "../diagnostics";
 import { diagnosticsAt } from "../diagnostics/indexed";
 import type { ExportSensitivityParityCheck } from "../export/sensitivity";
 import { FocusLink, type Focus } from "../focus/focus";
@@ -207,6 +207,10 @@ export class ViewTabsController {
     private ndjsonSnapshotStatus: { bytes: number; lines: number } | null = null;
     private ndjsonSnapshotError: string | null = null;
     private ndjsonSnapshotRevision = 0;
+    private builtinSelfCheckStatus: { passed: number; total: number } | null = null;
+    private builtinSelfCheckError: string | null = null;
+    private builtinSelfCheckRevision = 0;
+    private builtinSelfCheckRunning = false;
     /**
      * Session comparison tab (src/compare); the current session feeds it,
      * throttled while live. Loaded on first use (it and src/export are split
@@ -895,6 +899,93 @@ export class ViewTabsController {
         return section;
     }
 
+    private renderBuiltinSelfCheckSection(): HTMLElement {
+        const button = h("button", {
+            type: "button",
+            class: "small",
+            text: this.builtinSelfCheckRunning ? "Checking built-in rules…" : "Verify built-in rules",
+            "data-focus-key": "diagnostics-builtin-selfcheck",
+            "data-testid": "diagnostics-builtin-selfcheck-btn",
+        });
+        if (this.builtinSelfCheckRunning) {
+            button.disabled = true;
+        }
+        button.addEventListener("click", () => {
+            if (this.builtinSelfCheckRunning) {
+                return;
+            }
+            this.builtinSelfCheckRunning = true;
+            this.builtinSelfCheckRevision += 1;
+            this.diagStamp = "";
+            this.renderDiagnostics();
+            void (async () => {
+                try {
+                    const { DIAGNOSTIC_CASES } = await import("../diagnostics/fixtures");
+                    let passed = 0;
+                    for (const c of DIAGNOSTIC_CASES) {
+                        const found = runDiagnostics(c.events, { kinds: [c.kind] });
+                        const cited = new Set(found.flatMap((f) => f.evidenceEventIds));
+                        const ok =
+                            c.expect === "negative"
+                                ? found.length === 0
+                                : found.length > 0 && (c.mustCite ?? []).every((id) => cited.has(id));
+                        if (ok) {
+                            passed += 1;
+                        }
+                    }
+                    this.builtinSelfCheckStatus = { passed, total: DIAGNOSTIC_CASES.length };
+                    this.builtinSelfCheckError = null;
+                } catch {
+                    this.builtinSelfCheckStatus = null;
+                    this.builtinSelfCheckError = "Built-in rules: unavailable (self-check failed)";
+                } finally {
+                    this.builtinSelfCheckRunning = false;
+                    this.builtinSelfCheckRevision += 1;
+                    this.diagStamp = "";
+                    if (document.getElementById("view-diagnostics")) {
+                        this.renderDiagnostics();
+                    }
+                }
+            })();
+        });
+        const section = h(
+            "section",
+            {
+                id: "diagnostics-builtin-selfcheck",
+                class: "panel diagnostics-builtin-selfcheck-panel",
+                "data-testid": "diagnostics-builtin-selfcheck",
+                "aria-label": "Built-in diagnostic rule self-check",
+            },
+            h("div", { class: "panel-head" }, h("h3", { text: "Built-in rule self-check" }), button),
+        );
+        if (this.builtinSelfCheckStatus !== null) {
+            const { passed, total } = this.builtinSelfCheckStatus;
+            const ok = total > 0 && passed === total;
+            section.append(
+                h("p", {
+                    class: "muted small mono",
+                    role: "status",
+                    "data-testid": "diagnostics-builtin-selfcheck-result",
+                    "data-ok": String(ok),
+                    "data-passed": String(passed),
+                    "data-total": String(total),
+                    text: `Built-in rules: ${passed}/${total} verified`,
+                }),
+            );
+        } else if (this.builtinSelfCheckError !== null) {
+            section.append(
+                h("p", {
+                    class: "muted small mono",
+                    role: "status",
+                    "data-testid": "diagnostics-builtin-selfcheck-result",
+                    "data-ok": "false",
+                    text: this.builtinSelfCheckError,
+                }),
+            );
+        }
+        return section;
+    }
+
     private renderContrastDiagnosticsSection(): HTMLElement | null {
         const theme = this.hooks.getTheme?.() ?? null;
         const tokens = this.hooks.getDesignTokens?.() ?? null;
@@ -1113,7 +1204,7 @@ export class ViewTabsController {
         const statsStamp = this.diagIndexStats
             .map((s) => `${s.id}:${s.builds}/${s.transfers}/${s.reads}/${s.events}/${s.rewinds}`)
             .join(",");
-        const stamp = `${this.findingsVersion}|${this.diag.revision}|${store.synthetic}|${cursor.originNs}|${statsStamp}|${renderDiagStamp}|${activeReqStamp}|${xray3dPrepStamp}|${producerDiagStamp}|${exportCacheStamp}|${this.sensitivityParityRevision}|${this.tokenMetricsParityRevision}|${this.perfSnapshotRevision}|${this.ndjsonSnapshotRevision}`;
+        const stamp = `${this.findingsVersion}|${this.diag.revision}|${store.synthetic}|${cursor.originNs}|${statsStamp}|${renderDiagStamp}|${activeReqStamp}|${xray3dPrepStamp}|${producerDiagStamp}|${exportCacheStamp}|${this.sensitivityParityRevision}|${this.tokenMetricsParityRevision}|${this.perfSnapshotRevision}|${this.ndjsonSnapshotRevision}|${this.builtinSelfCheckRevision}`;
         if (stamp === this.diagStamp) {
             return;
         }
@@ -1223,6 +1314,7 @@ export class ViewTabsController {
         const tokenMetricsParitySection = this.renderTokenMetricsParitySection();
         const perfSnapshotSection = this.renderPerformanceSnapshotSection();
         const ndjsonSnapshotSection = this.renderNdjsonSnapshotSection();
+        const builtinSelfCheckSection = this.renderBuiltinSelfCheckSection();
         const producerSummarySection = producerDiagSummary
             ? h(
                   "section",
@@ -1282,6 +1374,7 @@ export class ViewTabsController {
             ...(sensitivityParitySection ? [sensitivityParitySection] : []),
             ...(tokenMetricsParitySection ? [tokenMetricsParitySection] : []),
             ...(ndjsonSnapshotSection ? [ndjsonSnapshotSection] : []),
+            builtinSelfCheckSection,
         );
         this.diagRevision = this.diag.revision;
         if (focused) {

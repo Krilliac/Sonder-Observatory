@@ -323,6 +323,11 @@ const FUSED_Q4_FALLBACK_REASONS: ReadonlySet<string> = new Set([
     "missing_avx2_fma_f16c",
     "unsupported_model_layout",
 ]);
+const FUSED_Q4_DOWN_ENCODINGS: ReadonlySet<string> = new Set([
+    "native",
+    "already_had32_rotated",
+    "b5_had32",
+]);
 const RECEIPT_DIGEST_KEYS: ReadonlySet<string> = new Set([
     "lex_receipt_sha256",
     "cplm_lex_receipt_sha256",
@@ -548,6 +553,16 @@ function inspectEventSensitivity(
                 if (
                     parentKey !== "fused_q4_cpu_moe_swiglu" ||
                     !FUSED_Q4_FALLBACK_REASONS.has(str.trim().toLowerCase()) ||
+                    !isSafeStructuralStringValue(str)
+                ) {
+                    unrecognizedText = true;
+                }
+                return;
+            }
+            if (k === "down_encoding") {
+                if (
+                    parentKey !== "fused_q4_cpu_moe_swiglu" ||
+                    !FUSED_Q4_DOWN_ENCODINGS.has(str) ||
                     !isSafeStructuralStringValue(str)
                 ) {
                     unrecognizedText = true;

@@ -1335,6 +1335,10 @@ export class LiveConnectionManager {
             if (poll.expiryTimer) {
                 clearTimeout(poll.expiryTimer);
             }
+            const snapshotMaxAgeMs =
+                this.options.discoveryTimeoutMs === undefined || this.options.discoveryTimeoutMs === HEALTH_TIMEOUT_MS
+                    ? HEALTH_SNAPSHOT_MAX_AGE_MS
+                    : healthSnapshotMaxAgeMs(this.options.discoveryTimeoutMs);
             poll.expiryTimer = setTimeout(() => {
                 poll.expiryTimer = null;
                 if (!this.isOwnedActive(entry) || entry.healthPoll !== poll) {
@@ -1344,7 +1348,7 @@ export class LiveConnectionManager {
                     entry.connection.healthFresh = false;
                     this.notify();
                 }
-            }, healthSnapshotMaxAgeMs(this.options.discoveryTimeoutMs));
+            }, snapshotMaxAgeMs);
             (poll.expiryTimer as { unref?: () => void }).unref?.();
             if (repoll) {
                 void this.pollHealth(entry);

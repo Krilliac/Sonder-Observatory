@@ -723,7 +723,19 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
                     : fused.requested === false
                       ? "disabled"
                       : "not executed";
-            pushRow(`${prefix}fused Q4`, state);
+            const parts: string[] = [state];
+            if (fused.executedCount !== undefined && fused.executedCount !== null) {
+                parts.push(`${fused.executedCount} calls`);
+            }
+            if (fused.residentBytes !== undefined && fused.residentBytes !== null) {
+                parts.push(fmtBytes(fused.residentBytes));
+            }
+            if (fused.downEncoding !== undefined && fused.downEncoding !== null) {
+                parts.push(fused.downEncoding);
+            } else if (fused.downHad32 === true) {
+                parts.push("had32");
+            }
+            pushRow(`${prefix}fused Q4`, parts.join(" · "));
         }
         const fusedQ8 = d.fusedQ8LmHead;
         if (fusedQ8) {
@@ -851,6 +863,12 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
             }
             if (cplm.q8ProjectionBytes !== null && cplm.q8ProjectionBytes !== undefined) {
                 pushRow(`${prefix}CPLM Q8 proj`, fmtBytes(cplm.q8ProjectionBytes));
+            }
+            if (cplm.maxPointerKeyBytes !== null && cplm.maxPointerKeyBytes !== undefined) {
+                pushRow(`${prefix}CPLM ptr keys`, fmtBytes(cplm.maxPointerKeyBytes));
+            }
+            if (cplm.residentPayloadBytes !== null && cplm.residentPayloadBytes !== undefined) {
+                pushRow(`${prefix}CPLM lex CSR`, fmtBytes(cplm.residentPayloadBytes));
             }
         }
         const hasTree2Lazy =

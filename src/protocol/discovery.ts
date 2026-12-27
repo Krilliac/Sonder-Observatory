@@ -198,30 +198,32 @@ function checkResume(value: unknown, issues: ValidationIssue[]): void {
             issues.push({ path, message: "must be an integer >= 0 or null" });
         }
     }
-    if (!("streams" in value)) {
-        return;
-    }
-    const streams = value.streams;
-    if (!isPlainObject(streams)) {
-        issues.push({ path: "resume.streams", message: "must be an object" });
-        return;
-    }
-    for (const [name, window] of Object.entries(streams)) {
-        const base = `resume.streams.${name}`;
-        if (!isPlainObject(window)) {
-            issues.push({ path: base, message: "must be an object" });
+    for (const optKey of RESUME_OPTIONAL_FIELDS) {
+        if (optKey !== "streams" || !Object.hasOwn(value, optKey)) {
             continue;
         }
-        for (const key of RESUME_STREAM_FIELDS) {
-            const path = `${base}.${key}`;
-            if (!(key in window)) {
-                issues.push({ path, message: "is required" });
-            } else if (key === "oldest_sequence") {
-                if (window[key] !== null && !isNonNegativeInteger(window[key])) {
-                    issues.push({ path, message: "must be an integer >= 0 or null" });
+        const streams = value.streams;
+        if (!isPlainObject(streams)) {
+            issues.push({ path: "resume.streams", message: "must be an object" });
+            continue;
+        }
+        for (const [name, window] of Object.entries(streams)) {
+            const base = `resume.streams.${name}`;
+            if (!isPlainObject(window)) {
+                issues.push({ path: base, message: "must be an object" });
+                continue;
+            }
+            for (const key of RESUME_STREAM_FIELDS) {
+                const path = `${base}.${key}`;
+                if (!(key in window)) {
+                    issues.push({ path, message: "is required" });
+                } else if (key === "oldest_sequence") {
+                    if (window[key] !== null && !isNonNegativeInteger(window[key])) {
+                        issues.push({ path, message: "must be an integer >= 0 or null" });
+                    }
+                } else if (!isNonNegativeInteger(window[key])) {
+                    issues.push({ path, message: "must be an integer >= 0" });
                 }
-            } else if (!isNonNegativeInteger(window[key])) {
-                issues.push({ path, message: "must be an integer >= 0" });
             }
         }
     }
@@ -330,17 +332,28 @@ export function validateDiscovery(value: unknown): ValidationIssue[] {
     if ("clock" in value) {
         checkClock(value.clock, issues);
     }
-    if ("sampling_level" in value && !(SAMPLING_LEVELS as readonly unknown[]).includes(value.sampling_level)) {
-        issues.push({ path: "sampling_level", message: `must be one of ${SAMPLING_LEVELS.join(", ")}` });
-    }
-    if ("text_capture" in value && typeof value.text_capture !== "string") {
-        issues.push({ path: "text_capture", message: "must be a string" });
-    }
-    if ("links" in value) {
-        checkStringMap(value.links, "links", issues);
-    }
-    if ("vocabularies" in value) {
-        checkVocabularies(value.vocabularies, issues);
+    for (const optKey of DISCOVERY_OPTIONAL_FIELDS) {
+        if (!Object.hasOwn(value, optKey)) {
+            continue;
+        }
+        switch (optKey) {
+            case "sampling_level":
+                if (!(SAMPLING_LEVELS as readonly unknown[]).includes(value.sampling_level)) {
+                    issues.push({ path: "sampling_level", message: `must be one of ${SAMPLING_LEVELS.join(", ")}` });
+                }
+                break;
+            case "text_capture":
+                if (typeof value.text_capture !== "string") {
+                    issues.push({ path: "text_capture", message: "must be a string" });
+                }
+                break;
+            case "links":
+                checkStringMap(value.links, "links", issues);
+                break;
+            case "vocabularies":
+                checkVocabularies(value.vocabularies, issues);
+                break;
+        }
     }
     return issues;
 }

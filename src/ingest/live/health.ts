@@ -166,6 +166,10 @@ export interface HealthCplmDiagnostics {
     tree2LazySha256?: string | null;
     /** Optional SI Wave-15T CPLM Q8 projection byte footprint (`cplm.q8_projection_bytes`). */
     q8ProjectionBytes?: number | null;
+    /** Optional SI Wave-15W CPLM pointer key table byte cap (`cplm.max_pointer_key_bytes`). */
+    maxPointerKeyBytes?: number | null;
+    /** Optional SI Wave-15W CPLM resident payload byte footprint (`cplm.resident_payload_bytes`). */
+    residentPayloadBytes?: number | null;
 }
 
 export interface HealthMoeTopExpert {
@@ -288,6 +292,14 @@ export interface HealthFusedQ4CpuMoeDiagnostics {
     effective: boolean | null;
     executed: boolean | null;
     fallbackReason: string | null;
+    /** Optional SI Wave-15W uint64 invocation counter (`fused_q4_cpu_moe_swiglu.executed` when numeric). */
+    executedCount?: number | null;
+    /** Optional SI Wave-15W resident byte footprint (`fused_q4_cpu_moe_swiglu.resident_bytes`). */
+    residentBytes?: number | null;
+    /** Optional SI Wave-15W down-projection Hadamard-32 flag (`fused_q4_cpu_moe_swiglu.down_had32`). */
+    downHad32?: boolean | null;
+    /** Optional SI Wave-15W closed-allowlist down-projection encoding (`fused_q4_cpu_moe_swiglu.down_encoding`). */
+    downEncoding?: "native" | "already_had32_rotated" | "b5_had32" | null;
 }
 
 /** Bounded nonnegative RAM/VRAM byte footprint reported under `models[].footprint` (Wave-25 Seam 5). */
@@ -962,6 +974,8 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
         const rawTree2LazySha = ownProp(rawCplm, "tree2_lazy_sha256");
         const tree2LazySha256 = isLowerSha256Hex(rawTree2LazySha) ? rawTree2LazySha : null;
         const q8ProjectionBytes = nonNegInt(ownProp(rawCplm, "q8_projection_bytes"));
+        const maxPointerKeyBytes = nonNegInt(ownProp(rawCplm, "max_pointer_key_bytes"));
+        const residentPayloadBytes = nonNegInt(ownProp(rawCplm, "resident_payload_bytes"));
         if (
             lexReceiptSha256 !== null ||
             totalTouchedVocab !== null ||
@@ -979,7 +993,9 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
             tree2LazyActive !== null ||
             tree2LazySchema !== null ||
             tree2LazySha256 !== null ||
-            q8ProjectionBytes !== null
+            q8ProjectionBytes !== null ||
+            maxPointerKeyBytes !== null ||
+            residentPayloadBytes !== null
         ) {
             diagnostics.cplm = {
                 lexReceiptSha256,
@@ -999,6 +1015,8 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
                 ...(tree2LazySchema !== null ? { tree2LazySchema } : {}),
                 ...(tree2LazySha256 !== null ? { tree2LazySha256 } : {}),
                 ...(q8ProjectionBytes !== null ? { q8ProjectionBytes } : {}),
+                ...(maxPointerKeyBytes !== null ? { maxPointerKeyBytes } : {}),
+                ...(residentPayloadBytes !== null ? { residentPayloadBytes } : {}),
             };
             hasAny = true;
         }
@@ -1107,11 +1125,32 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
     const rawFused = ownProp(raw, "fused_q4_cpu_moe_swiglu");
     if (isObject(rawFused)) {
         const fused = rawFused;
+        const rawExec = ownProp(fused, "executed");
+        let executed: boolean | null = null;
+        let executedCount: number | null = null;
+        if (typeof rawExec === "boolean") {
+            executed = rawExec;
+        } else {
+            const execInt = nonNegInt(rawExec);
+            if (execInt !== null) {
+                executed = execInt > 0;
+                executedCount = execInt;
+            }
+        }
+        const residentBytes = nonNegInt(ownProp(fused, "resident_bytes"));
+        const downHad32 = optBool(ownProp(fused, "down_had32"));
+        const rawEnc = ownProp(fused, "down_encoding");
+        const downEncoding =
+            rawEnc === "native" || rawEnc === "already_had32_rotated" || rawEnc === "b5_had32" ? rawEnc : null;
         diagnostics.fusedQ4CpuMoeSwiglu = {
             requested: optBool(ownProp(fused, "requested")),
             effective: optBool(ownProp(fused, "effective")),
-            executed: optBool(ownProp(fused, "executed")),
+            executed,
             fallbackReason: boundedText(ownProp(fused, "fallback_reason")),
+            ...(executedCount !== null ? { executedCount } : {}),
+            ...(residentBytes !== null ? { residentBytes } : {}),
+            ...(downHad32 !== null ? { downHad32 } : {}),
+            ...(downEncoding !== null ? { downEncoding } : {}),
         };
         hasAny = true;
     }

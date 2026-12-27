@@ -718,14 +718,14 @@ export class LiveController {
                     const diagKey = d
                         ? [
                               d.fusedQ4CpuMoeSwiglu
-                                  ? `f:${d.fusedQ4CpuMoeSwiglu.requested}/${d.fusedQ4CpuMoeSwiglu.effective}/${d.fusedQ4CpuMoeSwiglu.executed}/${d.fusedQ4CpuMoeSwiglu.fallbackReason ?? ""}`
+                                  ? `f:${d.fusedQ4CpuMoeSwiglu.requested}/${d.fusedQ4CpuMoeSwiglu.effective}/${d.fusedQ4CpuMoeSwiglu.executed}/${d.fusedQ4CpuMoeSwiglu.fallbackReason ?? ""}/${d.fusedQ4CpuMoeSwiglu.executedCount ?? ""}/${d.fusedQ4CpuMoeSwiglu.residentBytes ?? ""}/${d.fusedQ4CpuMoeSwiglu.downHad32 ?? ""}/${d.fusedQ4CpuMoeSwiglu.downEncoding ?? ""}`
                                   : "",
                               d.swaRollback ? `s:${d.swaRollback.rollbackChecks ?? ""}/${d.swaRollback.rollbackRejections ?? ""}` : "",
                               d.batchPlanner
                                   ? `p:${d.batchPlanner.plannedSteps ?? ""}/${d.batchPlanner.floorBoundSteps ?? ""}/${d.batchPlanner.retrySteps ?? ""}/${d.batchPlanner.abortedPlans ?? ""}/${d.batchPlanner.estimatorTotalSamples ?? ""}/${d.batchPlanner.estimatorDecodeSamples ?? ""}/${d.batchPlanner.estimatorMixedSamples ?? ""}/${d.batchPlanner.estimatorLastObservedMs ?? ""}`
                                   : "",
                               d.cplm
-                                  ? `c:${d.cplm.totalTouchedVocab ?? ""}/${d.cplm.maxTouchedVocab ?? ""}/${d.cplm.lastTouchedVocab ?? ""}/${d.cplm.lexReceiptSha256 ?? ""}/${d.cplm.richgateActive ?? ""}/${d.cplm.richgateSchema ?? ""}/${d.cplm.richgateSha256 ?? ""}`
+                                  ? `c:${d.cplm.totalTouchedVocab ?? ""}/${d.cplm.maxTouchedVocab ?? ""}/${d.cplm.lastTouchedVocab ?? ""}/${d.cplm.lexReceiptSha256 ?? ""}/${d.cplm.richgateActive ?? ""}/${d.cplm.richgateSchema ?? ""}/${d.cplm.richgateSha256 ?? ""}/${d.cplm.q8ProjectionBytes ?? ""}/${d.cplm.maxPointerKeyBytes ?? ""}/${d.cplm.residentPayloadBytes ?? ""}`
                                   : "",
                               d.moeRoutingTelemetry
                                   ? `m:${d.moeRoutingTelemetry.offloadActive}/${d.moeRoutingTelemetry.totalRoutes ?? ""}/${d.moeRoutingTelemetry.hitRate ?? ""}/${d.moeRoutingTelemetry.transferCount ?? ""}/${d.moeRoutingTelemetry.transferBytes ?? ""}/${d.moeRoutingTelemetry.transferWaitMs ?? ""}/${d.moeRoutingTelemetry.truncated ?? ""}/${d.moeRoutingTelemetry.omittedLayers ?? ""}/${d.moeRoutingTelemetry.omittedExperts ?? ""}`
