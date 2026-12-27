@@ -782,11 +782,11 @@ export class LiveController {
                             m.contextLength !== undefined ||
                             m.resident !== undefined ||
                             m.promptInjectedToolsReady !== undefined ||
-                            m.toolCallingPosture !== undefined,
+                            m.toolCallingPosture != null,
                     )
                     .map(
                         (m) =>
-                            `${m.id}:${m.resident ?? ""}/${m.contextLength ?? ""}/${m.configuredCtx ?? ""}/${m.fittedCtx ?? ""}/${m.promptInjectedToolsReady ?? ""}/${m.toolCallingPosture ? `${m.toolCallingPosture.mode}:${m.toolCallingPosture.structuredGrammar ?? ""}` : ""}`,
+                            `${m.id}:${m.resident ?? ""}/${m.contextLength ?? ""}/${m.configuredCtx ?? ""}/${m.fittedCtx ?? ""}/${m.promptInjectedToolsReady ?? ""}/${m.toolCallingPosture != null ? `${m.toolCallingPosture.mode}:${m.toolCallingPosture.nativeTools ?? ""}/${m.toolCallingPosture.backendNativeTools ?? ""}/${m.toolCallingPosture.serverPromptInjectedTools ?? ""}/${m.toolCallingPosture.structuredGrammar ?? ""}` : ""}`,
                     )
                     .join(",");
                 return [

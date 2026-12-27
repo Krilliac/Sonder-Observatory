@@ -30,6 +30,7 @@ import { LiveIngestClient, type LiveIngestStatus } from "./client";
 import { DEFAULT_DISCOVERY_TIMEOUT_MS, classifyProducerUrl, corsHint, fetchDiscovery, selectStream } from "./discovery";
 import { isLoopbackHost, resolveEndpoint, type TransportPreference } from "./endpoint";
 import {
+    cloneToolCallingPosture,
     fetchProducerHealth,
     fetchProducerModels,
     fetchProducerNode,
@@ -513,14 +514,7 @@ function cloneModelSummary(m: HealthModelSummary): HealthModelSummary {
         ...(m.configuredCtx !== undefined ? { configuredCtx: m.configuredCtx } : {}),
         ...(m.fittedCtx !== undefined ? { fittedCtx: m.fittedCtx } : {}),
         ...(m.promptInjectedToolsReady !== undefined ? { promptInjectedToolsReady: m.promptInjectedToolsReady } : {}),
-        ...(m.toolCallingPosture != null
-            ? {
-                  toolCallingPosture: {
-                      mode: m.toolCallingPosture.mode,
-                      structuredGrammar: m.toolCallingPosture.structuredGrammar,
-                  },
-              }
-            : {}),
+        ...(m.toolCallingPosture != null ? { toolCallingPosture: cloneToolCallingPosture(m.toolCallingPosture) } : {}),
     };
 }
 

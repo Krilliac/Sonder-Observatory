@@ -312,9 +312,12 @@ export interface HealthModelFootprint {
 export const TOOL_CALLING_POSTURE_MODES = ["backend_native", "server_prompt_injected"] as const;
 export type ToolCallingPostureMode = (typeof TOOL_CALLING_POSTURE_MODES)[number];
 
-/** Bounded tool-calling posture summary reported under `sonder.tool_calling_posture`. */
+/** Bounded 5-key tool-calling posture summary reported under `sonder.tool_calling_posture`. */
 export interface HealthModelToolCallingPosture {
     mode: ToolCallingPostureMode;
+    nativeTools?: boolean;
+    backendNativeTools?: boolean;
+    serverPromptInjectedTools?: boolean;
     structuredGrammar: boolean | null;
 }
 
@@ -352,7 +355,7 @@ export interface HealthW2RepackDiagnostics {
     lastElapsedUs: number;
 }
 
-/** Closed read-only snapshot from SI `concurrent_spec_cost_gate` diagnostics (Wave-16A). */
+/** Read-only snapshot from SI `concurrent_spec_cost_gate` diagnostics (7 known keys validated; additive keys tolerated). */
 export interface HealthConcurrentSpecCostGateDiagnostics {
     plainMsPerTokEma: number;
     specMsPerTokEma: number;
@@ -726,7 +729,11 @@ export function parseSuffixCostDiagnostics(value: unknown): HealthSuffixCostDiag
     };
 }
 
-/** Parses closed 7-key `concurrent_spec_cost_gate` snapshot from SI backend runtime diagnostics. */
+/**
+ * Parses `concurrent_spec_cost_gate` snapshot from SI backend runtime diagnostics.
+ * Strictly validates all 7 known keys via `ownProp` (`Object.hasOwn`) while
+ * tolerating unknown future additive keys on the object.
+ */
 export function parseConcurrentSpecCostGateDiagnostics(value: unknown): HealthConcurrentSpecCostGateDiagnostics | null {
     if (!isObject(value)) {
         return null;
@@ -1315,6 +1322,19 @@ function parseBackends(value: unknown): HealthBackend[] {
 
 const TOOL_CALLING_POSTURE_MODE_SET: ReadonlySet<string> = new Set(TOOL_CALLING_POSTURE_MODES);
 
+/** Deep-clones a `HealthModelToolCallingPosture`, omitting undefined or non-boolean optional flags. */
+export function cloneToolCallingPosture(posture: HealthModelToolCallingPosture): HealthModelToolCallingPosture {
+    return {
+        mode: posture.mode,
+        ...(typeof posture.nativeTools === "boolean" ? { nativeTools: posture.nativeTools } : {}),
+        ...(typeof posture.backendNativeTools === "boolean" ? { backendNativeTools: posture.backendNativeTools } : {}),
+        ...(typeof posture.serverPromptInjectedTools === "boolean"
+            ? { serverPromptInjectedTools: posture.serverPromptInjectedTools }
+            : {}),
+        structuredGrammar: typeof posture.structuredGrammar === "boolean" ? posture.structuredGrammar : null,
+    };
+}
+
 function parseToolCallingPosture(value: unknown): HealthModelToolCallingPosture | null {
     if (!isObject(value)) {
         return null;
@@ -1323,8 +1343,14 @@ function parseToolCallingPosture(value: unknown): HealthModelToolCallingPosture 
     if (typeof rawMode !== "string" || !TOOL_CALLING_POSTURE_MODE_SET.has(rawMode)) {
         return null;
     }
+    const nativeTools = optBool(ownProp(value, "native_tools"));
+    const backendNativeTools = optBool(ownProp(value, "backend_native_tools"));
+    const serverPromptInjectedTools = optBool(ownProp(value, "server_prompt_injected_tools"));
     return {
         mode: rawMode as ToolCallingPostureMode,
+        ...(nativeTools !== null ? { nativeTools } : {}),
+        ...(backendNativeTools !== null ? { backendNativeTools } : {}),
+        ...(serverPromptInjectedTools !== null ? { serverPromptInjectedTools } : {}),
         structuredGrammar: optBool(ownProp(value, "structured_grammar")),
     };
 }
@@ -1430,14 +1456,7 @@ function copyModelSummary(m: HealthModelSummary): HealthModelSummary {
         ...(m.configuredCtx !== undefined ? { configuredCtx: m.configuredCtx } : {}),
         ...(m.fittedCtx !== undefined ? { fittedCtx: m.fittedCtx } : {}),
         ...(m.promptInjectedToolsReady !== undefined ? { promptInjectedToolsReady: m.promptInjectedToolsReady } : {}),
-        ...(m.toolCallingPosture != null
-            ? {
-                  toolCallingPosture: {
-                      mode: m.toolCallingPosture.mode,
-                      structuredGrammar: m.toolCallingPosture.structuredGrammar,
-                  },
-              }
-            : {}),
+        ...(m.toolCallingPosture != null ? { toolCallingPosture: cloneToolCallingPosture(m.toolCallingPosture) } : {}),
     };
 }
 
@@ -1495,11 +1514,8 @@ export function mergeModelsCatalog(
             merged.promptInjectedToolsReady = promptInjectedToolsReady;
         }
         const toolCallingPosture = cat.toolCallingPosture ?? base.toolCallingPosture;
-        if (toolCallingPosture !== undefined) {
-            merged.toolCallingPosture = {
-                mode: toolCallingPosture.mode,
-                structuredGrammar: toolCallingPosture.structuredGrammar,
-            };
+        if (toolCallingPosture != null) {
+            merged.toolCallingPosture = cloneToolCallingPosture(toolCallingPosture);
         }
         out.push(merged);
     }

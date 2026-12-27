@@ -19,6 +19,7 @@ import type {
     W2RepackPlanReceipt,
 } from "../ingest/live/diagnosticsSchemas";
 import {
+    cloneToolCallingPosture,
     positiveCtxInt,
     type HealthGpuDevice,
     type HealthModelToolCallingPosture,
@@ -125,6 +126,8 @@ export interface ProducerCardModel {
     backendDiagnosticTreeDraft?: (HealthTreeDraftVerifyDiagnostics | null)[];
     /** Optional per-row `prefix_coalescer` payloads aligned 1:1 with `backendDiagnostics` (prevents cross-backend pill mixing). */
     backendDiagnosticPrefixCoalescer?: (HealthPrefixCoalescerDiagnostics | null)[];
+    /** Optional displayed model tool-calling posture entries for 5-key flag pills & tooltips. */
+    modelToolPostures?: { id: string; posture: HealthModelToolCallingPosture }[];
     /** Optional structured KV-hint (`DFT`/`MTP`) inspect receipt for rich operator badges. */
     kvHintInspect?: KvHintInspectReceipt | null;
     /** Optional structured W2 tier-plan receipt for execution-tier and isolation badges. */
@@ -572,14 +575,28 @@ function formatPrefixCoalescerSummary(pc: HealthPrefixCoalescerDiagnostics): str
     return base;
 }
 
+interface ModelToolPostureDisplay {
+    id: string;
+    posture: HealthModelToolCallingPosture;
+}
+
 interface CollectedBackendDiagnostics {
     rows: [string, string][];
     fusedQ8ByRow: (HealthFusedQ8LmHeadDiagnostics | null)[];
     treeDraftByRow: (HealthTreeDraftVerifyDiagnostics | null)[];
     prefixCoalescerByRow: (HealthPrefixCoalescerDiagnostics | null)[];
+    modelToolPostures: ModelToolPostureDisplay[];
     hasFusedQ8Row: boolean;
     hasTreeDraftRow: boolean;
     hasPrefixCoalescerRow: boolean;
+}
+
+function fmtMsPerTok(n: number): string | null {
+    if (!Number.isFinite(n) || n < 0 || n >= 1e305) {
+        return null;
+    }
+    const rounded = Math.round(n * 100) / 100;
+    return Number.isFinite(rounded) ? String(rounded) : null;
 }
 
 function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagnostics | undefined {
@@ -587,6 +604,7 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
     const fusedQ8ByRow: (HealthFusedQ8LmHeadDiagnostics | null)[] = [];
     const treeDraftByRow: (HealthTreeDraftVerifyDiagnostics | null)[] = [];
     const prefixCoalescerByRow: (HealthPrefixCoalescerDiagnostics | null)[] = [];
+    const modelToolPostures: ModelToolPostureDisplay[] = [];
     let hasFusedQ8Row = false;
     let hasTreeDraftRow = false;
     let hasPrefixCoalescerRow = false;
@@ -697,6 +715,7 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
                   fusedQ8ByRow,
                   treeDraftByRow,
                   prefixCoalescerByRow,
+                  modelToolPostures,
                   hasFusedQ8Row,
                   hasTreeDraftRow,
                   hasPrefixCoalescerRow,
@@ -973,10 +992,16 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
         if (suffix) {
             const parts: string[] = [];
             if (suffix.baselineSamples > 0 && suffix.baselineMsPerTok !== null) {
-                parts.push(`base ${Math.round(suffix.baselineMsPerTok * 100) / 100}ms/tok`);
+                const baseMs = fmtMsPerTok(suffix.baselineMsPerTok);
+                if (baseMs !== null) {
+                    parts.push(`base ${baseMs}ms/tok`);
+                }
             }
             if (suffix.suffixSamples > 0 && suffix.suffixMsPerTok !== null) {
-                parts.push(`suffix ${Math.round(suffix.suffixMsPerTok * 100) / 100}ms/tok`);
+                const suffixMs = fmtMsPerTok(suffix.suffixMsPerTok);
+                if (suffixMs !== null) {
+                    parts.push(`suffix ${suffixMs}ms/tok`);
+                }
             }
             if (suffix.regressionCount > 0) {
                 parts.push(`${suffix.regressionCount} regress`);
@@ -990,12 +1015,18 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
         }
         const specGate = d.concurrentSpecCostGate;
         if (specGate) {
-            const fmtMs = (n: number): string => String(Math.round(n * 100) / 100);
+            const plainMs = fmtMsPerTok(specGate.plainMsPerTokEma);
+            const specMs = fmtMsPerTok(specGate.specMsPerTokEma);
+            const tripsLabel = specGate.regressionTrips === 1 ? "1 trip" : `${specGate.regressionTrips} trips`;
             const parts: string[] = [
                 specGate.regressed ? "regressed" : "ok",
-                `plain ${fmtMs(specGate.plainMsPerTokEma)}ms/tok (n=${specGate.plainSamples})`,
-                `spec ${fmtMs(specGate.specMsPerTokEma)}ms/tok (n=${specGate.specSamples})`,
-                `${specGate.regressionTrips} trips`,
+                plainMs !== null
+                    ? `plain ${plainMs}ms/tok (n=${specGate.plainSamples})`
+                    : `plain n/a (n=${specGate.plainSamples})`,
+                specMs !== null
+                    ? `spec ${specMs}ms/tok (n=${specGate.specSamples})`
+                    : `spec n/a (n=${specGate.specSamples})`,
+                tripsLabel,
                 `cooldown ${specGate.cooldownRemaining}`,
             ];
             pushRow(`${prefix}spec cost gate`, parts.join(" · "));
@@ -1151,6 +1182,12 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
                           ? " (no grammar)"
                           : "";
                 parts.push(`tools: ${m.toolCallingPosture.mode}${grammarSuffix}`);
+                if (modelContexts.length < 3) {
+                    modelToolPostures.push({
+                        id: m.id,
+                        posture: cloneToolCallingPosture(m.toolCallingPosture),
+                    });
+                }
             } else if (m.promptInjectedToolsReady === true) {
                 parts.push("prompt-tools ready");
             }
@@ -1333,10 +1370,7 @@ export function buildProducerDiagnosticsSummary(
         let toolCallingPosture: HealthModelToolCallingPosture | undefined;
         for (const m of conn.health?.models ?? []) {
             if (m.toolCallingPosture != null) {
-                toolCallingPosture = {
-                    mode: m.toolCallingPosture.mode,
-                    structuredGrammar: m.toolCallingPosture.structuredGrammar,
-                };
+                toolCallingPosture = cloneToolCallingPosture(m.toolCallingPosture);
                 break;
             }
         }
@@ -1450,6 +1484,8 @@ export function producerCardModel(c: ProducerConnection, closed = false): Produc
     const backendDiagnosticFusedQ8 = collected?.hasFusedQ8Row ? collected.fusedQ8ByRow : undefined;
     const backendDiagnosticTreeDraft = collected?.hasTreeDraftRow ? collected.treeDraftByRow : undefined;
     const backendDiagnosticPrefixCoalescer = collected?.hasPrefixCoalescerRow ? collected.prefixCoalescerByRow : undefined;
+    const modelToolPostures =
+        collected && collected.modelToolPostures.length > 0 ? collected.modelToolPostures : undefined;
     const kvHintInspect = producerKvHintInspect(c);
     const w2TierPlan = producerW2TierPlan(c);
     const fusedQ8LmHead = producerFusedQ8LmHead(c);
@@ -1489,6 +1525,7 @@ export function producerCardModel(c: ProducerConnection, closed = false): Produc
         ...(backendDiagnosticFusedQ8 ? { backendDiagnosticFusedQ8 } : {}),
         ...(backendDiagnosticTreeDraft ? { backendDiagnosticTreeDraft } : {}),
         ...(backendDiagnosticPrefixCoalescer ? { backendDiagnosticPrefixCoalescer } : {}),
+        ...(modelToolPostures ? { modelToolPostures } : {}),
         ...(kvHintInspect ? { kvHintInspect } : {}),
         ...(w2TierPlan ? { w2TierPlan } : {}),
         ...(fusedQ8LmHead ? { fusedQ8LmHead } : {}),
@@ -1846,6 +1883,7 @@ export class ProducersPanel {
             m.backendDiagnosticFusedQ8,
             m.backendDiagnosticTreeDraft,
             m.backendDiagnosticPrefixCoalescer,
+            m.modelToolPostures,
         );
         for (const [name, value] of m.counters) {
             let dd = p.counterValues.get(name);
@@ -1878,6 +1916,7 @@ export class ProducersPanel {
         fusedQ8ByRow?: readonly (HealthFusedQ8LmHeadDiagnostics | null)[],
         treeDraftByRow?: readonly (HealthTreeDraftVerifyDiagnostics | null)[],
         prefixCoalescerByRow?: readonly (HealthPrefixCoalescerDiagnostics | null)[],
+        modelToolPostures?: readonly ModelToolPostureDisplay[],
     ): void {
         if (!rows || rows.length === 0) {
             p.diagBox.hidden = true;
@@ -1900,6 +1939,7 @@ export class ProducersPanel {
                 const isFusedQ8 = label === "fused Q8 head" || label.endsWith(" fused Q8 head");
                 const isTreeDraftVerify = label === "tree_draft_verify" || label.endsWith(" tree_draft_verify");
                 const isPrefixCoalescer = label === "prefix_coalescer" || label.endsWith(" prefix_coalescer");
+                const isModelContext = label === "model context";
                 const rowFusedQ8 = isFusedQ8
                     ? fusedQ8ByRow !== undefined
                         ? (fusedQ8ByRow[rowIdx] ?? null)
@@ -1956,15 +1996,89 @@ export class ProducersPanel {
                 );
                 const hasTreeDraftPills = Boolean(isTreeDraftVerify && rowTreeDraft);
                 const hasPrefixCoalescerPills = Boolean(isPrefixCoalescer && rowPrefixCoalescer);
+                const hasModelPostureFlags = Boolean(
+                    isModelContext &&
+                        modelToolPostures &&
+                        modelToolPostures.some(
+                            (entry) =>
+                                typeof entry.posture.nativeTools === "boolean" ||
+                                typeof entry.posture.backendNativeTools === "boolean" ||
+                                typeof entry.posture.serverPromptInjectedTools === "boolean",
+                        ),
+                );
                 const dd = h("dd", {
                     class:
-                        isKvHintInspect || isW2TierPlan || hasFusedPerPath || hasTreeDraftPills || hasPrefixCoalescerPills
+                        isKvHintInspect ||
+                        isW2TierPlan ||
+                        hasFusedPerPath ||
+                        hasTreeDraftPills ||
+                        hasPrefixCoalescerPills ||
+                        hasModelPostureFlags
                             ? "mono producer-diag-value producer-diag-structured"
                             : "mono producer-diag-value",
                     "data-diag": label,
                     ...(testId ? { "data-testid": testId } : {}),
                     text: value,
                 });
+                if (isModelContext && modelToolPostures && modelToolPostures.length > 0) {
+                    const tooltipLines = modelToolPostures.map((entry) => {
+                        const p = entry.posture;
+                        const kv: string[] = [`mode=${p.mode}`];
+                        if (typeof p.nativeTools === "boolean") {
+                            kv.push(`native_tools=${p.nativeTools}`);
+                        }
+                        if (typeof p.backendNativeTools === "boolean") {
+                            kv.push(`backend_native_tools=${p.backendNativeTools}`);
+                        }
+                        if (typeof p.serverPromptInjectedTools === "boolean") {
+                            kv.push(`server_prompt_injected_tools=${p.serverPromptInjectedTools}`);
+                        }
+                        if (typeof p.structuredGrammar === "boolean") {
+                            kv.push(`structured_grammar=${p.structuredGrammar}`);
+                        }
+                        return `${entry.id}: ${kv.join(", ")}`;
+                    });
+                    dd.setAttribute("title", tooltipLines.join(" | "));
+                    if (hasModelPostureFlags) {
+                        const pillNodes: (HTMLElement | string)[] = [];
+                        const showModelPrefix = modelToolPostures.length > 1;
+                        for (const entry of modelToolPostures) {
+                            const p = entry.posture;
+                            const prefix = showModelPrefix ? `${entry.id} ` : "";
+                            const flags: readonly [string, string, boolean | undefined][] = [
+                                ["native_tools", "native", p.nativeTools],
+                                ["backend_native_tools", "backend_native", p.backendNativeTools],
+                                ["server_prompt_injected_tools", "prompt_injected", p.serverPromptInjectedTools],
+                            ];
+                            for (const [flagKey, flagLabel, flagVal] of flags) {
+                                if (typeof flagVal !== "boolean") {
+                                    continue;
+                                }
+                                if (pillNodes.length > 0) {
+                                    pillNodes.push(" ");
+                                }
+                                pillNodes.push(
+                                    h("span", {
+                                        class: "producer-hw-pill mono",
+                                        "data-testid": "producer-tool-posture-flag",
+                                        "data-model": entry.id,
+                                        "data-flag": flagKey,
+                                        "data-value": String(flagVal),
+                                        text: `${prefix}${flagLabel}=${flagVal ? "on" : "off"}`,
+                                    }),
+                                );
+                            }
+                        }
+                        dd.append(
+                            " ",
+                            h(
+                                "div",
+                                { class: "producer-diag-pills", "data-testid": "producer-tool-posture-flags" },
+                                ...pillNodes,
+                            ),
+                        );
+                    }
+                }
                 if (isFusedQ8 && rowFusedQ8 && rowFusedQ8.topkGumbelCalls !== undefined) {
                     const pillSuffix = fusedOrd === 0 ? "" : `-${fusedOrd + 1}`;
                     const pills = h(

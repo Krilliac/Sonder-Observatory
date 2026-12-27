@@ -348,13 +348,21 @@ describe("Wave-15Z: tool_calling_posture parsing, validation & mergeModelsCatalo
                 configuredCtx: 65_536,
                 fittedCtx: 65_536,
                 promptInjectedToolsReady: false,
-                toolCallingPosture: { mode: "backend_native", structuredGrammar: true },
+                toolCallingPosture: {
+                    mode: "backend_native",
+                    serverPromptInjectedTools: false,
+                    structuredGrammar: true,
+                },
             },
             {
                 id: "prompt-model",
                 backend: "llamacpp",
                 promptInjectedToolsReady: true,
-                toolCallingPosture: { mode: "server_prompt_injected", structuredGrammar: false },
+                toolCallingPosture: {
+                    mode: "server_prompt_injected",
+                    serverPromptInjectedTools: true,
+                    structuredGrammar: false,
+                },
             },
             {
                 id: "no-grammar-bool",
@@ -637,7 +645,11 @@ describe("Wave-15Z: LiveController stamp, ProducersPanel row, and diagnostics su
             id: "c-posture",
             fittedCtx: 84_992,
             configuredCtx: 100_096,
-            toolCallingPosture: { mode: "server_prompt_injected", structuredGrammar: true },
+            toolCallingPosture: {
+                mode: "server_prompt_injected",
+                serverPromptInjectedTools: true,
+                structuredGrammar: true,
+            },
         });
         // Deep-cloned summary entry.
         summary[0]!.toolCallingPosture!.mode = "backend_native";
@@ -646,6 +658,7 @@ describe("Wave-15Z: LiveController stamp, ProducersPanel row, and diagnostics su
         const appSummary = makeAppStub([conn]).producerDiagnosticsSummary();
         expect(appSummary[0]?.toolCallingPosture).toEqual({
             mode: "server_prompt_injected",
+            serverPromptInjectedTools: true,
             structuredGrammar: true,
         });
 
