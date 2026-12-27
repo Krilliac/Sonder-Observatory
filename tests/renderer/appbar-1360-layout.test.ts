@@ -480,11 +480,11 @@ describe("Task 1C: 1360px 2-producer app-bar single-row fit & Linux-font pill re
         expect(captureBadge.title).toBe(`text capture: ${store.capturePolicy}`);
 
         // Measure topbar fixed chrome at 1360px using wider Linux DejaVu Sans widths:
-        // Topbar padding-inline: 2 * --space-6 (16px) = 32px; column-gap in compact band: --space-3 (6px).
+        // Topbar padding-inline in compact band: 2 * --space-4 (8px) = 16px; column-gap: --space-2 (4px).
         const LINUX_BADGE_CHAR_PX = 7.6;
         const LINUX_BTN_CHAR_PX = 8.2;
         const PILL_PAD_BORDER = 26; // 2 * --space-5 (12px) + 2px border
-        const COMPACT_BTN_PAD_BORDER = 18; // 2 * --space-4 (8px) + 2px border
+        const COMPACT_BTN_PAD_BORDER = 14; // 2 * --space-3 (6px) + 2px border
 
         const brandWidth = 28; // brand SVG mark; h1 is .sr-only below 1600px
         const sourcesToggleWidth = Math.ceil("Sources".length * LINUX_BTN_CHAR_PX) + COMPACT_BTN_PAD_BORDER;
@@ -495,9 +495,12 @@ describe("Task 1C: 1360px 2-producer app-bar single-row fit & Linux-font pill re
             actionButtons.reduce((sum, btn) => sum + Math.ceil(btn.textContent.length * LINUX_BTN_CHAR_PX) + COMPACT_BTN_PAD_BORDER, 0) +
             Math.max(0, actionButtons.length - 1) * 4; // --space-2 (4px) gap in compact band
 
-        // Topbar has 4 visible flex children: brand, #sidebar-toggle, .badges, .actions -> 3 column gaps of 6px:
-        const topbarInnerWidth = 1360 - 32;
-        const badgesAvailableWidth = topbarInnerWidth - brandWidth - sourcesToggleWidth - actionsWidth - 3 * 6;
+        // Topbar has 4 visible flex children: brand, #sidebar-toggle, .badges, .actions -> 3 column gaps of 4px:
+        const topbarInnerWidth = 1360 - 16;
+        const badgesAvailableWidth = topbarInnerWidth - brandWidth - sourcesToggleWidth - actionsWidth - 3 * 4;
+
+        // DesktopIntegration.mountBadge() always appends #mode-badge ("browser" in web mode) with flex: none.
+        const modeBadgeText = "browser";
 
         const badgeItems: FlexItemSpec[] = [
             {
@@ -533,6 +536,14 @@ describe("Task 1C: 1360px 2-producer app-bar single-row fit & Linux-font pill re
                 basis: Math.ceil(visibleCompactText(captureBadge).length * LINUX_BADGE_CHAR_PX) + PILL_PAD_BORDER,
                 shrink: 1,
                 minWidth: 86,
+                maxWidth: Number.POSITIVE_INFINITY,
+                paddingAndBorder: PILL_PAD_BORDER,
+            },
+            {
+                id: "mode-badge",
+                basis: Math.ceil(modeBadgeText.length * LINUX_BADGE_CHAR_PX) + PILL_PAD_BORDER,
+                shrink: 0,
+                minWidth: 0,
                 maxWidth: Number.POSITIVE_INFINITY,
                 paddingAndBorder: PILL_PAD_BORDER,
             },

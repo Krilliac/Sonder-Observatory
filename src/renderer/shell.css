@@ -133,11 +133,12 @@
    Declared after base #shell .actions so gap: var(--space-2) (4 px) wins in cascade order. */
 @media (min-width: 1360px) and (max-width: 1599px) {
     #shell .topbar {
-        column-gap: var(--space-3);
+        padding-inline: var(--space-4);
+        column-gap: var(--space-2);
     }
 
     #shell #sidebar-toggle {
-        padding-inline: var(--space-4);
+        padding-inline: var(--space-3);
     }
 
     #shell .badges {
@@ -150,7 +151,7 @@
 
     #shell .actions button,
     #shell .actions .button-like {
-        padding-inline: var(--space-4);
+        padding-inline: var(--space-3);
     }
 
     #shell #capture-badge .badge-prefix,
