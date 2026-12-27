@@ -251,11 +251,23 @@ export interface HealthSpeculativeDistribution {
     finite: boolean;
 }
 
+/** Closed read-only snapshot from SI `w2_repack` diagnostics (Wave-15O). */
+export interface HealthW2RepackDiagnostics {
+    calls: number;
+    pq2Groups: number;
+    q4Groups: number;
+    groups: number;
+    hasSubgroupCounts: boolean;
+    ccd1Pinned: boolean;
+    lastElapsedUs: number;
+}
+
 export interface HealthBackendDiagnostics {
     cplm?: HealthCplmDiagnostics;
     batchPlanner?: HealthBatchPlannerDiagnostics;
     fusedQ4CpuMoeSwiglu?: HealthFusedQ4CpuMoeDiagnostics;
     fusedQ8LmHead?: HealthFusedQ8LmHeadDiagnostics;
+    w2Repack?: HealthW2RepackDiagnostics;
     swaRollback?: HealthSwaRollbackDiagnostics;
     moeRoutingTelemetry?: HealthMoeRoutingTelemetry;
     preemption?: HealthBackendPreemptionDiagnostics;
@@ -707,6 +719,102 @@ export function parseFusedQ8LmHeadDiagnostics(value: unknown): HealthFusedQ8LmHe
     return { enabled, calls, hits, fallbacks };
 }
 
+const W2_REPACK_ALLOWED_KEYS = new Set([
+    "calls",
+    "pq2_groups",
+    "q4_groups",
+    "groups",
+    "ccd1_pinned",
+    "last_elapsed_us",
+    "elapsed_us",
+]);
+
+/**
+ * Closed-key validator for `backends[].runtime.diagnostics.w2_repack`.
+ * Rejects unknown keys, negative/non-integer/unsafe floats, non-boolean
+ * `ccd1_pinned`, mismatched elapsed aliases, and inconsistent group totals.
+ */
+export function parseW2RepackDiagnostics(value: unknown): HealthW2RepackDiagnostics | undefined {
+    if (!isObject(value)) {
+        return undefined;
+    }
+    const keys = Object.keys(value);
+    for (const key of keys) {
+        if (!W2_REPACK_ALLOWED_KEYS.has(key)) {
+            return undefined;
+        }
+    }
+    if (!Object.hasOwn(value, "calls") || !Object.hasOwn(value, "ccd1_pinned")) {
+        return undefined;
+    }
+    const calls = nonNegInt(ownProp(value, "calls"));
+    const ccd1Pinned = optBool(ownProp(value, "ccd1_pinned"));
+    if (calls === null || ccd1Pinned === null) {
+        return undefined;
+    }
+    const hasLastElapsed = Object.hasOwn(value, "last_elapsed_us");
+    const hasElapsedAlias = Object.hasOwn(value, "elapsed_us");
+    if (!hasLastElapsed && !hasElapsedAlias) {
+        return undefined;
+    }
+    const lastElapsed = hasLastElapsed ? nonNegInt(ownProp(value, "last_elapsed_us")) : null;
+    const aliasElapsed = hasElapsedAlias ? nonNegInt(ownProp(value, "elapsed_us")) : null;
+    if ((hasLastElapsed && lastElapsed === null) || (hasElapsedAlias && aliasElapsed === null)) {
+        return undefined;
+    }
+    if (hasLastElapsed && hasElapsedAlias && lastElapsed !== aliasElapsed) {
+        return undefined;
+    }
+    const lastElapsedUs = (hasLastElapsed ? lastElapsed : aliasElapsed)!;
+
+    const hasPq2 = Object.hasOwn(value, "pq2_groups");
+    const hasQ4 = Object.hasOwn(value, "q4_groups");
+    const hasGroups = Object.hasOwn(value, "groups");
+    if (hasPq2 !== hasQ4) {
+        return undefined;
+    }
+    let pq2Groups = 0;
+    let q4Groups = 0;
+    let hasSubgroupCounts = false;
+    let groups: number;
+    if (hasPq2 && hasQ4) {
+        const pq2 = nonNegInt(ownProp(value, "pq2_groups"));
+        const q4 = nonNegInt(ownProp(value, "q4_groups"));
+        if (pq2 === null || q4 === null || !Number.isSafeInteger(pq2 + q4)) {
+            return undefined;
+        }
+        const sum = pq2 + q4;
+        if (hasGroups) {
+            const declared = nonNegInt(ownProp(value, "groups"));
+            if (declared === null || declared !== sum) {
+                return undefined;
+            }
+        }
+        pq2Groups = pq2;
+        q4Groups = q4;
+        hasSubgroupCounts = true;
+        groups = sum;
+    } else if (hasGroups) {
+        const declared = nonNegInt(ownProp(value, "groups"));
+        if (declared === null) {
+            return undefined;
+        }
+        groups = declared;
+    } else {
+        return undefined;
+    }
+
+    return {
+        calls,
+        pq2Groups,
+        q4Groups,
+        groups,
+        hasSubgroupCounts,
+        ccd1Pinned,
+        lastElapsedUs,
+    };
+}
+
 /** Parses optional bounded nonnegative `models[].footprint` byte counts. */
 export function parseModelFootprint(value: unknown): HealthModelFootprint | null {
     if (!isObject(value)) {
@@ -903,6 +1011,12 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
     const fusedQ8LmHead = parseFusedQ8LmHeadDiagnostics(ownProp(raw, "fused_q8_lm_head"));
     if (fusedQ8LmHead !== null) {
         diagnostics.fusedQ8LmHead = fusedQ8LmHead;
+        hasAny = true;
+    }
+
+    const w2Repack = parseW2RepackDiagnostics(ownProp(raw, "w2_repack"));
+    if (w2Repack !== undefined) {
+        diagnostics.w2Repack = w2Repack;
         hasAny = true;
     }
 

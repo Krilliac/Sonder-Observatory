@@ -406,8 +406,9 @@ const diagnosticsQuery = createHistoryCheckpointQuery<
     Finding[],
     DiagnosticIndex
 >(() => new DiagnosticIndex(), {
-    stride: 1024, maxCheckpoints: 256, lazyCheckpoints: true,
+    stride: 4096, maxCheckpoints: 24, lazyCheckpoints: true,
     adoptLazyIndex: () => true,
+    dropLiveBeforeLazyRebuild: () => true,
 });
 
 /**

@@ -26,6 +26,12 @@ export class PipelineMembership {
         page![word] = present ? page![word]! | mask : page![word]! & ~mask;
         this.count += present ? 1 : -1;
     }
+    has(value: number): boolean {
+        const page = this.pages[Math.floor(value / PAGE_BITS)];
+        if (!page) return false;
+        const offset = value % PAGE_BITS;
+        return (page[offset >>> 5]! & (1 << (offset & 31))) !== 0;
+    }
     add(value: number): void { this.write(value, true); }
     delete(value: number): void { this.write(value, false); }
     *[Symbol.iterator](): IterableIterator<number> {

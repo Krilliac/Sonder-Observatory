@@ -431,20 +431,113 @@ class IngestStringPool {
     }
 }
 
+const SEEN_SHARDS = 32;
+const SEEN_SHARD_MASK = SEEN_SHARDS - 1;
+
+function seenShardIndex(id: string): number {
+    const len = id.length;
+    let h = Math.imul(len, 0x9e3779b1) | 0;
+    if (len > 0) {
+        // Mix head, middle, and tail characters so IDs sharing a fixed suffix distribute evenly.
+        const headEnd = len < 4 ? len : 4;
+        for (let i = 0; i < headEnd; i += 1) {
+            h = (Math.imul(h, 31) + id.charCodeAt(i)) | 0;
+        }
+        const mid = len >>> 1;
+        h = (Math.imul(h, 31) + id.charCodeAt(mid)) | 0;
+        const tailStart = len > 4 ? len - 4 : 0;
+        for (let i = tailStart; i < len; i += 1) {
+            h = (Math.imul(h, 31) + id.charCodeAt(i)) | 0;
+        }
+    }
+    return h & SEEN_SHARD_MASK;
+}
+
+/** Sharded `Set<string>` avoiding a single multi-megabyte V8 `OrderedHashSet` resize spike at 200k+ IDs. */
+class ShardedIdSet {
+    private readonly buckets: Set<string>[] = Array.from({ length: SEEN_SHARDS }, () => new Set<string>());
+
+    has(id: string): boolean {
+        return this.buckets[seenShardIndex(id)]!.has(id);
+    }
+
+    add(id: string): void {
+        this.buckets[seenShardIndex(id)]!.add(id);
+    }
+
+    delete(id: string): void {
+        this.buckets[seenShardIndex(id)]!.delete(id);
+    }
+}
+
+/** Growable compact `Uint32Array` storing per-event byte estimates without boxed JS array slots. */
+class EventSizeVector {
+    private data: Uint32Array;
+    length = 0;
+
+    constructor(initialCap = 64) {
+        this.data = new Uint32Array(Math.max(16, initialCap));
+    }
+
+    private ensureCapacity(minCap: number): void {
+        if (this.data.length >= minCap) {
+            return;
+        }
+        let cap = this.data.length;
+        while (cap < minCap) {
+            cap *= 2;
+        }
+        const next = new Uint32Array(cap);
+        if (this.length > 0) {
+            next.set(this.data.subarray(0, this.length));
+        }
+        this.data = next;
+    }
+
+    at(index: number): number {
+        return this.data[index]!;
+    }
+
+    push(value: number): void {
+        this.ensureCapacity(this.length + 1);
+        this.data[this.length++] = value >= 0xffffffff ? 0xffffffff : value <= 0 ? 0 : value;
+    }
+
+    shiftFront(count: number): void {
+        if (count <= 0) {
+            return;
+        }
+        if (count >= this.length) {
+            this.length = 0;
+            return;
+        }
+        this.data.copyWithin(0, count, this.length);
+        this.length -= count;
+    }
+
+    spliceTail(from: number): Uint32Array {
+        const tail = this.data.slice(from, this.length);
+        this.length = from;
+        return tail;
+    }
+}
+
 /**
  * Unforgeable marker set of plain-JSON objects and arrays deep-frozen by
- * `SessionStore.append()`. Consumers (`Pipeline`, `Compare`) can safely reuse
- * these immutable subtrees in O(1) without re-cloning or re-walking them.
+ * `SessionStore.append()`. Capped per store to avoid tens of MiB of V8
+ * `EphemeronHashTable` overhead on 200k-event traces; untracked objects
+ * conservatively return `false`.
  */
+const MAX_STORE_FROZEN_TRACKED_EVENTS = 2048;
 const storeFrozenJson = new WeakSet<object>();
 
-/** Returns true iff `value` is a pure-JSON object/array deep-frozen by `SessionStore`. */
+/** Returns true iff `value` is a tracked pure-JSON object/array deep-frozen by `SessionStore`. */
 export function isStoreFrozenJson(value: unknown): boolean {
     return value !== null && typeof value === "object" && storeFrozenJson.has(value);
 }
 
 function cloneAndFreezeValue<T>(
-    value: T, depth: number, seen: WeakMap<object, unknown>, ancestors: WeakSet<object>, strings: IngestStringPool,
+    value: T, depth: number, seen: WeakMap<object, unknown>, ancestors: WeakSet<object>, strings: IngestStringPool, trackFrozen: boolean,
 ): T {
     if (typeof value === "string") {
         return strings.intern(value) as T;
@@ -467,7 +560,9 @@ function cloneAndFreezeValue<T>(
     if (depth > MAX_INGEST_CLONE_DEPTH) {
         // Never freeze or retain the caller's live mutable reference beyond the depth cap.
         const cap = Object.freeze(Array.isArray(value) ? [] : Object.create(null));
-        storeFrozenJson.add(cap);
+        if (trackFrozen) {
+            storeFrozenJson.add(cap);
+        }
         return cap as T;
     }
     if (Array.isArray(value)) {
@@ -483,11 +578,13 @@ function cloneAndFreezeValue<T>(
                     if (desc.get !== undefined || desc.set !== undefined) {
                         throw new TypeError(`Event payload contains an accessor property at index ${i}`);
                     }
-                    copy[i] = cloneAndFreezeValue(desc.value, depth + 1, seen, ancestors, strings);
+                    copy[i] = cloneAndFreezeValue(desc.value, depth + 1, seen, ancestors, strings, trackFrozen);
                 }
             }
             Object.freeze(copy);
-            storeFrozenJson.add(copy);
+            if (trackFrozen) {
+                storeFrozenJson.add(copy);
+            }
             return copy as T;
         } finally {
             ancestors.delete(value);
@@ -509,7 +606,7 @@ function cloneAndFreezeValue<T>(
                 if (desc.get !== undefined || desc.set !== undefined) {
                     throw new TypeError(`Event payload contains an accessor property "${k}"`);
                 }
-                const cloned = cloneAndFreezeValue(desc.value, depth + 1, seen, ancestors, strings);
+                const cloned = cloneAndFreezeValue(desc.value, depth + 1, seen, ancestors, strings, trackFrozen);
                 Object.defineProperty(copy, k, {
                     value: cloned,
                     enumerable: true,
@@ -518,7 +615,9 @@ function cloneAndFreezeValue<T>(
                 });
             }
             Object.freeze(copy);
-            storeFrozenJson.add(copy);
+            if (trackFrozen) {
+                storeFrozenJson.add(copy);
+            }
             return copy as T;
         } finally {
             ancestors.delete(value);
@@ -533,11 +632,11 @@ function cloneAndFreezeValue<T>(
  * record at ingestion so post-`append()` mutations to caller objects cannot alter
  * stored history or poison incremental bookmark caches (OBS-01, OBS-F02, OBS-F03).
  */
-function cloneAndFreezeEvent(event: ObservatoryEvent, strings: IngestStringPool): ObservatoryEvent {
+function cloneAndFreezeEvent(event: ObservatoryEvent, strings: IngestStringPool, trackFrozen: boolean): ObservatoryEvent {
     if (event === null || typeof event !== "object" || Array.isArray(event)) {
         throw new TypeError("Event must be a plain JSON object");
     }
-    return cloneAndFreezeValue(event, 0, new WeakMap<object, unknown>(), new WeakSet<object>(), strings);
+    return cloneAndFreezeValue(event, 0, new WeakMap<object, unknown>(), new WeakSet<object>(), strings, trackFrozen);
 }
 
 /**
@@ -596,9 +695,10 @@ export class SessionStore {
     private resets = 0;
     private copies = 0;
     private detaches = 0;
-    private eventSizes: number[] = [];
+    private eventSizes = new EventSizeVector();
     private retainedBytesCount = 0;
-    private seen = new Set<string>();
+    private seen = new ShardedIdSet();
+    private trackedFrozenEvents = 0;
     private strings = new IngestStringPool();
     private streams = new Map<string, StreamSequences>();
     private sequenceKey = createSequenceKeys();
@@ -700,12 +800,13 @@ export class SessionStore {
         this.current = createSnapshotProxy(this.currentBox);
         this.changes += 1;
         this.resets += 1;
-        this.eventSizes = [];
+        this.eventSizes = new EventSizeVector();
         this.retainedBytesCount = 0;
         markOrdered(this.current);
         this.duplicates = 0;
         this.droppedByRetention = 0;
-        this.seen = new Set();
+        this.seen = new ShardedIdSet();
+        this.trackedFrozenEvents = 0;
         this.strings = new IngestStringPool();
         this.streams = new Map();
         this.sequenceKey = createSequenceKeys();
@@ -797,7 +898,8 @@ export class SessionStore {
             // A loop, not push(...events): spreading overflows the call stack for
             // very large recordings (~120k+ items in Chromium).
             for (let idx = 0; idx < events.length; idx += 1) {
-                const owned = cloneAndFreezeEvent(events[idx]!, this.strings);
+                const trackFrozen = this.trackedFrozenEvents + fresh.length < MAX_STORE_FROZEN_TRACKED_EVENTS;
+                const owned = cloneAndFreezeEvent(events[idx]!, this.strings, trackFrozen);
                 if (this.seen.has(owned.event_id) || batchSeen.has(owned.event_id)) {
                     batchDuplicates += 1;
                     continue;
@@ -848,6 +950,12 @@ export class SessionStore {
             for (const id of batchSeen) {
                 this.seen.add(id);
             }
+            if (this.trackedFrozenEvents < MAX_STORE_FROZEN_TRACKED_EVENTS) {
+                this.trackedFrozenEvents = Math.min(
+                    MAX_STORE_FROZEN_TRACKED_EVENTS,
+                    this.trackedFrozenEvents + fresh.length,
+                );
+            }
             if (batchSynthetic) {
                 this.syntheticKnown = true;
             }
@@ -880,16 +988,18 @@ export class SessionStore {
             at = last === undefined || compareEvents(last, fresh[0]!) <= 0 ? previousLength : upperBound(previous, fresh[0]!);
             const totalBytes = this.retainedBytesCount + freshBytes;
             let next: ObservatoryEvent[];
-            let sizes = this.eventSizes;
+            const sizes = this.eventSizes;
             if (previousLength === 0) {
-                // The batch is the history: adopt its arrays (the store built them).
+                // The batch is the history: adopt the events array and copy sizes into Uint32Array.
                 next = fresh;
-                sizes = freshSizes;
+                for (let k = 0; k < freshCount; k += 1) {
+                    sizes.push(freshSizes[k]!);
+                }
                 drop = this.retentionDrop(sizes, totalBytes);
             } else if (at === previousLength) {
                 // Pure in-order append: `[...this.eventSizes, ...freshSizes]` is already
                 // in replay order, so check retention BEFORE mutating `previous`.
-                drop = this.retentionDropFor(this.eventSizes, freshSizes, totalBytes);
+                drop = this.retentionDropFor(sizes, freshSizes, totalBytes);
                 if (drop > 0 && this.backingShared) {
                     // In-order append that also triggers a retention drop while a snapshot
                     // shares `previous`: fork a fresh backing array before evicting.
@@ -912,7 +1022,7 @@ export class SessionStore {
                 // (forking `backing` when shared), then compute `retentionDrop` against the
                 // merged replay-ordered `sizes` array so byte eviction matches replay order.
                 const tail = this.backingShared ? previous.slice(at) : previous.splice(at);
-                const tailSizes = sizes.splice(at);
+                const tailSizes = sizes.spliceTail(at);
                 next = this.backingShared ? previous.slice(0, at) : previous;
                 let i = 0;
                 let j = 0;
@@ -949,7 +1059,6 @@ export class SessionStore {
             }
             // `next` is the store's backing array from here on.
             this.items = next;
-            this.eventSizes = sizes;
             if (backingCopied) {
                 this.backingShared = false;
             }
@@ -1094,7 +1203,7 @@ export class SessionStore {
     }
 
     /** Live sessions only: how many oldest events to evict over a merged replay-ordered `sizes` array. */
-    private retentionDrop(nextSizes: readonly number[], totalBytes: number): number {
+    private retentionDrop(nextSizes: EventSizeVector, totalBytes: number): number {
         if (this.source !== "live") {
             return 0;
         }
@@ -1108,7 +1217,7 @@ export class SessionStore {
             let remaining = totalBytes;
             let k = 0;
             while (k < total && (remaining > this.maxLiveBytes || (k < total - 1 && remaining > targetBytes))) {
-                remaining -= nextSizes[k]!;
+                remaining -= nextSizes.at(k);
                 k += 1;
             }
             if (k > drop) {
@@ -1122,7 +1231,7 @@ export class SessionStore {
      * Live sessions only: same calculation as `retentionDrop` for a pure in-order append
      * (`at === previousLength`), where `[...prevSizes, ...freshSizes]` is already in replay order.
      */
-    private retentionDropFor(prevSizes: readonly number[], freshSizes: readonly number[], totalBytes: number): number {
+    private retentionDropFor(prevSizes: EventSizeVector, freshSizes: readonly number[], totalBytes: number): number {
         if (this.source !== "live") {
             return 0;
         }
@@ -1137,7 +1246,7 @@ export class SessionStore {
             let remaining = totalBytes;
             let k = 0;
             while (k < total && (remaining > this.maxLiveBytes || (k < total - 1 && remaining > targetBytes))) {
-                remaining -= k < prevLen ? prevSizes[k]! : freshSizes[k - prevLen]!;
+                remaining -= k < prevLen ? prevSizes.at(k) : freshSizes[k - prevLen]!;
                 k += 1;
             }
             if (k > drop) {
@@ -1152,13 +1261,13 @@ export class SessionStore {
      * never a snapshot a view holds), records them as dropped by retention and
      * returns the retained byte estimate.
      */
-    private evict(events: ObservatoryEvent[], sizes: number[], totalBytes: number, drop: number): number {
+    private evict(events: ObservatoryEvent[], sizes: EventSizeVector, totalBytes: number, drop: number): number {
         let removedBytes = 0;
         const keys = createIdentityKeys();
         for (let k = 0; k < drop; k += 1) {
             const e = events[k]!;
             this.seen.delete(e.event_id);
-            removedBytes += sizes[k]!;
+            removedBytes += sizes.at(k);
             // Replay order within a stream: the last one evicted is its watermark.
             const stream = keys.stream(e);
             this.evictedUpTo.delete(stream);
@@ -1171,7 +1280,7 @@ export class SessionStore {
             this.evictedUpTo.delete(stream);
         }
         events.splice(0, drop);
-        sizes.splice(0, drop);
+        sizes.shiftFront(drop);
         this.droppedByRetention += drop;
         return Math.max(0, totalBytes - removedBytes);
     }

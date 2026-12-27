@@ -1,7 +1,10 @@
-/** An ordered vector with 32-slot copy-on-write branches and leaves. */
-const WIDTH = 32;
+/** An ordered vector with 128-slot copy-on-write leaves and 32-way branches. */
+const WIDTH = 128;
+const SHIFT = 7;
 const MASK = WIDTH - 1;
-const BRANCH_SHIFT = 10;
+const BRANCH_WIDTH = 32;
+const BRANCH_SPAN = WIDTH * BRANCH_WIDTH;
+const BRANCH_SHIFT = 12;
 
 interface Leaf<T> {
     owner: object;
@@ -34,7 +37,7 @@ export class OrderedPages<T> implements OrderedRows<T> {
 
     get(index: number): T | undefined {
         if (index < 0 || index >= this.count) return undefined;
-        return this.root.branches[index >>> BRANCH_SHIFT]?.leaves[(index >>> 5) & MASK]?.values[index & MASK];
+        return this.root.branches[index >>> BRANCH_SHIFT]?.leaves[(index >>> SHIFT) & (BRANCH_WIDTH - 1)]?.values[index & MASK];
     }
 
     set(index: number, value: T): void {
@@ -47,7 +50,7 @@ export class OrderedPages<T> implements OrderedRows<T> {
             branch = { owner, leaves: branch?.leaves.slice() ?? [] };
             this.root.branches[branchIndex] = branch;
         }
-        const pageIndex = (index >>> 5) & MASK;
+        const pageIndex = (index >>> SHIFT) & (BRANCH_WIDTH - 1);
         let leaf = branch.leaves[pageIndex];
         if (leaf?.owner !== owner) {
             leaf = { owner, values: leaf?.values.slice() ?? [] };
@@ -84,7 +87,7 @@ export class OrderedPages<T> implements OrderedRows<T> {
             branch = { owner, leaves: branch.leaves.slice() };
             this.root.branches[branchIndex] = branch;
         }
-        const pageIndex = (last >>> 5) & MASK;
+        const pageIndex = (last >>> SHIFT) & (BRANCH_WIDTH - 1);
         const leaf = branch.leaves[pageIndex]!;
         if ((last & MASK) === 0) {
             branch.leaves.pop();
@@ -118,12 +121,12 @@ export class OrderedPages<T> implements OrderedRows<T> {
     changedIndices(previous: OrderedPages<T>, visit: (index: number) => void, limit = this.count): void {
         const end = Math.min(limit, Math.max(this.count, previous.count));
         if (this.root === previous.root) return;
-        for (let branchIndex = 0; branchIndex * 1024 < end; branchIndex += 1) {
+        for (let branchIndex = 0; branchIndex * BRANCH_SPAN < end; branchIndex += 1) {
             const before = previous.root.branches[branchIndex];
             const after = this.root.branches[branchIndex];
             if (before === after) continue;
-            for (let leafIndex = 0; leafIndex < WIDTH; leafIndex += 1) {
-                const offset = branchIndex * 1024 + leafIndex * WIDTH;
+            for (let leafIndex = 0; leafIndex < BRANCH_WIDTH; leafIndex += 1) {
+                const offset = branchIndex * BRANCH_SPAN + leafIndex * WIDTH;
                 if (offset >= end) break;
                 const oldRows = before?.leaves[leafIndex]?.values;
                 const newRows = after?.leaves[leafIndex]?.values;

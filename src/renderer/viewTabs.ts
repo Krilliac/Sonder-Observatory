@@ -46,6 +46,7 @@ export interface ViewTabsHooks {
     describeSource(): string;
     getTheme?(): ThemeController | null;
     getDesignTokens?(): object | null;
+    runThemeContrastCheck?(): ThemeContrastReport | null;
     healthByInstance(): { map: Map<string, readonly HealthBackend[]>; levels: Map<string, string>; schedulers?: Map<string, HealthScheduler>; stamp: string };
     /** Optional instance-keyed `/v1/sonder/node` lookup rejecting stale node documents on rollover. */
     nodeByInstance?(): { map: Map<string, ProducerNode>; stamp: string };
@@ -102,6 +103,7 @@ export class ViewTabsController {
         gpuReport: DiagnosticIndexCounters;
         xray3dScrub: DiagnosticIndexCounters;
         sensitivity: DiagnosticIndexCounters;
+        pipeline: DiagnosticIndexCounters;
     } | null = null;
     private diagIndexStats: DiagnosticIndexStat[] = [];
     private readonly topology: TopologyPanel;
@@ -533,9 +535,14 @@ export class ViewTabsController {
             class: "small",
             text: "Check theme contrast",
             "data-focus-key": "theme-contrast-check",
+            "data-testid": "theme-contrast-check-btn",
         });
         button.addEventListener("click", () => {
-            this.runContrastCheck();
+            if (this.hooks.runThemeContrastCheck) {
+                this.hooks.runThemeContrastCheck();
+            } else {
+                this.runContrastCheck();
+            }
         });
         const section = h(
             "section",
@@ -548,7 +555,7 @@ export class ViewTabsController {
         );
         const diag = this.lastContrastDiagnostics;
         if (diag !== null) {
-            section.append(h("p", { class: "muted small", role: "status", text: diag.summary }));
+            section.append(h("p", { class: "muted small", role: "status", "data-testid": "theme-contrast-result", text: diag.summary }));
             if (diag.items.length > 0) {
                 section.append(
                     h(
@@ -596,6 +603,7 @@ export class ViewTabsController {
             const gpBase = readRegisteredIndexStats("gpuReport");
             const x3Base = readRegisteredIndexStats("xray3dScrub");
             const snBase = readRegisteredIndexStats("sensitivity");
+            const plBase = readRegisteredIndexStats("pipeline");
             this.diagIndexBaseline = {
                 prefillDecode: pdBase,
                 sharedPrefix: spBase,
@@ -606,6 +614,7 @@ export class ViewTabsController {
                 gpuReport: gpBase,
                 xray3dScrub: x3Base,
                 sensitivity: snBase,
+                pipeline: plBase,
             };
             this.diagIndexStats = [
                 sanitizeDiagnosticIndexStat("prefillDecode", deltaCounters(pdBase, pdBase)),
@@ -617,6 +626,7 @@ export class ViewTabsController {
                 sanitizeDiagnosticIndexStat("gpuReport", deltaCounters(gpBase, gpBase)),
                 sanitizeDiagnosticIndexStat("xray3dScrub", deltaCounters(x3Base, x3Base)),
                 sanitizeDiagnosticIndexStat("sensitivity", deltaCounters(snBase, snBase)),
+                sanitizeDiagnosticIndexStat("pipeline", deltaCounters(plBase, plBase)),
                 sanitizeDiagnosticIndexStat("snapshotDetaches", { builds: 0, reads: 0, events: 0, transfers: 0, declined: 0, rewinds: 0, faults: 0, lastDelta: 0 }),
             ];
         }
@@ -658,6 +668,7 @@ export class ViewTabsController {
         const gpNow = readRegisteredIndexStats("gpuReport");
         const x3Now = readRegisteredIndexStats("xray3dScrub");
         const snNow = readRegisteredIndexStats("sensitivity");
+        const plNow = readRegisteredIndexStats("pipeline");
         const base = this.diagIndexBaseline ?? {
             prefillDecode: pdNow,
             sharedPrefix: spNow,
@@ -668,6 +679,7 @@ export class ViewTabsController {
             gpuReport: gpNow,
             xray3dScrub: x3Now,
             sensitivity: snNow,
+            pipeline: plNow,
         };
         const detachDelta = Math.max(0, store.snapshotDetaches - this.diagDetachBaseline);
         this.diagIndexStats = [
@@ -680,6 +692,7 @@ export class ViewTabsController {
             sanitizeDiagnosticIndexStat("gpuReport", deltaCounters(gpNow, base.gpuReport)),
             sanitizeDiagnosticIndexStat("xray3dScrub", deltaCounters(x3Now, base.xray3dScrub)),
             sanitizeDiagnosticIndexStat("sensitivity", deltaCounters(snNow, base.sensitivity)),
+            sanitizeDiagnosticIndexStat("pipeline", deltaCounters(plNow, base.pipeline)),
             sanitizeDiagnosticIndexStat("snapshotDetaches", {
                 builds: 0,
                 reads: 0,

@@ -13,7 +13,13 @@ import type { RecordingTruncation } from "../recording/limits";
 import { loadRecording, type LoadedRecording } from "../recording/sobs";
 import { isOrdered } from "../replay/lookup";
 import { ComparisonCursor, type Comparison } from "./compare";
-import { analyzeSession, analyzeSessionAtImmutable, type AlignMode, type SessionAnalysis } from "./summary";
+import {
+    analyzeSession,
+    analyzeSessionAtImmutable,
+    unitGroupDelta,
+    type AlignMode,
+    type SessionAnalysis,
+} from "./summary";
 
 export type SideId = "a" | "b";
 
@@ -67,6 +73,12 @@ export const SIDE_TITLES: Record<SideId, string> = { a: "A Â· Baseline", b: "B Â
  * starts with another event object), and length + last event detect growth.
  */
 const MAX_PREFIX_CACHE_ENTRIES = 4;
+const MAX_LARGE_PREFIX_CACHE_ENTRIES = 1;
+const LARGE_TRACE_THRESHOLD = 32_768;
+
+function prefixCacheLimit(eventCount: number): number {
+    return eventCount > LARGE_TRACE_THRESHOLD ? MAX_LARGE_PREFIX_CACHE_ENTRIES : MAX_PREFIX_CACHE_ENTRIES;
+}
 
 interface CurrentCache {
     first: ObservatoryEvent;
@@ -86,14 +98,15 @@ function lruGet(cache: Map<number, SessionAnalysis>, key: number): SessionAnalys
     return hit;
 }
 
-function lruSet(cache: Map<number, SessionAnalysis>, key: number, value: SessionAnalysis): void {
+function lruSet(cache: Map<number, SessionAnalysis>, key: number, value: SessionAnalysis, maxEntries = MAX_PREFIX_CACHE_ENTRIES): void {
     cache.delete(key);
     cache.set(key, value);
-    if (cache.size > MAX_PREFIX_CACHE_ENTRIES) {
+    while (cache.size > maxEntries) {
         const oldest = cache.keys().next().value;
-        if (oldest !== undefined) {
-            cache.delete(oldest);
+        if (oldest === undefined) {
+            break;
         }
+        cache.delete(oldest);
     }
 }
 
@@ -140,6 +153,7 @@ export class CompareController {
     } | null = null;
     private version = 0;
     private alignMode: AlignMode;
+    private lastUnitDeltaState: { changedCount: number; orderChanged: boolean } | null = null;
     private readonly throttleMs: number;
     private readonly now: () => number;
 
@@ -151,6 +165,11 @@ export class CompareController {
 
     get mode(): AlignMode {
         return this.alignMode;
+    }
+
+    /** Bounded read-only delta summary from the most recent current-session publication advance. */
+    get lastUnitDelta(): { changedCount: number; orderChanged: boolean } | null {
+        return this.lastUnitDeltaState;
     }
 
     /** Raw configured prefix count for a side, or undefined for full session. */
@@ -209,6 +228,9 @@ export class CompareController {
 
     /** Called by the host on every render with the viewer's current session. */
     setCurrent(events: readonly ObservatoryEvent[], label = "current session"): void {
+        if (events.length === 0 || (this.currentCache !== null && events[0] !== this.currentCache.first)) {
+            this.lastUnitDeltaState = null;
+        }
         this.current = events;
         if (events.length === 0) {
             // Nothing to analyse, so no throttled refresh can be pending.
@@ -279,6 +301,7 @@ export class CompareController {
     private dropPendingIfCurrentUnused(): void {
         if (this.sources.a.kind !== "current" && this.sources.b.kind !== "current") {
             this.pendingSince = null;
+            this.lastUnitDeltaState = null;
         }
     }
 
@@ -292,6 +315,7 @@ export class CompareController {
     setMode(mode: AlignMode): void {
         if (mode !== this.alignMode) {
             this.alignMode = mode;
+            this.lastUnitDeltaState = null;
             this.version += 1;
         }
     }
@@ -338,7 +362,7 @@ export class CompareController {
             const a = this.register(
                 isOrdered(src.events) ? analyzeSessionAtImmutable(src.events, count) : analyzeSession(src.events.slice(0, count)),
             );
-            lruSet(prefixMap, count, a);
+            lruSet(prefixMap, count, a, prefixCacheLimit(src.events.length));
             return a;
         }
         if (this.current.length === 0) {
@@ -369,7 +393,11 @@ export class CompareController {
             const analysis = this.register(
                 isOrdered(events) ? analyzeSessionAtImmutable(events, count) : analyzeSession(events.slice(0, count)),
             );
-            lruSet(cache.prefixes, count, analysis);
+            const delta = unitGroupDelta(analysis.groups[this.alignMode]);
+            if (delta !== undefined) {
+                this.lastUnitDeltaState = { changedCount: delta.indices.length, orderChanged: delta.orderChanged };
+            }
+            lruSet(cache.prefixes, count, analysis, prefixCacheLimit(events.length));
             return analysis;
         }
         const now = this.now();
@@ -395,11 +423,15 @@ export class CompareController {
                   ? analyzeSessionAtImmutable(events, count)
                   : analyzeSession(events.slice(0, count)),
         );
+        const delta = unitGroupDelta(analysis.groups[this.alignMode]);
+        if (delta !== undefined) {
+            this.lastUnitDeltaState = { changedCount: delta.indices.length, orderChanged: delta.orderChanged };
+        }
         if (sameSession && now - cache.at < this.throttleMs) {
             if (count === undefined) {
                 cache.fullAnalysis = analysis;
             } else {
-                lruSet(cache.prefixes, count, analysis);
+                lruSet(cache.prefixes, count, analysis, prefixCacheLimit(events.length));
             }
             this.pendingSince ??= cache.at;
             return analysis;

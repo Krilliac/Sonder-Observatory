@@ -12,7 +12,8 @@ export type RegisteredIndexStatsKey =
     | "topology"
     | "gpuReport"
     | "xray3dScrub"
-    | "sensitivity";
+    | "sensitivity"
+    | "pipeline";
 
 export type IndexStatsGetter = () => Readonly<HistoryBookmarkStats>;
 

@@ -33,6 +33,14 @@ export function createHistoryCheckpointQuery<
     lazyCheckpoints?: boolean;
     /** When both reductions agree, retain one live index after the lazy replay. */
     adoptLazyIndex?: (live: TIndex, rebuilt: TIndex) => boolean;
+    /** Optional predicate allowing the live index to be released BEFORE the lazy checkpoint rebuild loop to avoid doubling peak heap. */
+    dropLiveBeforeLazyRebuild?: (live: TIndex) => boolean;
+    /** Optional hook binding the ordered backing array and snapshot identity to an index before `apply()`/`flush()`. */
+    bindBacking?: (index: TIndex, backing: readonly ObservatoryEvent[], events: readonly ObservatoryEvent[], upTo: number) => void;
+    /** Optional hook called on `builder` before lazy replay, given the soon-to-be-dropped `live` index for immutable value reuse. */
+    prepareLazyRebuild?: (builder: TIndex, live: TIndex) => void;
+    /** Optional hook called on `builder` after lazy replay completes (or fails) to release temporary reuse tables. */
+    finishLazyRebuild?: (builder: TIndex) => void;
 } = {}) {
     const stride = Math.max(1, Math.floor(options.stride ?? 1024));
     const maxCheckpoints = Math.max(2, Math.floor(options.maxCheckpoints ?? 256));
@@ -96,23 +104,42 @@ export function createHistoryCheckpointQuery<
                 if (rewind && !state.checkpointsBuilt) {
                     // Lazy checkpoint table build: cold single-shot loads and tail extensions
                     // skip intermediate forks until the first scrub/rewind needs them.
+                    const prevLive = state.index;
+                    const droppedLive = options.dropLiveBeforeLazyRebuild?.(prevLive) === true;
                     const builder = state.checkpoints[0]!.index.fork();
-                    const buildKeys = createIdentityKeys();
-                    let p = 0;
-                    while (p < state.processed) {
-                        builder.apply(data[p]!, buildKeys);
-                        p += 1;
-                        if (p % state.stride === 0) {
-                            builder.flush?.();
-                            state.checkpoints.push({ count: p, index: builder.fork() });
-                            if (state.checkpoints.length > maxCheckpoints) {
-                                state.stride *= 2;
-                                state.checkpoints = state.checkpoints.filter((c) => c.count % state!.stride === 0);
+                    options.bindBacking?.(builder, data, events, state.processed);
+                    options.prepareLazyRebuild?.(builder, prevLive);
+                    if (droppedLive) {
+                        state.index = undefined as unknown as TIndex;
+                    }
+                    try {
+                        const buildKeys = createIdentityKeys();
+                        let p = 0;
+                        while (p < state.processed) {
+                            builder.apply(data[p]!, buildKeys);
+                            p += 1;
+                            if (p % state.stride === 0) {
+                                builder.flush?.();
+                                state.checkpoints.push({ count: p, index: builder.fork() });
+                                if (state.checkpoints.length > maxCheckpoints) {
+                                    state.stride *= 2;
+                                    state.checkpoints = state.checkpoints.filter((c) => c.count % state!.stride === 0);
+                                }
                             }
                         }
+                        if (droppedLive) {
+                            if (options.adoptLazyIndex && !options.adoptLazyIndex(builder, builder)) {
+                                state.bad = true;
+                                throw new Error("Lazy checkpoint rebuild could not adopt replay index");
+                            }
+                            state.index = builder;
+                        } else if (options.adoptLazyIndex?.(state.index, builder)) {
+                            state.index = builder;
+                        }
+                        state.checkpointsBuilt = true;
+                    } finally {
+                        options.finishLazyRebuild?.(builder);
                     }
-                    if (options.adoptLazyIndex?.(state.index, builder)) state.index = builder;
-                    state.checkpointsBuilt = true;
                 }
                 let index = state.index;
                 let processed = state.processed;
@@ -133,6 +160,7 @@ export function createHistoryCheckpointQuery<
                     stats.rewinds += 1;
                     stats.restores += 1;
                 }
+                options.bindBacking?.(index, data, events, limit);
                 const start = processed;
                 const keys = createIdentityKeys();
                 while (processed < limit) {

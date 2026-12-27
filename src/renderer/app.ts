@@ -239,6 +239,7 @@ export class ObservatoryApp {
             describeSource: () => this.describeSource(),
             getTheme: () => this.theme,
             getDesignTokens: () => this.designTokens,
+            runThemeContrastCheck: () => this.runThemeContrastCheck(),
             healthByInstance: () => this.live.healthByInstance(),
             nodeByInstance: () => this.live.nodeByInstance(),
             setHighlighted: (ids) => {

@@ -20,6 +20,7 @@ import { type HistoryBookmarkIndex, type HistoryBookmarkStats } from "../query/h
 import { createHistoryCheckpointQuery } from "../query/historyCheckpoint";
 import { createIdentityKeys, tupleKey, type IdentityKeys } from "../query/identity";
 import { registerIndexStatsGetter } from "../query/indexStatsRegistry";
+import { getSharedHistoryOrdinals, type SharedHistoryOrdinalSidecar } from "../query/sharedOrdinals";
 import { deriveMetrics, type DecodeWindow } from "../query/metrics";
 import { cachedMetrics } from "../query/metricsIndex";
 import { isSyntheticProducer } from "../recording/sobs";
@@ -503,12 +504,12 @@ function sortUnitsIfNeeded(units: UnitStats[]): UnitStats[] {
 // Printable ASCII without `"` (0x22) or `\` (0x5c): JSON.stringify(s) === `"${s}"`.
 const NEEDS_JSON_ESCAPE = /[^\x20-\x21\x23-\x5b\x5d-\x7e]/;
 
-function buildRequestFacts(events: readonly ObservatoryEvent[]): {
+function buildRequestFacts(events: readonly ObservatoryEvent[], skipMetricsCache = false): {
     requests: RequestFacts[];
     lookupIndex: (stream: string, requestId: string) => number | undefined;
     idKeys: ReturnType<typeof createIdentityKeys>;
 } {
-    const spans = (cachedMetrics(events) ?? deriveMetrics(events)).requests;
+    const spans = (skipMetricsCache ? deriveMetrics(events) : (cachedMetrics(events) ?? deriveMetrics(events))).requests;
     const idKeys = createIdentityKeys();
     // Stream -> producer (name, node) plus precomputed unit-key prefix. Instance ids are
     // deliberately not part of a unit key: a producer restart must not move later requests
@@ -1142,21 +1143,169 @@ interface EventValues {
     pressure: number | null;
 }
 
-interface AttributionBuckets {
-    events: EventBucket;
-    runs: AttributionParts;
-    turns: AttributionParts;
+const EVENT_CHAIN_PAGE = 1024;
+const EVENT_CHAIN_SHIFT = 10;
+const EVENT_CHAIN_MASK = EVENT_CHAIN_PAGE - 1;
+
+/**
+ * Copy-on-write intrusive singly-linked list of event indices stored in 4 KiB
+ * `Int32Array` pages (~0.8 MiB for 200k events instead of 50k JS arrays).
+ * Each bucket stores `(inputHead, inputTail, inputLen)`; walking `inputLen`
+ * nodes from `inputHead` always yields the exact events visible at that fork.
+ */
+class EventIndexChain {
+    private owned = new Set<number>();
+    constructor(private pages: (Int32Array | undefined)[] = []) {}
+
+    private writablePage(pageIndex: number): Int32Array {
+        let page = this.pages[pageIndex];
+        if (!this.owned.has(pageIndex)) {
+            if (page) {
+                page = page.slice();
+            } else {
+                page = new Int32Array(EVENT_CHAIN_PAGE);
+                page.fill(-1);
+            }
+            this.pages[pageIndex] = page;
+            this.owned.add(pageIndex);
+        }
+        return page!;
+    }
+
+    setNext(index: number, nextIndex: number): void {
+        const page = this.writablePage(index >>> EVENT_CHAIN_SHIFT);
+        page[index & EVENT_CHAIN_MASK] = nextIndex;
+    }
+
+    getNext(index: number): number {
+        const page = this.pages[index >>> EVENT_CHAIN_SHIFT];
+        return page ? page[index & EVENT_CHAIN_MASK]! : -1;
+    }
+
+    fork(): EventIndexChain {
+        this.owned.clear();
+        return new EventIndexChain(this.pages.slice());
+    }
 }
 
-interface RequestBucket extends AttributionBuckets {
+function equalRequestFacts(a: RequestFacts, b: RequestFacts): boolean {
+    return (
+        a.requestId === b.requestId &&
+        a.unitKey === b.unitKey &&
+        a.label === b.label &&
+        a.runId === b.runId &&
+        a.turn === b.turn &&
+        Object.is(a.startNs, b.startNs) &&
+        a.outcome === b.outcome &&
+        Object.is(a.ttftMs, b.ttftMs) &&
+        a.ttftSource === b.ttftSource &&
+        a.streamedTokens === b.streamedTokens &&
+        Object.is(a.firstTokenNs, b.firstTokenNs) &&
+        Object.is(a.lastTokenNs, b.lastTokenNs) &&
+        Object.is(a.decodeTokPerSec, b.decodeTokPerSec) &&
+        a.decodeSource === b.decodeSource &&
+        a.promptTokens === b.promptTokens &&
+        a.completionTokens === b.completionTokens &&
+        Object.is(a.costUsd, b.costUsd)
+    );
+}
+
+interface RequestBucket {
     published?: RequestFacts;
     unit?: UnitStats;
     slot: number;
     stream: string;
     requestId: string;
     producer: ObservatoryEvent["producer"];
-    input: ObservatoryEvent[];
+    inputHead: number;
+    inputTail: number;
+    inputLen: number;
     fact: RequestFacts | null;
+    // Inlined EventBucket scalars (eliminates 50k EventBucket objects per session).
+    evCount: number;
+    evFirstNs: number;
+    evFirstIndex: number;
+    evRetries: number;
+    evHits: number;
+    evMisses: number;
+    evErrors: number;
+    evBudgetPeak: number | null;
+    evBudgetPeakIndex: number;
+    // Inlined homogeneous AttributionParts (eliminates 100k AttributionParts objects per session).
+    runKey: string | null | undefined;
+    runParts: Map<string | null, EventBucket> | undefined;
+    turnKey: string | null | undefined;
+    turnParts: Map<string | null, EventBucket> | undefined;
+}
+
+function snapshotBucketEvents(b: RequestBucket): EventBucket {
+    return {
+        events: b.evCount,
+        firstNs: b.evFirstNs,
+        firstIndex: b.evFirstIndex,
+        retries: b.evRetries,
+        hits: b.evHits,
+        misses: b.evMisses,
+        errors: b.evErrors,
+        budgetPeak: b.evBudgetPeak,
+        budgetPeakIndex: b.evBudgetPeakIndex,
+    };
+}
+
+function addEventToRequest(b: RequestBucket, monoNs: number, index: number, values: EventValues): void {
+    if (b.evCount === 0) {
+        b.evFirstNs = monoNs;
+        b.evFirstIndex = index;
+    }
+    b.evCount += 1;
+    b.evRetries += values.retry;
+    b.evHits += values.hit;
+    b.evMisses += values.miss;
+    b.evErrors += values.error;
+    if (values.pressure !== null && (b.evBudgetPeak === null || values.pressure > b.evBudgetPeak)) {
+        b.evBudgetPeak = values.pressure;
+        b.evBudgetPeakIndex = index;
+    }
+}
+
+function addAttribution(b: RequestBucket, kind: "run" | "turn", key: string | null, monoNs: number, index: number, values: EventValues): void {
+    if (kind === "run") {
+        if (b.runKey === undefined) b.runKey = key;
+        if (!b.runParts && key === b.runKey) return;
+        if (!b.runParts) b.runParts = new Map([[b.runKey!, snapshotBucketEvents(b)]]);
+        let piece = b.runParts.get(key);
+        if (!piece) { piece = createEventBucket(); b.runParts.set(key, piece); }
+        addEventToBucket(piece, monoNs, index, values);
+    } else {
+        if (b.turnKey === undefined) b.turnKey = key;
+        if (!b.turnParts && key === b.turnKey) return;
+        if (!b.turnParts) b.turnParts = new Map([[b.turnKey!, snapshotBucketEvents(b)]]);
+        let piece = b.turnParts.get(key);
+        if (!piece) { piece = createEventBucket(); b.turnParts.set(key, piece); }
+        addEventToBucket(piece, monoNs, index, values);
+    }
+}
+
+function mergeRequestEventsIntoAcc(acc: IndexedAccumulator, b: RequestBucket): void {
+    if (b.evCount === 0) return;
+    if (b.evFirstIndex < acc.firstIndex) {
+        acc.firstIndex = b.evFirstIndex;
+        acc.firstNs = b.evFirstNs;
+    }
+    acc.events += b.evCount;
+    acc.retries += b.evRetries;
+    acc.hits += b.evHits;
+    acc.misses += b.evMisses;
+    acc.errors += b.evErrors;
+    if (
+        b.evBudgetPeak !== null &&
+        (acc.budgetPeak === null ||
+            b.evBudgetPeak > acc.budgetPeak ||
+            (b.evBudgetPeak === acc.budgetPeak && b.evBudgetPeakIndex < acc.budgetPeakIndex))
+    ) {
+        acc.budgetPeak = b.evBudgetPeak;
+        acc.budgetPeakIndex = b.evBudgetPeakIndex;
+    }
 }
 
 function createEventBucket(): EventBucket {
@@ -1220,38 +1369,6 @@ function mergeBucketIntoAcc(acc: IndexedAccumulator, bucket: EventBucket): void 
     ) {
         acc.budgetPeak = bucket.budgetPeak;
         acc.budgetPeakIndex = bucket.budgetPeakIndex;
-    }
-}
-
-/** Homogeneous attribution shares the request total until a second key appears. */
-class AttributionParts {
-    private key: string | null | undefined;
-    private parts: Map<string | null, EventBucket> | undefined;
-
-    constructor(private readonly aggregate: EventBucket) {}
-
-    add(key: string | null, monoNs: number, index: number, values: EventValues): void {
-        if (this.key === undefined) this.key = key;
-        if (!this.parts && key === this.key) return;
-        if (!this.parts) this.parts = new Map([[this.key!, { ...this.aggregate }]]);
-        let piece = this.parts.get(key);
-        if (!piece) {
-            piece = createEventBucket();
-            this.parts.set(key, piece);
-        }
-        addEventToBucket(piece, monoNs, index, values);
-    }
-
-    fork(aggregate: EventBucket): AttributionParts {
-        const copy = new AttributionParts(aggregate);
-        copy.key = this.key;
-        if (this.parts) copy.parts = new Map([...this.parts].map(([key, value]) => [key, { ...value }]));
-        return copy;
-    }
-
-    *[Symbol.iterator](): IterableIterator<[string | null, EventBucket]> {
-        if (this.parts) yield* this.parts;
-        else if (this.key !== undefined) yield [this.key, this.aggregate];
     }
 }
 
@@ -1411,8 +1528,16 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
     private sessionIds = new Set<string>();
     // Prefix branches share append-only identity metadata. Rows and their
     // mutable reductions remain owned by the bounded RequestTable prefix.
-    private streams = new Map<string, number>();
+    private streamIds = new Map<string, number>();
+    private requestSlotsByStream: (Map<string, number> | undefined)[] = [];
+    private requestSlotByOrd: Int32Array | null = null;
+    private ordinals: SharedHistoryOrdinalSidecar | null = null;
     private requests = new RequestTable();
+    private eventChain = new EventIndexChain();
+    private backing: readonly ObservatoryEvent[] = [];
+    private scratchInput: ObservatoryEvent[] = [];
+    private reuseFacts: Map<string, RequestFacts> | null = null;
+    private reuseUnits: Map<string, UnitStats> | null = null;
     private dirty = new Set<number>();
     private looseEvents = createEventBucket();
     private looseRuns = new SegmentedMap<string | null, EventBucket>();
@@ -1421,7 +1546,7 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
     private owned = new Set<number>();
     private order = new OrderedPages<number>();
     private positions = new OrderedPages<number>();
-    private ids = new Map<string, readonly number[]>();
+    private ids = new Map<string, number | number[]>();
     private eventPrefix = emptyEventFold();
     private factPrefix = emptyFactFold();
     private eventCount = 0;
@@ -1446,8 +1571,36 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
     private previousGroups: Record<AlignMode, UnitGroup> | undefined;
     private startedInferred = false;
 
+    bindBacking(data: readonly ObservatoryEvent[], events: readonly ObservatoryEvent[], upTo = events.length): void {
+        this.backing = data;
+        this.ordinals = getSharedHistoryOrdinals(events, upTo);
+    }
+
+    prepareLazyRebuild(live: SessionAnalysisIndex): void {
+        const facts = new Map<string, RequestFacts>();
+        for (const f of live.publishedRequests) {
+            facts.set(f.unitKey, f);
+        }
+        const units = new Map<string, UnitStats>();
+        for (const u of live.requestRows) {
+            units.set(u.key, u);
+        }
+        this.reuseFacts = facts;
+        this.reuseUnits = units;
+    }
+
+    finishLazyRebuild(): void {
+        this.reuseFacts = null;
+        this.reuseUnits = null;
+        this.scratchInput.length = 0;
+    }
+
     canAdoptReplay(): boolean {
         return !this.startedInferred || !this.anyTurn;
+    }
+
+    canDropBeforeLazyRebuild(): boolean {
+        return this.canAdoptReplay() && !this.anyTurn;
     }
 
     fork(): SessionAnalysisIndex {
@@ -1460,8 +1613,15 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
         copy.budget = this.budget;
         copy.anyTurn = this.anyTurn;
         copy.sessionIds = new Set(this.sessionIds);
-        copy.streams = this.streams;
+        copy.streamIds = this.streamIds;
+        copy.requestSlotsByStream = this.requestSlotsByStream;
+        copy.requestSlotByOrd = this.requestSlotByOrd;
+        copy.ordinals = this.ordinals;
         copy.requests = this.requests.fork();
+        copy.eventChain = this.eventChain.fork();
+        copy.backing = this.backing;
+        copy.reuseFacts = null;
+        copy.reuseUnits = null;
         copy.ids = this.ids;
         copy.order = this.order.fork();
         copy.positions = this.positions.fork();
@@ -1494,13 +1654,10 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
     private own(slot: number): RequestBucket {
         let bucket = this.requests.get(slot);
         if (!this.owned.has(slot)) {
-            const events = { ...bucket.events };
             bucket = {
                 ...bucket,
-                input: bucket.input.slice(),
-                events,
-                runs: bucket.runs.fork(events),
-                turns: bucket.turns.fork(events),
+                runParts: bucket.runParts ? new Map([...bucket.runParts].map(([k, v]) => [k, { ...v }])) : undefined,
+                turnParts: bucket.turnParts ? new Map([...bucket.turnParts].map(([k, v]) => [k, { ...v }])) : undefined,
             };
             this.requests.set(slot, bucket);
             this.owned.add(slot);
@@ -1524,11 +1681,26 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
         if (this.dirty.size === 0) return;
         const affectedIds = new Set<string>();
         let changedOrderAt = this.order.length;
+        const input = this.scratchInput;
+        try {
         for (const slot of this.dirty) {
             const bucket = this.own(slot);
             const previous = bucket.fact;
-            markOrdered(bucket.input);
-            bucket.fact = buildRequestFacts(bucket.input).requests[0] ?? null;
+            input.length = bucket.inputLen;
+            let idx = bucket.inputHead;
+            const backing = this.backing;
+            const chain = this.eventChain;
+            for (let k = 0; k < bucket.inputLen; k += 1) {
+                input[k] = backing[idx]!;
+                idx = chain.getNext(idx);
+            }
+            const computed = buildRequestFacts(input, true).requests[0] ?? null;
+            if (computed !== null && this.reuseFacts) {
+                const reused = this.reuseFacts.get(computed.unitKey);
+                bucket.fact = reused && equalRequestFacts(reused, computed) ? reused : computed;
+            } else {
+                bucket.fact = computed;
+            }
             bucket.unit = undefined;
             affectedIds.add(bucket.requestId);
             const had = previous !== null;
@@ -1564,7 +1736,16 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
                     changedOrderAt = Math.min(changedOrderAt, lo);
                     this.factDirty = Math.min(this.factDirty, lo);
                     this.rowsStart = Math.min(this.rowsStart, lo);
-                    if (!had && !(this.ids.get(bucket.requestId) ?? []).includes(slot)) this.ids.set(bucket.requestId, [...(this.ids.get(bucket.requestId) ?? []), slot]);
+                    if (!had) {
+                        const prevIds = this.ids.get(bucket.requestId);
+                        if (prevIds === undefined) {
+                            this.ids.set(bucket.requestId, slot);
+                        } else if (typeof prevIds === "number") {
+                            if (prevIds !== slot) this.ids.set(bucket.requestId, [prevIds, slot]);
+                        } else if (!prevIds.includes(slot)) {
+                            this.ids.set(bucket.requestId, [...prevIds, slot]);
+                        }
+                    }
                 }
             } else if (has) {
                 this.factDirty = Math.min(this.factDirty, this.positions.get(slot)!);
@@ -1580,17 +1761,24 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
             }
         }
         for (const id of affectedIds) {
-            const slots = (this.ids.get(id) ?? []).filter((slot) => slot < this.requests.length && this.requests.get(slot).fact !== null);
-            slots.sort((a, b) => this.positions.get(a)! - this.positions.get(b)!);
-            const occurrences = new Map<string, number>();
+            const rawIds = this.ids.get(id);
+            const slots = rawIds === undefined
+                ? []
+                : typeof rawIds === "number"
+                    ? (rawIds < this.requests.length && this.requests.get(rawIds).fact !== null ? [rawIds] : [])
+                    : rawIds.filter((slot) => slot < this.requests.length && this.requests.get(slot).fact !== null);
+            if (slots.length > 1) {
+                slots.sort((a, b) => this.positions.get(a)! - this.positions.get(b)!);
+            }
+            const occurrences = slots.length > 1 ? new Map<string, number>() : null;
             for (const slot of slots) {
                 const bucket = this.own(slot);
                 const fact = slots.length > 1 ? { ...bucket.fact! } : bucket.fact!;
                 if (slots.length > 1) {
                     const producer = bucket.producer;
                     const key = tupleKey("req-slot", producer.name, producer.node_id, id);
-                    const occurrence = occurrences.get(key) ?? 0;
-                    occurrences.set(key, occurrence + 1);
+                    const occurrence = occurrences!.get(key) ?? 0;
+                    occurrences!.set(key, occurrence + 1);
                     fact.unitKey = occurrence === 0
                         ? tupleKey("req", producer.name, producer.node_id, id)
                         : tupleKey("req", producer.name, producer.node_id, id, String(occurrence));
@@ -1599,9 +1787,17 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
                 const position = this.positions.get(slot)!;
                 this.rowsStart = Math.min(this.rowsStart, position);
                 this.requestDirty.add(position);
-                bucket.published = Object.freeze(fact);
+                bucket.published = this.reuseFacts && slots.length > 1
+                    ? (() => {
+                        const r = this.reuseFacts!.get(fact.unitKey);
+                        return r && equalRequestFacts(r, fact) ? r : Object.freeze(fact);
+                    })()
+                    : Object.isFrozen(fact) ? fact : Object.freeze(fact);
                 bucket.unit = undefined;
             }
+        }
+        } finally {
+            input.length = 0;
         }
         this.dirty.clear();
     }
@@ -1628,34 +1824,86 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
             pressure: budgetPressureFraction(event),
         };
         addEventToBucket(this.totals, event.mono_ns, index, values);
-        let bucket: AttributionBuckets | null = null;
+        let bucket: RequestBucket | null = null;
         const requestId = str(event.request_id);
         if (requestId !== null) {
-            const stream = keys.stream(event);
-            const key = keys.request(stream, requestId);
-            const knownSlot = this.streams.get(key);
-            let request = knownSlot !== undefined && knownSlot < this.requests.length
-                ? this.requests.get(knownSlot) : undefined;
-            if (!request) {
-                const counters = createEventBucket();
-                request = {
-                    slot: this.requests.length, stream, requestId, producer: event.producer,
-                    input: [], fact: null, events: counters,
-                    runs: new AttributionParts(counters), turns: new AttributionParts(counters),
-                };
-                this.requests.set(request.slot, request);
-                this.streams.set(key, request.slot);
-                this.owned.add(request.slot);
-            } else request = this.own(request.slot);
-            request.input.push(event);
+            const ord = this.ordinals;
+            const hasOrd = ord !== null && index < ord.processed;
+            const sOrd = hasOrd ? ord!.streamOrd[index]! : 0;
+            const rOrd = hasOrd ? ord!.requestOrd[index]! : 0;
+            const stream = sOrd !== 0 ? ord!.streams[sOrd]! : keys.stream(event);
+            let request: RequestBucket | undefined;
+            if (rOrd !== 0) {
+                let byOrd = this.requestSlotByOrd;
+                if (byOrd === null || rOrd >= byOrd.length) {
+                    let cap = Math.max(1024, byOrd ? byOrd.length : 0);
+                    while (cap <= rOrd) cap *= 2;
+                    const next = new Int32Array(cap);
+                    next.fill(-1);
+                    if (byOrd !== null) next.set(byOrd);
+                    this.requestSlotByOrd = next;
+                    byOrd = next;
+                }
+                const knownSlot = byOrd[rOrd]!;
+                request = knownSlot >= 0 && knownSlot < this.requests.length ? this.requests.get(knownSlot) : undefined;
+                if (!request) {
+                    request = {
+                        slot: this.requests.length, stream, requestId, producer: event.producer,
+                        inputHead: index, inputTail: index, inputLen: 1, fact: null,
+                        evCount: 0, evFirstNs: Number.POSITIVE_INFINITY, evFirstIndex: Number.POSITIVE_INFINITY,
+                        evRetries: 0, evHits: 0, evMisses: 0, evErrors: 0,
+                        evBudgetPeak: null, evBudgetPeakIndex: Number.POSITIVE_INFINITY,
+                        runKey: undefined, runParts: undefined,
+                        turnKey: undefined, turnParts: undefined,
+                    };
+                    this.requests.set(request.slot, request);
+                    byOrd[rOrd] = request.slot;
+                    this.owned.add(request.slot);
+                } else {
+                    request = this.own(request.slot);
+                    this.eventChain.setNext(request.inputTail, index);
+                    request.inputTail = index;
+                    request.inputLen += 1;
+                }
+            } else {
+                let sIdx = this.streamIds.get(stream);
+                if (sIdx === undefined) {
+                    sIdx = this.requestSlotsByStream.length;
+                    this.streamIds.set(stream, sIdx);
+                    this.requestSlotsByStream.push(new Map<string, number>());
+                }
+                const slotMap = this.requestSlotsByStream[sIdx]!;
+                const knownSlot = slotMap.get(requestId);
+                request = knownSlot !== undefined && knownSlot < this.requests.length
+                    ? this.requests.get(knownSlot) : undefined;
+                if (!request) {
+                    request = {
+                        slot: this.requests.length, stream, requestId, producer: event.producer,
+                        inputHead: index, inputTail: index, inputLen: 1, fact: null,
+                        evCount: 0, evFirstNs: Number.POSITIVE_INFINITY, evFirstIndex: Number.POSITIVE_INFINITY,
+                        evRetries: 0, evHits: 0, evMisses: 0, evErrors: 0,
+                        evBudgetPeak: null, evBudgetPeakIndex: Number.POSITIVE_INFINITY,
+                        runKey: undefined, runParts: undefined,
+                        turnKey: undefined, turnParts: undefined,
+                    };
+                    this.requests.set(request.slot, request);
+                    slotMap.set(requestId, request.slot);
+                    this.owned.add(request.slot);
+                } else {
+                    request = this.own(request.slot);
+                    this.eventChain.setNext(request.inputTail, index);
+                    request.inputTail = index;
+                    request.inputLen += 1;
+                }
+            }
             this.dirty.add(request.slot);
             this.eventDirty = Math.min(this.eventDirty, request.slot);
             bucket = request;
         }
         if (bucket) {
-            bucket.runs.add(str(event.run_id), event.mono_ns, index, values);
-            bucket.turns.add(turn, event.mono_ns, index, values);
-            addEventToBucket(bucket.events, event.mono_ns, index, values);
+            addAttribution(bucket, "run", str(event.run_id), event.mono_ns, index, values);
+            addAttribution(bucket, "turn", turn, event.mono_ns, index, values);
+            addEventToRequest(bucket, event.mono_ns, index, values);
         } else {
             addEventToBucket(this.looseEvents, event.mono_ns, index, values);
             this.addLoose(this.looseRuns, str(event.run_id), event, index, values);
@@ -1673,28 +1921,44 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
         map.set(key, bucket);
     }
 
-    private foldEvents(fold: EventFold, bucket: AttributionBuckets, slot?: number): void {
+    private foldEvents(fold: EventFold, bucket: RequestBucket, slot?: number): void {
         const fact = slot === undefined ? null : this.requests.get(slot).fact;
         const position = fact === null ? undefined : this.positions.get(slot!);
-        if (position === undefined) fold.requestUnattributed += bucket.events.events;
-        for (const [explicit, piece] of bucket.runs) {
-            const key = explicit ?? fact?.runId ?? null;
-            if (key === null) fold.runUnattributed += piece.events;
+        if (position === undefined) fold.requestUnattributed += bucket.evCount;
+        if (bucket.runParts) {
+            for (const [explicit, piece] of bucket.runParts) {
+                const key = explicit ?? fact?.runId ?? null;
+                if (key === null) fold.runUnattributed += piece.events;
+                else {
+                    mergeBucketIntoAcc(writableAccumulator(fold.runs, key), piece);
+                    this.runDirty.add(key);
+                }
+            }
+        } else if (bucket.runKey !== undefined) {
+            const key = bucket.runKey ?? fact?.runId ?? null;
+            if (key === null) fold.runUnattributed += bucket.evCount;
             else {
-                mergeBucketIntoAcc(writableAccumulator(fold.runs, key), piece);
+                mergeRequestEventsIntoAcc(writableAccumulator(fold.runs, key), bucket);
                 this.runDirty.add(key);
             }
         }
         if (!this.anyTurn) {
-            if (position === undefined) fold.turnUnattributed += bucket.events.events;
-        } else {
-            for (const [explicit, piece] of bucket.turns) {
+            if (position === undefined) fold.turnUnattributed += bucket.evCount;
+        } else if (bucket.turnParts) {
+            for (const [explicit, piece] of bucket.turnParts) {
                 const key = explicit ?? fact?.turn ?? null;
                 if (key === null) fold.turnUnattributed += piece.events;
                 else {
                     mergeBucketIntoAcc(writableAccumulator(fold.turns, key), piece);
                     this.turnDirty.add(key);
                 }
+            }
+        } else if (bucket.turnKey !== undefined) {
+            const key = bucket.turnKey ?? fact?.turn ?? null;
+            if (key === null) fold.turnUnattributed += bucket.evCount;
+            else {
+                mergeRequestEventsIntoAcc(writableAccumulator(fold.turns, key), bucket);
+                this.turnDirty.add(key);
             }
         }
     }
@@ -1836,11 +2100,11 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
                 published.set(i, bucket.published!);
                 if (!bucket.unit) {
                     const fact = bucket.published!;
-                    const counter = bucket.events;
-                    const unit = buildRequestUnit(fact, Math.min(counter.firstNs, fact.startNs), counter.events,
-                        counter.retries, counter.hits, counter.misses, counter.errors, counter.budgetPeak);
+                    const unit = buildRequestUnit(fact, Math.min(bucket.evFirstNs, fact.startNs), bucket.evCount,
+                        bucket.evRetries, bucket.evHits, bucket.evMisses, bucket.evErrors, bucket.evBudgetPeak);
                     const old = rows.get(i);
-                    bucket.unit = old && equalUnit(old, unit) ? old : Object.freeze(unit);
+                    const reused = old && equalUnit(old, unit) ? old : this.reuseUnits?.get(unit.key);
+                    bucket.unit = reused && equalUnit(reused, unit) ? reused : Object.freeze(unit);
                 }
                 rows.set(i, bucket.unit);
             }
@@ -1987,8 +2251,12 @@ function cloneSessionAnalysis(analysis: SessionAnalysis): SessionAnalysis {
 const analysisIndexQuery = createHistoryCheckpointQuery<void, Omit<SessionAnalysis, "topology">, SessionAnalysisIndex>(
     () => new SessionAnalysisIndex(),
     {
-        stride: 512, maxCheckpoints: 512, lazyCheckpoints: true,
+        stride: 4096, maxCheckpoints: 24, lazyCheckpoints: true,
         adoptLazyIndex: (live, built) => live.canAdoptReplay() && built.canAdoptReplay(),
+        dropLiveBeforeLazyRebuild: (live) => live.canDropBeforeLazyRebuild(),
+        bindBacking: (index, backing, events, upTo) => index.bindBacking(backing, events, upTo),
+        prepareLazyRebuild: (builder, live) => builder.prepareLazyRebuild(live),
+        finishLazyRebuild: (builder) => builder.finishLazyRebuild(),
     },
 );
 const analysisMemo = new WeakMap<readonly ObservatoryEvent[], Map<number, SessionAnalysis>>();
@@ -2034,6 +2302,9 @@ export function analyzeSessionAtImmutable(events: readonly ObservatoryEvent[], c
         memo!.set(limit, previous);
         return previous;
     }
+    if (limit > 0) {
+        getSharedHistoryOrdinals(events, limit);
+    }
     const analysis = analysisIndexQuery.read(events, limit, undefined);
     const result = Object.freeze({ ...freezeSummary(analysis), findings: diagnosticsAtImmutable(events, limit), topology: topologyAt(events, limit) });
     if (!memo) {
@@ -2041,7 +2312,8 @@ export function analyzeSessionAtImmutable(events: readonly ObservatoryEvent[], c
         analysisMemo.set(events, memo);
     }
     memo.set(limit, result);
-    if (memo.size > 8) memo.delete(memo.keys().next().value!);
+    const maxMemo = limit > 32_768 ? 1 : 8;
+    while (memo.size > maxMemo) memo.delete(memo.keys().next().value!);
     return result;
 }
 

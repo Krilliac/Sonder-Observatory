@@ -488,6 +488,17 @@ export function producerBackendDiagnostics(c: ProducerConnection): [string, stri
                 rows.push([`${prefix}fused Q8 head`, parts.join(" · ")]);
             }
         }
+        const w2 = d.w2Repack;
+        if (w2) {
+            const pinLabel = w2.ccd1Pinned ? "CCD1 pinned" : "OS affinity";
+            const groupText = w2.hasSubgroupCounts
+                ? `${w2.groups} groups (PQ2 ${w2.pq2Groups} / Q4 ${w2.q4Groups})`
+                : `${w2.groups} groups`;
+            rows.push([
+                `${prefix}w2_repack`,
+                `${w2.calls} calls · ${groupText} · ${pinLabel} · ${w2.lastElapsedUs} µs`,
+            ]);
+        }
         const swa = d.swaRollback;
         if (swa && (swa.rollbackChecks !== null || swa.rollbackRejections !== null)) {
             rows.push([
@@ -1268,14 +1279,20 @@ export class ProducersPanel {
         }
         p.diagBox.hidden = false;
         p.diagBox.replaceChildren(
-            ...rows.map(([label, value]) =>
-                h(
+            ...rows.map(([label, value]) => {
+                const isW2 = label === "w2_repack" || label.endsWith(" w2_repack");
+                return h(
                     "div",
                     { class: "producer-diag-item" },
                     h("dt", { text: label }),
-                    h("dd", { class: "mono producer-diag-value", "data-diag": label, text: value }),
-                ),
-            ),
+                    h("dd", {
+                        class: "mono producer-diag-value",
+                        "data-diag": label,
+                        ...(isW2 ? { "data-testid": "producer-w2-repack" } : {}),
+                        text: value,
+                    }),
+                );
+            }),
         );
     }
 

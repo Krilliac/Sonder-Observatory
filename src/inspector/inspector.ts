@@ -23,7 +23,7 @@ import { streamKey } from "../replay/order";
 import { isSyntheticProducer } from "../recording/sobs";
 import { h } from "../renderer/dom";
 import { requestReuseRows } from "../renderer/reuseCards";
-import { relatedGroups } from "./related";
+import { relatedEvents, relatedGroups } from "./related";
 
 export interface InspectorCallbacks {
     relativeTime(event: ObservatoryEvent): string;
@@ -514,6 +514,34 @@ export function renderInspector(
               )
             : null;
 
+    const primaryRelated = relatedEvents(event, events, 5);
+    const primaryRelatedSection =
+        primaryRelated !== null
+            ? h(
+                  "section",
+                  { class: "related-primary", "data-testid": "inspector-primary-related", "aria-label": "Primary correlation" },
+                  h(
+                      "h3",
+                      {},
+                      "Primary correlation: ",
+                      h("span", { class: "mono", text: `${primaryRelated.by}=${primaryRelated.value}` }),
+                  ),
+                  h(
+                      "ul",
+                      { class: "related" },
+                      ...primaryRelated.events.map((e) => {
+                          const chip = h("button", { type: "button", class: "link", "data-testid": "inspector-primary-related-chip", "data-event-id": e.event_id });
+                          chip.append(
+                              `${cb.relativeTime(e)}  ${e.event_type}`,
+                              h("span", { class: "related-producer", text: ` · ${e.producer.name}` }),
+                          );
+                          chip.addEventListener("click", () => cb.onSelect(e));
+                          return h("li", {}, chip);
+                      }),
+                  ),
+              )
+            : null;
+
     const groups = relatedGroups(event, events);
     const related =
         groups.length > 0
@@ -641,6 +669,7 @@ export function renderInspector(
         ...(cplmSidecarSection ? [cplmSidecarSection] : []),
         ...(preemptionSection ? [preemptionSection] : []),
         ...(samplerSection ? [samplerSection] : []),
+        ...(primaryRelatedSection ? [primaryRelatedSection] : []),
         ...(related ? [related] : []),
         h("h3", { text: "attributes (as received)" }),
         // Long attribute values overflow this block, so it scrolls: keyboard users reach it with Tab and scroll with the arrow keys.
