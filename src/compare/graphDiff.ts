@@ -37,27 +37,41 @@ export interface GraphDiff {
     unchangedEdges: number;
 }
 
-const byId = <T extends { id: string }>(items: readonly T[]) => new Map(items.map((x) => [x.id, x]));
 const idOrder = (x: { id: string }, y: { id: string }) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0);
 
+function matchIds<T extends { id: string }>(a: readonly T[], b: readonly T[]) {
+    const matched = new Map<string, T | undefined>();
+    for (const item of a) {
+        matched.set(item.id, undefined);
+    }
+    const added: T[] = [];
+    for (const item of b) {
+        if (matched.has(item.id)) {
+            matched.set(item.id, item);
+        } else {
+            added.push(item);
+        }
+    }
+    return { matched, added: added.sort(idOrder) };
+}
+
 export function diffGraphs(a: TopologyGraph, b: TopologyGraph): GraphDiff {
-    const an = byId(a.nodes);
-    const bn = byId(b.nodes);
-    const ae = byId(a.edges);
-    const be = byId(b.edges);
+    const nodes = matchIds(a.nodes, b.nodes);
+    const edges = matchIds(a.edges, b.edges);
     const out: GraphDiff = {
-        addedNodes: b.nodes.filter((n) => !an.has(n.id)).sort(idOrder),
-        removedNodes: a.nodes.filter((n) => !bn.has(n.id)).sort(idOrder),
+        addedNodes: nodes.added,
+        removedNodes: [],
         changedNodes: [],
-        addedEdges: b.edges.filter((e) => !ae.has(e.id)).sort(idOrder),
-        removedEdges: a.edges.filter((e) => !be.has(e.id)).sort(idOrder),
+        addedEdges: edges.added,
+        removedEdges: [],
         changedEdges: [],
         unchangedNodes: 0,
         unchangedEdges: 0,
     };
     for (const na of [...a.nodes].sort(idOrder)) {
-        const nb = bn.get(na.id);
+        const nb = nodes.matched.get(na.id);
         if (!nb) {
+            out.removedNodes.push(na);
             continue;
         }
         if (na.status !== nb.status) {
@@ -67,8 +81,9 @@ export function diffGraphs(a: TopologyGraph, b: TopologyGraph): GraphDiff {
         }
     }
     for (const ea of [...a.edges].sort(idOrder)) {
-        const eb = be.get(ea.id);
+        const eb = edges.matched.get(ea.id);
         if (!eb) {
+            out.removedEdges.push(ea);
             continue;
         }
         const status = ea.status !== eb.status ? { a: ea.status, b: eb.status } : null;

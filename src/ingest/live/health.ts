@@ -23,6 +23,7 @@ import {
     MOE_ROUTING_TELEMETRY_SCHEMA,
     TASK_SCHEDULE_SUMMARY_SCHEMA,
     TREE2_DRAFT_SCHEMA,
+    isLowerSha256Hex,
     parseTaskScheduleSummary,
     readDevicePolicy,
     readRichgateSchema,
@@ -69,6 +70,8 @@ export interface HealthCplmDiagnostics {
     lastTouchedVocab: number | null;
     richgateActive?: boolean | null;
     richgateSchema?: RichgateSchema | null;
+    /** Validated strict 64-char lowercase hex SHA-256 digest of the active richgate receipt. */
+    richgateSha256?: string | null;
     tree2DraftActive?: boolean | null;
     tree2DraftSchema?: Tree2DraftSchema | null;
 }
@@ -109,6 +112,9 @@ export interface HealthMoeRoutingTelemetry {
     hitRate: number | null;
     transferWaitMs: number | null;
     maxTransferWaitMs: number | null;
+    truncated?: boolean;
+    omittedLayers?: number | null;
+    omittedExperts?: number | null;
     layers: HealthMoeLayerTelemetry[];
 }
 
@@ -116,12 +122,33 @@ export interface HealthBackendPreemptionDiagnostics {
     activePreemptions: number | null;
     preemptionSpills: number | null;
     preemptionRecomputes: number | null;
+    completedPreemptions?: number | null;
     preemptionBudgetExceeded: number | null;
     preemptionRequeueLimitHits: number | null;
     preemptionProtectedBypasses: number | null;
     lastPreemptionRecomputeCostUs: number | null;
     lastPreemptionSpillCostUs: number | null;
     lastPreemptionUsedSpill: boolean | null;
+}
+
+/** Closed read-only snapshot from SI `SuffixMatcher.cost_stats` (Wave-15K / lane07 orphan #13). */
+export interface HealthSuffixCostDiagnostics {
+    baselineMsPerTok: number | null;
+    suffixMsPerTok: number | null;
+    baselineSamples: number;
+    suffixSamples: number;
+    regressionCount: number;
+    costPaused: boolean;
+}
+
+/** Closed read-only snapshot from SI `DeviceHealthTracker.GetDeviceState` (Wave-15K / lane07 orphan #5). */
+export interface HealthDeviceHealthSnapshot {
+    device: string;
+    healthy: boolean;
+    reason: string | null;
+    rawStatus: number | null;
+    faultCount: number;
+    overflowLatched?: boolean;
 }
 
 export interface HealthDynamicKvCapacity {
@@ -174,6 +201,7 @@ export interface HealthBackendDiagnostics {
     swaRollback?: HealthSwaRollbackDiagnostics;
     moeRoutingTelemetry?: HealthMoeRoutingTelemetry;
     preemption?: HealthBackendPreemptionDiagnostics;
+    suffixCost?: HealthSuffixCostDiagnostics;
 }
 
 export interface HealthBackendRuntime {
@@ -270,6 +298,8 @@ export interface ProducerHealth {
     devicePolicy?: DevicePolicy;
     /** Optional bounded count-only task schedule summary (`sonder.task-schedule-summary.v1`). */
     taskScheduleSummary?: TaskScheduleSummary;
+    /** Optional read-only device health snapshot from `DeviceHealthTracker.GetDeviceState`. */
+    deviceHealth?: HealthDeviceHealthSnapshot;
 }
 
 export interface ProducerNode {
@@ -293,6 +323,8 @@ export interface ProducerNode {
     devicePolicy?: DevicePolicy;
     /** Optional bounded count-only task schedule summary (`sonder.task-schedule-summary.v1`). */
     taskScheduleSummary?: TaskScheduleSummary;
+    /** Optional read-only device health snapshot from `DeviceHealthTracker.GetDeviceState`. */
+    deviceHealth?: HealthDeviceHealthSnapshot;
 }
 
 export const MAX_HEALTH_BYTES = 64 * 1024;
@@ -419,6 +451,9 @@ export function parseMoeRoutingTelemetry(value: unknown): HealthMoeRoutingTeleme
         }
     }
     const rawHitRate = finiteNonNeg(ownProp(value, "hit_rate"));
+    const truncated = optBool(ownProp(value, "truncated"));
+    const omittedLayers = nonNegInt(ownProp(value, "omitted_layers"));
+    const omittedExperts = nonNegInt(ownProp(value, "omitted_experts"));
     return {
         schema: MOE_ROUTING_TELEMETRY_SCHEMA,
         offloadActive,
@@ -434,7 +469,61 @@ export function parseMoeRoutingTelemetry(value: unknown): HealthMoeRoutingTeleme
         hitRate: rawHitRate !== null && rawHitRate <= 1 ? rawHitRate : null,
         transferWaitMs: finiteNonNeg(ownProp(value, "transfer_wait_ms")),
         maxTransferWaitMs: finiteNonNeg(ownProp(value, "max_transfer_wait_ms")),
+        ...(truncated !== null ? { truncated } : {}),
+        ...(omittedLayers !== null ? { omittedLayers } : {}),
+        ...(omittedExperts !== null ? { omittedExperts } : {}),
         layers,
+    };
+}
+
+/** Parses optional closed `suffix_cost` snapshot from SI `SuffixMatcher.cost_stats`. */
+export function parseSuffixCostDiagnostics(value: unknown): HealthSuffixCostDiagnostics | null {
+    if (!isObject(value)) {
+        return null;
+    }
+    const baselineSamples = nonNegInt(ownProp(value, "baseline_samples"));
+    const suffixSamples = nonNegInt(ownProp(value, "suffix_samples"));
+    const regressionCount = nonNegInt(ownProp(value, "regression_count"));
+    const costPaused = optBool(ownProp(value, "cost_paused"));
+    if (baselineSamples === null || suffixSamples === null || regressionCount === null || costPaused === null) {
+        return null;
+    }
+    return {
+        baselineMsPerTok: finiteNonNeg(ownProp(value, "baseline_ms_per_tok")),
+        suffixMsPerTok: finiteNonNeg(ownProp(value, "suffix_ms_per_tok")),
+        baselineSamples,
+        suffixSamples,
+        regressionCount,
+        costPaused,
+    };
+}
+
+/** Parses optional read-only `device_health` snapshot from SI `DeviceHealthTracker.GetDeviceState`. */
+export function parseDeviceHealthSnapshot(value: unknown): HealthDeviceHealthSnapshot | null {
+    if (!isObject(value)) {
+        return null;
+    }
+    const device = boundedText(ownProp(value, "device"));
+    const healthy = optBool(ownProp(value, "healthy"));
+    const faultCount = nonNegInt(ownProp(value, "fault_count"));
+    if (device === null || healthy === null || faultCount === null) {
+        return null;
+    }
+    const rawStatusVal = ownProp(value, "raw_status");
+    const rawStatus =
+        typeof rawStatusVal === "number" && Number.isFinite(rawStatusVal) && Number.isSafeInteger(rawStatusVal)
+            ? rawStatusVal === 0
+                ? 0
+                : rawStatusVal
+            : null;
+    const overflowLatched = optBool(ownProp(value, "overflow_latched"));
+    return {
+        device,
+        healthy,
+        reason: boundedText(ownProp(value, "reason")),
+        rawStatus,
+        faultCount,
+        ...(overflowLatched !== null ? { overflowLatched } : {}),
     };
 }
 
@@ -446,6 +535,7 @@ export function parseBackendPreemptionDiagnostics(value: unknown): HealthBackend
     const activePreemptions = nonNegInt(ownProp(value, "active_preemptions"));
     const preemptionSpills = nonNegInt(ownProp(value, "preemption_spills"));
     const preemptionRecomputes = nonNegInt(ownProp(value, "preemption_recomputes"));
+    const completedPreemptions = nonNegInt(ownProp(value, "completed_preemptions"));
     const preemptionBudgetExceeded = nonNegInt(ownProp(value, "preemption_budget_exceeded"));
     const preemptionRequeueLimitHits = nonNegInt(ownProp(value, "preemption_requeue_limit_hits"));
     const preemptionProtectedBypasses = nonNegInt(ownProp(value, "preemption_protected_bypasses"));
@@ -456,6 +546,7 @@ export function parseBackendPreemptionDiagnostics(value: unknown): HealthBackend
         activePreemptions !== null ||
         preemptionSpills !== null ||
         preemptionRecomputes !== null ||
+        completedPreemptions !== null ||
         preemptionBudgetExceeded !== null ||
         preemptionRequeueLimitHits !== null ||
         preemptionProtectedBypasses !== null ||
@@ -469,6 +560,7 @@ export function parseBackendPreemptionDiagnostics(value: unknown): HealthBackend
         activePreemptions,
         preemptionSpills,
         preemptionRecomputes,
+        ...(completedPreemptions !== null ? { completedPreemptions } : {}),
         preemptionBudgetExceeded,
         preemptionRequeueLimitHits,
         preemptionProtectedBypasses,
@@ -528,6 +620,8 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
         const lastTouchedVocab = nonNegInt(ownProp(rawCplm, "last_touched_vocab"));
         const richgateActive = optBool(ownProp(rawCplm, "richgate_active"));
         const richgateSchema = readRichgateSchema(ownProp(rawCplm, "richgate_schema"));
+        const rawRichgateSha = ownProp(rawCplm, "richgate_sha256");
+        const richgateSha256 = isLowerSha256Hex(rawRichgateSha) ? rawRichgateSha : null;
         const tree2DraftActive = optBool(ownProp(rawCplm, "tree2_draft_active"));
         const tree2DraftSchema = readTree2DraftSchema(ownProp(rawCplm, "tree2_draft_schema"));
         if (
@@ -537,6 +631,7 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
             lastTouchedVocab !== null ||
             richgateActive !== null ||
             richgateSchema !== null ||
+            richgateSha256 !== null ||
             tree2DraftActive !== null ||
             tree2DraftSchema !== null
         ) {
@@ -547,6 +642,7 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
                 lastTouchedVocab,
                 ...(richgateActive !== null ? { richgateActive } : {}),
                 ...(richgateSchema !== null ? { richgateSchema } : {}),
+                ...(richgateSha256 !== null ? { richgateSha256 } : {}),
                 ...(tree2DraftActive !== null ? { tree2DraftActive } : {}),
                 ...(tree2DraftSchema !== null ? { tree2DraftSchema } : {}),
             };
@@ -597,6 +693,12 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
     const moeRoutingTelemetry = parseMoeRoutingTelemetry(ownProp(raw, "moe_routing_telemetry"));
     if (moeRoutingTelemetry !== null) {
         diagnostics.moeRoutingTelemetry = moeRoutingTelemetry;
+        hasAny = true;
+    }
+
+    const suffixCost = parseSuffixCostDiagnostics(ownProp(raw, "suffix_cost"));
+    if (suffixCost !== null) {
+        diagnostics.suffixCost = suffixCost;
         hasAny = true;
     }
 
@@ -838,6 +940,10 @@ export function parseHealth(value: unknown): ProducerHealth | null {
     if (taskScheduleSummary !== null) {
         out.taskScheduleSummary = taskScheduleSummary;
     }
+    const deviceHealth = parseDeviceHealthSnapshot(ownProp(value, "device_health"));
+    if (deviceHealth !== null) {
+        out.deviceHealth = deviceHealth;
+    }
     return out;
 }
 
@@ -880,6 +986,7 @@ export function parseNode(value: unknown): ProducerNode | null {
     const dynamicKvCapacity = isObject(rawResidency) ? parseDynamicKvCapacity(ownProp(rawResidency, "dynamic_kv_capacity")) : null;
     const devicePolicy = readDevicePolicy(ownProp(value, "device_policy"));
     const taskScheduleSummary = parseTaskScheduleSummary(ownProp(value, "task_schedule_summary"));
+    const deviceHealth = parseDeviceHealthSnapshot(ownProp(value, "device_health"));
     return {
         schema,
         nodeId: boundedText(value.node_id),
@@ -897,6 +1004,7 @@ export function parseNode(value: unknown): ProducerNode | null {
         ...(dynamicKvCapacity !== null ? { residency: { dynamicKvCapacity } } : {}),
         ...(devicePolicy !== null ? { devicePolicy } : {}),
         ...(taskScheduleSummary !== null ? { taskScheduleSummary } : {}),
+        ...(deviceHealth !== null ? { deviceHealth } : {}),
     };
 }
 

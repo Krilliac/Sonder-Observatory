@@ -340,13 +340,232 @@ function modelFor(
 }
 
 
+const PIPELINE_TABLE_PAGE = 128;
+/** Lookup slots share a directory across checkpoint branches. Each branch owns its value pages on write. */
+class PipelineTable<T> {
+    private owned = new Set<number>();
+    constructor(
+        private readonly directory = new Map<string, number>(),
+        private pages: ([string, T] | undefined)[][] = [],
+        private count = 0,
+    ) {}
+    get size(): number { return this.count; }
+    get(key: string): T | undefined {
+        const slot = this.directory.get(key);
+        return slot === undefined ? undefined : this.pages[Math.floor(slot / PIPELINE_TABLE_PAGE)]?.[slot % PIPELINE_TABLE_PAGE]?.[1];
+    }
+    has(key: string): boolean { return this.get(key) !== undefined; }
+    set(key: string, value: T): this {
+        let slot = this.directory.get(key);
+        if (slot === undefined) { slot = this.directory.size; this.directory.set(key, slot); }
+        const pageIndex = Math.floor(slot / PIPELINE_TABLE_PAGE);
+        let page = this.pages[pageIndex];
+        if (!this.owned.has(pageIndex)) {
+            page = page ? page.slice() : [];
+            this.pages[pageIndex] = page;
+            this.owned.add(pageIndex);
+        }
+        const offset = slot % PIPELINE_TABLE_PAGE;
+        if (page![offset] === undefined) this.count += 1;
+        page![offset] = [key, value];
+        return this;
+    }
+    fork(): PipelineTable<T> {
+        this.owned.clear();
+        return new PipelineTable(this.directory, this.pages.slice(), this.count);
+    }
+}
+
+function freezePipelineValue(value: unknown): void {
+    if (value === null || typeof value !== "object" || Object.isFrozen(value)) return;
+    for (const child of Object.values(value)) freezePipelineValue(child);
+    Object.freeze(value);
+}
+
+interface RequestContribution {
+    work: RequestWork;
+    entity: RequestEntity;
+    order: number;
+    lane: string;
+    source: Lane["modelSource"];
+    producer: string;
+    role: string;
+    device: string | null;
+    active: boolean;
+    state: RequestEntity["state"];
+    stage: StageId;
+    start: number;
+    last: number;
+    end: number;
+    completedWithoutAlternatives: boolean;
+}
+interface LaneContribution {
+    lane: Lane;
+    active: number;
+    recent: RequestContribution[];
+    producers: Map<string, number[]>;
+    roles: Map<string, number[]>;
+    devices: Map<string, number[]>;
+    sources: Map<Lane["modelSource"], number[]>;
+}
+function insertRequest<T>(list: T[], item: T, compare: (a: T, b: T) => number): void {
+    let lo = 0;
+    let hi = list.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (compare(list[mid]!, item) <= 0) lo = mid + 1;
+        else hi = mid;
+    }
+    list.splice(lo, 0, item);
+}
+const activeOrder = (a: RequestContribution, b: RequestContribution): number =>
+    b.last - a.last || b.start - a.start || b.work.entity.id.localeCompare(a.work.entity.id);
+const finishedOrder = (a: RequestContribution, b: RequestContribution): number =>
+    b.end - a.end || a.start - b.start || a.work.entity.id.localeCompare(b.work.entity.id);
+const ordinalOrder = (a: number, b: number): number => a - b;
+function changeMembership(map: Map<string, number[]>, value: string, order: number, add: boolean): void {
+    const entries = map.get(value);
+    if (add) {
+        if (entries) insertRequest(entries, order, ordinalOrder);
+        else map.set(value, [order]);
+    } else if (entries) {
+        entries.splice(entries.indexOf(order), 1);
+        if (entries.length === 0) map.delete(value);
+    }
+}
+/** Cursor-owned projections. Only the requests changed by a fold alter these indexes. */
+class PipelineRequestProjection {
+    private entries = new PipelineTable<RequestContribution>();
+    private lanes = new Map<string, LaneContribution>();
+    private active: RequestContribution[] = [];
+    private finished: RequestContribution[] = [];
+    readonly stages = new Map<StageId, number>();
+    readonly completed = new Map<string, { requests: number; withoutAlternatives: number }>();
+    cancelled = 0;
+    fork(): PipelineRequestProjection {
+        const next = new PipelineRequestProjection();
+        next.entries = this.entries.fork();
+        next.active = this.active.slice();
+        next.finished = this.finished.slice();
+        for (const [key, value] of this.stages) next.stages.set(key, value);
+        for (const [key, value] of this.completed) next.completed.set(key, { ...value });
+        next.cancelled = this.cancelled;
+        const copyMembers = <K>(map: Map<K, number[]>): Map<K, number[]> =>
+            new Map([...map].map(([key, value]) => [key, value.slice()]));
+        for (const [key, value] of this.lanes) next.lanes.set(key, {
+            lane: { ...value.lane }, active: value.active, recent: value.recent.slice(),
+            producers: copyMembers(value.producers), roles: copyMembers(value.roles),
+            devices: copyMembers(value.devices), sources: copyMembers(value.sources),
+        });
+        return next;
+    }
+    note(work: RequestWork, model: string, source: Lane["modelSource"]): void {
+        const entity = work.entity;
+        const old = this.entries.get(entity.id);
+        const order = old?.order ?? this.entries.size;
+        if (old) this.change(old, false);
+        const lane = `${entity.nodeId}\u0000${model}`;
+        entity.laneKey = lane;
+        entity.model = model;
+        const detached = copyPipelineValue(entity);
+        freezePipelineValue(detached);
+        const entry: RequestContribution = {
+            work, entity: detached, order, lane, source, producer: entity.producer, role: entity.role ?? "unstated",
+            device: work.deviceId, active: entity.state === "active", state: entity.state,
+            stage: entity.stage, start: entity.startNs, last: entity.lastNs,
+            end: entity.endNs ?? entity.lastNs,
+            completedWithoutAlternatives: work.probabilityEvents > 0 && work.alternativeEvents === 0,
+        };
+        this.entries.set(entity.id, entry);
+        this.change(entry, true);
+    }
+    private change(entry: RequestContribution, add: boolean): void {
+        const delta = add ? 1 : -1;
+        const entity = entry.work.entity;
+        let lane = this.lanes.get(entry.lane);
+        if (!lane) {
+            lane = {
+                lane: { key: entry.lane, nodeId: entity.nodeId, model: entity.model, modelSource: entry.source,
+                    producers: [], roles: [], deviceIds: [], index: 0, nodeIndex: 0, requests: 0 },
+                active: 0, recent: [], producers: new Map(), roles: new Map(), devices: new Map(), sources: new Map(),
+            };
+            this.lanes.set(entry.lane, lane);
+        }
+        lane.lane.requests += delta;
+        lane.active += entry.active ? delta : 0;
+        if (add) insertRequest(lane.recent, entry, (a, b) => b.last - a.last || a.order - b.order);
+        else lane.recent.splice(lane.recent.indexOf(entry), 1);
+        changeMembership(lane.producers, entry.producer, entry.order, add);
+        changeMembership(lane.roles, entry.role, entry.order, add);
+        if (entry.device) changeMembership(lane.devices, entry.device, entry.order, add);
+        changeMembership(lane.sources, entry.source, entry.order, add);
+        const list = entry.active ? this.active : this.finished;
+        if (add) insertRequest(list, entry, entry.active ? activeOrder : finishedOrder);
+        else list.splice(list.indexOf(entry), 1);
+        this.stages.set(entry.stage, (this.stages.get(entry.stage) ?? 0) + delta);
+        if (entry.state === "cancelled") this.cancelled += delta;
+        if (entry.state === "completed") {
+            let count = this.completed.get(entity.stream);
+            if (!count) { count = { requests: 0, withoutAlternatives: 0 }; this.completed.set(entity.stream, count); }
+            count.requests += delta;
+            count.withoutAlternatives += entry.completedWithoutAlternatives ? delta : 0;
+        }
+    }
+    publish(maxLanes: number, maxActive: number, maxFinished: number) {
+        maxLanes = Number.isNaN(maxLanes) ? 0 : maxLanes;
+        maxActive = Number.isNaN(maxActive) ? 0 : maxActive;
+        maxFinished = Number.isNaN(maxFinished) ? 0 : maxFinished;
+        const orderedKeys = (map: Map<string, number[]>): string[] =>
+            [...map].sort((a, b) => a[1][0]! - b[1][0]!).map(([key]) => key);
+        const candidates = [...this.lanes.values()].filter((value) => value.lane.requests > 0);
+        let kept = candidates;
+        if (kept.length > maxLanes) kept = candidates.slice().sort((a, b) =>
+            (b.active > 0 ? 1 : 0) - (a.active > 0 ? 1 : 0) || b.active - a.active ||
+            b.recent[0]!.last - a.recent[0]!.last || b.lane.requests - a.lane.requests ||
+            a.lane.nodeId.localeCompare(b.lane.nodeId) || a.lane.model.localeCompare(b.lane.model)).slice(0, maxLanes);
+        const lanes = kept.map((value) => {
+            let source: Lane["modelSource"] = "unknown";
+            let first = Infinity;
+            let last = -1;
+            for (const [key, entries] of value.sources) {
+                if (key !== "unknown" && key !== "model_instance_id") {
+                    if (entries[0]! < first) { first = entries[0]!; source = key; }
+                } else if (first === Infinity && entries[entries.length - 1]! > last) {
+                    last = entries[entries.length - 1]!; source = key;
+                }
+            }
+            return { ...value.lane, modelSource: source, producers: orderedKeys(value.producers),
+                roles: orderedKeys(value.roles), deviceIds: orderedKeys(value.devices) };
+        }).sort((a, b) => a.nodeId.localeCompare(b.nodeId) || a.model.localeCompare(b.model));
+        const nodes = [...new Set(lanes.map((lane) => lane.nodeId))];
+        const keys = new Set(lanes.map((lane) => lane.key));
+        lanes.forEach((lane, index) => { lane.index = index; lane.nodeIndex = nodes.indexOf(lane.nodeId); });
+        const select = (list: RequestContribution[], limit: number): RequestEntity[] => {
+            const selected: RequestEntity[] = [];
+            for (const entry of list) {
+                if (selected.length >= limit) break;
+                if (keys.has(entry.lane)) selected.push(entry.entity);
+            }
+            return selected;
+        };
+        const active = select(this.active, maxActive);
+        const finished = select(this.finished, maxFinished);
+        const requests = [...active, ...finished].sort((a, b) => a.startNs - b.startNs || a.id.localeCompare(b.id));
+        return { lanes, nodes, requests, omittedLanes: candidates.length - lanes.length,
+            omittedActive: this.active.length - active.length, omittedFinished: this.finished.length - finished.length };
+    }
+}
+
 const RATE_PAGE = 128;
 interface RateTimes { pages: number[][]; length: number; ordered: boolean; }
 
 interface PipelineAccumulatorState {
+    projection: PipelineRequestProjection;
+    modelDependents: Map<string, Set<string>>;
+    requestDependencies: Map<string, string[]>;
     facts: Map<string, StreamFacts>;
-    requests: Map<string, RequestWork>;
-    latestRequestByBase: Map<string, { id: string; generation: number }>;
+    requests: PipelineTable<RequestWork>;
+    latestRequestByBase: PipelineTable<{ id: string; generation: number }>;
     sessionModel: Map<string,string>;
     instanceModel: Map<string,string>;
     streamPolicy: Map<string,string>;
@@ -372,11 +591,14 @@ interface PipelineAccumulatorState {
     tokenByKey: Map<string,TokenCandidates>;
     ridgeGroups: Map<string,RidgeGroup>;
     newestRidgeKey: string | null;
-    ridgeFacts: Map<string,TokenRidgeFacts>;
+    ridgeFacts: PipelineTable<TokenRidgeFacts>;
+    ridgePublished: Map<string, TokenRidgeSource>;
+    ridgeNative: Map<string, TokenRidgeFacts>;
     layerOwner: Map<string,LoadedModel>;
     nameKeyed: Set<LoadedModel>;
     loaded: ReturnType<ReturnType<typeof createLoadedModels>["checkpoint"]>;
     memory: ReturnType<ReturnType<typeof createMemoryLinks>["checkpoint"]>;
+    memoryHasNamedLinks: boolean;
     rateTimes: Map<object, RateTimes>;
     lastNs: number | null;
 }
@@ -417,9 +639,16 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
     const identityKeys = createIdentityKeys();
     let facts = held ? held.facts : new Map<string, StreamFacts>();
     /** All request entities by canonical entity id (including distinct generations of a reused request_id). */
-    const requests = held ? held.requests : new Map<string, RequestWork>();
+    const requests = held ? held.requests : new PipelineTable<RequestWork>();
+    const projection = held ? held.projection : new PipelineRequestProjection();
+    const dirtyRequests = new Set<string>();
+    const modelDependents = held?.modelDependents ?? new Map<string, Set<string>>();
+    const requestDependencies = held?.requestDependencies ?? new Map<string, string[]>();
+    const dirtyModel = (key: string): void => {
+        for (const request of modelDependents.get(key) ?? []) dirtyRequests.add(request);
+    };
     /** Latest entity id for each canonical (stream, request_id) base key. */
-    const latestRequestByBase = held ? held.latestRequestByBase : new Map<string, { id: string; generation: number }>();
+    const latestRequestByBase = held ? held.latestRequestByBase : new PipelineTable<{ id: string; generation: number }>();
     const sessionModel = held ? held.sessionModel : new Map<string, string>();
     const instanceModel = held ? held.instanceModel : new Map<string, string>();
     /** Text capture policy per producer stream and session (a policy never crosses streams). */
@@ -473,8 +702,10 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
     let synthetic = held ? held.synthetic : false;
     /** Token candidates by request and generated-token index, so a token event and its candidates event meet. */
     const tokenByKey = held ? held.tokenByKey : new Map<string, TokenCandidates>();
+    const publishedTokens = new WeakMap<TokenCandidates, TokenCandidates>();
     const tokenFor = (e: ObservatoryEvent, reqKey: string | null, requestEntityId: string | null): TokenCandidates => {
         const index = int(e.attributes.index);
+        if (reqKey !== null) dirtyRidgeGroups.add(reqKey);
         // Keep legacy requestless session/suffix equivalence, in a disjoint
         // domain. A request-present tuple can never capture that evidence.
         const suffix = String(index ?? e.event_id);
@@ -515,6 +746,7 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
                 }
             }
         }
+        publishedTokens.delete(token);
         return token;
     };
 
@@ -524,6 +756,8 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
      * each other's tokens out before a request has TOKEN_RIDGE_ROWS of its own.
      */
     const ridgeGroups = held ? held.ridgeGroups : new Map<string, RidgeGroup>();
+    const ridgePublished = held ? held.ridgePublished : new Map<string, TokenRidgeSource>();
+    const dirtyRidgeGroups = new Set<string>();
     /** Key of the group that got the newest candidates event. (Cast: it is assigned in `ridgeAdd`, which flow analysis does not see.) */
     let newestRidgeKey = held ? held.newestRidgeKey : null as string | null;
     /**
@@ -540,8 +774,11 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
      * and of a request whose rows are no longer kept. One small object per request or requestless session that
      * has output or candidates events.
      */
-    const ridgeFacts = held ? held.ridgeFacts : new Map<string, TokenRidgeFacts>();
+    const ridgeFacts = held ? held.ridgeFacts : new PipelineTable<TokenRidgeFacts>();
+    const ridgeNative = held ? held.ridgeNative : new Map<string, TokenRidgeFacts>();
+    const dirtyRidgeFacts = new Set<string>();
     const ridgeFactsFor = (key: string): TokenRidgeFacts => {
+        dirtyRidgeFacts.add(key);
         let known = ridgeFacts.get(key);
         if (known) { known = { ...known }; ridgeFacts.set(key, known); }
         if (!known) {
@@ -551,6 +788,7 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
         return known;
     };
     const ridgeAdd = (key: string, requestId: string, e: ObservatoryEvent, token: TokenCandidates, capturePolicy: string | null): void => {
+        dirtyRidgeGroups.add(key);
         const group: RidgeGroup = ridgeGroups.get(key) ?? { requestId, entries: new Map() };
         // Re-inserted so the map's order is "least recently updated first".
         ridgeGroups.delete(key);
@@ -582,6 +820,7 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
         if (ridgeGroups.size > MAX_RIDGE_REQUESTS) {
             for (const old of ridgeGroups.keys()) {
                 ridgeGroups.delete(old);
+                ridgePublished.delete(old);
                 break;
             }
         }
@@ -595,6 +834,7 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
     // ----- loaded models, the model files 3D Memory links to them, and which loaded model owns a layer plane
     const loaded = createLoadedModels(held?.loaded);
     const memory = createMemoryLinks(held?.memory);
+    let memoryHasNamedLinks = held?.memoryHasNamedLinks ?? false;
     const layerOwner = held ? held.layerOwner : new Map<string, LoadedModel>();
     /** Models whose planes are keyed by the name, no model instance ID being known yet. */
     const nameKeyed = held ? held.nameKeyed : new Set<LoadedModel>();
@@ -660,6 +900,7 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
     const mutableRequest = (key: string): RequestWork | undefined => {
         const old = requests.get(key);
         if (!old) return undefined;
+        dirtyRequests.add(key);
         if (ownedRequests.has(key)) return old;
         const next = copyPipelineValue(old);
         requests.set(key, next);
@@ -677,6 +918,7 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
 
         if (t.startsWith("xray.")) {
             memory.note(e);
+            memoryHasNamedLinks ||= typeof e.attributes.si_model === "string" && e.attributes.si_model !== "";
         }
         const policy = str(e.attributes.text_capture);
         if (policy && (t === "session.created" || t === "session.started" || t === "engine.started")) {
@@ -686,7 +928,11 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
         if (t === "session.created") {
             const m = str(e.attributes.model);
             if (m) {
-                sessionModel.set(identityKeys.session(stream, e.session_id), m);
+                const key = identityKeys.session(stream, e.session_id);
+                if (sessionModel.get(key) !== m) {
+                    sessionModel.set(key, m);
+                    dirtyModel(tupleKey("pipeline-session", key));
+                }
             }
             const b = str(e.attributes.backend);
             if (b) {
@@ -695,7 +941,11 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
         } else if (t.startsWith("model.load.") || t === "model.unload") {
             const m = str(e.attributes.model);
             if (m && e.model_instance_id) {
-                instanceModel.set(tupleKey("model-instance", stream, e.model_instance_id), m);
+                const key = tupleKey("model-instance", stream, e.model_instance_id);
+                if (instanceModel.get(key) !== m) {
+                    instanceModel.set(key, m);
+                    dirtyModel(tupleKey("pipeline-instance", key));
+                }
             }
             if (t === "model.load.completed") {
                 // A load of a name under another model instance ID replaces the model in the list and unloads
@@ -1039,6 +1289,8 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
                     alternativeEvents: 0,
                 };
                 requests.set(activeKey, w);
+                ownedRequests.add(activeKey);
+                dirtyRequests.add(activeKey);
                 if (!latest) {
                     latestRequestByBase.set(baseKey, { id: activeKey, generation: 0 });
                 }
@@ -1237,7 +1489,52 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
             }
         }
     };
+    const flush = (): void => {
+        for (const key of dirtyRidgeFacts) {
+            const value = ridgeFacts.get(key)!;
+            Object.freeze(value);
+            ridgeNative.set(key, value);
+        }
+        dirtyRidgeFacts.clear();
+        const refresh = (key: string): void => {
+            const work = mutableRequest(key)!;
+            const model = modelFor(work, work.entity.stream, sessionModel, instanceModel);
+            projection.note(work, model.model, model.source);
+            for (const dependency of requestDependencies.get(key) ?? []) {
+                const users = modelDependents.get(dependency)!;
+                users.delete(key);
+                if (users.size === 0) modelDependents.delete(dependency);
+            }
+            const dependencies: string[] = [];
+            if (!work.routeModel && !work.outcomeModel && !work.requestedModel) {
+                const session = scopedSessionKey(work.entity.stream, work.sessionId);
+                dependencies.push(tupleKey("pipeline-session", session));
+                if (!sessionModel.has(session) && work.modelInstanceId) {
+                    dependencies.push(tupleKey("pipeline-instance", tupleKey("model-instance", work.entity.stream, work.modelInstanceId)));
+                }
+            }
+            if (dependencies.length === 0) requestDependencies.delete(key);
+            else requestDependencies.set(key, dependencies);
+            for (const dependency of dependencies) {
+                let users = modelDependents.get(dependency);
+                if (!users) { users = new Set(); modelDependents.set(dependency, users); }
+                users.add(key);
+            }
+        };
+        for (const key of dirtyRequests) { refresh(key); dirtyRidgeGroups.add(key); }
+        dirtyRequests.clear();
+        for (const key of dirtyRidgeGroups) {
+            const group = ridgeGroups.get(key);
+            if (!group) continue;
+            const entries = copyPipelineValue(group.entries);
+            for (const entry of entries.values()) freezePipelineValue(entry);
+            ridgePublished.set(key, { requestId: group.requestId,
+                requestEntityId: requests.get(key)?.entity.id ?? null, entries });
+        }
+        dirtyRidgeGroups.clear();
+    };
     const report = (options: DeriveOptions): PipelineModel => {
+    flush();
     const nowNs = options.nowNs ?? lastNs;
     const windowStart = nowNs === null ? 0 : nowNs - RATE_WINDOW_MS * 1e6;
     const saved = { facts, layers, operators, kv, omittedLayerIds, omittedStructureLayers };
@@ -1270,94 +1567,9 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
     for (const [id, layer] of layers) layer.ratePerSec = rate(saved.layers.get(id)!) * (RATE_WINDOW_MS / 1000);
     for (const [id, operator] of operators) operator.ratePerSec = rate(saved.operators.get(id)!) * (RATE_WINDOW_MS / 1000);
     try {
-    // ----- lanes (node x model), resolved after the pass so late route/model facts apply
-    const laneMap = new Map<string, Lane>();
-    const laneStats = new Map<string, { active: number; lastNs: number }>();
-    for (const w of requests.values()) {
-        const { model, source } = modelFor(w, w.entity.stream, sessionModel, instanceModel);
-        const node = w.entity.nodeId;
-        const key = `${node}\u0000${model}`;
-        let lane = laneMap.get(key);
-        if (!lane) {
-            lane = { key, nodeId: node, model, modelSource: source, producers: [], roles: [], deviceIds: [], index: 0, nodeIndex: 0, requests: 0 };
-            laneMap.set(key, lane);
-            laneStats.set(key, { active: 0, lastNs: w.entity.lastNs });
-        }
-        const stat = laneStats.get(key)!;
-        if (w.entity.state === "active") {
-            stat.active += 1;
-        }
-        if (w.entity.lastNs > stat.lastNs) {
-            stat.lastNs = w.entity.lastNs;
-        }
-        if (lane.modelSource === "unknown" || lane.modelSource === "model_instance_id") {
-            lane.modelSource = source;
-        }
-        lane.requests += 1;
-        if (!lane.producers.includes(w.entity.producer)) {
-            lane.producers.push(w.entity.producer);
-        }
-        const role = w.entity.role ?? "unstated";
-        if (!lane.roles.includes(role)) {
-            lane.roles.push(role);
-        }
-        if (w.deviceId && !lane.deviceIds.includes(w.deviceId)) {
-            lane.deviceIds.push(w.deviceId);
-        }
-        if (w.entity.laneKey !== key || w.entity.model !== model) {
-            const next = mutableRequest(w.entity.id)!;
-            next.entity.laneKey = key;
-            next.entity.model = model;
-        }
-    }
-    const allLanes = [...laneMap.values()];
-    let omittedLanes = 0;
-    let keptLanes: Lane[];
-    if (allLanes.length <= maxLanes) {
-        keptLanes = allLanes;
-    } else {
-        keptLanes = allLanes
-            .sort((a, b) => {
-                const sa = laneStats.get(a.key)!;
-                const sb = laneStats.get(b.key)!;
-                return (
-                    (sb.active > 0 ? 1 : 0) - (sa.active > 0 ? 1 : 0) ||
-                    sb.active - sa.active ||
-                    sb.lastNs - sa.lastNs ||
-                    b.requests - a.requests ||
-                    a.nodeId.localeCompare(b.nodeId) ||
-                    a.model.localeCompare(b.model)
-                );
-            })
-            .slice(0, maxLanes);
-        omittedLanes = allLanes.length - keptLanes.length;
-    }
-    const lanes = keptLanes.sort((a, b) => a.nodeId.localeCompare(b.nodeId) || a.model.localeCompare(b.model));
-    const keptLaneKeys = new Set(lanes.map((l) => l.key));
-    const nodes = [...new Set(lanes.map((l) => l.nodeId))];
-    lanes.forEach((l, i) => {
-        l.index = i;
-        l.nodeIndex = nodes.indexOf(l.nodeId);
-    });
-
-    const allRequests = [...requests.values()].map((w) => w.entity).sort((a, b) => a.startNs - b.startNs || a.id.localeCompare(b.id));
-    const allActive = allRequests.filter((r) => r.state === "active");
-    const allFinished = allRequests.filter((r) => r.state !== "active");
-    const keepActive = new Set(
-        allActive
-            .filter((r) => keptLaneKeys.has(r.laneKey))
-            .sort((a, b) => b.lastNs - a.lastNs || b.startNs - a.startNs || b.id.localeCompare(a.id))
-            .slice(0, maxActive),
-    );
-    const keepFinished = new Set(
-        allFinished
-            .filter((r) => keptLaneKeys.has(r.laneKey))
-            .sort((a, b) => (b.endNs ?? b.lastNs) - (a.endNs ?? a.lastNs))
-            .slice(0, maxFinished),
-    );
-    const omittedActive = allActive.length - keepActive.size;
-    const omittedFinished = allFinished.length - keepFinished.size;
-    const requestList = allRequests.filter((r) => keepActive.has(r) || keepFinished.has(r));
+    const selection = projection.publish(maxLanes, maxActive, maxFinished);
+    const { lanes, nodes, omittedLanes, omittedActive, omittedFinished } = selection;
+    const requestList = selection.requests;
     const chunks: ChunkEntity[] = new Array(chunkCount);
     for (let i = 0; i < chunkCount; i += 1) {
         const c = { ...chunkRing[(chunkHead + i) % MAX_CHUNKS]! };
@@ -1371,47 +1583,51 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
     const tokenStartOffset = tokenCount - keptTokenCount;
     const tokens: TokenCandidates[] = new Array(keptTokenCount);
     for (let i = 0; i < keptTokenCount; i += 1) {
-        tokens[i] = tokenRing[(tokenHead + tokenStartOffset + i) % TOKEN_RING_CAP]!;
+        const token = tokenRing[(tokenHead + tokenStartOffset + i) % TOKEN_RING_CAP]!;
+        let published = publishedTokens.get(token);
+        if (!published) {
+            published = copyPipelineValue(token);
+            freezePipelineValue(published);
+            publishedTokens.set(token, published);
+        }
+        tokens[i] = published;
     }
 
     // ----- Runtime turn -> Inference request (parent_request_id = Runtime request_id)
-    const runtimeByRequestId = new Map<string, RequestEntity[]>();
-    for (const r of requestList) {
-        if (isRuntime(r.role, r.producer)) {
-            const candidates = runtimeByRequestId.get(r.requestId) ?? [];
-            candidates.push(r);
-            runtimeByRequestId.set(r.requestId, candidates);
-        }
-    }
     const links: RequestLink[] = [];
-    for (const r of requestList) {
-        const child = requests.get(r.id)!;
-        const candidates = r.parentRequestId && !child.runConflict
-            ? (runtimeByRequestId.get(r.parentRequestId) ?? []).filter((p) => {
-                const parent = requests.get(p.id)!;
-                return p !== r && !parent.runConflict && (!child.runId || !parent.runId || child.runId === parent.runId);
-            })
-            : [];
-        // A bare parent id cannot distinguish compatible Runtime instances.
-        // Keep ambiguous evidence inspectable instead of picking the last one.
-        const parent = candidates.length === 1 ? candidates[0] : undefined;
-        if (parent) {
-            links.push({ from: parent.id, to: r.id });
+    const children = requestList.filter((request) => request.parentRequestId !== null);
+    if (children.length > 0) {
+        const runtimeByRequestId = new Map<string, RequestEntity[]>();
+        for (const r of requestList) {
+            if (isRuntime(r.role, r.producer)) {
+                const candidates = runtimeByRequestId.get(r.requestId) ?? [];
+                candidates.push(r);
+                runtimeByRequestId.set(r.requestId, candidates);
+            }
+        }
+        for (const r of children) {
+            const child = requests.get(r.id)!;
+            const candidates = r.parentRequestId && !child.runConflict
+                ? (runtimeByRequestId.get(r.parentRequestId) ?? []).filter((p) => {
+                    const parent = requests.get(p.id)!;
+                    return p !== r && !parent.runConflict && (!child.runId || !parent.runId || child.runId === parent.runId);
+                })
+                : [];
+            // A bare parent id cannot distinguish compatible Runtime instances.
+            // Keep ambiguous evidence inspectable instead of picking the last one.
+            const parent = candidates.length === 1 ? candidates[0] : undefined;
+            if (parent) {
+                links.push({ from: parent.id, to: r.id });
+            }
         }
     }
 
     // ----- stage summaries
-    const inStage = new Map<StageId, number>();
-    let cancelledTotal = 0;
-    for (const r of allRequests) {
-        inStage.set(r.stage, (inStage.get(r.stage) ?? 0) + 1);
-        if (r.state === "cancelled") {
-            cancelledTotal += 1;
-        }
-    }
+    const inStage = projection.stages;
+    const cancelledTotal = projection.cancelled;
     // ----- loaded models and their links from 3D Memory; structure planes of a linked model without layer events
     const loadedList = loaded.list();
-    const modelLinks = inferenceLinks(loadedList, memory.list());
+    const modelLinks = inferenceLinks(loadedList, memoryHasNamedLinks ? memory.list() : []);
     const models: ModelEntity[] = loadedList.map((m) => ({
         id: tupleKey("model", m.stream, m.modelInstanceId ?? m.name),
         stream: m.stream,
@@ -1502,15 +1718,11 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
         o.ratePerSec /= RATE_WINDOW_MS / 1000;
     }
 
-    for (const w of requests.values()) {
-        if (w.entity.state === "completed") {
-            const f = facts.get(w.entity.stream);
-            if (f) {
-                f.completedRequests += 1;
-                if (w.probabilityEvents > 0 && w.alternativeEvents === 0) {
-                    f.completedProbsWithoutAlts += 1;
-                }
-            }
+    for (const [stream, count] of projection.completed) {
+        const streamFacts = facts.get(stream);
+        if (streamFacts) {
+            streamFacts.completedRequests += count.requests;
+            streamFacts.completedProbsWithoutAlts += count.withoutAlternatives;
         }
     }
 
@@ -1561,9 +1773,10 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
     // candidates event. Rows are built only for the default here; the others are built when they are shown.
     const tokenRidgeSources = new Map<string, TokenRidgeSource>();
     let defaultRidge: { key: string; startNs: number; requestId: string } | null = null;
-    for (const [key, group] of ridgeGroups) {
+    for (const key of ridgeGroups.keys()) {
         const entity = requests.get(key)?.entity ?? null;
-        tokenRidgeSources.set(key, { requestId: group.requestId, requestEntityId: entity ? entity.id : null, entries: group.entries });
+        const published = ridgePublished.get(key)!;
+        tokenRidgeSources.set(key, { ...published, entries: new Map(published.entries) });
         if (entity && entity.state === "active") {
             const earlier =
                 defaultRidge === null ||
@@ -1577,7 +1790,8 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
     }
     const defaultKey = defaultRidge?.key ?? newestRidgeKey;
     const defaultSource = defaultKey !== null ? tokenRidgeSources.get(defaultKey) : undefined;
-    const tokenRidge: TokenRidgeRow[] = [];
+    const tokenRidge: TokenRidgeRow[] = defaultSource ? tokenRidgeRows(defaultSource) : [];
+    freezePipelineValue(tokenRidge);
 
     const capabilities = [...facts.values()]
         .sort((a, b) => a.nodeId.localeCompare(b.nodeId) || a.producer.localeCompare(b.producer) || a.stream.localeCompare(b.stream))
@@ -1616,9 +1830,9 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
         modelLinks: modelLinks.matches,
         modelLinkAmbiguous: modelLinks.ambiguous,
         memoryPresent: memory.present,
-        lanes,
-        nodes,
-        requests: requestList,
+        lanes: undefined as unknown as Lane[],
+        nodes: undefined as unknown as string[],
+        requests: undefined as unknown as RequestEntity[],
         omittedFinished,
         ...(omittedActive > 0 ? { omittedActive } : {}),
         ...(omittedLayers > 0 ? { omittedLayers } : {}),
@@ -1626,27 +1840,33 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
         ...(omittedOperators > 0 ? { omittedOperators } : {}),
         ...(omittedOperators > 0 && omittedOperatorOverflow ? { omittedOperatorsAtLeast: true } : {}),
         ...(omittedLanes > 0 ? { omittedLanes } : {}),
-        chunks,
+        chunks: undefined as unknown as ChunkEntity[],
         kvPools: [...kv.values()].sort((a, b) => a.nodeId.localeCompare(b.nodeId) || a.stream.localeCompare(b.stream)),
-        layers: [...layers.values()].sort(layerOrder),
-        operators: [...operators.values()].sort(
-            (a, b) => a.stream.localeCompare(b.stream) || (a.layer ?? -1) - (b.layer ?? -1) || a.operator.localeCompare(b.operator),
-        ),
-        tokens,
-        tokenRidge,
+        layers: undefined as unknown as LayerEntity[],
+        operators: undefined as unknown as OperatorEntity[],
+        tokens: undefined as unknown as TokenCandidates[],
+        tokenRidge: undefined as unknown as TokenRidgeRow[],
         tokenRidgeKey: defaultSource ? defaultKey : null,
-        tokenRidgeSources,
+        tokenRidgeSources: undefined as unknown as Map<string, TokenRidgeSource>,
         tokenRidgeFacts: undefined as unknown as Map<string, TokenRidgeFacts>,
         links,
         capabilities,
         synthetic,
         windowMs: RATE_WINDOW_MS,
     });
-    const detachedDefaultSource = defaultSource !== undefined && defaultKey !== null ? publication.tokenRidgeSources.get(defaultKey) : undefined;
-    publication.tokenRidge = detachedDefaultSource ? tokenRidgeRows(detachedDefaultSource) : [];
-    const detachedFacts = new Map<string, TokenRidgeFacts>();
-    for (const [key, facts] of ridgeFacts) detachedFacts.set(key, { ...facts });
+    const detachedFacts = new Map(ridgeNative);
+    publication.lanes = lanes;
+    publication.nodes = nodes;
+    publication.chunks = chunks;
+    publication.layers = [...layers.values()].sort(layerOrder);
+    publication.operators = [...operators.values()].sort(
+        (a, b) => a.stream.localeCompare(b.stream) || (a.layer ?? -1) - (b.layer ?? -1) || a.operator.localeCompare(b.operator),
+    );
+    publication.requests = requestList;
+    publication.tokens = tokens;
+    publication.tokenRidge = tokenRidge;
     publication.tokenRidgeFacts = detachedFacts;
+    publication.tokenRidgeSources = tokenRidgeSources;
     return publication;
     } finally {
         facts = saved.facts;
@@ -1658,9 +1878,11 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
     }
     };
     const checkpoint = (): PipelineAccumulatorState => {
-        const sharedRequests = new Map(requests);
+        flush();
+        const sharedRequests = requests.fork();
         ownedRequests.clear();
-        const sharedFacts = new Map(ridgeFacts);
+        const sharedFacts = ridgeFacts.fork();
+        const sharedLatest = latestRequestByBase.fork();
         const memoryState = memory.checkpoint();
         const memoryEntries = new Map(memoryState.states);
         const sharedPages = new Map<object, unknown>();
@@ -1670,8 +1892,9 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
             }
         }
         const rest = copyPipelineValue({
+            modelDependents,
+            requestDependencies,
             facts,
-            latestRequestByBase,
             sessionModel,
             instanceModel,
             streamPolicy,
@@ -1701,14 +1924,24 @@ function createPipelineAccumulator(options: DeriveOptions, held?: PipelineAccumu
             nameKeyed,
             loaded: loaded.checkpoint(),
             memory: { ...memoryState, states: new Map() as typeof memoryState.states },
+            memoryHasNamedLinks,
             rateTimes,
             lastNs,
         }, sharedPages);
         rest.memory.states = memoryEntries;
-        return { ...rest, requests: sharedRequests, ridgeFacts: sharedFacts };
+        return {
+            ...rest,
+            projection: projection.fork(),
+            requests: sharedRequests,
+            ridgeFacts: sharedFacts,
+            latestRequestByBase: sharedLatest,
+            ridgePublished: new Map(ridgePublished),
+            ridgeNative: new Map(ridgeNative),
+        };
     };
     return {
         apply(event: ObservatoryEvent): void { apply(event); lastNs = event.mono_ns; },
+        flush,
         report,
         checkpoint,
     };
@@ -1723,6 +1956,7 @@ export class Inference3dPipelineIndex {
         this.accumulator = createPipelineAccumulator(this.options, held);
     }
     apply(event: ObservatoryEvent): void { this.accumulator.apply(event); }
+    flush(): void { this.accumulator.flush(); }
     report(options: DeriveOptions = {}): PipelineModel { return this.accumulator.report(options); }
     fork(): Inference3dPipelineIndex { return new Inference3dPipelineIndex(this.options, this.accumulator.checkpoint()); }
 }

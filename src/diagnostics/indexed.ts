@@ -27,15 +27,24 @@ import {
     type Finding,
     type FindingKind,
 } from "./types";
-import { num } from "./util";
+import { num, str } from "./util";
+import { callSignature } from "./detectors/noProgress";
+import { DiagnosticRows } from "./persistent";
+import { LatencyIndex } from "./latencyIndex";
+import { ModelChurnIndex } from "./modelChurnIndex";
 
 interface DetectorState {
-    events: ObservatoryEvent[];
-    input: readonly ObservatoryEvent[] | undefined;
+    events: DiagnosticRows<ObservatoryEvent>;
+    input: DiagnosticRows<ObservatoryEvent> | undefined;
     processed: number;
     config: Record<string, unknown> | undefined;
     findings: Finding[];
+    validated?: { source: Finding[]; values: Finding[] };
+    latency?: LatencyIndex;
+    churn?: ModelChurnIndex;
 }
+
+type PublicationOptions = RunOptions & { immutable?: boolean };
 
 const CONFIG_KEY: Record<FindingKind, keyof DiagnosticsConfig> = {
     "budget-pressure": "budget",
@@ -167,6 +176,13 @@ function cloneFinding(finding: Finding): Finding {
     };
 }
 
+function freezeFinding(finding: Finding): Finding {
+    const value = cloneFinding(finding);
+    Object.freeze(value.evidenceEventIds);
+    Object.freeze(value.facts);
+    return Object.freeze(value);
+}
+
 function clippedCount(length: number, count: number | undefined): number {
     if (count === undefined) {
         return length;
@@ -177,18 +193,39 @@ function clippedCount(length: number, count: number | undefined): number {
     return Math.max(0, Math.min(length, Math.floor(count)));
 }
 
+const REDACTED_SIGNATURE = /^\s*(?:\[redacted(?:[:\s][^\]]*)?\]|<redacted(?:[:\s][^>]*)?>|redacted|\*+)\s*$/i;
+
+function noProgressCannotAdd(events: readonly ObservatoryEvent[]): boolean {
+    return events.every((event) => {
+        if (event.event_type === "guard.no_progress") return false;
+        if (event.event_type === "tool.called") return callSignature(event) === null;
+        if (event.event_type !== "tool.completed") return true;
+        const output = str(event, "output_hash", "result_hash");
+        return !output || output.trim().length === 0 || REDACTED_SIGNATURE.test(output);
+    });
+}
+
+function duplicateCannotAdd(events: readonly ObservatoryEvent[], taskKeys: readonly string[]): boolean {
+    return events.every((event) => {
+        if (event.event_type === "guard.duplicate_work") return false;
+        if (event.event_type !== "agent.spawned" || !event.agent_id) return true;
+        const task = str(event, ...taskKeys);
+        return !(task && task.trim().length > 0) && !(event.task_id && event.task_id.trim().length > 0);
+    });
+}
+
 /** Bookmark-backed projections of the ten production diagnostics detectors. */
-export class DiagnosticIndex implements HistoryBookmarkIndex<RunOptions | undefined, Finding[]> {
+export class DiagnosticIndex implements HistoryBookmarkIndex<PublicationOptions | undefined, Finding[]> {
     private readonly byKind: Record<FindingKind, DetectorState>;
     private evidence = new Map<string, number>();
     private count = 0;
-    private readonly nonSpillEvents: ObservatoryEvent[] = [];
+    private nonSpillEvents = new DiagnosticRows<ObservatoryEvent>();
     private possibleSpill = false;
 
     constructor() {
         const entries = FINDING_KINDS.map((kind): [FindingKind, DetectorState] => [
             kind,
-            { events: [], input: undefined, processed: -1, config: undefined, findings: [] },
+            { events: new DiagnosticRows(), input: undefined, processed: -1, config: undefined, findings: [] },
         ]);
         this.byKind = Object.fromEntries(entries) as Record<FindingKind, DetectorState>;
     }
@@ -196,7 +233,7 @@ export class DiagnosticIndex implements HistoryBookmarkIndex<RunOptions | undefi
     flush(): void {
         // Resource episodes emit on the first over-threshold row. An empty
         // prefix plus an empty suffix therefore remains empty for this config.
-        this.report({ kinds: ["resource-pressure"] });
+        this.report({ immutable: true });
     }
 
     fork(): DiagnosticIndex {
@@ -204,13 +241,15 @@ export class DiagnosticIndex implements HistoryBookmarkIndex<RunOptions | undefi
         copy.evidence = this.evidence;
         copy.count = this.count;
         copy.possibleSpill = this.possibleSpill;
-        for (const event of this.nonSpillEvents) copy.nonSpillEvents.push(event);
+        copy.nonSpillEvents = this.nonSpillEvents.fork();
         for (const kind of FINDING_KINDS) {
             const state = this.byKind[kind];
-            const events = state.events.slice();
+            const events = state.events.fork();
             copy.byKind[kind] = {
                 ...state,
                 events,
+                latency: state.latency?.fork(),
+                churn: state.churn?.fork(),
                 input: state.input === state.events ? events : state.input === this.nonSpillEvents ? copy.nonSpillEvents : undefined,
             };
         }
@@ -280,7 +319,7 @@ export class DiagnosticIndex implements HistoryBookmarkIndex<RunOptions | undefi
         }
     }
 
-    report(options?: RunOptions): Finding[] {
+    report(options?: PublicationOptions): Finding[] {
         const cfg = resolveConfig(options?.config);
         const kinds = options?.kinds ?? FINDING_KINDS;
         const result: Finding[] = [];
@@ -294,15 +333,33 @@ export class DiagnosticIndex implements HistoryBookmarkIndex<RunOptions | undefi
                 state.processed !== input.length ||
                 !sameConfig(state.config, configSlice)
             ) {
-                const emptyResourceExtension = kind === "resource-pressure" && !this.possibleSpill &&
-                    state.input === input && state.processed >= 0 && state.processed <= input.length &&
-                    state.findings.length === 0 && sameConfig(state.config, configSlice);
-                const suffix = emptyResourceExtension ? DETECTORS[kind](input.slice(state.processed), cfg) : null;
-                state.findings = suffix !== null && suffix.length === 0 ? [] : DETECTORS[kind](input, cfg);
+                const extendsPrevious = state.input === input && state.processed >= 0 &&
+                    state.processed <= input.length && sameConfig(state.config, configSlice);
+                if (kind === "latency-outlier") {
+                    if (!extendsPrevious) state.latency = new LatencyIndex();
+                    state.findings = state.latency!.extend(input.slice(extendsPrevious ? state.processed : 0), cfg.latency);
+                } else if (kind === "model-churn") {
+                    if (!extendsPrevious) state.churn = new ModelChurnIndex();
+                    state.findings = state.churn!.extend(input.slice(extendsPrevious ? state.processed : 0), cfg.modelChurn);
+                } else {
+                    const suffix = extendsPrevious ? input.slice(state.processed) : null;
+                    const emptyExtension = suffix !== null && state.findings.length === 0 && (
+                        kind === "resource-pressure" && !this.possibleSpill && DETECTORS[kind](suffix, cfg).length === 0 ||
+                        kind === "no-progress-loop" && noProgressCannotAdd(suffix) ||
+                        kind === "duplicate-worker" && duplicateCannotAdd(suffix, cfg.duplicateWorker.taskKeys)
+                    );
+                    state.findings = emptyExtension ? [] : DETECTORS[kind](input.array(), cfg);
+                }
                 state.input = input;
                 state.processed = input.length;
                 state.config = copyConfig(configSlice);
+                if (state.validated?.source !== state.findings) state.validated = undefined;
             }
+            if (options?.immutable && state.validated?.source === state.findings) {
+                for (const finding of state.validated.values) result.push(finding);
+                continue;
+            }
+            const validated: Finding[] = [];
             for (const finding of state.findings) {
                 if (
                     finding.evidenceEventIds.length === 0 ||
@@ -310,18 +367,24 @@ export class DiagnosticIndex implements HistoryBookmarkIndex<RunOptions | undefi
                 ) {
                     continue;
                 }
-                result.push(cloneFinding(finding));
+                const value = options?.immutable ? freezeFinding(finding) : cloneFinding(finding);
+                result.push(value);
+                if (options?.immutable) validated.push(value);
+            }
+            if (options?.immutable && validated.length === state.findings.length) {
+                state.validated = { source: state.findings, values: validated };
             }
         }
-        return result.sort(compareFindings);
+        result.sort(compareFindings);
+        return options?.immutable ? Object.freeze(result) as Finding[] : result;
     }
 }
 
 const diagnosticsQuery = createHistoryCheckpointQuery<
-    RunOptions | undefined,
+    PublicationOptions | undefined,
     Finding[],
     DiagnosticIndex
->(() => new DiagnosticIndex(), { stride: 4096, maxCheckpoints: 128 });
+>(() => new DiagnosticIndex(), { stride: 2048, maxCheckpoints: 64, lazyCheckpoints: true });
 
 /**
  * Equal to `runDiagnostics(events.slice(0, count), options)`.
@@ -341,6 +404,17 @@ export function diagnosticsAt(
     }
     return diagnosticsQuery.read(events, limit, options);
 }
+
+/** Internal read of cache-owned diagnostic findings for comparison publication. */
+export function diagnosticsAtImmutable(events: readonly ObservatoryEvent[], count: number): Finding[] {
+    const limit = clippedCount(events.length, count);
+    if (!isOrdered(events)) {
+        return Object.freeze(runDiagnostics(events.slice(0, limit)).map(freezeFinding)) as Finding[];
+    }
+    return diagnosticsQuery.read(events, limit, IMMUTABLE_OPTIONS);
+}
+
+const IMMUTABLE_OPTIONS: PublicationOptions = { immutable: true };
 
 /** Read-only snapshot of the incremental diagnostics bookmark index counters. */
 export function diagnosticsIndexStats(): Readonly<HistoryBookmarkStats> {

@@ -10,7 +10,7 @@
  * supports is null ("n/a"), never zero.
  */
 import { runDiagnostics, type Finding } from "../diagnostics";
-import { diagnosticsAt } from "../diagnostics/indexed";
+import { diagnosticsAtImmutable } from "../diagnostics/indexed";
 import type { ObservatoryEvent } from "../protocol/events";
 import { outputTokenCount } from "../query/attributes";
 import { classifyEvent, isErrorEvent } from "../query/classify";
@@ -937,6 +937,8 @@ interface AttributionBuckets {
 }
 
 interface RequestBucket extends AttributionBuckets {
+    published?: RequestFacts;
+    unit?: UnitStats;
     slot: number;
     stream: string;
     requestId: string;
@@ -965,15 +967,6 @@ function createIndexedAccumulator(): IndexedAccumulator {
         firstIndex: Number.POSITIVE_INFINITY,
         budgetPeakIndex: Number.POSITIVE_INFINITY,
     };
-}
-
-function getOrCreateIndexedAcc(map: Map<string, IndexedAccumulator>, key: string): IndexedAccumulator {
-    let acc = map.get(key);
-    if (!acc) {
-        acc = createIndexedAccumulator();
-        map.set(key, acc);
-    }
-    return acc;
 }
 
 function addEventToBucket(bucket: EventBucket, monoNs: number, index: number, values: EventValues): void {
@@ -1025,62 +1018,345 @@ function addToSubBucket(map: Map<string | null, EventBucket>, key: string | null
     addEventToBucket(piece, monoNs, index, values);
 }
 
-/**
- * Bookmark-backed incremental session analysis projection.
- * Groups events by canonical stream and request identity so live appends only
- * rerun `buildRequestFacts` on changed request buckets while preserving exact
- * cross-stream labeling, attribution fallback, tie-breaking, and `-0`/`+0` parity.
- */
+/** Segments are shared by checkpoints until their first write. */
+class SegmentedMap<K, V> {
+    private segments: Map<K, V>[];
+    private owned = new Set<number>();
+
+    constructor(segments?: Map<K, V>[]) {
+        this.segments = segments ?? Array.from({ length: 32 }, () => new Map<K, V>());
+    }
+
+    private segment(key: K): number {
+        if (typeof key === "number") return key & 31;
+        const value = String(key);
+        let hash = 2166136261;
+        for (let i = 0; i < value.length; i += 1) hash = Math.imul(hash ^ value.charCodeAt(i), 16777619);
+        return hash & 31;
+    }
+
+    get(key: K): V | undefined {
+        return this.segments[this.segment(key)]!.get(key);
+    }
+
+    set(key: K, value: V): void {
+        const index = this.segment(key);
+        if (!this.owned.has(index)) {
+            this.segments[index] = new Map(this.segments[index]);
+            this.owned.add(index);
+        }
+        this.segments[index]!.set(key, value);
+    }
+
+    delete(key: K): void {
+        const index = this.segment(key);
+        if (!this.segments[index]!.has(key)) return;
+        if (!this.owned.has(index)) {
+            this.segments[index] = new Map(this.segments[index]);
+            this.owned.add(index);
+        }
+        this.segments[index]!.delete(key);
+    }
+
+    fork(): SegmentedMap<K, V> {
+        this.owned.clear();
+        return new SegmentedMap(this.segments.slice());
+    }
+
+    *entries(): IterableIterator<[K, V]> {
+        for (const segment of this.segments) yield* segment;
+    }
+}
+
+class RequestTable {
+    private chunks: RequestBucket[][];
+    private owned = new Set<number>();
+    length: number;
+
+    constructor(chunks: RequestBucket[][] = [], length = 0) {
+        this.chunks = chunks;
+        this.length = length;
+    }
+
+    get(index: number): RequestBucket {
+        return this.chunks[index >>> 6]![index & 63]!;
+    }
+
+    set(index: number, value: RequestBucket): void {
+        const chunk = index >>> 6;
+        if (!this.owned.has(chunk)) {
+            this.chunks[chunk] = this.chunks[chunk]?.slice() ?? [];
+            this.owned.add(chunk);
+        }
+        this.chunks[chunk]![index & 63] = value;
+        this.length = Math.max(this.length, index + 1);
+    }
+
+    fork(): RequestTable {
+        this.owned.clear();
+        return new RequestTable(this.chunks.slice(), this.length);
+    }
+}
+
+interface EventFold {
+    runs: SegmentedMap<string, IndexedAccumulator>;
+    turns: SegmentedMap<string, IndexedAccumulator>;
+    runUnattributed: number;
+    requestUnattributed: number;
+    turnUnattributed: number;
+}
+
+interface FactFold {
+    runs: SegmentedMap<string, IndexedAccumulator>;
+    turns: SegmentedMap<string, IndexedAccumulator>;
+    totals: IndexedAccumulator;
+}
+
+interface UnitMemo {
+    loose: EventBucket | undefined;
+    events: IndexedAccumulator | undefined;
+    requests: IndexedAccumulator | undefined;
+    unit: UnitStats;
+}
+
+function emptyEventFold(): EventFold {
+    return { runs: new SegmentedMap(), turns: new SegmentedMap(), runUnattributed: 0, requestUnattributed: 0, turnUnattributed: 0 };
+}
+
+function emptyFactFold(): FactFold {
+    return { runs: new SegmentedMap(), turns: new SegmentedMap(), totals: createIndexedAccumulator() };
+}
+
+function cloneAccumulator(acc: IndexedAccumulator): IndexedAccumulator {
+    return { ...acc, ttfts: acc.ttfts?.slice() ?? null };
+}
+
+function forkEventFold(fold: EventFold): EventFold {
+    return { ...fold, runs: fold.runs.fork(), turns: fold.turns.fork() };
+}
+
+function forkFactFold(fold: FactFold): FactFold {
+    return { runs: fold.runs.fork(), turns: fold.turns.fork(), totals: cloneAccumulator(fold.totals) };
+}
+
+function writableAccumulator(map: SegmentedMap<string, IndexedAccumulator>, key: string): IndexedAccumulator {
+    const previous = map.get(key);
+    const acc = previous ? cloneAccumulator(previous) : createIndexedAccumulator();
+    map.set(key, acc);
+    return acc;
+}
+
+/** Combines independently folded counters without changing request summation order. */
+function combinedAccumulator(events: EventBucket | undefined, requests: IndexedAccumulator | undefined): IndexedAccumulator {
+    const acc = requests ? cloneAccumulator(requests) : createIndexedAccumulator();
+    if (events) {
+        const firstNs = acc.firstNs;
+        acc.events = events.events;
+        acc.firstNs = requests ? Math.min(events.firstNs, firstNs) : events.firstNs;
+        acc.retries = events.retries;
+        acc.hits = events.hits;
+        acc.misses = events.misses;
+        acc.errors = events.errors;
+        acc.budgetPeak = events.budgetPeak;
+        acc.firstIndex = events.firstIndex;
+        acc.budgetPeakIndex = events.budgetPeakIndex;
+    }
+    return acc;
+}
+
+/** Checkpointed request rows and report prefixes preserve the reducer's two fold orders. */
 class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAnalysis, "topology">> {
     private count = 0;
     private synthetic = false;
     private budget: number | null = null;
     private anyTurn = false;
-    private readonly sessionIds = new Set<string>();
-    private readonly streams = new Map<string, Map<string, RequestBucket>>();
-    private readonly requests: RequestBucket[] = [];
-    private readonly dirty = new Set<RequestBucket>();
-    private readonly loose: AttributionBuckets = { events: createEventBucket(), runs: new Map(), turns: new Map() };
-    private readonly totals = createEventBucket();
-    private readonly owned = new Set<RequestBucket>();
+    private sessionIds = new Set<string>();
+    private streams = new SegmentedMap<string, RequestBucket>();
+    private requests = new RequestTable();
+    private dirty = new Set<number>();
+    private looseEvents = createEventBucket();
+    private looseRuns = new SegmentedMap<string | null, EventBucket>();
+    private looseTurns = new SegmentedMap<string | null, EventBucket>();
+    private totals = createEventBucket();
+    private owned = new Set<number>();
+    private order: number[] = [];
+    private positions: number[] = [];
+    private ids = new SegmentedMap<string, readonly number[]>();
+    private eventPrefix = emptyEventFold();
+    private factPrefix = emptyFactFold();
+    private eventCount = 0;
+    private factCount = 0;
+    private eventDirty = 0;
+    private factDirty = 0;
+    private runMemo = new SegmentedMap<string, UnitMemo>();
+    private turnMemo = new SegmentedMap<string, UnitMemo>();
+    private runDirty = new Set<string>();
+    private turnDirty = new Set<string>();
+    private runUnits: UnitStats[] = [];
+    private turnUnits: UnitStats[] = [];
+    private groupsReset = false;
+    private reportedAt = -1;
+    private publishedRequests: RequestFacts[] = [];
+    private requestRows: UnitStats[] = [];
+    private sortedRequestRows: UnitStats[] = [];
+    private rowsStart = 0;
 
     fork(): SessionAnalysisIndex {
         this.flush();
+        if (this.reportedAt !== this.count) this.report();
         const copy = new SessionAnalysisIndex();
         copy.count = this.count;
         copy.synthetic = this.synthetic;
         copy.budget = this.budget;
         copy.anyTurn = this.anyTurn;
-        for (const id of this.sessionIds) copy.sessionIds.add(id);
-        for (const [key, requests] of this.streams) copy.streams.set(key, new Map(requests));
-        for (const request of this.requests) copy.requests.push(request);
-        Object.assign(copy.loose.events, this.loose.events);
-        for (const [key, value] of this.loose.runs) copy.loose.runs.set(key, { ...value });
-        for (const [key, value] of this.loose.turns) copy.loose.turns.set(key, { ...value });
-        Object.assign(copy.totals, this.totals);
+        copy.sessionIds = new Set(this.sessionIds);
+        copy.streams = this.streams.fork();
+        copy.requests = this.requests.fork();
+        copy.ids = this.ids.fork();
+        copy.order = this.order;
+        copy.positions = this.positions;
+        copy.looseEvents = { ...this.looseEvents };
+        copy.looseRuns = this.looseRuns.fork();
+        copy.looseTurns = this.looseTurns.fork();
+        copy.totals = { ...this.totals };
+        copy.eventPrefix = forkEventFold(this.eventPrefix);
+        copy.factPrefix = forkFactFold(this.factPrefix);
+        copy.eventCount = this.eventCount;
+        copy.factCount = this.factCount;
+        copy.eventDirty = copy.requests.length;
+        copy.factDirty = copy.order.length;
+        copy.runMemo = this.runMemo.fork();
+        copy.turnMemo = this.turnMemo.fork();
+        copy.runDirty = new Set(this.runDirty);
+        copy.turnDirty = new Set(this.turnDirty);
+        copy.runUnits = this.runUnits;
+        copy.turnUnits = this.turnUnits;
+        copy.groupsReset = this.groupsReset;
+        copy.reportedAt = this.reportedAt;
+        copy.publishedRequests = this.publishedRequests;
+        copy.requestRows = this.requestRows;
+        copy.sortedRequestRows = this.sortedRequestRows;
+        copy.rowsStart = this.rowsStart;
         this.owned.clear();
         return copy;
     }
 
+    private own(slot: number): RequestBucket {
+        let bucket = this.requests.get(slot);
+        if (!this.owned.has(slot)) {
+            bucket = {
+                ...bucket,
+                input: bucket.input.slice(),
+                events: { ...bucket.events },
+                runs: new Map([...bucket.runs].map(([key, value]) => [key, { ...value }])),
+                turns: new Map([...bucket.turns].map(([key, value]) => [key, { ...value }])),
+            };
+            this.requests.set(slot, bucket);
+            this.streams.set(tupleKey("request", bucket.stream, bucket.requestId), bucket);
+            this.owned.add(slot);
+        }
+        return bucket;
+    }
+
+    private compareSlots(left: number, right: number): number {
+        const a = this.requests.get(left);
+        const b = this.requests.get(right);
+        const x = a.fact!;
+        const y = b.fact!;
+        if (x.startNs !== y.startNs) return x.startNs < y.startNs ? -1 : 1;
+        if (x.requestId !== y.requestId) return x.requestId < y.requestId ? -1 : 1;
+        const aKey = tupleKey("request", a.stream, x.requestId);
+        const bKey = tupleKey("request", b.stream, y.requestId);
+        return aKey === bKey ? 0 : aKey < bKey ? -1 : 1;
+    }
+
     flush(): void {
-        for (const bucket of this.dirty) {
+        if (this.dirty.size === 0) return;
+        const affectedIds = new Set<string>();
+        let changedOrder = false;
+        for (const slot of this.dirty) {
+            const bucket = this.own(slot);
+            const previous = bucket.fact;
             markOrdered(bucket.input);
             bucket.fact = buildRequestFacts(bucket.input).requests[0] ?? null;
+            bucket.unit = undefined;
+            affectedIds.add(bucket.requestId);
+            const had = previous !== null;
+            const has = bucket.fact !== null;
+            const moved = had !== has || (had && has && !Object.is(previous.startNs, bucket.fact!.startNs));
+            if (moved) {
+                if (!changedOrder) this.order = this.order.slice();
+                changedOrder = true;
+                const old = this.order.indexOf(slot);
+                if (old >= 0) {
+                    this.order.splice(old, 1);
+                    this.factDirty = Math.min(this.factDirty, old);
+                    this.rowsStart = Math.min(this.rowsStart, old);
+                }
+                if (has) {
+                    let lo = 0;
+                    let hi = this.order.length;
+                    while (lo < hi) {
+                        const mid = (lo + hi) >>> 1;
+                        if (this.compareSlots(this.order[mid]!, slot) < 0) lo = mid + 1;
+                        else hi = mid;
+                    }
+                    this.order.splice(lo, 0, slot);
+                    this.factDirty = Math.min(this.factDirty, lo);
+                    this.rowsStart = Math.min(this.rowsStart, lo);
+                    if (!had && !(this.ids.get(bucket.requestId) ?? []).includes(slot)) this.ids.set(bucket.requestId, [...(this.ids.get(bucket.requestId) ?? []), slot]);
+                }
+            } else if (has) {
+                this.factDirty = Math.min(this.factDirty, this.positions[slot]!);
+            }
+        }
+        if (changedOrder) {
+            this.positions = [];
+            for (let i = 0; i < this.order.length; i += 1) this.positions[this.order[i]!] = i;
+            // Inferred attribution keys incorporate the request's sorted position.
+            if (!this.anyTurn) {
+                for (let i = this.factDirty; i < this.order.length; i += 1) {
+                    this.eventDirty = Math.min(this.eventDirty, this.order[i]!);
+                }
+            }
+        }
+        for (const id of affectedIds) {
+            const slots = (this.ids.get(id) ?? []).filter((slot) => this.requests.get(slot).fact !== null);
+            slots.sort((a, b) => this.positions[a]! - this.positions[b]!);
+            const occurrences = new Map<string, number>();
+            for (const slot of slots) {
+                const bucket = this.own(slot);
+                const fact = { ...bucket.fact! };
+                if (slots.length > 1) {
+                    const producer = bucket.producer;
+                    const key = tupleKey("req-slot", producer.name, producer.node_id, id);
+                    const occurrence = occurrences.get(key) ?? 0;
+                    occurrences.set(key, occurrence + 1);
+                    fact.unitKey = occurrence === 0
+                        ? tupleKey("req", producer.name, producer.node_id, id)
+                        : tupleKey("req", producer.name, producer.node_id, id, String(occurrence));
+                    fact.label = `${id} (${producer.name}@${producer.node_id}${occurrence === 0 ? "" : ` #${occurrence + 1}`})`;
+                }
+                this.rowsStart = Math.min(this.rowsStart, this.positions[slot]!);
+                bucket.published = Object.freeze(fact);
+                bucket.unit = undefined;
+            }
         }
         this.dirty.clear();
     }
 
     apply(event: ObservatoryEvent, keys: IdentityKeys): void {
-        const index = this.count;
-        this.count += 1;
+        const index = this.count++;
         this.synthetic ||= isSyntheticProducer(event.producer);
         this.sessionIds.add(event.session_id);
         const budget = costBudgetUsd(event);
-        if (budget !== null) {
-            this.budget = budget;
-        }
+        if (budget !== null) this.budget = budget;
         const turn = turnId(event);
-        this.anyTurn ||= turn !== null;
+        if (turn !== null && !this.anyTurn) {
+            this.anyTurn = true;
+            this.eventDirty = 0;
+            this.factDirty = 0;
+        }
         const lookup = cacheLookup(event);
         const values: EventValues = {
             retry: isRetry(event) ? 1 : 0,
@@ -1090,187 +1366,213 @@ class SessionAnalysisIndex implements HistoryBookmarkIndex<void, Omit<SessionAna
             pressure: budgetPressureFraction(event),
         };
         addEventToBucket(this.totals, event.mono_ns, index, values);
-        let bucket: AttributionBuckets = this.loose;
+        let bucket: AttributionBuckets | null = null;
         const requestId = str(event.request_id);
         if (requestId !== null) {
             const stream = keys.stream(event);
-            let streamMap = this.streams.get(stream);
-            if (!streamMap) {
-                streamMap = new Map();
-                this.streams.set(stream, streamMap);
-            }
-            let reqBucket = streamMap.get(requestId);
-            if (!reqBucket) {
-                reqBucket = {
-                    slot: this.requests.length,
-                    stream,
-                    requestId,
-                    producer: event.producer,
-                    input: [],
-                    fact: null,
-                    events: createEventBucket(),
-                    runs: new Map(),
-                    turns: new Map(),
+            const key = tupleKey("request", stream, requestId);
+            let request = this.streams.get(key);
+            if (!request) {
+                request = {
+                    slot: this.requests.length, stream, requestId, producer: event.producer,
+                    input: [], fact: null, events: createEventBucket(), runs: new Map(), turns: new Map(),
                 };
-                streamMap.set(requestId, reqBucket);
-                this.requests.push(reqBucket);
-                this.owned.add(reqBucket);
-            } else if (!this.owned.has(reqBucket)) {
-                reqBucket = {
-                    ...reqBucket,
-                    input: reqBucket.input.slice(),
-                    events: { ...reqBucket.events },
-                    runs: new Map([...reqBucket.runs].map(([key, value]) => [key, { ...value }])),
-                    turns: new Map([...reqBucket.turns].map(([key, value]) => [key, { ...value }])),
-                };
-                streamMap.set(requestId, reqBucket);
-                this.requests[reqBucket.slot] = reqBucket;
-                this.owned.add(reqBucket);
-            }
-            reqBucket.input.push(event);
-            this.dirty.add(reqBucket);
-            bucket = reqBucket;
+                this.requests.set(request.slot, request);
+                this.streams.set(key, request);
+                this.owned.add(request.slot);
+            } else request = this.own(request.slot);
+            request.input.push(event);
+            this.dirty.add(request.slot);
+            this.eventDirty = Math.min(this.eventDirty, request.slot);
+            bucket = request;
         }
-        addEventToBucket(bucket.events, event.mono_ns, index, values);
-        addToSubBucket(bucket.runs, str(event.run_id), event.mono_ns, index, values);
-        addToSubBucket(bucket.turns, turn, event.mono_ns, index, values);
+        if (bucket) {
+            addEventToBucket(bucket.events, event.mono_ns, index, values);
+            addToSubBucket(bucket.runs, str(event.run_id), event.mono_ns, index, values);
+            addToSubBucket(bucket.turns, turn, event.mono_ns, index, values);
+        } else {
+            addEventToBucket(this.looseEvents, event.mono_ns, index, values);
+            this.addLoose(this.looseRuns, str(event.run_id), event, index, values);
+            const run = str(event.run_id);
+            if (run !== null) this.runDirty.add(run);
+            this.addLoose(this.looseTurns, turn, event, index, values);
+            if (turn !== null) this.turnDirty.add(turn);
+        }
+    }
+
+    private addLoose(map: SegmentedMap<string | null, EventBucket>, key: string | null, event: ObservatoryEvent, index: number, values: EventValues): void {
+        const previous = map.get(key);
+        const bucket = previous ? { ...previous } : createEventBucket();
+        addEventToBucket(bucket, event.mono_ns, index, values);
+        map.set(key, bucket);
+    }
+
+    private foldEvents(fold: EventFold, bucket: AttributionBuckets, slot?: number): void {
+        const position = slot === undefined ? undefined : this.positions[slot];
+        const fact = slot === undefined ? null : this.requests.get(slot).fact;
+        if (position === undefined) fold.requestUnattributed += bucket.events.events;
+        for (const [explicit, piece] of bucket.runs) {
+            const key = explicit ?? fact?.runId ?? null;
+            if (key === null) fold.runUnattributed += piece.events;
+            else {
+                mergeBucketIntoAcc(writableAccumulator(fold.runs, key), piece);
+                this.runDirty.add(key);
+            }
+        }
+        if (!this.anyTurn) {
+            if (position === undefined) fold.turnUnattributed += bucket.events.events;
+            else {
+                const key = `#${position + 1}`;
+                mergeBucketIntoAcc(writableAccumulator(fold.turns, key), bucket.events);
+                this.turnDirty.add(key);
+            }
+        } else {
+            for (const [explicit, piece] of bucket.turns) {
+                const key = explicit ?? fact?.turn ?? null;
+                if (key === null) fold.turnUnattributed += piece.events;
+                else {
+                    mergeBucketIntoAcc(writableAccumulator(fold.turns, key), piece);
+                    this.turnDirty.add(key);
+                }
+            }
+        }
+    }
+
+    private foldFact(fold: FactFold, position: number): void {
+        const fact = this.requests.get(this.order[position]!).fact!;
+        addRequestToAcc(fold.totals, fact);
+        if (fact.runId !== null) {
+            addRequestToAcc(writableAccumulator(fold.runs, fact.runId), fact);
+            this.runDirty.add(fact.runId);
+        }
+        const key = this.anyTurn ? fact.turn : `#${position + 1}`;
+        if (key !== null) {
+            addRequestToAcc(writableAccumulator(fold.turns, key), fact);
+            this.turnDirty.add(key);
+        }
+    }
+
+    private units(events: SegmentedMap<string, IndexedAccumulator>, loose: SegmentedMap<string | null, EventBucket>, requests: SegmentedMap<string, IndexedAccumulator>, memo: SegmentedMap<string, UnitMemo>, turns: boolean): UnitStats[] {
+        const previousUnits = turns ? this.turnUnits : this.runUnits;
+        const dirty = turns ? this.turnDirty : this.runDirty;
+        if (this.groupsReset) for (const unit of previousUnits) dirty.add(unit.key);
+        if (dirty.size === 0) return previousUnits;
+        const units = previousUnits.slice();
+        const compare = (a: UnitStats, b: UnitStats): number => a.firstNs - b.firstNs || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+        const locate = (unit: UnitStats): number => {
+            let lo = 0;
+            let hi = units.length;
+            while (lo < hi) {
+                const mid = (lo + hi) >>> 1;
+                if (compare(units[mid]!, unit) < 0) lo = mid + 1;
+                else hi = mid;
+            }
+            return lo;
+        };
+        for (const key of dirty) {
+            const eventAcc = events.get(key);
+            const looseAcc = loose.get(key);
+            const requestAcc = requests.get(key);
+            const previous = memo.get(key);
+            if (!eventAcc && !looseAcc && !requestAcc) {
+                if (previous) {
+                    const index = locate(previous.unit);
+                    if (units[index]?.key === key) units.splice(index, 1);
+                    memo.delete(key);
+                }
+                continue;
+            }
+            const label = turns && this.anyTurn ? `turn ${key}` : key;
+            if (previous && previous.events === eventAcc && previous.loose === looseAcc && previous.requests === requestAcc && previous.unit.label === label) continue;
+            let merged = eventAcc;
+            if (looseAcc) {
+                merged = eventAcc ? cloneAccumulator(eventAcc) : createIndexedAccumulator();
+                mergeBucketIntoAcc(merged, looseAcc);
+            }
+            const unit = Object.freeze(finalizeUnit(key, label, combinedAccumulator(merged, requestAcc)));
+            if (previous) {
+                const index = locate(previous.unit);
+                if (units[index]?.key === key) units.splice(index, 1);
+            }
+            units.splice(locate(unit), 0, unit);
+            memo.set(key, { events: eventAcc, loose: looseAcc, requests: requestAcc, unit });
+        }
+        dirty.clear();
+        if (turns) this.turnUnits = units;
+        else this.runUnits = units;
+        return units;
+    }
+
+    private advancePrefixes(): void {
+        if (this.eventDirty < this.eventCount) {
+            this.eventCount = 0;
+            this.eventPrefix = emptyEventFold();
+            this.groupsReset = true;
+        }
+        if (this.factDirty < this.factCount) {
+            this.factCount = 0;
+            this.factPrefix = emptyFactFold();
+            this.groupsReset = true;
+        }
+        const stableEvents = Math.max(0, (Math.max(0, this.requests.length - 16) >>> 4) << 4);
+        const stableFacts = Math.max(0, (Math.max(0, this.order.length - 16) >>> 4) << 4);
+        while (this.eventCount < stableEvents) {
+            this.foldEvents(this.eventPrefix, this.requests.get(this.eventCount), this.eventCount);
+            this.eventCount += 1;
+        }
+        while (this.factCount < stableFacts) {
+            this.foldFact(this.factPrefix, this.factCount);
+            this.factCount += 1;
+        }
+        this.eventDirty = this.requests.length;
+        this.factDirty = this.order.length;
     }
 
     report(): Omit<SessionAnalysis, "topology"> {
         this.flush();
-
-        const buckets = this.requests.filter((bucket) => bucket.fact !== null);
-        buckets.sort((a, b) => {
-            const x = a.fact!;
-            const y = b.fact!;
-            if (x.startNs !== y.startNs) {
-                return x.startNs < y.startNs ? -1 : 1;
-            }
-            if (x.requestId !== y.requestId) {
-                return x.requestId < y.requestId ? -1 : 1;
-            }
-            const left = tupleKey("request", a.stream, x.requestId);
-            const right = tupleKey("request", b.stream, y.requestId);
-            return left === right ? 0 : left < right ? -1 : 1;
-        });
-
-        const facts = buckets.map((bucket) => ({ ...bucket.fact! }));
-        const idCounts = new Map<string, number>();
-        for (const fact of facts) {
-            idCounts.set(fact.requestId, (idCounts.get(fact.requestId) ?? 0) + 1);
-        }
-        const occurrences = new Map<string, number>();
-        for (let i = 0; i < facts.length; i += 1) {
-            const fact = facts[i]!;
-            const producer = buckets[i]!.producer;
-            if (idCounts.get(fact.requestId) === 1) {
-                continue;
-            }
-            const slot = tupleKey("req-slot", producer.name, producer.node_id, fact.requestId);
-            const occurrence = occurrences.get(slot) ?? 0;
-            occurrences.set(slot, occurrence + 1);
-            fact.unitKey =
-                occurrence === 0
-                    ? tupleKey("req", producer.name, producer.node_id, fact.requestId)
-                    : tupleKey("req", producer.name, producer.node_id, fact.requestId, String(occurrence));
-            fact.label = `${fact.requestId} (${producer.name}@${producer.node_id}${occurrence === 0 ? "" : ` #${occurrence + 1}`})`;
-        }
-
-        const totalsAccumulator = createIndexedAccumulator();
-        mergeBucketIntoAcc(totalsAccumulator, this.totals);
-        const runs = new Map<string, IndexedAccumulator>();
-        const turns = new Map<string, IndexedAccumulator>();
-        const turnSource: UnitGroup["keySource"] = this.anyTurn ? "reported" : "inferred";
-        const requestIndices = new Map<AttributionBuckets, number>();
-        for (let i = 0; i < buckets.length; i += 1) {
-            requestIndices.set(buckets[i]!, i);
-        }
-        let runUnattributed = 0;
-        let requestUnattributed = this.loose.events.events;
-        let turnUnattributed = 0;
-
-        const foldAttribution = (bucket: AttributionBuckets): void => {
-            const requestIndex = requestIndices.get(bucket);
-            const fact = requestIndex === undefined ? null : facts[requestIndex]!;
-            if (bucket !== this.loose && fact === null) {
-                requestUnattributed += bucket.events.events;
-            }
-            for (const [explicit, piece] of bucket.runs) {
-                const key = explicit ?? fact?.runId ?? null;
-                if (key === null) {
-                    runUnattributed += piece.events;
-                } else {
-                    mergeBucketIntoAcc(getOrCreateIndexedAcc(runs, key), piece);
+        this.advancePrefixes();
+        const events = forkEventFold(this.eventPrefix);
+        for (let i = this.eventCount; i < this.requests.length; i += 1) this.foldEvents(events, this.requests.get(i), i);
+        const facts = forkFactFold(this.factPrefix);
+        for (let i = this.factCount; i < this.order.length; i += 1) this.foldFact(facts, i);
+        this.eventDirty = this.requests.length;
+        this.factDirty = this.order.length;
+        if (this.rowsStart < this.order.length || this.publishedRequests.length !== this.order.length) {
+            const published = this.publishedRequests.slice();
+            const rows = this.requestRows.slice();
+            for (let i = this.rowsStart; i < this.order.length; i += 1) {
+                const bucket = this.requests.get(this.order[i]!);
+                published[i] = bucket.published!;
+                if (!bucket.unit) {
+                    const fact = bucket.published!;
+                    const counter = bucket.events;
+                    bucket.unit = Object.freeze(buildRequestUnit(fact, Math.min(counter.firstNs, fact.startNs), counter.events,
+                        counter.retries, counter.hits, counter.misses, counter.errors, counter.budgetPeak));
                 }
+                rows[i] = bucket.unit;
             }
-            if (turnSource === "inferred") {
-                if (requestIndex === undefined) {
-                    turnUnattributed += bucket.events.events;
-                } else {
-                    mergeBucketIntoAcc(getOrCreateIndexedAcc(turns, `#${requestIndex + 1}`), bucket.events);
-                }
-            } else {
-                for (const [explicit, piece] of bucket.turns) {
-                    const key = explicit ?? fact?.turn ?? null;
-                    if (key === null) {
-                        turnUnattributed += piece.events;
-                    } else {
-                        mergeBucketIntoAcc(getOrCreateIndexedAcc(turns, key), piece);
-                    }
-                }
-            }
-        };
-        foldAttribution(this.loose);
-        for (let i = 0; i < this.requests.length; i += 1) {
-            foldAttribution(this.requests[i]!);
+            published.length = this.order.length;
+            rows.length = this.order.length;
+            this.publishedRequests = published;
+            this.requestRows = rows;
+            this.sortedRequestRows = sortUnitsIfNeeded(rows.slice());
+            this.rowsStart = this.order.length;
         }
-
-        const requestUnits = facts.map((fact, index) => {
-            addRequestToAcc(totalsAccumulator, fact);
-            if (fact.runId !== null) {
-                addRequestToAcc(getOrCreateIndexedAcc(runs, fact.runId), fact);
-            }
-            const turnKey = turnSource === "inferred" ? `#${index + 1}` : fact.turn;
-            if (turnKey !== null) {
-                addRequestToAcc(getOrCreateIndexedAcc(turns, turnKey), fact);
-            }
-            const eventCounters = buckets[index]!.events;
-            return buildRequestUnit(
-                fact,
-                Math.min(eventCounters.firstNs, fact.startNs),
-                eventCounters.events,
-                eventCounters.retries,
-                eventCounters.hits,
-                eventCounters.misses,
-                eventCounters.errors,
-                eventCounters.budgetPeak,
-            );
-        });
-
-        const totals = finalizeUnit("session", "Session", totalsAccumulator);
+        const totals = finalizeUnit("session", "Session", combinedAccumulator(this.totals, facts.totals));
         totals.costBudgetFraction = this.budget !== null && totals.costUsd !== null ? totals.costUsd / this.budget : null;
-        const runUnits: UnitStats[] = [];
-        for (const [key, acc] of runs) {
-            runUnits.push(finalizeUnit(key, key, acc));
-        }
-        const turnUnits: UnitStats[] = [];
-        for (const [key, acc] of turns) {
-            turnUnits.push(finalizeUnit(key, turnSource === "reported" ? `turn ${key}` : key, acc));
-        }
-        return {
-            eventCount: this.count,
-            synthetic: this.synthetic,
-            sessionIds: [...this.sessionIds],
-            requests: facts,
-            totals,
-            costBudgetUsd: this.budget,
+        const result: Omit<SessionAnalysis, "topology"> = {
+            eventCount: this.count, synthetic: this.synthetic, sessionIds: [...this.sessionIds], requests: this.publishedRequests,
+            totals, costBudgetUsd: this.budget,
             groups: {
-                run: { mode: "run", keySource: "reported", units: sortUnitsIfNeeded(runUnits), unattributedEvents: runUnattributed },
-                request: { mode: "request", keySource: "reported", units: sortUnitsIfNeeded(requestUnits), unattributedEvents: requestUnattributed },
-                turn: { mode: "turn", keySource: turnSource, units: sortUnitsIfNeeded(turnUnits), unattributedEvents: turnUnattributed },
+                run: { mode: "run", keySource: "reported", units: this.units(events.runs, this.looseRuns, facts.runs, this.runMemo, false), unattributedEvents: events.runUnattributed + (this.looseRuns.get(null)?.events ?? 0) },
+                request: { mode: "request", keySource: "reported", units: this.sortedRequestRows, unattributedEvents: events.requestUnattributed + this.looseEvents.events },
+                turn: { mode: "turn", keySource: this.anyTurn ? "reported" : "inferred", units: this.units(events.turns, this.anyTurn ? this.looseTurns : new SegmentedMap<string | null, EventBucket>(), facts.turns, this.turnMemo, true), unattributedEvents: events.turnUnattributed + (this.anyTurn ? this.looseTurns.get(null)?.events ?? 0 : this.looseEvents.events) },
             },
             findings: [],
         };
+        this.groupsReset = false;
+        this.reportedAt = this.count;
+        return result;
     }
 }
 
@@ -1361,8 +1663,11 @@ function cloneSessionAnalysis(analysis: SessionAnalysis): SessionAnalysis {
     };
 }
 
-const analysisIndexQuery = createHistoryCheckpointQuery<void, Omit<SessionAnalysis, "topology">, SessionAnalysisIndex>(() => new SessionAnalysisIndex(), { stride: 4096, maxCheckpoints: 128 });
-const analysisMemo = new WeakMap<readonly ObservatoryEvent[], { limit: number; result: SessionAnalysis }>();
+const analysisIndexQuery = createHistoryCheckpointQuery<void, Omit<SessionAnalysis, "topology">, SessionAnalysisIndex>(
+    () => new SessionAnalysisIndex(),
+    { stride: 2048, maxCheckpoints: 64, lazyCheckpoints: true },
+);
+const analysisMemo = new WeakMap<readonly ObservatoryEvent[], Map<number, SessionAnalysis>>();
 
 function clipCount(length: number, count: number | null | undefined): number {
     if (count == null) {
@@ -1382,23 +1687,41 @@ function clipCount(length: number, count: number | null | undefined): number {
  * `analyzeSession` on unordered arrays.
  */
 export function analyzeSessionAt(events: readonly ObservatoryEvent[], count?: number): SessionAnalysis {
+    const result = analyzeSessionAtImmutable(events, count);
+    return isOrdered(events) ? cloneSessionAnalysis(result) : result;
+}
+
+function freezeSummary(analysis: Omit<SessionAnalysis, "topology">): Omit<SessionAnalysis, "topology"> {
+    Object.freeze(analysis.sessionIds);
+    Object.freeze(analysis.requests);
+    Object.freeze(analysis.totals);
+    for (const mode of ALIGN_MODES) {
+        Object.freeze(analysis.groups[mode].units);
+        Object.freeze(analysis.groups[mode]);
+    }
+    Object.freeze(analysis.groups);
+    return Object.freeze(analysis);
+}
+
+/** Cache-owned analysis for read-only consumers such as the comparison controller. */
+export function analyzeSessionAtImmutable(events: readonly ObservatoryEvent[], count?: number): SessionAnalysis {
     const limit = clipCount(events.length, count);
-    const ordered = isOrdered(events);
-    const previous = ordered ? analysisMemo.get(events) : undefined;
-    if (previous?.limit === limit) {
-        return cloneSessionAnalysis(previous.result);
+    if (!isOrdered(events)) return analyzeSession(limit === events.length ? events : events.slice(0, limit));
+    let memo = analysisMemo.get(events);
+    const previous = memo?.get(limit);
+    if (previous) {
+        memo!.delete(limit);
+        memo!.set(limit, previous);
+        return previous;
     }
-    let result: SessionAnalysis;
-    if (!ordered) {
-        result = analyzeSession(limit === events.length ? events : events.slice(0, limit));
-    } else {
-        const analysis = analysisIndexQuery.read(events, limit, undefined);
-        result = { ...analysis, findings: diagnosticsAt(events, limit), topology: topologyAt(events, limit) };
+    const analysis = analysisIndexQuery.read(events, limit, undefined);
+    const result = Object.freeze({ ...freezeSummary(analysis), findings: diagnosticsAtImmutable(events, limit), topology: topologyAt(events, limit) });
+    if (!memo) {
+        memo = new Map();
+        analysisMemo.set(events, memo);
     }
-    if (ordered) {
-        analysisMemo.set(events, { limit, result });
-        return cloneSessionAnalysis(result);
-    }
+    memo.set(limit, result);
+    if (memo.size > 8) memo.delete(memo.keys().next().value!);
     return result;
 }
 

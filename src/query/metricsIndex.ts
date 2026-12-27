@@ -32,7 +32,7 @@ import { isErrorEvent } from "./classify";
 import { isExecutionRouteEvent, mergeRecord, parseExecutionRoute, type ExecutionRouteRecord } from "./executionRoute";
 import { createIdentityKeys } from "./identity";
 import { snapshotBacking } from "../replay/session";
-import { finalizeTokenSpan } from "./tokenMetrics";
+import { computeTokenMetrics, finalizeTokenSpan, type TokenMetrics } from "./tokenMetrics";
 import {
     assembleMetrics,
     cloneCounters,
@@ -949,6 +949,40 @@ export class MetricsIndex {
             orchestrationEvents: nOrchEv > 0 ? this.orchEvents.slice(0, nOrchEv) : undefined,
         });
     }
+
+    /** Fresh unfinalized request spans and loose-token inputs for off-hot-path token metrics parity checks. */
+    tokenParityInputs(c: number): {
+        requests: RequestSpan[];
+        workOf: (span: RequestSpan) => SpanWork;
+        looseTokens: TokenSeries;
+        chunks: number;
+        firstNs: number | null;
+        lastNs: number | null;
+    } {
+        const events = snapshotBacking(this.events)?.backing ?? this.events;
+        const limit = Math.max(0, Math.min(this.processed, c));
+        const requests: RequestSpan[] = [];
+        const work = new Map<RequestSpan, SpanWork>();
+        const nKeys = countBelow(this.keyFirstIdx, limit);
+        for (let r = 0; r < nKeys; r += 1) {
+            const list = this.keyOrder[r]!.instances;
+            let k = list.length - 1;
+            while (list[k]!.startIdx >= limit) {
+                k -= 1;
+            }
+            const projected = this.project(list[k]!, limit);
+            requests.push(projected.span);
+            work.set(projected.span, projected.work);
+        }
+        return {
+            requests,
+            workOf: (span) => work.get(span) ?? EMPTY_SPAN_WORK,
+            looseTokens: this.loose.prefix(countBelow(this.loose.idx, limit)),
+            chunks: countBelow(this.chunkIdx, limit),
+            firstNs: limit > 0 ? events[0]!.mono_ns : null,
+            lastNs: limit > 0 ? events[limit - 1]!.mono_ns : null,
+        };
+    }
 }
 
 class MetricsPublication {
@@ -1020,4 +1054,71 @@ export function cachedMetrics(events: readonly ObservatoryEvent[]): Metrics | nu
     }
     const index = indexes.get(events);
     return index ? index.at(events.length) : null;
+}
+
+export interface TokenMetricsParityResult {
+    readonly ok: boolean;
+    readonly eventCount: number;
+    readonly mismatchedFields: string[];
+}
+
+const DEFAULT_TOKEN_PARITY_MAX_PREFIX = 8192;
+const TOKEN_METRICS_FIELDS: readonly (keyof TokenMetrics)[] = [
+    "total",
+    "provenance",
+    "fromBackend",
+    "fromEvents",
+    "chunks",
+    "uncountedRequests",
+    "overallRate",
+    "activeDecodeMs",
+    "recentRate",
+    "windowMs",
+    "backendReported",
+];
+
+/**
+ * Opt-in bounded developer diagnostic (Wave-15K / lane07 orphan #11): compares
+ * independent `computeTokenMetrics` over freshly cloned request span inputs
+ * against indexed `publishTokenMetrics` on a capped recording prefix. Never
+ * runs on hot ingest/render paths and never mutates input events or index state.
+ */
+export function verifyTokenMetricsParity(
+    events: readonly ObservatoryEvent[],
+    count?: number,
+    maxPrefix: number = DEFAULT_TOKEN_PARITY_MAX_PREFIX,
+): TokenMetricsParityResult {
+    const cap = Number.isFinite(maxPrefix) && maxPrefix >= 0 ? Math.floor(maxPrefix) : DEFAULT_TOKEN_PARITY_MAX_PREFIX;
+    const requested = count === undefined ? events.length : Number.isNaN(count) ? 0 : Math.max(0, Math.floor(count));
+    const limit = Math.min(events.length, cap, requested);
+    const snapshot = isOrdered(events) ? events : Object.freeze(events.slice(0, limit));
+    const index = getMetricsIndex(snapshot);
+    const indexed = index.at(limit).tokens;
+    const inputs = index.tokenParityInputs(limit);
+    // Clone fresh span objects before computeTokenMetrics finalizes span state.
+    const workClones = new Map<RequestSpan, SpanWork>();
+    const freshRequests = inputs.requests.map((span) => {
+        const clone: RequestSpan = { ...span, tokenCount: null, decode: null };
+        workClones.set(clone, inputs.workOf(span));
+        return clone;
+    });
+    const direct = computeTokenMetrics(
+        freshRequests,
+        (span) => workClones.get(span) ?? EMPTY_SPAN_WORK,
+        inputs.looseTokens,
+        inputs.chunks,
+        inputs.firstNs,
+        inputs.lastNs,
+    );
+    const mismatchedFields: string[] = [];
+    for (const field of TOKEN_METRICS_FIELDS) {
+        if (!Object.is(direct[field], indexed[field])) {
+            mismatchedFields.push(field);
+        }
+    }
+    return {
+        ok: mismatchedFields.length === 0,
+        eventCount: limit,
+        mismatchedFields,
+    };
 }

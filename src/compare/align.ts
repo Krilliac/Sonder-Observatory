@@ -37,58 +37,42 @@ export function alignUnits(a: UnitGroup, b: UnitGroup): Alignment {
     const mode = a.mode;
     const inferred = a.keySource === "inferred" || b.keySource === "inferred";
     if (!inferred && a.units.length > 0 && b.units.length > 0) {
-        const bKeys = new Map<string, UnitStats>();
-        for (let i = 0; i < b.units.length; i += 1) {
-            const u = b.units[i]!;
-            bKeys.set(u.key, u);
-        }
-        let shared = false;
+        const firstA = new Map<string, number>();
         for (let i = 0; i < a.units.length; i += 1) {
-            if (bKeys.has(a.units[i]!.key)) {
+            const key = a.units[i]!.key;
+            if (!firstA.has(key)) {
+                firstA.set(key, i);
+            }
+        }
+        // Preserve the previous first-A anchor and last-B match for repeated keys.
+        const matches = new Array<UnitStats | undefined>(a.units.length);
+        const after = new Array<UnitStats[] | undefined>(a.units.length + 1);
+        let anchor = 0;
+        let shared = false;
+        for (const u of b.units) {
+            const at = firstA.get(u.key);
+            if (at !== undefined) {
+                anchor = at + 1;
+                matches[at] = u;
                 shared = true;
-                break;
+            } else {
+                (after[anchor] ??= []).push(u);
             }
         }
         if (shared) {
-            // Key -> first index in A (what findIndex would return), built once.
-            const aIndex = new Map<string, number>();
+            const pairs: AlignedPair[] = [];
+            for (const u of after[0] ?? []) {
+                pairs.push(pairOf(null, u));
+            }
             for (let i = 0; i < a.units.length; i += 1) {
-                const k = a.units[i]!.key;
-                if (!aIndex.has(k)) {
-                    aIndex.set(k, i);
+                const u = a.units[i]!;
+                const at = firstA.get(u.key)!;
+                pairs.push(pairOf(u, matches[at] ?? null));
+                for (const added of after[i + 1] ?? []) {
+                    pairs.push(pairOf(null, added));
                 }
             }
-            let hasBOnly = false;
-            for (let j = 0; j < b.units.length; j += 1) {
-                if (!aIndex.has(b.units[j]!.key)) {
-                    hasBOnly = true;
-                    break;
-                }
-            }
-            if (!hasBOnly) {
-                const direct = new Array<AlignedPair>(a.units.length);
-                for (let i = 0; i < a.units.length; i += 1) {
-                    const u = a.units[i]!;
-                    direct[i] = pairOf(u, bKeys.get(u.key) ?? null);
-                }
-                return { mode, matchedBy: "id", pairs: direct, inferred };
-            }
-            const pairs: { order: number; pair: AlignedPair }[] = a.units.map((u, i) => ({
-                order: i,
-                pair: pairOf(u, bKeys.get(u.key) ?? null),
-            }));
-            // B-only units go right after the last A unit that precedes them in B's order.
-            let anchor = -1;
-            b.units.forEach((u, j) => {
-                const at = aIndex.get(u.key);
-                if (at !== undefined) {
-                    anchor = at;
-                } else {
-                    pairs.push({ order: anchor + 0.5 + j / (b.units.length + 1) / 2, pair: pairOf(null, u) });
-                }
-            });
-            pairs.sort((x, y) => x.order - y.order);
-            return { mode, matchedBy: "id", pairs: pairs.map((p) => p.pair), inferred };
+            return { mode, matchedBy: "id", pairs, inferred };
         }
     }
     const n = Math.max(a.units.length, b.units.length);

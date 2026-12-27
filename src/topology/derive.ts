@@ -954,6 +954,10 @@ function publishEdge(version: TopologyVersion<TopologyEdge>): TopologyEdge {
     }));
 }
 
+function topologyRowOrder(a: { firstMonoNs: number; id: string }, b: { firstMonoNs: number; id: string }): number {
+    return a.firstMonoNs - b.firstMonoNs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
 /** The current sorted rows plus the histories needed to publish an older prefix. */
 class TopologyRows<T extends { firstMonoNs: number; id: string }> {
     readonly order: TopologyVersion<T>[][] = [];
@@ -972,8 +976,14 @@ class TopologyRows<T extends { firstMonoNs: number; id: string }> {
         if (versions === undefined) {
             versions = [];
             this.byId.set(item.id, versions);
+            const last = this.order.at(-1)?.[0]?.value;
+            if (!this.orderDirty && (last === undefined || topologyRowOrder(last, item) <= 0)) {
+                // Ordered appends only add a slot. Flush publishes its latest version with the existing dirty rows.
+                this.slots.set(versions, this.order.length);
+            } else {
+                this.orderDirty = true;
+            }
             this.order.push(versions);
-            this.orderDirty = true;
         }
         versions.push({ at, value: { ...item }, evidenceLength, diagnosticsLength });
         this.dirty.add(versions);
@@ -981,18 +991,14 @@ class TopologyRows<T extends { firstMonoNs: number; id: string }> {
 
     flush(): void {
         if (this.orderDirty) {
-            this.order.sort((a, b) => {
-                const x = a[0]!.value;
-                const y = b[0]!.value;
-                return x.firstMonoNs - y.firstMonoNs || (x.id < y.id ? -1 : x.id > y.id ? 1 : 0);
-            });
+            this.order.sort((a, b) => topologyRowOrder(a[0]!.value, b[0]!.value));
             this.current = this.order.map((versions, slot) => {
                 this.slots.set(versions, slot);
                 return this.publish(versions.at(-1)!);
             });
             this.orderDirty = false;
         } else if (this.dirty.size > 0) {
-            this.current = [...this.current];
+            this.current = this.current.slice();
             for (const versions of this.dirty) {
                 this.current[this.slots.get(versions)!] = this.publish(versions.at(-1)!);
             }

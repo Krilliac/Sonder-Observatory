@@ -70,6 +70,7 @@ export class DesktopIntegration {
     private recent: HTMLSelectElement | null = null;
     private recentItems = new Map<string, RecentRecording>();
     private previewEpoch = 0;
+    private recentRequestSerial = 0;
 
     constructor(
         private readonly host: RecordingHost,
@@ -183,15 +184,16 @@ export class DesktopIntegration {
         if (!this.recent) {
             return;
         }
+        const requestSerial = ++this.recentRequestSerial;
         let items: RecentRecording[] = [];
         try {
             items = await this.api.listRecentRecordings();
         } catch (err) {
-            if (epoch === this.previewEpoch) {
+            if (epoch === this.previewEpoch && requestSerial === this.recentRequestSerial) {
                 this.setStatus(`recent recordings unavailable: ${errorText(err)}`);
             }
         }
-        if (epoch !== this.previewEpoch) {
+        if (epoch !== this.previewEpoch || requestSerial !== this.recentRequestSerial) {
             return;
         }
         this.recentItems = new Map(items.map((item) => [item.id, item]));
@@ -279,10 +281,19 @@ export class DesktopIntegration {
     ): Promise<void> {
         try {
             const opened = await load();
+            if (epoch !== this.previewEpoch) {
+                if (opened?.stream) {
+                    void opened.stream.cancel().catch(() => undefined);
+                }
+                return;
+            }
             if (opened?.stream !== undefined && this.host.openRecordingStream) {
                 this.host.openRecordingStream(opened.stream, opened.label);
             } else if (opened) {
                 const text = opened.text ?? (opened.stream ? await new Response(opened.stream).text() : "");
+                if (epoch !== this.previewEpoch) {
+                    return;
+                }
                 this.host.openRecordingText(text, opened.label);
             }
             if (opened) {

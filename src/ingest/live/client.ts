@@ -31,6 +31,7 @@ import {
     openHttpStream,
     openWebSocket,
     type FetchLike,
+    type SseCursorDiagnostic,
     type TransportCallbacks,
     type TransportHandle,
 } from "./transports";
@@ -325,6 +326,7 @@ export class LiveIngestClient {
     private messageHadValidCursor = false;
     /** Cursor stream names in header order ("" first, then sorted); null after the stream set changed. */
     private cursorOrder: string[] | null = null;
+    private cursorDiagnosticValue: SseCursorDiagnostic | null = null;
     /** Size of the event most recently measured, so the buffer's sizeOf does not walk it again. */
     private memoEvent: ObservatoryEvent | null = null;
     private memoBytes = 0;
@@ -391,6 +393,11 @@ export class LiveIngestClient {
     /** Snapshot of the connection and accounting state. */
     get status(): LiveIngestStatus {
         return { ...this.statusValue };
+    }
+
+    /** Bounded internal SSE reconnect cursor diagnostic from the last attempt teardown (never exposes raw IDs). */
+    get lastCursorDiagnostic(): SseCursorDiagnostic | null {
+        return this.cursorDiagnosticValue;
     }
 
     /** Subscribes to status changes; the listener is called immediately. */
@@ -603,6 +610,12 @@ export class LiveIngestClient {
                     this.drainBufferedSync();
                 }
                 this.emit();
+            },
+            getAcceptedLastEventId: () => this.statusValue.lastEventId,
+            onCursorDiagnostic: (state) => {
+                if (current()) {
+                    this.cursorDiagnosticValue = state;
+                }
             },
             onActivity: () => {
                 if (current()) {

@@ -506,12 +506,17 @@ export function producerBackendDiagnostics(c: ProducerConnection): [string, stri
             }
             if (cplm.richgateActive === true || cplm.richgateSchema != null) {
                 const label = cplm.richgateSchema
-                    ? cplm.richgateSchema.includes("10f")
-                        ? "10f_noc3"
-                        : "6f"
+                    ? cplm.richgateSchema.includes("12f_decl")
+                        ? "12f_decl"
+                        : cplm.richgateSchema.includes("10f")
+                            ? "10f_noc3"
+                            : "6f"
                     : "active";
                 const state = cplm.richgateActive === false ? `off (${label})` : label;
                 rows.push([`${prefix}richgate`, state]);
+            }
+            if (cplm.richgateSha256 != null) {
+                rows.push([`${prefix}richgate digest`, `${cplm.richgateSha256.slice(0, 12)}…`]);
             }
         }
         const moe = d.moeRoutingTelemetry;
@@ -533,7 +538,36 @@ export function producerBackendDiagnostics(c: ProducerConnection): [string, stri
             if (moe.transferWaitMs !== null) {
                 parts.push(`wait ${Math.round(moe.transferWaitMs * 10) / 10}ms`);
             }
+            if (moe.truncated === true) {
+                const omitted: string[] = [];
+                if (moe.omittedLayers != null && moe.omittedLayers > 0) {
+                    omitted.push(`${moe.omittedLayers}L`);
+                }
+                if (moe.omittedExperts != null && moe.omittedExperts > 0) {
+                    omitted.push(`${moe.omittedExperts}E`);
+                }
+                parts.push(omitted.length > 0 ? `truncated (${omitted.join("/")})` : "truncated");
+            }
             rows.push([`${prefix}MoE routing`, parts.join(" · ")]);
+        }
+        const suffix = d.suffixCost;
+        if (suffix) {
+            const parts: string[] = [];
+            if (suffix.baselineSamples > 0 && suffix.baselineMsPerTok !== null) {
+                parts.push(`base ${Math.round(suffix.baselineMsPerTok * 100) / 100}ms/tok`);
+            }
+            if (suffix.suffixSamples > 0 && suffix.suffixMsPerTok !== null) {
+                parts.push(`suffix ${Math.round(suffix.suffixMsPerTok * 100) / 100}ms/tok`);
+            }
+            if (suffix.regressionCount > 0) {
+                parts.push(`${suffix.regressionCount} regress`);
+            }
+            if (suffix.costPaused) {
+                parts.push("paused");
+            }
+            if (parts.length > 0) {
+                rows.push([`${prefix}suffix cost`, parts.join(" · ")]);
+            }
         }
         const pre = d.preemption;
         if (pre) {
@@ -556,13 +590,19 @@ export function producerBackendDiagnostics(c: ProducerConnection): [string, stri
             if (pre.preemptionProtectedBypasses !== null && pre.preemptionProtectedBypasses > 0) {
                 parts.push(`${pre.preemptionProtectedBypasses} protected bypass`);
             }
-            if (pre.lastPreemptionUsedSpill !== null) {
+            const completedPreemptions =
+                pre.completedPreemptions ??
+                (pre.preemptionSpills !== null || pre.preemptionRecomputes !== null
+                    ? (pre.preemptionSpills ?? 0) + (pre.preemptionRecomputes ?? 0)
+                    : null);
+            const showLastPreemption = completedPreemptions === null || completedPreemptions > 0;
+            if (showLastPreemption && pre.lastPreemptionUsedSpill !== null) {
                 const cost = pre.lastPreemptionUsedSpill
                     ? pre.lastPreemptionSpillCostUs
                     : pre.lastPreemptionRecomputeCostUs;
                 const mode = pre.lastPreemptionUsedSpill ? "spill" : "recompute";
                 parts.push(cost !== null ? `last ${mode} ${Math.round(cost)}µs` : `last ${mode}`);
-            } else if (pre.lastPreemptionSpillCostUs !== null || pre.lastPreemptionRecomputeCostUs !== null) {
+            } else if (showLastPreemption && (pre.lastPreemptionSpillCostUs !== null || pre.lastPreemptionRecomputeCostUs !== null)) {
                 const costParts: string[] = [];
                 if (pre.lastPreemptionSpillCostUs !== null) {
                     costParts.push(`spill ${Math.round(pre.lastPreemptionSpillCostUs)}µs`);
@@ -610,6 +650,20 @@ export function producerBackendDiagnostics(c: ProducerConnection): [string, stri
             "task schedule",
             `${sched.readyCount} ready · ${sched.blockedCount} blocked · ${sched.batchCount} batches · fanout ${sched.maxFanout} · ${sched.scheduleDigest.slice(0, 12)}…`,
         ]);
+    }
+    const dh = health.deviceHealth ?? c.node?.deviceHealth;
+    if (dh) {
+        const parts: string[] = [`${dh.device} ${dh.healthy ? "healthy" : "unhealthy"}`];
+        if (dh.faultCount > 0) {
+            parts.push(`${dh.faultCount} fault${dh.faultCount === 1 ? "" : "s"}`);
+        }
+        if (dh.overflowLatched) {
+            parts.push("overflow latched");
+        }
+        if (dh.reason) {
+            parts.push(dh.reason);
+        }
+        rows.push(["device health", parts.join(" · ")]);
     }
     const preemptions = health.scheduler?.counters?.preemptions;
     if (preemptions && preemptions.size > 0) {
@@ -812,6 +866,7 @@ export class ProducersPanel {
     readonly element: HTMLElement;
     private readonly list: HTMLUListElement;
     private readonly empty: HTMLElement;
+    private readonly teardownNotice: HTMLElement;
     private readonly cards = new Map<string, CardParts>();
     private readonly rateTracker = new ProducerRateTracker();
     private readonly now: () => number;
@@ -824,13 +879,33 @@ export class ProducersPanel {
         this.now = options.now ?? (() => Date.now());
         this.list = h("ul", { id: "producers", class: "producer-list", "aria-labelledby": "producers-title" });
         this.empty = h("p", { id: "producers-empty", class: "muted", text: "No live producers. Connect one in Sources." });
+        this.teardownNotice = h("p", {
+            class: "producer-error",
+            "data-testid": "live-teardown-status",
+            role: "status",
+            hidden: true,
+        });
         this.element = h(
             "section",
             { class: "side-section", role: "region", "aria-labelledby": "producers-title" },
             h("h2", { id: "producers-title", text: "Producers" }),
+            this.teardownNotice,
             this.empty,
             this.list,
         );
+    }
+
+    /** Updates the bounded live teardown troubleshooting banner without exposing raw transport text or connection IDs. */
+    setTeardownCategory(category: "none" | "teardown_failed"): void {
+        if (category === "teardown_failed") {
+            setText(this.teardownNotice, "Previous live teardown failed; reconnect remains available.");
+            this.teardownNotice.dataset.category = category;
+            this.teardownNotice.hidden = false;
+            return;
+        }
+        setText(this.teardownNotice, "");
+        this.teardownNotice.dataset.category = "none";
+        this.teardownNotice.hidden = true;
     }
 
     /**

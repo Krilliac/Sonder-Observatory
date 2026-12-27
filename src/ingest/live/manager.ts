@@ -1226,6 +1226,7 @@ export class LiveConnectionManager {
             return;
         }
         nr.inFlight = true;
+        const requestInstance = entry.connection.identity?.instance_id ?? null;
         let node: ProducerNode | null;
         try {
             node = await fetchProducerNode(nr.url, { token: nr.token, fetch: this.options.fetch, timeoutMs: this.options.discoveryTimeoutMs });
@@ -1240,7 +1241,7 @@ export class LiveConnectionManager {
         const currentInst = entry.connection.identity?.instance_id ?? null;
         const nodeMismatch =
             node !== null && node.instanceId != null && currentInst !== null && node.instanceId !== currentInst;
-        if (node !== null && !nodeMismatch) {
+        if (currentInst === requestInstance && node !== null && !nodeMismatch) {
             nr.pollsSinceRefresh = 0;
             entry.connection.node = node;
             this.notify();

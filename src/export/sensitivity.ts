@@ -593,6 +593,12 @@ function inspectEventSensitivity(
                 }
                 return;
             }
+            if (k === "richgate_sha256") {
+                if (parentKey !== "cplm" || !isLowerSha256Hex(str) || !isSafeStructuralStringValue(str)) {
+                    unrecognizedText = true;
+                }
+                return;
+            }
             if (parentKey === "moe_routing_telemetry" && k === "schema") {
                 if (str.trim() !== MOE_ROUTING_TELEMETRY_SCHEMA || !isSafeStructuralStringValue(str)) {
                     unrecognizedText = true;

@@ -13,7 +13,7 @@ import type { RecordingTruncation } from "../recording/limits";
 import { loadRecording, type LoadedRecording } from "../recording/sobs";
 import { isOrdered } from "../replay/lookup";
 import { compareAnalyses, type Comparison } from "./compare";
-import { analyzeSession, analyzeSessionAt, type AlignMode, type SessionAnalysis } from "./summary";
+import { analyzeSession, analyzeSessionAtImmutable, type AlignMode, type SessionAnalysis } from "./summary";
 
 export type SideId = "a" | "b";
 
@@ -320,7 +320,7 @@ export class CompareController {
             if (count === undefined) {
                 let a = this.recordingAnalyses.get(src.events);
                 if (!a) {
-                    a = this.register(isOrdered(src.events) ? analyzeSessionAt(src.events) : analyzeSession(src.events));
+                    a = this.register(isOrdered(src.events) ? analyzeSessionAtImmutable(src.events) : analyzeSession(src.events));
                     this.recordingAnalyses.set(src.events, a);
                 }
                 return a;
@@ -335,7 +335,7 @@ export class CompareController {
                 return cached;
             }
             const a = this.register(
-                isOrdered(src.events) ? analyzeSessionAt(src.events, count) : analyzeSession(src.events.slice(0, count)),
+                isOrdered(src.events) ? analyzeSessionAtImmutable(src.events, count) : analyzeSession(src.events.slice(0, count)),
             );
             lruSet(prefixMap, count, a);
             return a;
@@ -357,7 +357,7 @@ export class CompareController {
                 if (cache.fullAnalysis !== null) {
                     return cache.fullAnalysis;
                 }
-                const analysis = this.register(isOrdered(events) ? analyzeSessionAt(events) : analyzeSession(events));
+                const analysis = this.register(isOrdered(events) ? analyzeSessionAtImmutable(events) : analyzeSession(events));
                 cache.fullAnalysis = analysis;
                 return analysis;
             }
@@ -366,7 +366,7 @@ export class CompareController {
                 return hit;
             }
             const analysis = this.register(
-                isOrdered(events) ? analyzeSessionAt(events, count) : analyzeSession(events.slice(0, count)),
+                isOrdered(events) ? analyzeSessionAtImmutable(events, count) : analyzeSession(events.slice(0, count)),
             );
             lruSet(cache.prefixes, count, analysis);
             return analysis;
@@ -388,10 +388,10 @@ export class CompareController {
         const analysis = this.register(
             count === undefined
                 ? isOrdered(events)
-                    ? analyzeSessionAt(events)
+                    ? analyzeSessionAtImmutable(events)
                     : analyzeSession(events)
                 : isOrdered(events)
-                  ? analyzeSessionAt(events, count)
+                  ? analyzeSessionAtImmutable(events, count)
                   : analyzeSession(events.slice(0, count)),
         );
         if (sameSession && now - cache.at < this.throttleMs) {
@@ -472,6 +472,7 @@ export class CompareController {
     }
 
     private register(analysis: SessionAnalysis): SessionAnalysis {
+        analysis = Object.freeze({ ...analysis });
         this.analysisIds.set(analysis, this.nextAnalysisId++);
         return analysis;
     }

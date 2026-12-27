@@ -16,6 +16,7 @@ interface CheckpointState<TIndex> {
     index: TIndex;
     processed: number;
     checkpoints: { count: number; index: TIndex }[];
+    checkpointsBuilt: boolean;
     stride: number;
     bad: boolean;
     busy: boolean;
@@ -25,9 +26,10 @@ export function createHistoryCheckpointQuery<
     TOption,
     TResult,
     TIndex extends HistoryBookmarkIndex<TOption, TResult> & { fork(): TIndex },
->(createIndex: () => TIndex, options: { stride?: number; maxCheckpoints?: number } = {}) {
+>(createIndex: () => TIndex, options: { stride?: number; maxCheckpoints?: number; lazyCheckpoints?: boolean } = {}) {
     const stride = Math.max(1, Math.floor(options.stride ?? 1024));
     const maxCheckpoints = Math.max(2, Math.floor(options.maxCheckpoints ?? 256));
+    const lazyCheckpoints = options.lazyCheckpoints === true;
     const stats: HistoryCheckpointStats = {
         builds: 0, reads: 0, events: 0, transfers: 0, declined: 0, rewinds: 0,
         faults: 0, lastDelta: 0, checkpoints: 0, restores: 0, stride, lastGap: 0,
@@ -67,7 +69,15 @@ export function createHistoryCheckpointQuery<
             }
             if (state === undefined || state.bad) {
                 const index = createIndex();
-                state = { index, processed: 0, checkpoints: [{ count: 0, index: index.fork() }], stride, bad: false, busy: false };
+                state = {
+                    index,
+                    processed: 0,
+                    checkpoints: [{ count: 0, index: index.fork() }],
+                    checkpointsBuilt: !lazyCheckpoints,
+                    stride,
+                    bad: false,
+                    busy: false,
+                };
                 stats.builds += 1;
                 if (isOrdered(events)) {
                     cache.set(events, state);
@@ -76,6 +86,26 @@ export function createHistoryCheckpointQuery<
             state.busy = true;
             try {
                 const rewind = limit < state.processed;
+                if (rewind && !state.checkpointsBuilt) {
+                    // Lazy checkpoint table build: cold single-shot loads and tail extensions
+                    // skip intermediate forks until the first scrub/rewind needs them.
+                    const builder = state.checkpoints[0]!.index.fork();
+                    const buildKeys = createIdentityKeys();
+                    let p = 0;
+                    while (p < state.processed) {
+                        builder.apply(data[p]!, buildKeys);
+                        p += 1;
+                        if (p % state.stride === 0) {
+                            builder.flush?.();
+                            state.checkpoints.push({ count: p, index: builder.fork() });
+                            if (state.checkpoints.length > maxCheckpoints) {
+                                state.stride *= 2;
+                                state.checkpoints = state.checkpoints.filter((c) => c.count % state!.stride === 0);
+                            }
+                        }
+                    }
+                    state.checkpointsBuilt = true;
+                }
                 let index = state.index;
                 let processed = state.processed;
                 if (rewind) {
@@ -97,7 +127,7 @@ export function createHistoryCheckpointQuery<
                 while (processed < limit) {
                     index.apply(data[processed]!, keys);
                     processed += 1;
-                    if (!rewind && processed % state.stride === 0) {
+                    if (!rewind && state.checkpointsBuilt && processed % state.stride === 0) {
                         index.flush?.();
                         state.checkpoints.push({ count: processed, index: index.fork() });
                         if (state.checkpoints.length > maxCheckpoints) {

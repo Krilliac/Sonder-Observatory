@@ -144,6 +144,13 @@ interface RememberedInput {
     sameOriginOnly?: boolean;
 }
 
+export type TeardownDiagnosticCategory = "none" | "teardown_failed";
+
+export interface LiveTeardownDiagnostic {
+    readonly generation: number;
+    readonly category: TeardownDiagnosticCategory;
+}
+
 export interface LiveControllerHooks {
     onAppend(): void;
     onBeforeAddProducer(): void;
@@ -154,6 +161,8 @@ export interface LiveControllerHooks {
     onConnectedUrlsChange?(urls: readonly string[]): void;
     /** Optional sink for async producer teardown/connect errors so faulted transports never reject unhandled. */
     onTeardownError?(message: string, error: unknown): void;
+    /** Optional bounded generation-keyed teardown diagnostic (no raw transport text or connection IDs). */
+    onTeardownDiagnostic?(diagnostic: LiveTeardownDiagnostic): void;
 }
 
 export class LiveController {
@@ -174,6 +183,9 @@ export class LiveController {
     private readonly cardVersions = new Map<string, { model: ProducerCardModel; version: number }>();
     /** Most recent async teardown/connect rejection message, surfaced cleanly instead of throwing unhandled. */
     private teardownError: string | null = null;
+    private controllerGeneration = 0;
+    private teardownOpSeq = 0;
+    private teardownDiagnostic: LiveTeardownDiagnostic = { generation: 0, category: "none" };
 
     constructor(store: SessionStore, hooks: LiveControllerHooks) {
         this.store = store;
@@ -229,11 +241,53 @@ export class LiveController {
         return this.teardownError;
     }
 
-    private recordTeardownError(action: string, error: unknown): string {
+    /** Bounded generation-keyed teardown troubleshooting category (`none` | `teardown_failed`). */
+    get teardownStatus(): LiveTeardownDiagnostic {
+        return this.teardownDiagnostic;
+    }
+
+    /** Advances controller generation and clears any stale teardown diagnostic (e.g. on session reset). */
+    resetTeardownDiagnostic(): void {
+        this.controllerGeneration += 1;
+        this.teardownError = null;
+        this.publishTeardownDiagnostic(this.controllerGeneration, "none");
+    }
+
+    private publishTeardownDiagnostic(generation: number, category: TeardownDiagnosticCategory): void {
+        if (generation !== this.controllerGeneration) {
+            return;
+        }
+        this.teardownDiagnostic = { generation, category };
+        this.hooks.onTeardownDiagnostic?.(this.teardownDiagnostic);
+    }
+
+    private settleTeardownOutcome(generation: number, op: number, failed: boolean): void {
+        if (generation !== this.controllerGeneration) {
+            return;
+        }
+        if (!failed && op === this.teardownOpSeq) {
+            this.teardownError = null;
+        }
+        // Read `lastTeardownError` at outcome boundary to project a bounded category with no raw transport strings.
+        const category: TeardownDiagnosticCategory = this.lastTeardownError !== null ? "teardown_failed" : "none";
+        this.publishTeardownDiagnostic(generation, category);
+    }
+
+    private recordTeardownError(
+        action: string,
+        error: unknown,
+        generation: number = this.controllerGeneration,
+        isTeardown = true,
+    ): string {
         const detail = error instanceof Error ? error.message : String(error);
         const message = `${action} failed: ${detail}`;
-        this.teardownError = message;
-        this.hooks.onTeardownError?.(message, error);
+        if (generation === this.controllerGeneration) {
+            this.teardownError = message;
+            if (isTeardown) {
+                this.publishTeardownDiagnostic(generation, "teardown_failed");
+            }
+            this.hooks.onTeardownError?.(message, error);
+        }
         return message;
     }
 
@@ -268,11 +322,12 @@ export class LiveController {
             ...(input.label ? { label: input.label } : {}),
             ...(input.sameOriginOnly ? { sameOriginOnly: true } : {}),
         };
+        const generation = this.controllerGeneration;
         let adding: Promise<ProducerConnection>;
         try {
             adding = Promise.resolve(this.manager.add(input));
         } catch (error: unknown) {
-            this.recordTeardownError("addProducer", error);
+            this.recordTeardownError("addProducer", error, generation, false);
             this.hooks.onQueueRender();
             this.hooks.onRender();
             return;
@@ -292,7 +347,7 @@ export class LiveController {
                 this.hooks.onQueueRender();
             })
             .catch((error: unknown) => {
-                this.recordTeardownError("addProducer", error);
+                this.recordTeardownError("addProducer", error, generation, false);
                 this.hooks.onQueueRender();
             });
         this.hooks.onRender();
@@ -305,6 +360,9 @@ export class LiveController {
     }
 
     async disconnectProducer(id: string): Promise<void> {
+        const generation = this.controllerGeneration;
+        const op = ++this.teardownOpSeq;
+        let failed = false;
         const connection = this.activeConnections.find((c) => c.id === id);
         if (connection) {
             this.closed.set(id, { ...connection, status: { ...connection.status, state: "closed", retryInMs: null } });
@@ -315,7 +373,8 @@ export class LiveController {
                 this.closed.set(id, { ...final, status: { ...final.status, state: "closed", retryInMs: null } });
             }
         } catch (error: unknown) {
-            const message = this.recordTeardownError(`disconnectProducer(${id})`, error);
+            failed = true;
+            const message = this.recordTeardownError(`disconnectProducer(${id})`, error, generation, true);
             const existing = this.closed.get(id) ?? connection;
             if (existing) {
                 this.closed.set(id, {
@@ -329,6 +388,7 @@ export class LiveController {
                 });
             }
         } finally {
+            this.settleTeardownOutcome(generation, op, failed);
             this.activeConnections = this.activeConnections.filter((c) => c.id !== id);
             this.syncStoreNodes();
             this.emitConnectedUrls();
@@ -371,11 +431,16 @@ export class LiveController {
             this.hooks.onRender();
             return;
         }
+        const generation = this.controllerGeneration;
+        const op = ++this.teardownOpSeq;
+        let failed = false;
         try {
             await this.manager.remove(id);
         } catch (error: unknown) {
-            this.recordTeardownError(`removeProducer(${id})`, error);
+            failed = true;
+            this.recordTeardownError(`removeProducer(${id})`, error, generation, true);
         } finally {
+            this.settleTeardownOutcome(generation, op, failed);
             this.activeConnections = this.activeConnections.filter((c) => c.id !== id);
             this.syncStoreNodes();
             this.emitConnectedUrls();
@@ -401,6 +466,9 @@ export class LiveController {
         this.closed.clear();
         this.inputs.clear();
         liveNodesByStore.set(this.store, []);
+        this.controllerGeneration += 1;
+        this.teardownError = null;
+        this.publishTeardownDiagnostic(this.controllerGeneration, "none");
         if (this.manager.list().length === 0 && !(this.manager.hasPendingShutdowns?.() ?? false)) {
             this.activeConnections = [];
             this.emitConnectedUrls();
@@ -408,7 +476,11 @@ export class LiveController {
             return;
         }
         const epoch = this.connectEpoch;
+        const generation = this.controllerGeneration;
+        const op = ++this.teardownOpSeq;
+        let failed = false;
         const settle = (): void => {
+            this.settleTeardownOutcome(generation, op, failed);
             this.activeConnections = [...this.manager.list()];
             this.syncStoreNodes();
             this.emitConnectedUrls();
@@ -421,10 +493,12 @@ export class LiveController {
         let stopping: Promise<void>;
         try {
             stopping = Promise.resolve(this.manager.disconnectAll()).catch((error: unknown) => {
-                this.recordTeardownError("disconnectAll", error);
+                failed = true;
+                this.recordTeardownError("disconnectAll", error, generation, true);
             });
         } catch (error: unknown) {
-            this.recordTeardownError("disconnectAll", error);
+            failed = true;
+            this.recordTeardownError("disconnectAll", error, generation, true);
             stopping = Promise.resolve();
         }
         void stopping.then(settle);
@@ -506,13 +580,16 @@ export class LiveController {
                                   ? `p:${d.batchPlanner.plannedSteps ?? ""}/${d.batchPlanner.floorBoundSteps ?? ""}/${d.batchPlanner.retrySteps ?? ""}/${d.batchPlanner.abortedPlans ?? ""}`
                                   : "",
                               d.cplm
-                                  ? `c:${d.cplm.totalTouchedVocab ?? ""}/${d.cplm.maxTouchedVocab ?? ""}/${d.cplm.lastTouchedVocab ?? ""}/${d.cplm.lexReceiptSha256 ?? ""}/${d.cplm.richgateActive ?? ""}/${d.cplm.richgateSchema ?? ""}`
+                                  ? `c:${d.cplm.totalTouchedVocab ?? ""}/${d.cplm.maxTouchedVocab ?? ""}/${d.cplm.lastTouchedVocab ?? ""}/${d.cplm.lexReceiptSha256 ?? ""}/${d.cplm.richgateActive ?? ""}/${d.cplm.richgateSchema ?? ""}/${d.cplm.richgateSha256 ?? ""}`
                                   : "",
                               d.moeRoutingTelemetry
-                                  ? `m:${d.moeRoutingTelemetry.offloadActive}/${d.moeRoutingTelemetry.totalRoutes ?? ""}/${d.moeRoutingTelemetry.hitRate ?? ""}/${d.moeRoutingTelemetry.transferCount ?? ""}/${d.moeRoutingTelemetry.transferBytes ?? ""}/${d.moeRoutingTelemetry.transferWaitMs ?? ""}`
+                                  ? `m:${d.moeRoutingTelemetry.offloadActive}/${d.moeRoutingTelemetry.totalRoutes ?? ""}/${d.moeRoutingTelemetry.hitRate ?? ""}/${d.moeRoutingTelemetry.transferCount ?? ""}/${d.moeRoutingTelemetry.transferBytes ?? ""}/${d.moeRoutingTelemetry.transferWaitMs ?? ""}/${d.moeRoutingTelemetry.truncated ?? ""}/${d.moeRoutingTelemetry.omittedLayers ?? ""}/${d.moeRoutingTelemetry.omittedExperts ?? ""}`
+                                  : "",
+                              d.suffixCost
+                                  ? `sc:${d.suffixCost.baselineMsPerTok ?? ""}/${d.suffixCost.suffixMsPerTok ?? ""}/${d.suffixCost.baselineSamples}/${d.suffixCost.suffixSamples}/${d.suffixCost.regressionCount}/${d.suffixCost.costPaused}`
                                   : "",
                               d.preemption
-                                  ? `pr:${d.preemption.activePreemptions ?? ""}/${d.preemption.preemptionSpills ?? ""}/${d.preemption.preemptionRecomputes ?? ""}/${d.preemption.preemptionBudgetExceeded ?? ""}/${d.preemption.preemptionRequeueLimitHits ?? ""}/${d.preemption.preemptionProtectedBypasses ?? ""}/${d.preemption.lastPreemptionUsedSpill ?? ""}/${d.preemption.lastPreemptionSpillCostUs ?? ""}/${d.preemption.lastPreemptionRecomputeCostUs ?? ""}`
+                                  ? `pr:${d.preemption.activePreemptions ?? ""}/${d.preemption.preemptionSpills ?? ""}/${d.preemption.preemptionRecomputes ?? ""}/${d.preemption.completedPreemptions ?? ""}/${d.preemption.preemptionBudgetExceeded ?? ""}/${d.preemption.preemptionRequeueLimitHits ?? ""}/${d.preemption.preemptionProtectedBypasses ?? ""}/${d.preemption.lastPreemptionUsedSpill ?? ""}/${d.preemption.lastPreemptionSpillCostUs ?? ""}/${d.preemption.lastPreemptionRecomputeCostUs ?? ""}`
                                   : "",
                           ]
                               .filter(Boolean)
@@ -552,6 +629,9 @@ export class LiveController {
                         : "",
                     h.devicePolicy ? `dp:${h.devicePolicy}` : "",
                     ts ? `ts:${ts.readyCount}/${ts.blockedCount}/${ts.batchCount}/${ts.maxFanout}/${ts.scheduleDigest}` : "",
+                    h.deviceHealth
+                        ? `dh:${h.deviceHealth.device}/${h.deviceHealth.healthy}/${h.deviceHealth.faultCount}/${h.deviceHealth.overflowLatched ?? ""}/${h.deviceHealth.reason ?? ""}`
+                        : "",
                 ]
                     .filter(Boolean)
                     .join(",");
@@ -583,13 +663,14 @@ export class LiveController {
         const map = new Map<string, ProducerNode>();
         for (const c of this.activeConnections) {
             const identityInst = trimNonEmpty(c.identity?.instance_id);
-            if (!c.node || !instanceMatches(c.node.instanceId, identityInst)) {
+            if (!c.node) {
                 continue;
             }
-            const instance = trimNonEmpty(c.node.instanceId) ?? identityInst;
-            if (instance) {
-                map.set(instance, c.node);
+            const instance = trimNonEmpty(c.node.instanceId);
+            if (!instance || (identityInst !== null && instance !== identityInst)) {
+                continue;
             }
+            map.set(instance, c.node);
         }
         return {
             map,
@@ -621,7 +702,10 @@ export class LiveController {
                     const ts = n.taskScheduleSummary
                         ? `${n.taskScheduleSummary.readyCount}/${n.taskScheduleSummary.blockedCount}/${n.taskScheduleSummary.batchCount}/${n.taskScheduleSummary.maxFanout}/${n.taskScheduleSummary.scheduleDigest}`
                         : "";
-                    return `${k}|${n.nodeId ?? ""}|${n.platform ?? ""}|${n.version ?? ""}|${n.synthetic ? 1 : 0}|${n.combinedGpuVramMib ?? ""}|${gpus}|${pool}|${models}|${backends}|${caps}|${warmup}|${kv}|${dp}|${ts}`;
+                    const dh = n.deviceHealth
+                        ? `${n.deviceHealth.device}/${n.deviceHealth.healthy}/${n.deviceHealth.faultCount}/${n.deviceHealth.overflowLatched ?? ""}/${n.deviceHealth.reason ?? ""}`
+                        : "";
+                    return `${k}|${n.nodeId ?? ""}|${n.platform ?? ""}|${n.version ?? ""}|${n.synthetic ? 1 : 0}|${n.combinedGpuVramMib ?? ""}|${gpus}|${pool}|${models}|${backends}|${caps}|${warmup}|${kv}|${dp}|${ts}|${dh}`;
                 })
                 .join(";"),
         };

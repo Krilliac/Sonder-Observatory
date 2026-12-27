@@ -58,6 +58,13 @@ import { TimelineView } from "./timelineView";
 import { TimeStripView } from "./timeStrip";
 import { ViewTabsController } from "./viewTabs";
 
+export type TimelineRenderMode = "unrendered" | "svg" | "canvas";
+
+export interface DeveloperRenderDiagnostics {
+    readonly generation: number;
+    readonly timelineMode: TimelineRenderMode;
+}
+
 export interface AppOptions {
     theme?: ThemeController;
     /** Per-viewer conveniences (recent endpoints, sidebar, splitter); null disables them. */
@@ -133,6 +140,8 @@ export class ObservatoryApp {
     private warningsText = "";
     private summaryText = "";
     private timelineView: TimelineView | null = null;
+    private timelineMode: TimelineRenderMode = "unrendered";
+    private timelineModeGeneration = -1;
     private timeStrip: TimeStripView | null = null;
     private eventTable: EventTable | null = null;
     private connectionPanel: ConnectionPanel | null = null;
@@ -184,6 +193,7 @@ export class ObservatoryApp {
             // Connection status and health updates arrive at the producers' rate.
             onQueueRender: () => this.liveRenders.request(),
             onConnectedUrlsChange: (urls) => this.connectionPanel?.setConnectedUrls(urls),
+            onTeardownDiagnostic: (diag) => this.producersPanel?.setTeardownCategory(diag.category),
         });
         this.loader = new RecordingLoader({
             afterLiveStopped: (load, declined, started) =>
@@ -330,6 +340,11 @@ export class ObservatoryApp {
             this.loader.loadText(fixtureText, "fixture", FIXTURE_LABEL);
         }
         this.render();
+    }
+
+    /** Read-only developer render diagnostics (tracks closed timeline renderer mode for the active recording). */
+    get developerRenderDiagnostics(): DeveloperRenderDiagnostics {
+        return { generation: this.timelineModeGeneration, timelineMode: this.timelineMode };
     }
 
     /** Loads recording text as a file source (desktop native open and recent menu). */
@@ -566,11 +581,21 @@ export class ObservatoryApp {
         this.loader.openTextAfterLive(fixtureText, "fixture", FIXTURE_LABEL);
     }
 
+    private resetTimelineMode(): void {
+        this.timelineMode = "unrendered";
+        this.timelineModeGeneration = this.store.generation;
+        const timelineEl = typeof document !== "undefined" ? document.getElementById("timeline") : null;
+        if (timelineEl?.dataset && timelineEl.dataset.timelineMode !== "unrendered") {
+            timelineEl.dataset.timelineMode = "unrendered";
+        }
+    }
+
     private applyLoaded(loaded: LoadedRecording, source: "fixture" | "file", label: string): void {
         this.notices = [];
         this.exportNotice = null;
         this.saveMark = null;
         this.store.reset(source, label, loaded.manifest, loaded.truncated ?? null);
+        this.resetTimelineMode();
         // One append = one ordering pass; SessionStore no longer spreads into push().
         this.store.append(loaded.events);
         this.store.addRejected(loaded.rejected, loaded.rejectedTotal);
@@ -658,6 +683,8 @@ export class ObservatoryApp {
         this.live.unmountPanel(DIRTY_OVERVIEW_CARDS);
         this.exportDialog?.dispose();
         this.store.reset(source, label);
+        this.resetTimelineMode();
+        this.live.resetTeardownDiagnostic();
         if (source === "live") {
             this.live.mountPanel(DIRTY_OVERVIEW_CARDS, () => this.liveRenders.request());
         }
@@ -963,6 +990,13 @@ export class ObservatoryApp {
             selectedId: this.selectedId,
             highlighted: this.highlighted,
         });
+        const mode: TimelineRenderMode = this.timelineView?.currentMode ?? "unrendered";
+        this.timelineMode = mode;
+        this.timelineModeGeneration = this.store.generation;
+        const timelineEl = byId("timeline");
+        if (timelineEl?.dataset && timelineEl.dataset.timelineMode !== mode) {
+            timelineEl.dataset.timelineMode = mode;
+        }
         const events = this.cursor.events;
         const counts = classCounts(events);
         const selected = this.selectedId ? eventById(events, this.selectedId) : undefined;

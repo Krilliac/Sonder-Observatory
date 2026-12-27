@@ -1,7 +1,7 @@
 /**
  * Closed-enum validators and bounded content-free parsers for cross-repo
  * producer diagnostics projections (Wave-15I / `lane07`):
- * - CPLM richgate schema (`contextual_richgate_6f_v1` | `contextual_richgate_10f_noc3_v1`)
+ * - CPLM richgate schema (`contextual_richgate_6f_v1` | `contextual_richgate_10f_noc3_v1` | `contextual_richgate_12f_decl_v1`)
  * - Device placement policy (`auto` | `dgpu-preferred` | `igpu-only` | `cpu-only`)
  * - MoE routing telemetry schema (`sonder.inference.moe_routing_telemetry/1`)
  * - Count-only task schedule summary (`sonder.task-schedule-summary.v1`)
@@ -13,9 +13,13 @@
 export const RICHGATE_SCHEMAS = new Set([
     "contextual_richgate_6f_v1",
     "contextual_richgate_10f_noc3_v1",
+    "contextual_richgate_12f_decl_v1",
 ] as const);
 
-export type RichgateSchema = "contextual_richgate_6f_v1" | "contextual_richgate_10f_noc3_v1";
+export type RichgateSchema =
+    | "contextual_richgate_6f_v1"
+    | "contextual_richgate_10f_noc3_v1"
+    | "contextual_richgate_12f_decl_v1";
 
 export const DEVICE_POLICIES = new Set([
     "auto",
