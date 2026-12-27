@@ -489,6 +489,105 @@ export function parseTreeDraftVerifyDiagnostics(value: unknown): HealthTreeDraft
     };
 }
 
+/**
+ * Closed-key SI `prefix_coalescer` diagnostics (legacy 6-key, 7-key with
+ * `active_slots`, and Wave-15T 9-key with `producer_slots`/`held_follower_slots`).
+ */
+export interface HealthPrefixCoalescerDiagnostics {
+    coalescedGroups: number;
+    coalescedFollowers: number;
+    coalescedTokensSaved: number;
+    coalesceFallbacksTimeout: number;
+    coalesceFallbacksProducerFailed: number;
+    coalescerActiveGroups: number;
+    activeSlots: number | null;
+    producerSlots: number | null;
+    heldFollowerSlots: number | null;
+    hasRoleBreakdown: boolean;
+}
+
+const PREFIX_COALESCER_REQUIRED_KEYS: ReadonlySet<string> = new Set([
+    "coalesced_groups",
+    "coalesced_followers",
+    "coalesced_tokens_saved",
+    "coalesce_fallbacks_timeout",
+    "coalesce_fallbacks_producer_failed",
+    "coalescer_active_groups",
+]);
+
+const PREFIX_COALESCER_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+    ...PREFIX_COALESCER_REQUIRED_KEYS,
+    "active_slots",
+    "producer_slots",
+    "held_follower_slots",
+]);
+
+/**
+ * Closed-key validator for SI `prefix_coalescer` diagnostics.
+ * Rejects unknown keys, Symbol keys, non-enumerable own keys, `__proto__`,
+ * negatives, floats, `NaN`, booleans, strings, and unsafe integers.
+ *
+ * Accepts:
+ * - Legacy 6-key payloads (6 core counters only)
+ * - Legacy 7-key payloads (6 core counters + `active_slots`)
+ * - Wave-15T 9-key payloads (adds `active_slots`, `producer_slots`, and
+ *   `held_follower_slots` as an all-or-nothing role group with `hasRoleBreakdown: true`)
+ *
+ * Does NOT enforce `producer_slots + held_follower_slots === active_slots`
+ * because SI reads independent `std::memory_order_relaxed` atomics in
+ * `SyncCoalescerStats()`, and independent prefillers carry role `kIndependent`.
+ */
+export function parsePrefixCoalescerDiagnostics(raw: unknown): HealthPrefixCoalescerDiagnostics | null {
+    if (!isObj(raw) || !hasClosedEnumerableKeysWithOptional(raw, PREFIX_COALESCER_REQUIRED_KEYS, PREFIX_COALESCER_ALLOWED_KEYS)) {
+        return null;
+    }
+    const coalescedGroups = nonNegSafeInt(own(raw, "coalesced_groups"));
+    const coalescedFollowers = nonNegSafeInt(own(raw, "coalesced_followers"));
+    const coalescedTokensSaved = nonNegSafeInt(own(raw, "coalesced_tokens_saved"));
+    const coalesceFallbacksTimeout = nonNegSafeInt(own(raw, "coalesce_fallbacks_timeout"));
+    const coalesceFallbacksProducerFailed = nonNegSafeInt(own(raw, "coalesce_fallbacks_producer_failed"));
+    const coalescerActiveGroups = nonNegSafeInt(own(raw, "coalescer_active_groups"));
+    if (
+        coalescedGroups === null ||
+        coalescedFollowers === null ||
+        coalescedTokensSaved === null ||
+        coalesceFallbacksTimeout === null ||
+        coalesceFallbacksProducerFailed === null ||
+        coalescerActiveGroups === null
+    ) {
+        return null;
+    }
+    const hasActiveSlots = Object.hasOwn(raw, "active_slots");
+    const hasProducerSlots = Object.hasOwn(raw, "producer_slots");
+    const hasHeldFollowerSlots = Object.hasOwn(raw, "held_follower_slots");
+    const hasRoleBreakdown = hasProducerSlots || hasHeldFollowerSlots;
+    if (hasRoleBreakdown && (!hasActiveSlots || !hasProducerSlots || !hasHeldFollowerSlots)) {
+        return null;
+    }
+    const activeSlots = hasActiveSlots ? nonNegSafeInt(own(raw, "active_slots")) : null;
+    const producerSlots = hasProducerSlots ? nonNegSafeInt(own(raw, "producer_slots")) : null;
+    const heldFollowerSlots = hasHeldFollowerSlots ? nonNegSafeInt(own(raw, "held_follower_slots")) : null;
+    if (
+        (hasActiveSlots && activeSlots === null) ||
+        (hasProducerSlots && producerSlots === null) ||
+        (hasHeldFollowerSlots && heldFollowerSlots === null)
+    ) {
+        return null;
+    }
+    return {
+        coalescedGroups,
+        coalescedFollowers,
+        coalescedTokensSaved,
+        coalesceFallbacksTimeout,
+        coalesceFallbacksProducerFailed,
+        coalescerActiveGroups,
+        activeSlots,
+        producerSlots,
+        heldFollowerSlots,
+        hasRoleBreakdown,
+    };
+}
+
 /** Strict closed parser for SI `kv_rotation` health diagnostics. */
 export function parseKvRotation(value: unknown): KvRotationDiagnostics | null {
     if (!isObj(value)) {

@@ -43,6 +43,7 @@ import {
     parseLazyTree2Diagnostics,
     parsePredictionRepromptEnvelope,
     parsePredictionRepromptStatus,
+    parsePrefixCoalescerDiagnostics,
     parseTaskScheduleSummary,
     parseTreeDraftVerifyDiagnostics,
     parseW2RepackBundleStatus,
@@ -56,6 +57,7 @@ import {
     type DevicePolicy,
     type HealthFusedQ8LmHeadDiagnostics,
     type HealthLazyTree2Counters,
+    type HealthPrefixCoalescerDiagnostics,
     type HealthTreeDraftVerifyDiagnostics,
     type IgpuSchedulePlan,
     type KvHintInspectReceipt,
@@ -106,6 +108,7 @@ export {
     parseNpuWarmup,
     parsePredictionRepromptEnvelope,
     parsePredictionRepromptStatus,
+    parsePrefixCoalescerDiagnostics,
     parseTaskScheduleSummary,
     parseTreeDraftVerifyDiagnostics,
     parseW2RepackBundleStatus,
@@ -120,6 +123,7 @@ export {
     type HealthFusedQ8LmHeadDiagnostics,
     type HealthLazyTree2Counters,
     type HealthNpuWarmup,
+    type HealthPrefixCoalescerDiagnostics,
     type HealthTreeDraftVerifyDiagnostics,
     type IgpuSchedulePlan,
     type KvHintInspectReceipt,
@@ -160,6 +164,8 @@ export interface HealthCplmDiagnostics {
     tree2LazySchema?: Tree2LazySchema | null;
     /** Validated strict un-trimmed 64-char lowercase hex SHA-256 digest of the TREE2 lazy pre-gate. */
     tree2LazySha256?: string | null;
+    /** Optional SI Wave-15T CPLM Q8 projection byte footprint (`cplm.q8_projection_bytes`). */
+    q8ProjectionBytes?: number | null;
 }
 
 export interface HealthMoeTopExpert {
@@ -329,6 +335,7 @@ export interface HealthBackendDiagnostics {
     lastPrefixCheckpointEvent?: LastPrefixCheckpointEvent;
     speculativeDistribution?: HealthSpeculativeDistribution;
     lazyTree2?: HealthLazyTree2Counters;
+    prefixCoalescer?: HealthPrefixCoalescerDiagnostics;
 }
 
 export interface HealthBackendRuntime {
@@ -441,6 +448,8 @@ export interface ProducerHealth {
     fusedQ8LmHead?: HealthFusedQ8LmHeadDiagnostics;
     /** Optional forwarded top-level `tree_draft_verify` diagnostics (SI Wave-15S). */
     treeDraftVerify?: HealthTreeDraftVerifyDiagnostics;
+    /** Optional forwarded top-level `prefix_coalescer` diagnostics (SI Wave-15T). */
+    prefixCoalescer?: HealthPrefixCoalescerDiagnostics;
 }
 
 export interface ProducerNode {
@@ -480,6 +489,8 @@ export interface ProducerNode {
     fusedQ8LmHead?: HealthFusedQ8LmHeadDiagnostics;
     /** Optional top-level `tree_draft_verify` diagnostics (SI Wave-15S). */
     treeDraftVerify?: HealthTreeDraftVerifyDiagnostics;
+    /** Optional top-level `prefix_coalescer` diagnostics (SI Wave-15T). */
+    prefixCoalescer?: HealthPrefixCoalescerDiagnostics;
 }
 
 export const MAX_HEALTH_BYTES = 64 * 1024;
@@ -946,6 +957,7 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
         const tree2LazySchema = readTree2LazySchema(ownProp(rawCplm, "tree2_lazy_schema"));
         const rawTree2LazySha = ownProp(rawCplm, "tree2_lazy_sha256");
         const tree2LazySha256 = isLowerSha256Hex(rawTree2LazySha) ? rawTree2LazySha : null;
+        const q8ProjectionBytes = nonNegInt(ownProp(rawCplm, "q8_projection_bytes"));
         if (
             lexReceiptSha256 !== null ||
             totalTouchedVocab !== null ||
@@ -962,7 +974,8 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
             tree2BudgetSha256 !== null ||
             tree2LazyActive !== null ||
             tree2LazySchema !== null ||
-            tree2LazySha256 !== null
+            tree2LazySha256 !== null ||
+            q8ProjectionBytes !== null
         ) {
             diagnostics.cplm = {
                 lexReceiptSha256,
@@ -981,6 +994,7 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
                 ...(tree2LazyActive !== null ? { tree2LazyActive } : {}),
                 ...(tree2LazySchema !== null ? { tree2LazySchema } : {}),
                 ...(tree2LazySha256 !== null ? { tree2LazySha256 } : {}),
+                ...(q8ProjectionBytes !== null ? { q8ProjectionBytes } : {}),
             };
             hasAny = true;
         }
@@ -1111,6 +1125,12 @@ function parseBackendDiagnostics(rawRuntime: unknown): HealthBackendRuntime | un
     const speculativeDistribution = parseSpeculativeDistribution(ownProp(raw, "speculative_distribution"));
     if (speculativeDistribution !== null) {
         diagnostics.speculativeDistribution = speculativeDistribution;
+        hasAny = true;
+    }
+
+    const prefixCoalescer = parsePrefixCoalescerDiagnostics(ownProp(raw, "prefix_coalescer"));
+    if (prefixCoalescer !== null) {
+        diagnostics.prefixCoalescer = prefixCoalescer;
         hasAny = true;
     }
 
@@ -1382,6 +1402,10 @@ export function parseHealth(value: unknown): ProducerHealth | null {
     if (treeDraftVerify !== null) {
         out.treeDraftVerify = treeDraftVerify;
     }
+    const prefixCoalescer = parsePrefixCoalescerDiagnostics(ownProp(value, "prefix_coalescer"));
+    if (prefixCoalescer !== null) {
+        out.prefixCoalescer = prefixCoalescer;
+    }
     return out;
 }
 
@@ -1432,6 +1456,7 @@ export function parseNode(value: unknown): ProducerNode | null {
     const w2TierPlan = parseW2RepackPlanReceipt(ownProp(value, "w2_tier_plan"));
     const fusedQ8LmHead = parseFusedQ8LmHeadDiagnostics(ownProp(value, "fused_q8_lm_head"));
     const treeDraftVerify = parseTreeDraftVerifyDiagnostics(ownProp(value, "tree_draft_verify"));
+    const prefixCoalescer = parsePrefixCoalescerDiagnostics(ownProp(value, "prefix_coalescer"));
     return {
         schema,
         nodeId: boundedText(value.node_id),
@@ -1457,6 +1482,7 @@ export function parseNode(value: unknown): ProducerNode | null {
         ...(w2TierPlan !== null ? { w2TierPlan } : {}),
         ...(fusedQ8LmHead !== null ? { fusedQ8LmHead } : {}),
         ...(treeDraftVerify !== null ? { treeDraftVerify } : {}),
+        ...(prefixCoalescer !== null ? { prefixCoalescer } : {}),
     };
 }
 

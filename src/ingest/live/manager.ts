@@ -37,10 +37,15 @@ import {
     type HealthBackend,
     type HealthGpuDevice,
     type HealthGpuPool,
+    type HealthModelSummary,
+    type HealthMoeRoutingTelemetry,
+    type HealthResidency,
     HEALTH_TIMEOUT_MS,
     type HealthScheduler,
+    type PredictionRepromptStatus,
     type ProducerHealth,
     type ProducerNode,
+    type RuntimeAccelerationStatus,
 } from "./health";
 import { NO_CREDENTIALS, NO_REDIRECTS, describeHttpFailure, isRedirect, type FetchLike, type SseCursorDiagnostic } from "./transports";
 import { createCoalescedLiveSink, type CoalescedLiveSinkHandle } from "./session";
@@ -480,7 +485,74 @@ function cloneGpuPool(p: HealthGpuPool): HealthGpuPool {
     return { ...p, recommendedDevices: [...p.recommendedDevices] };
 }
 
-function cloneBackend(b: HealthBackend): HealthBackend {
+function cloneMoeRoutingTelemetry(m: HealthMoeRoutingTelemetry): HealthMoeRoutingTelemetry {
+    return {
+        ...m,
+        layers: m.layers.map((l) => ({
+            ...l,
+            topExperts: l.topExperts.map((e) => ({ ...e })),
+        })),
+    };
+}
+
+function cloneModelSummary(m: HealthModelSummary): HealthModelSummary {
+    return {
+        ...m,
+        ...(m.footprint !== undefined ? { footprint: { ...m.footprint } } : {}),
+    };
+}
+
+function cloneWarmup(w: NonNullable<ProducerHealth["warmup"]>): NonNullable<ProducerHealth["warmup"]> {
+    return { ...w, targets: [...w.targets] };
+}
+
+function cloneResidency(r: HealthResidency): HealthResidency {
+    return {
+        dynamicKvCapacity: r.dynamicKvCapacity ? { ...r.dynamicKvCapacity } : null,
+    };
+}
+
+function cloneAccelerationStatus(a: RuntimeAccelerationStatus): RuntimeAccelerationStatus {
+    const si = a.sonderInference;
+    return {
+        ...a,
+        prewarm: { ...a.prewarm },
+        scheduler: {
+            ...a.scheduler,
+            w2Crossover2048Pq2: { ...a.scheduler.w2Crossover2048Pq2 },
+            w2Crossover2048Q4: { ...a.scheduler.w2Crossover2048Q4 },
+        },
+        prepacker: { ...a.prepacker },
+        sonderInference: {
+            ...si,
+            w2Repack: si.w2Repack ? { ...si.w2Repack } : null,
+            cplm: si.cplm
+                ? {
+                      ...si.cplm,
+                      lazyTree2: si.cplm.lazyTree2 ? { ...si.cplm.lazyTree2 } : null,
+                  }
+                : null,
+            speculativeDistribution: si.speculativeDistribution ? { ...si.speculativeDistribution } : null,
+            kvHintInspect: si.kvHintInspect ? { ...si.kvHintInspect } : null,
+            w2TierPlan: si.w2TierPlan ? { ...si.w2TierPlan } : null,
+        },
+        poolCapabilities: [...a.poolCapabilities],
+    };
+}
+
+function clonePredictionRepromptStatus(p: PredictionRepromptStatus): PredictionRepromptStatus {
+    return {
+        ...p,
+        prediction: { ...p.prediction },
+        kvPrefixHook: { ...p.kvPrefixHook },
+        repromptHooks: { ...p.repromptHooks },
+        w2Bundle: p.w2Bundle ? { ...p.w2Bundle } : null,
+        kvHintInspect: p.kvHintInspect ? { ...p.kvHintInspect } : null,
+        w2TierPlan: p.w2TierPlan ? { ...p.w2TierPlan } : null,
+    };
+}
+
+export function cloneBackend(b: HealthBackend): HealthBackend {
     if (!b.runtime) {
         return { ...b, capabilities: [...b.capabilities] };
     }
@@ -497,8 +569,10 @@ function cloneBackend(b: HealthBackend): HealthBackend {
                           ...(diag.fusedQ4CpuMoeSwiglu ? { fusedQ4CpuMoeSwiglu: { ...diag.fusedQ4CpuMoeSwiglu } } : {}),
                           ...(diag.fusedQ8LmHead ? { fusedQ8LmHead: { ...diag.fusedQ8LmHead } } : {}),
                           ...(diag.treeDraftVerify ? { treeDraftVerify: { ...diag.treeDraftVerify } } : {}),
+                          ...(diag.w2Repack ? { w2Repack: { ...diag.w2Repack } } : {}),
+                          ...(diag.prefixCoalescer ? { prefixCoalescer: { ...diag.prefixCoalescer } } : {}),
                           ...(diag.swaRollback ? { swaRollback: { ...diag.swaRollback } } : {}),
-                          ...(diag.moeRoutingTelemetry ? { moeRoutingTelemetry: { ...diag.moeRoutingTelemetry } } : {}),
+                          ...(diag.moeRoutingTelemetry ? { moeRoutingTelemetry: cloneMoeRoutingTelemetry(diag.moeRoutingTelemetry) } : {}),
                           ...(diag.preemption ? { preemption: { ...diag.preemption } } : {}),
                           ...(diag.suffixCost ? { suffixCost: { ...diag.suffixCost } } : {}),
                           ...(diag.kvRotation ? { kvRotation: { ...diag.kvRotation } } : {}),
@@ -511,6 +585,7 @@ function cloneBackend(b: HealthBackend): HealthBackend {
                                 }
                               : {}),
                           ...(diag.speculativeDistribution ? { speculativeDistribution: { ...diag.speculativeDistribution } } : {}),
+                          ...(diag.lazyTree2 ? { lazyTree2: { ...diag.lazyTree2 } } : {}),
                       },
                   }
                 : {}),
@@ -518,36 +593,67 @@ function cloneBackend(b: HealthBackend): HealthBackend {
     };
 }
 
-function cloneHealth(h: ProducerHealth): ProducerHealth {
+export function cloneHealth(h: ProducerHealth): ProducerHealth {
     return {
         ...(h.instanceId !== undefined ? { instanceId: h.instanceId } : {}),
         backends: h.backends.map(cloneBackend),
-        models: h.models.map((m) => ({ ...m })),
+        models: h.models.map(cloneModelSummary),
         telemetryLevel: h.telemetryLevel,
         ...(h.scheduler !== undefined
-            ? { scheduler: { ...h.scheduler, kv: h.scheduler.kv ? { ...h.scheduler.kv } : null, counters: h.scheduler.counters ? { values: new Map(h.scheduler.counters.values), preemptions: new Map(h.scheduler.counters.preemptions) } : null } }
+            ? {
+                  scheduler: {
+                      ...h.scheduler,
+                      kv: h.scheduler.kv ? { ...h.scheduler.kv } : null,
+                      counters: h.scheduler.counters
+                          ? {
+                                values: new Map(h.scheduler.counters.values),
+                                preemptions: new Map(h.scheduler.counters.preemptions),
+                            }
+                          : null,
+                  },
+              }
             : {}),
         ...(h.receivedAtMs !== undefined ? { receivedAtMs: h.receivedAtMs } : {}),
         ...(h.gpus !== undefined ? { gpus: h.gpus.map(cloneGpu) } : {}),
         ...(h.gpuPool !== undefined ? { gpuPool: h.gpuPool ? cloneGpuPool(h.gpuPool) : null } : {}),
         ...(h.combinedGpuVramMib !== undefined ? { combinedGpuVramMib: h.combinedGpuVramMib } : {}),
-        ...(h.warmup !== undefined ? { warmup: { ...h.warmup, targets: [...h.warmup.targets] } } : {}),
+        ...(h.warmup !== undefined ? { warmup: cloneWarmup(h.warmup) } : {}),
+        ...(h.residency !== undefined ? { residency: cloneResidency(h.residency) } : {}),
+        ...(h.devicePolicy !== undefined ? { devicePolicy: h.devicePolicy } : {}),
+        ...(h.taskScheduleSummary !== undefined ? { taskScheduleSummary: { ...h.taskScheduleSummary } } : {}),
+        ...(h.igpuSchedulePlan !== undefined ? { igpuSchedulePlan: { ...h.igpuSchedulePlan } } : {}),
+        ...(h.deviceHealth !== undefined ? { deviceHealth: { ...h.deviceHealth } } : {}),
+        ...(h.accelerationStatus !== undefined ? { accelerationStatus: cloneAccelerationStatus(h.accelerationStatus) } : {}),
+        ...(h.predictionRepromptStatus !== undefined ? { predictionRepromptStatus: clonePredictionRepromptStatus(h.predictionRepromptStatus) } : {}),
+        ...(h.kvHintInspect !== undefined ? { kvHintInspect: { ...h.kvHintInspect } } : {}),
+        ...(h.w2TierPlan !== undefined ? { w2TierPlan: { ...h.w2TierPlan } } : {}),
         ...(h.fusedQ8LmHead !== undefined ? { fusedQ8LmHead: { ...h.fusedQ8LmHead } } : {}),
         ...(h.treeDraftVerify !== undefined ? { treeDraftVerify: { ...h.treeDraftVerify } } : {}),
+        ...(h.prefixCoalescer !== undefined ? { prefixCoalescer: { ...h.prefixCoalescer } } : {}),
     };
 }
 
-function cloneNode(n: ProducerNode): ProducerNode {
+export function cloneNode(n: ProducerNode): ProducerNode {
     return {
         ...n,
         gpus: n.gpus.map(cloneGpu),
         gpuPool: n.gpuPool ? cloneGpuPool(n.gpuPool) : null,
         capabilities: { ...n.capabilities },
         backends: n.backends.map(cloneBackend),
-        models: n.models.map((m) => ({ ...m })),
-        ...(n.warmup !== undefined ? { warmup: { ...n.warmup, targets: [...n.warmup.targets] } } : {}),
+        models: n.models.map(cloneModelSummary),
+        ...(n.warmup !== undefined ? { warmup: cloneWarmup(n.warmup) } : {}),
+        ...(n.residency !== undefined ? { residency: cloneResidency(n.residency) } : {}),
+        ...(n.devicePolicy !== undefined ? { devicePolicy: n.devicePolicy } : {}),
+        ...(n.taskScheduleSummary !== undefined ? { taskScheduleSummary: { ...n.taskScheduleSummary } } : {}),
+        ...(n.igpuSchedulePlan !== undefined ? { igpuSchedulePlan: { ...n.igpuSchedulePlan } } : {}),
+        ...(n.deviceHealth !== undefined ? { deviceHealth: { ...n.deviceHealth } } : {}),
+        ...(n.accelerationStatus !== undefined ? { accelerationStatus: cloneAccelerationStatus(n.accelerationStatus) } : {}),
+        ...(n.predictionRepromptStatus !== undefined ? { predictionRepromptStatus: clonePredictionRepromptStatus(n.predictionRepromptStatus) } : {}),
+        ...(n.kvHintInspect !== undefined ? { kvHintInspect: { ...n.kvHintInspect } } : {}),
+        ...(n.w2TierPlan !== undefined ? { w2TierPlan: { ...n.w2TierPlan } } : {}),
         ...(n.fusedQ8LmHead !== undefined ? { fusedQ8LmHead: { ...n.fusedQ8LmHead } } : {}),
         ...(n.treeDraftVerify !== undefined ? { treeDraftVerify: { ...n.treeDraftVerify } } : {}),
+        ...(n.prefixCoalescer !== undefined ? { prefixCoalescer: { ...n.prefixCoalescer } } : {}),
     };
 }
 

@@ -13,6 +13,7 @@
  */
 import type {
     HealthFusedQ8LmHeadDiagnostics,
+    HealthPrefixCoalescerDiagnostics,
     HealthTreeDraftVerifyDiagnostics,
     KvHintInspectReceipt,
     W2RepackPlanReceipt,
@@ -116,6 +117,8 @@ export interface ProducerCardModel {
     backendDiagnosticFusedQ8?: (HealthFusedQ8LmHeadDiagnostics | null)[];
     /** Optional per-row `tree_draft_verify` payloads aligned 1:1 with `backendDiagnostics` (prevents cross-backend pill mixing). */
     backendDiagnosticTreeDraft?: (HealthTreeDraftVerifyDiagnostics | null)[];
+    /** Optional per-row `prefix_coalescer` payloads aligned 1:1 with `backendDiagnostics` (prevents cross-backend pill mixing). */
+    backendDiagnosticPrefixCoalescer?: (HealthPrefixCoalescerDiagnostics | null)[];
     /** Optional structured KV-hint (`DFT`/`MTP`) inspect receipt for rich operator badges. */
     kvHintInspect?: KvHintInspectReceipt | null;
     /** Optional structured W2 tier-plan receipt for execution-tier and isolation badges. */
@@ -124,6 +127,8 @@ export interface ProducerCardModel {
     fusedQ8LmHead?: HealthFusedQ8LmHeadDiagnostics | null;
     /** Optional structured `tree_draft_verify` diagnostics (Wave-15S relaxed atomics). */
     treeDraftVerify?: HealthTreeDraftVerifyDiagnostics | null;
+    /** Optional structured `prefix_coalescer` diagnostics (Wave-15T role breakdown). */
+    prefixCoalescer?: HealthPrefixCoalescerDiagnostics | null;
     /** Optional wall-clock receipt timestamp (ms) of the latest health document. */
     healthReceivedAtMs?: number | null;
     /** Card actions, by state. */
@@ -505,6 +510,30 @@ export function producerTreeDraftVerify(c: ProducerConnection): HealthTreeDraftV
     return null;
 }
 
+export function producerPrefixCoalescer(c: ProducerConnection): HealthPrefixCoalescerDiagnostics | null {
+    const top = c.health?.prefixCoalescer ?? c.node?.prefixCoalescer ?? null;
+    if (top && top.hasRoleBreakdown) {
+        return top;
+    }
+    const backends = c.health?.backends ?? c.node?.backends ?? [];
+    for (const b of backends) {
+        const pc = b.runtime?.diagnostics?.prefixCoalescer;
+        if (pc && pc.hasRoleBreakdown) {
+            return pc;
+        }
+    }
+    if (top) {
+        return top;
+    }
+    for (const b of backends) {
+        const pc = b.runtime?.diagnostics?.prefixCoalescer;
+        if (pc) {
+            return pc;
+        }
+    }
+    return null;
+}
+
 function formatFusedQ8LmHeadSummary(fusedQ8: HealthFusedQ8LmHeadDiagnostics): string {
     const parts: string[] = [];
     if (fusedQ8.enabled !== null) {
@@ -526,34 +555,54 @@ function formatTreeDraftVerifySummary(tdv: HealthTreeDraftVerifyDiagnostics): st
     return `${tdv.calls} calls · ${tdv.acceptedDraws} accepted · ${tdv.resampledDraws} resampled · ${tdv.totalAttempts} attempts · ${tdv.invalidFallbacks} fallbacks`;
 }
 
+function formatPrefixCoalescerSummary(pc: HealthPrefixCoalescerDiagnostics): string {
+    const base = `${pc.coalescedGroups} groups · ${pc.coalescedFollowers} followers · ${pc.coalescedTokensSaved} tok saved · ${pc.coalescerActiveGroups} active`;
+    if (pc.hasRoleBreakdown && pc.activeSlots !== null && pc.producerSlots !== null && pc.heldFollowerSlots !== null) {
+        return `${base} · slots ${pc.activeSlots} (prod ${pc.producerSlots} / held ${pc.heldFollowerSlots})`;
+    }
+    if (pc.activeSlots !== null) {
+        return `${base} · slots ${pc.activeSlots}`;
+    }
+    return base;
+}
+
 interface CollectedBackendDiagnostics {
     rows: [string, string][];
     fusedQ8ByRow: (HealthFusedQ8LmHeadDiagnostics | null)[];
     treeDraftByRow: (HealthTreeDraftVerifyDiagnostics | null)[];
+    prefixCoalescerByRow: (HealthPrefixCoalescerDiagnostics | null)[];
     hasFusedQ8Row: boolean;
     hasTreeDraftRow: boolean;
+    hasPrefixCoalescerRow: boolean;
 }
 
 function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagnostics | undefined {
     const rows: [string, string][] = [];
     const fusedQ8ByRow: (HealthFusedQ8LmHeadDiagnostics | null)[] = [];
     const treeDraftByRow: (HealthTreeDraftVerifyDiagnostics | null)[] = [];
+    const prefixCoalescerByRow: (HealthPrefixCoalescerDiagnostics | null)[] = [];
     let hasFusedQ8Row = false;
     let hasTreeDraftRow = false;
+    let hasPrefixCoalescerRow = false;
     const pushRow = (
         label: string,
         value: string,
         fusedQ8: HealthFusedQ8LmHeadDiagnostics | null = null,
         treeDraft: HealthTreeDraftVerifyDiagnostics | null = null,
+        prefixCoalescer: HealthPrefixCoalescerDiagnostics | null = null,
     ): void => {
         rows.push([label, value]);
         fusedQ8ByRow.push(fusedQ8);
         treeDraftByRow.push(treeDraft);
+        prefixCoalescerByRow.push(prefixCoalescer);
         if (fusedQ8 !== null) {
             hasFusedQ8Row = true;
         }
         if (treeDraft !== null) {
             hasTreeDraftRow = true;
+        }
+        if (prefixCoalescer !== null) {
+            hasPrefixCoalescerRow = true;
         }
     };
     const cursorDiag = c.lastCursorDiagnostic;
@@ -602,34 +651,61 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
             );
         }
     };
-    const appendTopLevelSiDiagnostics = (sawFusedQ8: boolean, sawTreeDraft: boolean): void => {
+    const appendTopLevelSiDiagnostics = (
+        sawFusedQ8: boolean,
+        sawTreeDraft: boolean,
+        sawPrefixCoalescer: boolean,
+    ): void => {
         if (!sawFusedQ8) {
             const topFusedQ8 = c.health?.fusedQ8LmHead ?? c.node?.fusedQ8LmHead ?? null;
             if (topFusedQ8) {
                 const summary = formatFusedQ8LmHeadSummary(topFusedQ8);
                 if (summary.length > 0) {
-                    pushRow("fused Q8 head", summary, topFusedQ8, null);
+                    pushRow("fused Q8 head", summary, topFusedQ8, null, null);
                 }
             }
         }
         if (!sawTreeDraft) {
             const topTreeDraft = c.health?.treeDraftVerify ?? c.node?.treeDraftVerify ?? null;
             if (topTreeDraft) {
-                pushRow("tree_draft_verify", formatTreeDraftVerifySummary(topTreeDraft), null, topTreeDraft);
+                pushRow("tree_draft_verify", formatTreeDraftVerifySummary(topTreeDraft), null, topTreeDraft, null);
+            }
+        }
+        if (!sawPrefixCoalescer) {
+            const topPrefixCoalescer = c.health?.prefixCoalescer ?? c.node?.prefixCoalescer ?? null;
+            if (topPrefixCoalescer) {
+                pushRow(
+                    "prefix_coalescer",
+                    formatPrefixCoalescerSummary(topPrefixCoalescer),
+                    null,
+                    null,
+                    topPrefixCoalescer,
+                );
             }
         }
     };
     const finish = (): CollectedBackendDiagnostics | undefined =>
-        rows.length > 0 ? { rows, fusedQ8ByRow, treeDraftByRow, hasFusedQ8Row, hasTreeDraftRow } : undefined;
+        rows.length > 0
+            ? {
+                  rows,
+                  fusedQ8ByRow,
+                  treeDraftByRow,
+                  prefixCoalescerByRow,
+                  hasFusedQ8Row,
+                  hasTreeDraftRow,
+                  hasPrefixCoalescerRow,
+              }
+            : undefined;
     const health = c.health;
     if (!health) {
         appendPredictionRepromptRows(c.node?.predictionRepromptStatus);
         appendKvHintAndW2TierRows();
-        appendTopLevelSiDiagnostics(false, false);
+        appendTopLevelSiDiagnostics(false, false, false);
         return finish();
     }
     let sawBackendFusedQ8 = false;
     let sawBackendTreeDraft = false;
+    let sawBackendPrefixCoalescer = false;
     for (const b of health.backends) {
         const d = b.runtime?.diagnostics;
         if (!d) {
@@ -659,8 +735,19 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
         }
         const treeDraft = d.treeDraftVerify;
         if (treeDraft) {
-            pushRow(`${prefix}tree_draft_verify`, formatTreeDraftVerifySummary(treeDraft), null, treeDraft);
+            pushRow(`${prefix}tree_draft_verify`, formatTreeDraftVerifySummary(treeDraft), null, treeDraft, null);
             sawBackendTreeDraft = true;
+        }
+        const prefixCoalescer = d.prefixCoalescer;
+        if (prefixCoalescer) {
+            pushRow(
+                `${prefix}prefix_coalescer`,
+                formatPrefixCoalescerSummary(prefixCoalescer),
+                null,
+                null,
+                prefixCoalescer,
+            );
+            sawBackendPrefixCoalescer = true;
         }
         const w2 = d.w2Repack;
         if (w2) {
@@ -752,6 +839,9 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
             }
             if (cplm.tree2BudgetSha256 != null) {
                 pushRow(`${prefix}TREE2 budget digest`, `${cplm.tree2BudgetSha256.slice(0, 12)}…`);
+            }
+            if (cplm.q8ProjectionBytes !== null && cplm.q8ProjectionBytes !== undefined) {
+                pushRow(`${prefix}CPLM Q8 proj`, fmtBytes(cplm.q8ProjectionBytes));
             }
         }
         const hasTree2Lazy =
@@ -969,7 +1059,7 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
     const predReprompt = health.predictionRepromptStatus ?? c.node?.predictionRepromptStatus;
     appendPredictionRepromptRows(predReprompt);
     appendKvHintAndW2TierRows();
-    appendTopLevelSiDiagnostics(sawBackendFusedQ8, sawBackendTreeDraft);
+    appendTopLevelSiDiagnostics(sawBackendFusedQ8, sawBackendTreeDraft, sawBackendPrefixCoalescer);
     const modelFootprints: string[] = [];
     for (const m of health.models) {
         const fp = m.footprint;
@@ -1125,10 +1215,12 @@ export function producerCardModel(c: ProducerConnection, closed = false): Produc
     const backendDiagnostics = collected?.rows;
     const backendDiagnosticFusedQ8 = collected?.hasFusedQ8Row ? collected.fusedQ8ByRow : undefined;
     const backendDiagnosticTreeDraft = collected?.hasTreeDraftRow ? collected.treeDraftByRow : undefined;
+    const backendDiagnosticPrefixCoalescer = collected?.hasPrefixCoalescerRow ? collected.prefixCoalescerByRow : undefined;
     const kvHintInspect = producerKvHintInspect(c);
     const w2TierPlan = producerW2TierPlan(c);
     const fusedQ8LmHead = producerFusedQ8LmHead(c);
     const treeDraftVerify = producerTreeDraftVerify(c);
+    const prefixCoalescer = producerPrefixCoalescer(c);
     const healthReceivedAtMs =
         typeof c.health?.receivedAtMs === "number" && Number.isFinite(c.health.receivedAtMs)
             ? c.health.receivedAtMs
@@ -1162,10 +1254,12 @@ export function producerCardModel(c: ProducerConnection, closed = false): Produc
         ...(backendDiagnostics ? { backendDiagnostics } : {}),
         ...(backendDiagnosticFusedQ8 ? { backendDiagnosticFusedQ8 } : {}),
         ...(backendDiagnosticTreeDraft ? { backendDiagnosticTreeDraft } : {}),
+        ...(backendDiagnosticPrefixCoalescer ? { backendDiagnosticPrefixCoalescer } : {}),
         ...(kvHintInspect ? { kvHintInspect } : {}),
         ...(w2TierPlan ? { w2TierPlan } : {}),
         ...(fusedQ8LmHead ? { fusedQ8LmHead } : {}),
         ...(treeDraftVerify ? { treeDraftVerify } : {}),
+        ...(prefixCoalescer ? { prefixCoalescer } : {}),
         ...(healthReceivedAtMs !== null ? { healthReceivedAtMs } : {}),
         actions,
     };
@@ -1514,8 +1608,10 @@ export class ProducersPanel {
             m.w2TierPlan ?? null,
             m.fusedQ8LmHead ?? null,
             m.treeDraftVerify ?? null,
+            m.prefixCoalescer ?? null,
             m.backendDiagnosticFusedQ8,
             m.backendDiagnosticTreeDraft,
+            m.backendDiagnosticPrefixCoalescer,
         );
         for (const [name, value] of m.counters) {
             let dd = p.counterValues.get(name);
@@ -1544,8 +1640,10 @@ export class ProducersPanel {
         w2TierPlan: W2RepackPlanReceipt | null,
         fusedQ8LmHead: HealthFusedQ8LmHeadDiagnostics | null,
         treeDraftVerify: HealthTreeDraftVerifyDiagnostics | null,
+        prefixCoalescer: HealthPrefixCoalescerDiagnostics | null,
         fusedQ8ByRow?: readonly (HealthFusedQ8LmHeadDiagnostics | null)[],
         treeDraftByRow?: readonly (HealthTreeDraftVerifyDiagnostics | null)[],
+        prefixCoalescerByRow?: readonly (HealthPrefixCoalescerDiagnostics | null)[],
     ): void {
         if (!rows || rows.length === 0) {
             p.diagBox.hidden = true;
@@ -1555,6 +1653,7 @@ export class ProducersPanel {
         p.diagBox.hidden = false;
         let fusedQ8RowIndex = 0;
         let treeDraftRowIndex = 0;
+        let prefixCoalescerRowIndex = 0;
         p.diagBox.replaceChildren(
             ...rows.map(([label, value], rowIdx) => {
                 const isW2 = label === "w2_repack" || label.endsWith(" w2_repack");
@@ -1566,6 +1665,7 @@ export class ProducersPanel {
                 const isW2TierPlan = label === "w2_tier_plan";
                 const isFusedQ8 = label === "fused Q8 head" || label.endsWith(" fused Q8 head");
                 const isTreeDraftVerify = label === "tree_draft_verify" || label.endsWith(" tree_draft_verify");
+                const isPrefixCoalescer = label === "prefix_coalescer" || label.endsWith(" prefix_coalescer");
                 const rowFusedQ8 = isFusedQ8
                     ? fusedQ8ByRow !== undefined
                         ? (fusedQ8ByRow[rowIdx] ?? null)
@@ -1580,8 +1680,16 @@ export class ProducersPanel {
                           ? treeDraftVerify
                           : null
                     : null;
+                const rowPrefixCoalescer = isPrefixCoalescer
+                    ? prefixCoalescerByRow !== undefined
+                        ? (prefixCoalescerByRow[rowIdx] ?? null)
+                        : prefixCoalescerRowIndex === 0
+                          ? prefixCoalescer
+                          : null
+                    : null;
                 const fusedOrd = isFusedQ8 ? fusedQ8RowIndex++ : -1;
                 const treeDraftOrd = isTreeDraftVerify ? treeDraftRowIndex++ : -1;
+                const prefixCoalescerOrd = isPrefixCoalescer ? prefixCoalescerRowIndex++ : -1;
                 const testId = isW2
                     ? "producer-w2-repack"
                     : isTree2Lazy
@@ -1604,14 +1712,19 @@ export class ProducersPanel {
                                     ? treeDraftOrd === 0
                                         ? "producer-tree-draft-verify"
                                         : `producer-tree-draft-verify-${treeDraftOrd + 1}`
-                                    : undefined;
+                                    : isPrefixCoalescer
+                                      ? prefixCoalescerOrd === 0
+                                          ? "producer-prefix-coalescer"
+                                          : `producer-prefix-coalescer-${prefixCoalescerOrd + 1}`
+                                      : undefined;
                 const hasFusedPerPath = Boolean(
                     isFusedQ8 && rowFusedQ8 && rowFusedQ8.topkGumbelCalls !== undefined,
                 );
                 const hasTreeDraftPills = Boolean(isTreeDraftVerify && rowTreeDraft);
+                const hasPrefixCoalescerPills = Boolean(isPrefixCoalescer && rowPrefixCoalescer);
                 const dd = h("dd", {
                     class:
-                        isKvHintInspect || isW2TierPlan || hasFusedPerPath || hasTreeDraftPills
+                        isKvHintInspect || isW2TierPlan || hasFusedPerPath || hasTreeDraftPills || hasPrefixCoalescerPills
                             ? "mono producer-diag-value producer-diag-structured"
                             : "mono producer-diag-value",
                     "data-diag": label,
@@ -1636,6 +1749,29 @@ export class ProducersPanel {
                         }),
                     );
                     dd.append(" ", pills);
+                } else if (isPrefixCoalescer && rowPrefixCoalescer) {
+                    const pillNodes: (HTMLElement | string)[] = [];
+                    const pushPill = (text: string): void => {
+                        if (pillNodes.length > 0) {
+                            pillNodes.push(" ");
+                        }
+                        pillNodes.push(h("span", { class: "producer-hw-pill mono", text }));
+                    };
+                    if (
+                        rowPrefixCoalescer.hasRoleBreakdown &&
+                        rowPrefixCoalescer.activeSlots !== null &&
+                        rowPrefixCoalescer.producerSlots !== null &&
+                        rowPrefixCoalescer.heldFollowerSlots !== null
+                    ) {
+                        pushPill(`${rowPrefixCoalescer.activeSlots} active slots`);
+                        pushPill(`${rowPrefixCoalescer.producerSlots} producer`);
+                        pushPill(`${rowPrefixCoalescer.heldFollowerSlots} held`);
+                    } else if (rowPrefixCoalescer.activeSlots !== null) {
+                        pushPill(`${rowPrefixCoalescer.activeSlots} active slots`);
+                    }
+                    pushPill(`${rowPrefixCoalescer.coalesceFallbacksTimeout} timeout fb`);
+                    pushPill(`${rowPrefixCoalescer.coalesceFallbacksProducerFailed} prod-fail fb`);
+                    dd.append(" ", h("div", { class: "producer-diag-pills" }, ...pillNodes));
                 } else if (isTreeDraftVerify && rowTreeDraft) {
                     const pills = h(
                         "div",

@@ -349,7 +349,7 @@ function modelFor(
 
 const PIPELINE_TABLE_PAGE = 128;
 /** Lookup slots share a directory across checkpoint branches. Each branch owns its value pages on write. */
-class PipelineTable<T> {
+export class PipelineTable<T> {
     private owned = new Set<number>();
     constructor(
         private readonly directory = new Map<string, number>(),
@@ -364,6 +364,15 @@ class PipelineTable<T> {
     has(key: string): boolean { return this.get(key) !== undefined; }
     ordinal(key: string): number | undefined { return this.directory.get(key); }
     keyAt(slot: number): string | undefined { return this.pages[Math.floor(slot / PIPELINE_TABLE_PAGE)]?.[slot % PIPELINE_TABLE_PAGE]?.[0]; }
+    /** On-demand ordered key snapshot backed by directory slots (zero hot-path overhead). */
+    keysInOrder(): string[] {
+        const out: string[] = [];
+        for (let slot = 0; slot < this.directory.size; slot += 1) {
+            const key = this.keyAt(slot);
+            if (key !== undefined) out.push(key);
+        }
+        return out;
+    }
     set(key: string, value: T): this {
         let slot = this.directory.get(key);
         if (slot === undefined) { slot = this.directory.size; this.directory.set(key, slot); }

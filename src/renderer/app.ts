@@ -15,6 +15,7 @@ import { xray3dPreparationStats } from "../query/xray3dScrubIndex";
 import { prefillDecodeAt, prefillDecodeCardAt } from "../query/prefillDecodeIndex";
 import { historyParseCount } from "../xray3d/history";
 import { stripSeries } from "../query/series";
+import { serializeRecording } from "../recording/sobs";
 import { ReplayCursor } from "../replay/controller";
 import { streamKey } from "../replay/order";
 import { SessionStore } from "../replay/session";
@@ -42,7 +43,7 @@ import { Onboarding } from "./onboarding";
 import { OverviewCardsGate } from "./overviewCards";
 import type { ObservatoryPanel } from "./panels";
 import { parseLaunchParams, secretParamWarning, urlWithoutSecrets } from "./params";
-import { ProducersPanel } from "./producersPanel";
+import { ProducersPanel, producerBackendDiagnostics } from "./producersPanel";
 import { RecordingLoader, type LoadedRecording } from "./recordingLoader";
 import { browserRenderEnvironment, FrameLoop, LiveRenderThrottle, LIVE_PANEL_REFRESH_MS, refreshDue } from "./renderPolicy";
 import { confirmDiscardLive } from "./replaceConfirm";
@@ -411,6 +412,37 @@ export class ObservatoryApp {
     /** On-demand read-only Prefill/Decode metrics snapshot for the active store up to `count` events. */
     prefillDecodeSnapshotAt(count?: number): PrefillDecodeMetrics {
         return prefillDecodeAt(this.store.events, count);
+    }
+
+    /** On-demand performance diagnostics snapshot (never called in per-frame render ticks). */
+    capturePerformanceDiagnostics(count?: number): {
+        render: DeveloperRenderDiagnostics;
+        prefillDecode: PrefillDecodeMetrics;
+        xray3dPrep: Readonly<typeof xray3dPreparationStats>;
+    } {
+        return {
+            render: this.developerRenderDiagnostics,
+            prefillDecode: this.prefillDecodeSnapshotAt(count),
+            xray3dPrep: this.developerXray3dPrepStats,
+        };
+    }
+
+    /** On-demand `.sobs` NDJSON snapshot serialization for the active store. */
+    exportRecordingNdjson(createdAt?: Date): string {
+        this.live.flushBeforeRead();
+        return serializeRecording(this.store.events, createdAt);
+    }
+
+    /** On-demand backend diagnostics summary across active live producer connections. */
+    producerDiagnosticsSummary(): { id: string; rows: [string, string][] }[] {
+        const out: { id: string; rows: [string, string][] }[] = [];
+        for (const conn of this.live.connections) {
+            const rows = producerBackendDiagnostics(conn);
+            if (rows && rows.length > 0) {
+                out.push({ id: conn.id, rows });
+            }
+        }
+        return out;
     }
 
     /** Producer-scoped, restart-generation-aware snapshot of in-flight requests at the current replay cursor. */
