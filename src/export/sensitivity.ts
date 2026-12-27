@@ -748,6 +748,15 @@ function inspectEventSensitivity(
             unrecognizedText = true;
         }
         if (
+            !unrecognizedText &&
+            !flaggedKnownTextOrTool &&
+            inAttributesTree &&
+            (k === "down_encoding" || k === "fallback_reason") &&
+            (v === null || (!isRedacted(v) && (parentKey !== "fused_q4_cpu_moe_swiglu" || typeof v !== "string")))
+        ) {
+            unrecognizedText = true;
+        }
+        if (
             !flaggedKnownTextOrTool &&
             inAttributesTree &&
             k === "lazy_tree2" &&
@@ -910,8 +919,14 @@ function inspectEventSensitivity(
         nodes += 1;
 
         if (Array.isArray(value)) {
+            const isScalarEnumAttrKey =
+                inAttributesTree && (enclosingKey === "down_encoding" || enclosingKey === "fallback_reason");
+            if (isScalarEnumAttrKey) {
+                unrecognizedText = true;
+            }
+            const childParentKey = isScalarEnumAttrKey ? null : parentKey;
             for (let i = 0; i < value.length; i += 1) {
-                visit(value[i], depth + 1, false, inAttributesTree, enclosingKey, parentKey);
+                visit(value[i], depth + 1, false, inAttributesTree, enclosingKey, childParentKey);
                 if (allFlagged()) {
                     return;
                 }

@@ -1138,6 +1138,17 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
     return finish();
 }
 
+export interface ProducerDiagnosticsSummaryEntry {
+    id: string;
+    rows: [string, string][];
+    cplmResidentPayloadBytes?: number;
+    fusedQ4ExecutedCount?: number;
+}
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+    return typeof value === "number" && Number.isFinite(value) && Number.isSafeInteger(value) && value >= 0;
+}
+
 /**
  * Builds compact `[label, value]` backend diagnostic rows from health snapshots
  * (fused Q4 MoE, SWA rollback, batch planner, CPLM touched vocab, and scheduler
@@ -1145,6 +1156,57 @@ function collectBackendDiagnostics(c: ProducerConnection): CollectedBackendDiagn
  */
 export function producerBackendDiagnostics(c: ProducerConnection): [string, string][] | undefined {
     return collectBackendDiagnostics(c)?.rows;
+}
+
+/**
+ * Projects backend diagnostic rows plus optional Wave-15W numeric totals
+ * (`cplmResidentPayloadBytes`, `fusedQ4ExecutedCount`) across active live
+ * producer connections, omitting those fields when absent so legacy `{ id, rows }`
+ * summaries remain unchanged.
+ */
+export function buildProducerDiagnosticsSummary(
+    connections: readonly ProducerConnection[],
+): ProducerDiagnosticsSummaryEntry[] {
+    const out: ProducerDiagnosticsSummaryEntry[] = [];
+    for (const conn of connections) {
+        const rows = producerBackendDiagnostics(conn);
+        if (!rows || rows.length === 0) {
+            continue;
+        }
+        let cplmResidentPayloadBytes = 0;
+        let hasCplmResidentPayloadBytes = false;
+        let fusedQ4ExecutedCount = 0;
+        let hasFusedQ4ExecutedCount = false;
+        for (const b of conn.health?.backends ?? []) {
+            const d = b.runtime?.diagnostics;
+            if (!d) {
+                continue;
+            }
+            const cplmBytes = d.cplm?.residentPayloadBytes;
+            if (cplmBytes !== null && cplmBytes !== undefined && isNonNegativeSafeInt(cplmBytes)) {
+                const next = cplmResidentPayloadBytes + (cplmBytes === 0 ? 0 : cplmBytes);
+                if (Number.isSafeInteger(next)) {
+                    cplmResidentPayloadBytes = next;
+                    hasCplmResidentPayloadBytes = true;
+                }
+            }
+            const fusedCount = d.fusedQ4CpuMoeSwiglu?.executedCount;
+            if (fusedCount !== null && fusedCount !== undefined && isNonNegativeSafeInt(fusedCount)) {
+                const next = fusedQ4ExecutedCount + (fusedCount === 0 ? 0 : fusedCount);
+                if (Number.isSafeInteger(next)) {
+                    fusedQ4ExecutedCount = next;
+                    hasFusedQ4ExecutedCount = true;
+                }
+            }
+        }
+        out.push({
+            id: conn.id,
+            rows,
+            ...(hasCplmResidentPayloadBytes ? { cplmResidentPayloadBytes } : {}),
+            ...(hasFusedQ4ExecutedCount ? { fusedQ4ExecutedCount } : {}),
+        });
+    }
+    return out;
 }
 
 /** Compact placement badge text for a signed dry-run `sonder.igpu.schedule_plan/1` event. */

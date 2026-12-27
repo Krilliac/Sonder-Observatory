@@ -1,6 +1,7 @@
 import fixtureText from "../../fixtures/synthetic-session.ndjson?raw";
 import { clearExportFilterCache, hasExportFilterCache } from "../export/filter";
-import type { ExportSensitivityParityCheck } from "../export/sensitivity";
+import { reportIndexStats } from "../export/report";
+import { exportSensitivityIndexStats, type ExportSensitivityParityCheck } from "../export/sensitivity";
 import { renderInspector, selectRequestLifecycleForEvent } from "../inspector/inspector";
 import { DIRTY_OVERVIEW_CARDS } from "../ingest/live/frameCoalescer";
 import type { ProducerEndpointInput } from "../ingest/live/manager";
@@ -9,6 +10,7 @@ import { classifyEvent, eventSearchText, isErrorEvent } from "../query/classify"
 import type { EventFilterClass } from "../query/eventFilterIndex";
 import { isPrefillDecodeEvent, type PrefillDecodeMetrics } from "../query/prefillDecode";
 import { executionRouteAt } from "../query/executionRouteIndex";
+import type { HistoryBookmarkStats } from "../query/historyBookmark";
 import type { Metrics } from "../query/metrics";
 import { metricsAt, verifyTokenMetricsParity, type TokenMetricsParityResult } from "../query/metricsIndex";
 import { xray3dPreparationStats } from "../query/xray3dScrubIndex";
@@ -43,7 +45,11 @@ import { Onboarding } from "./onboarding";
 import { OverviewCardsGate } from "./overviewCards";
 import type { ObservatoryPanel } from "./panels";
 import { parseLaunchParams, secretParamWarning, urlWithoutSecrets } from "./params";
-import { ProducersPanel, producerBackendDiagnostics } from "./producersPanel";
+import {
+    buildProducerDiagnosticsSummary,
+    ProducersPanel,
+    type ProducerDiagnosticsSummaryEntry,
+} from "./producersPanel";
 import { RecordingLoader, type LoadedRecording } from "./recordingLoader";
 import { browserRenderEnvironment, FrameLoop, LiveRenderThrottle, LIVE_PANEL_REFRESH_MS, refreshDue } from "./renderPolicy";
 import { confirmDiscardLive } from "./replaceConfirm";
@@ -66,6 +72,7 @@ import { readDockPref, resolveDockSize, scrubberValueText, withDockChoice, write
 import { eventPosition, getEventIndex, TRACKS } from "./timelineModel";
 import { TimelineView } from "./timelineView";
 import { TimeStripView } from "./timeStrip";
+import { LiveConnection, type LiveHandlers, type WebSocketFactory } from "../transport/live";
 import { ViewTabsController } from "./viewTabs";
 
 export type TimelineRenderMode = "unrendered" | "svg" | "canvas";
@@ -341,6 +348,7 @@ export class ObservatoryApp {
                 directStatus(): unknown;
                 coalescerDiagnostics(): unknown;
                 teardownStatus(): unknown;
+                createWebSocketConnection(handlers: LiveHandlers, factory?: WebSocketFactory): LiveConnection;
             };
         }).__observatoryLiveDiag = {
             startDirect: (url: string) => this.live.startDirectDiagnosticSession({ url }),
@@ -348,6 +356,8 @@ export class ObservatoryApp {
             directStatus: () => this.live.directDiagnosticStatus,
             coalescerDiagnostics: () => this.live.coalescerDiagnostics(),
             teardownStatus: () => this.live.teardownStatus,
+            createWebSocketConnection: (handlers: LiveHandlers, factory?: WebSocketFactory) =>
+                this.createWebSocketLiveConnection(handlers, factory),
         };
         this.viewTabs.mountTopology();
         this.timelineView = new TimelineView(byId("timeline"), ({ rel, event }) => {
@@ -417,18 +427,27 @@ export class ObservatoryApp {
         return prefillDecodeAt(this.store.events, count);
     }
 
+    /** Creates an on-demand legacy WebSocket `LiveConnection` (defaults to `DEFAULT_ENDPOINT` on `connect()`). */
+    createWebSocketLiveConnection(handlers: LiveHandlers, factory?: WebSocketFactory): LiveConnection {
+        return new LiveConnection(handlers, factory);
+    }
+
     /** On-demand performance diagnostics snapshot (never called in per-frame render ticks). */
     capturePerformanceDiagnostics(count?: number): {
         render: DeveloperRenderDiagnostics;
         prefillDecode: PrefillDecodeMetrics;
         xray3dPrep: Readonly<typeof xray3dPreparationStats>;
         xray3dHistoryWork: HistoryWorkCounts;
+        reportIndex: Readonly<HistoryBookmarkStats>;
+        exportSensitivityIndex: Readonly<HistoryBookmarkStats>;
     } {
         return {
             render: this.developerRenderDiagnostics,
             prefillDecode: this.prefillDecodeSnapshotAt(count),
             xray3dPrep: this.developerXray3dPrepStats,
             xray3dHistoryWork: historyWorkCounts(),
+            reportIndex: reportIndexStats(),
+            exportSensitivityIndex: exportSensitivityIndexStats(),
         };
     }
 
@@ -439,15 +458,8 @@ export class ObservatoryApp {
     }
 
     /** On-demand backend diagnostics summary across active live producer connections. */
-    producerDiagnosticsSummary(): { id: string; rows: [string, string][] }[] {
-        const out: { id: string; rows: [string, string][] }[] = [];
-        for (const conn of this.live.connections) {
-            const rows = producerBackendDiagnostics(conn);
-            if (rows && rows.length > 0) {
-                out.push({ id: conn.id, rows });
-            }
-        }
-        return out;
+    producerDiagnosticsSummary(): ProducerDiagnosticsSummaryEntry[] {
+        return buildProducerDiagnosticsSummary(this.live.connections);
     }
 
     /** Producer-scoped, restart-generation-aware snapshot of in-flight requests at the current replay cursor. */

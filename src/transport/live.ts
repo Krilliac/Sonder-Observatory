@@ -41,7 +41,7 @@ export interface EndpointCheck {
 }
 
 /** Validates a ws:// or wss:// URL and reports whether it is loopback-only. */
-export function checkEndpoint(url: string): EndpointCheck {
+export function checkEndpoint(url: string = DEFAULT_ENDPOINT): EndpointCheck {
     let parsed: URL;
     try {
         parsed = new URL(url);
@@ -86,7 +86,7 @@ export class LiveConnection {
         this.handlers.onState?.(state, detail);
     }
 
-    connect(url: string): void {
+    connect(url: string = DEFAULT_ENDPOINT): void {
         const check = checkEndpoint(url);
         if (!check.ok) {
             this.setState("error", check.message);

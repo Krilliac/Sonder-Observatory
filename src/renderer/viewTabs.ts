@@ -11,6 +11,7 @@ import type { Inference3DPanel } from "../inference3d/inference3dPanel";
 import type { HealthBackend, HealthScheduler, ProducerNode } from "../ingest/live/health";
 import type { ObservatoryEvent } from "../protocol/events";
 import { readRegisteredIndexStats } from "../query/indexStatsRegistry";
+import type { HistoryBookmarkStats } from "../query/historyBookmark";
 import type { PrefillDecodeMetrics } from "../query/prefillDecode";
 import { prefillDecodeIndexStats } from "../query/prefillDecodeIndex";
 import type { TokenMetricsParityResult } from "../query/metricsIndex";
@@ -24,6 +25,7 @@ import { VIEWS, type ViewId } from "./appLayout";
 import { byId, h } from "./dom";
 import { fmtRelNs } from "./format";
 import type { ObservatoryPanel, PanelContext } from "./panels";
+import type { ProducerDiagnosticsSummaryEntry } from "./producersPanel";
 import type { ActiveRequestsSnapshot } from "./activeRequests";
 import { LazyPanel, paintLazyState } from "./lazyPanel";
 import { LIVE_PANEL_REFRESH_MS, refreshDue } from "./renderPolicy";
@@ -89,9 +91,11 @@ export interface ViewTabsHooks {
             readonly cappedHistories: number;
         };
         readonly xray3dHistoryWork: HistoryWorkCounts;
+        readonly reportIndex?: Readonly<HistoryBookmarkStats>;
+        readonly exportSensitivityIndex?: Readonly<HistoryBookmarkStats>;
     };
     exportRecordingNdjson?(createdAt?: Date): string;
-    getProducerDiagnosticsSummary?(): readonly { readonly id: string; readonly rows: readonly [string, string][] }[];
+    getProducerDiagnosticsSummary?(): readonly ProducerDiagnosticsSummaryEntry[];
     healthByInstance(): { map: Map<string, readonly HealthBackend[]>; levels: Map<string, string>; schedulers?: Map<string, HealthScheduler>; stamp: string };
     /** Optional instance-keyed `/v1/sonder/node` lookup rejecting stale node documents on rollover. */
     nodeByInstance?(): { map: Map<string, ProducerNode>; stamp: string };
