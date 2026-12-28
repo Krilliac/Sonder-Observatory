@@ -12,7 +12,7 @@ import type { ObservatoryEvent } from "../protocol/events";
 import type { RecordingTruncation } from "../recording/limits";
 import { loadRecording, type LoadedRecording } from "../recording/sobs";
 import { isOrdered } from "../replay/lookup";
-import { ComparisonCursor, type Comparison } from "./compare";
+import { compareSessionsAt, ComparisonCursor, type Comparison } from "./compare";
 import {
     analyzeSession,
     analyzeSessionAtImmutable,
@@ -470,6 +470,22 @@ export class CompareController {
             return src.events;
         }
         return this.current.length > 0 ? this.current : null;
+    }
+
+    /** Detached comparison of the selected prefixes, captured only on explicit request. */
+    snapshot(): Comparison | null {
+        const a = this.sideEvents("a");
+        const b = this.sideEvents("b");
+        if (a === null || b === null) {
+            return null;
+        }
+        return compareSessionsAt(
+            a,
+            b,
+            this.alignMode,
+            clipPrefixCount(a.length, this.prefixCounts.a),
+            clipPrefixCount(b.length, this.prefixCounts.b),
+        );
     }
 
     /** The comparison, or null until both sides have events. */

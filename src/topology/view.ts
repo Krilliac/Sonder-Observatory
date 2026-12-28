@@ -1,6 +1,6 @@
 import type { ObservatoryEvent } from "../protocol/events";
 import { h, svg } from "../renderer/dom";
-import { allDiagnostics, evidenceFor, IndexedTopologyTimeline, selectionValid, topologyTimelineAt } from "./derive";
+import { allDiagnostics, evidenceFor, getTopologyTimeline, IndexedTopologyTimeline, selectionValid } from "./derive";
 import { layoutTopology, type TopologyLayout } from "./layout";
 import type { TopologyGraph, TopologySelection } from "./model";
 import { topologyPage } from "./pagination";
@@ -73,7 +73,7 @@ export class TopologyPanel {
      * bounded number of topology events instead of the whole session.
      */
     setEvents(events: readonly ObservatoryEvent[]): void {
-        const timeline = topologyTimelineAt(events);
+        const timeline = getTopologyTimeline(events);
         if (!timeline.continues(this.timeline)) {
             this.pages.evidence = 0;
             this.pages.diagnostics = 0;
