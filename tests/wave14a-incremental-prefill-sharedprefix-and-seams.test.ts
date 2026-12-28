@@ -11,6 +11,7 @@
  *    producer KV sharing capability note vs independent cell-sum overlap warning).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { groupByToMap } from "../vite.config";
 import * as attributesMod from "../src/query/attributes";
 import type { ObservatoryEvent } from "../src/protocol/events";
 import { sequenceOwnerText } from "../src/inference3d/panelEntities";
@@ -572,6 +573,25 @@ describe("Wave-14A differential Object.is suite (prefillDecode + sharedPrefix)",
             s.append(take(3));
             check(s.events, `${label}/reset`);
         }
+    }, 30_000);
+
+    it("provides ES2024 Map.groupBy fallback parity for legacy Node 20 Vitest error formatting", () => {
+        const keyNaN = Number.NaN;
+        const grouped = groupByToMap(
+            [
+                { k: "a", v: 1 },
+                { k: -0, v: 2 },
+                { k: 0, v: 3 },
+                { k: keyNaN, v: 4 },
+                { k: Number.NaN, v: 5 },
+                { k: "a", v: 6 },
+            ],
+            (item, idx) => (idx === 5 ? item.k : item.k),
+        );
+        expect(grouped.get("a")?.map((x) => x.v)).toEqual([1, 6]);
+        expect(grouped.get(0)?.map((x) => x.v)).toEqual([2, 3]);
+        expect(grouped.get(Number.NaN)?.map((x) => x.v)).toEqual([4, 5]);
+        expect(typeof (Map as { groupBy?: unknown }).groupBy).toBe("function");
     });
 
     it("poisons and rebuilds on injected read failures across both retry and transfer", () => {
