@@ -2,6 +2,7 @@ import type { ObservatoryEvent } from "../protocol/events";
 import { classifyEvent } from "../query/classify";
 import { producerInstance, readPreemptionCost, samplerSettings } from "../query/attributes";
 import type { RequestSpan } from "../query/metrics";
+import { ocsr14SidecarRows } from "../query/ocsr14Sidecar";
 import {
     MAX_CPLM_SPEC_TAU,
     MAX_SUPPORT_TILT_ABS,
@@ -19,6 +20,7 @@ import {
     formatSpecAlphaText,
     formatSpecTauText,
     formatSupportTiltText,
+    isCplmExtendedEventType,
 } from "../query/sharedPrefix";
 import { MAX_LIFECYCLE_TRANSITIONS, type RequestLifecycle } from "../replay/lifecycle";
 import { streamKey } from "../replay/order";
@@ -440,6 +442,14 @@ export function renderInspector(
                         text: cplmExt.touchedVocab.toLocaleString(),
                     }),
                 ),
+            );
+        }
+    }
+    if (isCplmExtendedEventType(event.event_type)) {
+        for (const row of ocsr14SidecarRows(event.attributes)) {
+            cplmExtItems.push(
+                h("dt", { text: row.field }),
+                h("dd", { class: "mono", "data-testid": `ocsr14-${row.field}`, text: row.text }),
             );
         }
     }
