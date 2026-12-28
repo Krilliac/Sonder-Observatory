@@ -244,6 +244,8 @@ export interface HealthSuffixCostDiagnostics {
     suffixSamples: number;
     regressionCount: number;
     costPaused: boolean;
+    /** Cumulative compactions in the latest matcher snapshot, when reported. */
+    sessionRingCompactions?: number;
 }
 
 /** Closed read-only snapshot from SI `DeviceHealthTracker.GetDeviceState` (Wave-15K / lane07 orphan #5). */
@@ -734,6 +736,11 @@ export function parseSuffixCostDiagnostics(value: unknown): HealthSuffixCostDiag
     const suffixSamples = nonNegInt(ownProp(value, "suffix_samples"));
     const regressionCount = nonNegInt(ownProp(value, "regression_count"));
     const costPaused = optBool(ownProp(value, "cost_paused"));
+    const sessionRingCompactions = nonNegIntAlias(
+        value,
+        "latest_matcher_session_ring_compactions",
+        "session_ring_compactions",
+    );
     if (baselineSamples === null || suffixSamples === null || regressionCount === null || costPaused === null) {
         return null;
     }
@@ -744,6 +751,7 @@ export function parseSuffixCostDiagnostics(value: unknown): HealthSuffixCostDiag
         suffixSamples,
         regressionCount,
         costPaused,
+        ...(sessionRingCompactions !== null ? { sessionRingCompactions } : {}),
     };
 }
 
@@ -898,14 +906,10 @@ function nonNegIntAlias(obj: Record<string, unknown>, primaryKey: string, aliasK
     return (hasPrimary ? primary : alias)!;
 }
 
-function parseSpecLastSuspendReason(raw: unknown): string | null {
-    return typeof raw === "number" ? readSpecSuspendReason(raw) : scrubDiagnosticReason(raw);
-}
-
 /**
  * Parses SI `backends[].runtime.diagnostics.batch_planner` with strict
  * `Object.hasOwn` lookups, `-0 -> +0` normalization, strict `optBool`, and
- * scrubbed safe-string validation for `spec_last_suspend_reason` while
+ * closed enum validation for `spec_last_suspend_reason` while
  * preserving full backwards compatibility with legacy 14-key and Wave-15U
  * 18-key payloads.
  */
@@ -953,7 +957,7 @@ export function parseBatchPlannerDiagnostics(value: unknown): HealthBatchPlanner
 
     const specLowConcurrencySteps = nonNegIntAlias(bp, "spec_max_low_concurrency_steps", "spec_low_concurrency_steps");
     const specReactivationCount = nonNegIntAlias(bp, "spec_reactivations", "spec_reactivation_count");
-    const specLastSuspendReason = parseSpecLastSuspendReason(ownProp(bp, "spec_last_suspend_reason"));
+    const specLastSuspendReason = readSpecSuspendReason(ownProp(bp, "spec_last_suspend_reason"));
 
     return {
         plannedSteps: nonNegInt(ownProp(bp, "planned_steps")),
@@ -1000,7 +1004,7 @@ export function cloneBatchPlannerDiagnostics(bp: HealthBatchPlannerDiagnostics):
     const specPermanentlyDisabledSlots = nonNegInt(bp.specPermanentlyDisabledSlots);
     const specLowConcurrencySteps = nonNegInt(bp.specLowConcurrencySteps);
     const specReactivationCount = nonNegInt(bp.specReactivationCount);
-    const specLastSuspendReason = parseSpecLastSuspendReason(bp.specLastSuspendReason);
+    const specLastSuspendReason = readSpecSuspendReason(bp.specLastSuspendReason);
     return {
         plannedSteps: nonNegInt(bp.plannedSteps),
         observedSteps: nonNegInt(bp.observedSteps),

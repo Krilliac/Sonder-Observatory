@@ -6,7 +6,7 @@
 import { isLoopbackHost, type TransportPreference } from "../ingest/live/endpoint";
 import type { HealthBackend, HealthGpuDevice, HealthGpuPool, HealthScheduler, ProducerNode } from "../ingest/live/health";
 import { LiveConnectionManager, connectedProducerUrls, freshScheduler, type ProducerConnection, type ProducerEndpointInput } from "../ingest/live/manager";
-import { connectLiveSession, type LiveSessionOptions } from "../ingest/live/session";
+import { connectCoalescedLiveSession, connectLiveSession, type CoalescedLiveSessionHandle, type CoalescedLiveSessionOptions } from "../ingest/live/session";
 import { producerState, type ProducerState } from "../ingest/live/status";
 import { SessionStore } from "../replay/session";
 import { byId, h } from "./dom";
@@ -168,7 +168,9 @@ export interface LiveDirectDiagnosticStatus {
     readonly url: string | null;
 }
 
-export interface LiveDirectDiagnosticOptions extends Omit<LiveSessionOptions, "onAppend"> {
+export interface LiveDirectDiagnosticOptions extends Omit<CoalescedLiveSessionOptions, "onAppend"> {
+    /** Opt in to frame-coalesced diagnostic publication. Direct ingest remains the default. */
+    coalesceFrames?: boolean;
     maxLiveEvents?: number;
     maxLiveBytes?: number;
 }
@@ -213,6 +215,7 @@ export class LiveController {
     private directDiagnosticSession: {
         store: SessionStore;
         client: ReturnType<typeof connectLiveSession>;
+        coalesced: CoalescedLiveSessionHandle | null;
         generation: number;
         url: string;
     } | null = null;
@@ -244,40 +247,85 @@ export class LiveController {
     }
 
     /**
-     * Explicit direct-ingest diagnostic session mode backed by an isolated
-     * `SessionStore` and `connectLiveSession` (Rank #8 orphan owner).
+     * Starts an isolated diagnostic store on the renderer thread. The controller
+     * owns its client and optional coalesced handle until stop or replacement.
      */
     startDirectDiagnosticSession(options: LiveDirectDiagnosticOptions): LiveDirectDiagnosticStatus {
-        void this.stopDirectDiagnosticSession();
+        void this.stopDirectDiagnosticSession().catch(() => undefined);
         const mySeq = ++this.directDiagnosticSeq;
-        const { maxLiveEvents, maxLiveBytes, ...sessionOptions } = options;
+        const { maxLiveEvents, maxLiveBytes, coalesceFrames = false, onStatus, onCritical, ...sessionOptions } = options;
         const diagStore = new SessionStore({
             ...(maxLiveEvents !== undefined ? { maxLiveEvents } : {}),
             ...(maxLiveBytes !== undefined ? { maxLiveBytes } : {}),
         });
         const safeUrl = redactUrlSecrets(options.url);
         let boundGeneration = -1;
-        const client = connectLiveSession(diagStore, {
+        const isCurrent = (): boolean =>
+            mySeq === this.directDiagnosticSeq &&
+            (boundGeneration < 0 || diagStore.generation === boundGeneration);
+        const notifyStatus: NonNullable<CoalescedLiveSessionOptions["onStatus"]> = (status) => {
+            if (isCurrent()) {
+                try {
+                    onStatus?.(status);
+                } catch {
+                    // Preserve LiveIngestClient's isolation of faulty diagnostic listeners.
+                }
+            }
+        };
+        const notifyCritical: NonNullable<CoalescedLiveSessionOptions["onCritical"]> = (kind, detail) => {
+            if (isCurrent()) {
+                try {
+                    onCritical?.(kind, detail);
+                } catch {
+                    // Diagnostic observers cannot interrupt ingestion or lifecycle cleanup.
+                }
+            }
+        };
+        const liveOptions: CoalescedLiveSessionOptions = {
             ...sessionOptions,
+            onCritical: (kind, detail) => {
+                if (!onCritical) {
+                    return;
+                }
+                if (boundGeneration < 0) {
+                    // A startup observer may stop or replace this owner once it is assigned.
+                    queueMicrotask(() => {
+                        if (this.directDiagnosticSession?.store === diagStore) {
+                            notifyCritical(kind, detail);
+                        }
+                    });
+                    return;
+                }
+                notifyCritical(kind, detail);
+            },
+            onStatus: (status) => {
+                if (boundGeneration < 0) {
+                    // Startup can notify synchronously before the owned session is assigned.
+                    queueMicrotask(() => {
+                        if (this.directDiagnosticSession?.store === diagStore) {
+                            notifyStatus(status);
+                        }
+                    });
+                    return;
+                }
+                notifyStatus(status);
+            },
             onAppend: (store) => {
-                if (
-                    mySeq === this.directDiagnosticSeq &&
-                    this.directDiagnosticSession?.store === store &&
-                    (boundGeneration < 0 || store.generation === boundGeneration)
-                ) {
-                    const currentGen = store.generation;
+                if (isCurrent() && this.directDiagnosticSession?.store === store) {
                     this.directDiagnosticCounts = {
                         active: true,
-                        generation: currentGen,
+                        generation: store.generation,
                         appended: store.eventCount,
                         rejected: store.rejected.length,
                         url: safeUrl,
                     };
                 }
             },
-        });
+        };
+        const coalesced = coalesceFrames ? connectCoalescedLiveSession(diagStore, liveOptions) : null;
+        const client = coalesced?.client ?? connectLiveSession(diagStore, liveOptions);
         boundGeneration = diagStore.generation;
-        this.directDiagnosticSession = { store: diagStore, client, generation: boundGeneration, url: safeUrl };
+        this.directDiagnosticSession = { store: diagStore, client, coalesced, generation: boundGeneration, url: safeUrl };
         this.directDiagnosticCounts = {
             active: true,
             generation: boundGeneration,
@@ -288,31 +336,47 @@ export class LiveController {
         return this.directDiagnosticStatus;
     }
 
-    /** Stops any active direct-ingest diagnostic session and freezes its final bounded counters. */
+    /** Flushes the owned diagnostic session before freezing its final bounded counters. */
     async stopDirectDiagnosticSession(): Promise<LiveDirectDiagnosticStatus> {
-        const mySeq = this.directDiagnosticSeq;
         const session = this.directDiagnosticSession;
+        if (!session) {
+            return this.directDiagnosticStatus;
+        }
+        const mySeq = ++this.directDiagnosticSeq;
+        const controllerGeneration = this.controllerGeneration;
         this.directDiagnosticSession = null;
-        if (session) {
-            this.directDiagnosticCounts = {
-                active: false,
-                generation: session.generation,
-                appended: session.store.eventCount,
-                rejected: session.store.rejected.length,
-                url: session.url,
-            };
-            try {
-                await session.client.stop();
-            } finally {
-                if (mySeq === this.directDiagnosticSeq) {
-                    this.directDiagnosticCounts = {
-                        active: false,
-                        generation: session.generation,
-                        appended: session.store.eventCount,
-                        rejected: session.store.rejected.length,
-                        url: session.url,
-                    };
+        this.directDiagnosticCounts = {
+            active: false,
+            generation: session.generation,
+            appended: session.store.eventCount,
+            rejected: session.store.rejected.length,
+            url: session.url,
+        };
+        try {
+            if (session.coalesced) {
+                try {
+                    await session.coalesced.flushBeforeReadAsync();
+                } finally {
+                    // close() releases the frame owner and stops its client exactly once.
+                    session.coalesced.close();
                 }
+            } else {
+                await session.client.stop();
+            }
+        } catch (error: unknown) {
+            if (mySeq === this.directDiagnosticSeq && session.store.generation === session.generation) {
+                this.recordTeardownError("stopDirectDiagnosticSession", error, controllerGeneration);
+            }
+            throw error;
+        } finally {
+            if (mySeq === this.directDiagnosticSeq && session.store.generation === session.generation) {
+                this.directDiagnosticCounts = {
+                    active: false,
+                    generation: session.generation,
+                    appended: session.store.eventCount,
+                    rejected: session.store.rejected.length,
+                    url: session.url,
+                };
             }
         }
         return this.directDiagnosticStatus;
@@ -392,7 +456,7 @@ export class LiveController {
     resetTeardownDiagnostic(): void {
         this.controllerGeneration += 1;
         this.teardownError = null;
-        void this.stopDirectDiagnosticSession();
+        void this.stopDirectDiagnosticSession().catch(() => undefined);
         this.publishTeardownDiagnostic(this.controllerGeneration, "none");
         this.emitCoalescerDiagnostic();
     }
@@ -613,7 +677,7 @@ export class LiveController {
         this.controllerGeneration += 1;
         this.teardownError = null;
         this.publishTeardownDiagnostic(this.controllerGeneration, "none");
-        void this.stopDirectDiagnosticSession();
+        void this.stopDirectDiagnosticSession().catch(() => undefined);
         if (this.manager.list().length === 0 && !(this.manager.hasPendingShutdowns?.() ?? false)) {
             this.activeConnections = [];
             this.emitConnectedUrls();
@@ -731,7 +795,7 @@ export class LiveController {
                                   ? `m:${d.moeRoutingTelemetry.offloadActive}/${d.moeRoutingTelemetry.totalRoutes ?? ""}/${d.moeRoutingTelemetry.hitRate ?? ""}/${d.moeRoutingTelemetry.transferCount ?? ""}/${d.moeRoutingTelemetry.transferBytes ?? ""}/${d.moeRoutingTelemetry.transferWaitMs ?? ""}/${d.moeRoutingTelemetry.truncated ?? ""}/${d.moeRoutingTelemetry.omittedLayers ?? ""}/${d.moeRoutingTelemetry.omittedExperts ?? ""}`
                                   : "",
                               d.suffixCost
-                                  ? `sc:${d.suffixCost.baselineMsPerTok ?? ""}/${d.suffixCost.suffixMsPerTok ?? ""}/${d.suffixCost.baselineSamples}/${d.suffixCost.suffixSamples}/${d.suffixCost.regressionCount}/${d.suffixCost.costPaused}`
+                                  ? `sc:${d.suffixCost.baselineMsPerTok ?? ""}/${d.suffixCost.suffixMsPerTok ?? ""}/${d.suffixCost.baselineSamples}/${d.suffixCost.suffixSamples}/${d.suffixCost.regressionCount}/${d.suffixCost.costPaused}/${d.suffixCost.sessionRingCompactions ?? ""}`
                                   : "",
                               d.concurrentSpecCostGate
                                   ? `csg:${d.concurrentSpecCostGate.plainMsPerTokEma}/${d.concurrentSpecCostGate.specMsPerTokEma}/${d.concurrentSpecCostGate.plainSamples}/${d.concurrentSpecCostGate.specSamples}/${d.concurrentSpecCostGate.regressionTrips}/${d.concurrentSpecCostGate.cooldownRemaining}/${d.concurrentSpecCostGate.regressed}`
