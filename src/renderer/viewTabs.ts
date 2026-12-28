@@ -28,6 +28,7 @@ import type { ObservatoryPanel, PanelContext } from "./panels";
 import type { ProducerDiagnosticsSummaryEntry } from "./producersPanel";
 import type { ActiveRequestsSnapshot } from "./activeRequests";
 import { LazyPanel, paintLazyState } from "./lazyPanel";
+import { renderOrrery8x1Planner } from "./orrery8x1Planner";
 import { LIVE_PANEL_REFRESH_MS, refreshDue } from "./renderPolicy";
 import {
     formatThemeContrastDiagnostics,
@@ -177,6 +178,7 @@ export class ViewTabsController {
     private findingsRetryArmed = false;
     /** Controller revision the panel was last built for (a later one means the user changed something). */
     private diagRevision = -1;
+    private orrery8x1Planner: HTMLDetailsElement | null = null;
     /** Explicit diagnostics-boundary snapshot of incremental bookmark index stats (per-generation deltas). */
     private diagIndexGeneration = -1;
     private diagDetachBaseline = 0;
@@ -1541,6 +1543,7 @@ export class ViewTabsController {
                 indexStats: this.diagIndexStats,
                 getEvents: () => this.hooks.getStore().events,
             }),
+            (this.orrery8x1Planner ??= renderOrrery8x1Planner()),
             ...(renderModeSection ? [renderModeSection] : []),
             compareUnitDeltaSection,
             historyCopiesSection,
