@@ -88,6 +88,7 @@ describe("design tokens", () => {
             "../src/renderer/replaceConfirm.css",
             "../src/renderer/shell.css",
             "../src/renderer/timeDock.css",
+            "../src/renderer/OrreryTrainingFleetPanel.css",
             "../src/inference3d/inference3d.css",
             "../src/focus/focusRow.css",
         ]) {

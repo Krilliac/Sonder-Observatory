@@ -2,9 +2,9 @@ import tokens from "../../design/tokens.json";
 import { tokensToCss } from "../design/tokens";
 import { mountDesktopIntegration } from "../integrations/desktopUi";
 import { handleBeforeUnload, ObservatoryApp } from "./app";
+import { createRegisteredPanels } from "./orreryPanelSelectors";
 import type { ObservatoryPanel } from "./panels";
 import { ThemeController } from "./theme";
-import { XrayPanel } from "../xray/panel";
 import "./styles.css";
 import "./views.css";
 
@@ -25,7 +25,7 @@ if (!root) {
 }
 // Extra generic panels can be registered here. Diagnostics and topology are
 // wired as view tabs inside ObservatoryApp (see app.ts VIEWS).
-const panels: ObservatoryPanel[] = [new XrayPanel()];
+const panels: ObservatoryPanel[] = createRegisteredPanels();
 
 const app = new ObservatoryApp(root, panels, { theme, designTokens: tokens });
 app.start(params);

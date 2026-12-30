@@ -297,7 +297,7 @@ function listTsFiles(dir: string): string[] {
         const full = path.join(dir, entry.name);
         if (entry.isDirectory()) {
             out.push(...listTsFiles(full));
-        } else if (entry.isFile() && entry.name.endsWith(".ts")) {
+        } else if (entry.isFile() && (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx"))) {
             out.push(full);
         }
     }
@@ -743,7 +743,13 @@ describe("Wave-16A: 3D fixture exports wired into self-check & zero comment-only
 
         for (const f of files) {
             const txt = readFileSync(f, "utf8");
-            const sf = ts.createSourceFile(f, txt, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+            const sf = ts.createSourceFile(
+                f,
+                txt,
+                ts.ScriptTarget.Latest,
+                true,
+                f.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+            );
             const visit = (node: ts.Node): void => {
                 if (ts.isIdentifier(node)) {
                     counts.set(node.text, (counts.get(node.text) ?? 0) + 1);

@@ -79,7 +79,7 @@ export default defineConfig({
         // Keep performance tests reliable and memory bounded on large shared hosts.
         maxWorkers: 2,
         testTimeout: 15_000,
-        include: ["tests/**/*.test.ts"],
+        include: ["tests/**/*.test.ts", "src/**/*.test.ts"],
         environment: "node",
     },
 });
