@@ -61,6 +61,9 @@ export class ComparePanel implements ObservatoryPanel {
     private modeInputs: HTMLInputElement[] = [];
     private prefixInputs: Partial<Record<SideId, HTMLInputElement>> = {};
     private prefixResetBtn: HTMLButtonElement | null = null;
+    private frozenComparison: { comparison: Comparison; label: string } | null = null;
+    private snapshotLabel: HTMLElement | null = null;
+    private liveButton: HTMLButtonElement | null = null;
     private lastStamp = "";
     private refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -282,6 +285,30 @@ export class ComparePanel implements ObservatoryPanel {
             this.controller.clearPrefixCounts();
             this.update();
         });
+        const freeze = h("button", { type: "button", text: "Freeze snapshot", "data-testid": "compare-freeze" });
+        freeze.addEventListener("click", () => {
+            const comparison = this.controller.snapshot();
+            if (comparison === null) {
+                return;
+            }
+            const a = this.controller.side("a");
+            const b = this.controller.side("b");
+            this.frozenComparison = {
+                comparison,
+                label: `Frozen ${comparison.mode} snapshot · A ${a.label} (${comparison.a.totals.events} events) · B ${b.label} (${comparison.b.totals.events} events)`,
+            };
+            this.lastStamp = "";
+            this.update();
+        });
+        const live = h("button", { type: "button", text: "Return to live", "data-testid": "compare-live", hidden: true });
+        live.addEventListener("click", () => {
+            this.frozenComparison = null;
+            this.lastStamp = "";
+            this.update();
+            freeze.focus();
+        });
+        this.snapshotLabel = h("p", { role: "status", "data-testid": "compare-snapshot-label", hidden: true });
+        this.liveButton = live;
         this.prefixInputs = { a: prefixA, b: prefixB };
         this.prefixResetBtn = prefixReset;
         this.results = h("div", { class: "compare-results", "aria-live": "polite" });
@@ -305,8 +332,11 @@ export class ComparePanel implements ObservatoryPanel {
                     h("label", { class: "compare-prefix-label" }, "A ", prefixA),
                     h("label", { class: "compare-prefix-label" }, "B ", prefixB),
                     prefixReset,
+                    freeze,
+                    live,
                 ),
             ),
+            this.snapshotLabel,
             this.results,
         );
     }
@@ -427,7 +457,14 @@ export class ComparePanel implements ObservatoryPanel {
         if (this.prefixResetBtn) {
             this.prefixResetBtn.disabled = !this.controller.compareState().bounded;
         }
-        const c = this.controller.comparison();
+        if (this.snapshotLabel) {
+            this.snapshotLabel.hidden = this.frozenComparison === null;
+            this.snapshotLabel.textContent = this.frozenComparison?.label ?? "";
+        }
+        if (this.liveButton) {
+            this.liveButton.hidden = this.frozenComparison === null;
+        }
+        const c = this.frozenComparison?.comparison ?? this.controller.comparison();
         this.results.replaceChildren(...(c ? renderComparison(c) : [renderEmpty()]));
     }
 

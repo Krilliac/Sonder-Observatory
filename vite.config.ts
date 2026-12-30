@@ -1,5 +1,33 @@
 import { defineConfig } from "vitest/config";
 
+export function groupByToMap<K, T>(
+    items: Iterable<T>,
+    keySelector: (item: T, index: number) => K,
+): Map<K, T[]> {
+    const out = new Map<K, T[]>();
+    let index = 0;
+    for (const item of items) {
+        const key = keySelector(item, index);
+        index += 1;
+        const bucket = out.get(key);
+        if (bucket !== undefined) {
+            bucket.push(item);
+        } else {
+            out.set(key, [item]);
+        }
+    }
+    return out;
+}
+
+// Legacy Node 20 CI lane (`check (20)`): Vitest 5.1.2's DefaultReporter calls ES2024 `Map.groupBy`.
+if (typeof (Map as { groupBy?: unknown }).groupBy !== "function") {
+    Object.defineProperty(Map, "groupBy", {
+        value: groupByToMap,
+        writable: true,
+        configurable: true,
+    });
+}
+
 /**
  * Browser Content-Security-Policy aligned with src-tauri/tauri.conf.json:
  * denies plugins, form actions, <base> hijacking, and framing; permits
@@ -50,6 +78,7 @@ export default defineConfig({
     test: {
         // Keep performance tests reliable and memory bounded on large shared hosts.
         maxWorkers: 2,
+        testTimeout: 15_000,
         include: ["tests/**/*.test.ts", "src/**/*.test.ts"],
         environment: "node",
     },

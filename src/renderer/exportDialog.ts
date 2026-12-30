@@ -8,6 +8,7 @@
  * Native modal <dialog>: focus moves to the first format, Esc or Cancel
  * closes it, and focus returns to the control that opened it.
  */
+import { buildRangeRequestFacts } from "../compare/summary";
 import { hasExportFilterCache } from "../export/filter";
 import { EXPORT_FORMAT_IDS, EXPORT_FORMATS, type ExportFormat } from "../export/save";
 import type { ObservatoryEvent } from "../protocol/events";
@@ -25,6 +26,8 @@ export interface ExportDialogOptions {
     onExport: (choice: ExportChoice, previewGeneration: number | null) => void;
     onPreviewChange?: (count: number | null) => void;
 }
+
+const EXPORT_REQUEST_SUMMARY_MAX_ROWS = 20;
 
 const FORMAT_HELP: Record<ExportFormat, string> = {
     html: "one self-contained file: metrics, findings with evidence, call graph and timeline",
@@ -44,6 +47,11 @@ export class ExportDialog {
     private readonly formatInputs: HTMLInputElement[];
     private readonly scopeInputs: HTMLInputElement[];
     private readonly viewHint: HTMLElement;
+    private readonly requestSummaryButton: HTMLButtonElement;
+    private readonly requestSummary: HTMLElement;
+    private previewEvents: readonly ObservatoryEvent[] | null = null;
+    private previewRange: EventFilterRange = {};
+    private previewLength = 0;
     private previewIndex: EventFilterIndex | null = null;
     private lastPreviewCount: number | null = null;
     private lastPreviewGeneration: number | null = null;
@@ -59,6 +67,11 @@ export class ExportDialog {
         );
         this.viewHint = h("span", { id: "export-scope-view-help", class: "hint" });
         this.scopeInputs[1]!.setAttribute("aria-describedby", "export-scope-view-help");
+        this.requestSummaryButton = h("button", {
+            type: "button", id: "export-request-summary", text: "Summarize current-view requests", disabled: true,
+        });
+        this.requestSummary = h("div", { id: "export-request-summary-result", role: "status", hidden: true });
+        this.requestSummaryButton.addEventListener("click", () => this.summarizeRequests());
         const cancel = h("button", { type: "button", id: "export-cancel", text: "Cancel" });
         cancel.addEventListener("click", () => this.close());
         const submit = h("button", { type: "submit", id: "export-submit", class: "primary", text: "Export" });
@@ -85,6 +98,8 @@ export class ExportDialog {
                 h("div", { class: "export-option" }, h("label", { class: "check", for: "export-scope-session" }, this.scopeInputs[0]!, " Whole session")),
                 h("div", { class: "export-option" }, h("label", { class: "check", for: "export-scope-view" }, this.scopeInputs[1]!, " Current view"), this.viewHint),
             ),
+            this.requestSummaryButton,
+            this.requestSummary,
             h("div", { class: "dialog-actions" }, cancel, submit),
         );
         form.addEventListener("submit", (ev) => {
@@ -140,6 +155,21 @@ export class ExportDialog {
 
     /** Computes the selected export count without materializing an event array. */
     previewCount(events: readonly ObservatoryEvent[], range: EventFilterRange = {}, generation?: number): number {
+        const nextGeneration = typeof generation === "number" ? generation : null;
+        const previous = this.previewRange;
+        if (
+            this.previewEvents !== events || this.previewLength !== events.length || this.lastPreviewGeneration !== nextGeneration ||
+            previous.cls !== range.cls || previous.text !== range.text || previous.fromNs !== range.fromNs || previous.toNs !== range.toNs
+        ) {
+            this.clearRequestSummary();
+        }
+        this.previewEvents = events;
+        this.previewLength = events.length;
+        this.previewRange.cls = range.cls;
+        this.previewRange.text = range.text;
+        this.previewRange.fromNs = range.fromNs;
+        this.previewRange.toNs = range.toNs;
+        this.requestSummaryButton.disabled = false;
         const index = (this.previewIndex ??= new EventFilterIndex());
         const count = index.selectRange(events, range);
         this.lastPreviewCount = count;
@@ -162,6 +192,34 @@ export class ExportDialog {
         return count;
     }
 
+    /** Groups the authorized snapshot only when requested, with a bounded display. */
+    private summarizeRequests(): void {
+        if (this.previewEvents === null) {
+            return;
+        }
+        const report = buildRangeRequestFacts(this.previewEvents, this.previewRange, { maxRows: EXPORT_REQUEST_SUMMARY_MAX_ROWS });
+        const incomplete = report.rows.filter((row) => row.incomplete).length;
+        const summary = h("p", {
+            text: `${report.totalMatching} matching requests · ${incomplete} incomplete among ${report.rows.length} displayed${report.truncated ? " · truncated" : ""}.`,
+        });
+        const rows = report.rows.map((row) => h("li", {
+            text: `${row.label === row.requestId ? `${row.label} · ${row.producerName}@${row.nodeId}` : row.label} · ${row.incomplete ? "incomplete" : row.outcome}`,
+        }));
+        this.requestSummary.replaceChildren(summary, h("ul", {}, ...rows));
+        this.requestSummary.hidden = false;
+    }
+
+    private clearRequestSummary(): void {
+        if (!this.requestSummary.hidden) {
+            if (typeof this.requestSummary.replaceChildren === "function") {
+                this.requestSummary.replaceChildren();
+            } else {
+                this.requestSummary.textContent = "";
+            }
+        }
+        this.requestSummary.hidden = true;
+    }
+
     /** Opens the dialog; `viewDescription` explains what "Current view" covers right now. */
     open(viewDescription: string, preview?: ExportPreviewSource): void {
         if (this.element.open) {
@@ -170,10 +228,7 @@ export class ExportDialog {
         if (preview) {
             this.refreshPreview(viewDescription, preview);
         } else {
-            this.lastPreviewCount = null;
-            this.lastPreviewGeneration = null;
-            this.element.removeAttribute("data-preview-count");
-            this.element.removeAttribute("data-preview-generation");
+            this.releasePreview();
             this.element.setAttribute("data-filter-cache-warm", String(hasExportFilterCache()));
             this.viewHint.textContent = viewDescription;
             this.options.onPreviewChange?.(null);
@@ -201,6 +256,14 @@ export class ExportDialog {
 
     private releasePreview(): void {
         this.previewIndex = null;
+        this.previewEvents = null;
+        this.previewRange.cls = undefined;
+        this.previewRange.text = undefined;
+        this.previewRange.fromNs = undefined;
+        this.previewRange.toNs = undefined;
+        this.previewLength = 0;
+        this.requestSummaryButton.disabled = true;
+        this.clearRequestSummary();
         this.lastPreviewCount = null;
         this.lastPreviewGeneration = null;
         this.element.removeAttribute("data-preview-count");

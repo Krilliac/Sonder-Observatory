@@ -343,7 +343,7 @@ export class ObservatoryApp {
         });
         (window as unknown as {
             __observatoryLiveDiag?: {
-                startDirect(url: string): unknown;
+                startDirect(url: string, coalesceFrames?: boolean): unknown;
                 stopDirect(): Promise<unknown>;
                 directStatus(): unknown;
                 coalescerDiagnostics(): unknown;
@@ -351,7 +351,7 @@ export class ObservatoryApp {
                 createWebSocketConnection(handlers: LiveHandlers, factory?: WebSocketFactory): LiveConnection;
             };
         }).__observatoryLiveDiag = {
-            startDirect: (url: string) => this.live.startDirectDiagnosticSession({ url }),
+            startDirect: (url: string, coalesceFrames = false) => this.live.startDirectDiagnosticSession({ url, coalesceFrames }),
             stopDirect: () => this.live.stopDirectDiagnosticSession(),
             directStatus: () => this.live.directDiagnosticStatus,
             coalescerDiagnostics: () => this.live.coalescerDiagnostics(),
