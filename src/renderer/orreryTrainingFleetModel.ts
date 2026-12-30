@@ -53,6 +53,88 @@ export const EXPERT_IDS: readonly string[] = Object.freeze(
     Array.from({ length: 32 }, (_, index) => `E${index}`),
 );
 
+export const EXPERT_ID_SET: ReadonlySet<string> = new Set(EXPERT_IDS);
+
+/** Hard cap on distinct GPU thermal entries tracked or rendered from untrusted telemetry. */
+export const MAX_FLEET_GPUS = 32;
+export const MAX_DISPLAY_ID_LENGTH = 64;
+export const MAX_DISPLAY_LABEL_LENGTH = 128;
+
+/**
+ * Strips ASCII/C1 control codes, lone UTF-16 surrogates, and Unicode BiDi
+ * formatting/override characters (including U+061C Arabic Letter Mark),
+ * collapses whitespace, and truncates safely on Unicode code-point boundaries.
+ */
+export function sanitizeDisplayText(value: unknown, maxLength = MAX_DISPLAY_LABEL_LENGTH): string | null {
+    if (typeof value !== "string" || maxLength <= 0) {
+        return null;
+    }
+    let cleaned = "";
+    let pendingSpace = false;
+    for (let i = 0; i < value.length; i += 1) {
+        const first = value.charCodeAt(i);
+        let cp = first;
+        let charLen = 1;
+        if (first >= 0xd800 && first <= 0xdbff) {
+            if (i + 1 < value.length) {
+                const second = value.charCodeAt(i + 1);
+                if (second >= 0xdc00 && second <= 0xdfff) {
+                    cp = ((first - 0xd800) << 10) + (second - 0xdc00) + 0x10000;
+                    charLen = 2;
+                } else {
+                    continue; // Drop unpaired high surrogate.
+                }
+            } else {
+                continue; // Drop trailing unpaired high surrogate.
+            }
+        } else if (first >= 0xdc00 && first <= 0xdfff) {
+            continue; // Drop unpaired low surrogate.
+        }
+
+        if (cp === 0x0009 || cp === 0x000a || cp === 0x000d || cp === 0x0020) {
+            if (cleaned.length > 0) {
+                pendingSpace = true;
+            }
+            continue;
+        }
+        const isControl = (cp >= 0x0000 && cp <= 0x001f) || (cp >= 0x007f && cp <= 0x009f);
+        const isBidi =
+            cp === 0x061c ||
+            cp === 0x200e ||
+            cp === 0x200f ||
+            (cp >= 0x202a && cp <= 0x202e) ||
+            (cp >= 0x2066 && cp <= 0x2069);
+        if (isControl || isBidi) {
+            continue;
+        }
+        if (/\s/u.test(charLen === 2 ? value.slice(i, i + 2) : value[i]!)) {
+            if (cleaned.length > 0) {
+                pendingSpace = true;
+            }
+            if (charLen === 2) {
+                i += 1;
+            }
+            continue;
+        }
+        if (pendingSpace) {
+            cleaned += " ";
+            pendingSpace = false;
+        }
+        cleaned += charLen === 2 ? value.slice(i, i + 2) : value[i]!;
+        if (charLen === 2) {
+            i += 1;
+        }
+    }
+    if (cleaned.length === 0) {
+        return null;
+    }
+    if (cleaned.length <= maxLength) {
+        return cleaned;
+    }
+    const codePoints = Array.from(cleaned);
+    return codePoints.length <= maxLength ? cleaned : codePoints.slice(0, maxLength).join("");
+}
+
 function nonnegativeTokenCount(value: number | null | undefined): number | null {
     return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
@@ -131,9 +213,8 @@ export function formatEta(seconds: number | null | undefined): string {
 export function deriveOrreryTrainingFleet(snapshot: OrreryTrainingFleetSnapshot): OrreryTrainingFleetView {
     // The latest entry in this snapshot wins. Never count duplicate experts twice.
     const byId = new Map<string, ExpertTrainingTelemetry>();
-    const allowedIds = new Set(EXPERT_IDS);
     for (const expert of snapshot.experts) {
-        if (allowedIds.has(expert.id)) {
+        if (EXPERT_ID_SET.has(expert.id)) {
             byId.set(expert.id, expert);
         }
     }
@@ -200,13 +281,26 @@ export function deriveOrreryTrainingFleet(snapshot: OrreryTrainingFleetSnapshot)
         ? Math.min(100, cappedProcessed / targetTokens * 100) : null;
     const etaSeconds = !fullCoverage || !everyIncompleteHasEta ? null : maxEtaSeconds;
 
+    const gpusById = new Map<string, GpuTemperatureView>();
+    for (const gpu of snapshot.gpus ?? []) {
+        const id = sanitizeDisplayText(gpu.id, MAX_DISPLAY_ID_LENGTH);
+        if (id === null) {
+            continue;
+        }
+        if (!gpusById.has(id) && gpusById.size >= MAX_FLEET_GPUS) {
+            continue;
+        }
+        const label = sanitizeDisplayText(gpu.label, MAX_DISPLAY_LABEL_LENGTH) ?? id;
+        gpusById.set(id, {
+            id,
+            label,
+            temperature: formatGpuTemperature(gpu.temperatureC),
+        });
+    }
+
     return {
         experts,
-        gpus: (snapshot.gpus ?? []).map((gpu) => ({
-            id: gpu.id,
-            label: gpu.label,
-            temperature: formatGpuTemperature(gpu.temperatureC),
-        })),
+        gpus: Array.from(gpusById.values()),
         knownExpertCount,
         completedExpertCount,
         tokensProcessed,

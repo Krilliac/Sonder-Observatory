@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
     EXPERT_IDS,
+    MAX_DISPLAY_LABEL_LENGTH,
+    MAX_FLEET_GPUS,
     deriveOrreryTrainingFleet,
     formatEta,
     formatGpuTemperature,
+    sanitizeDisplayText,
 } from "./orreryTrainingFleetModel";
 
 const sample = (id: string, tokensProcessed = 50, targetTokens = 100, tokensPerSecond = 10) => ({
@@ -204,6 +207,31 @@ describe("GPU temperature and ETA presentation", () => {
         expect(fleet.gpus.map((gpu) => [gpu.id, gpu.label, gpu.temperature])).toEqual([
             ["main", "Main", "60°C / 140°F"], ["node1", "Node1", "—"],
         ]);
+    });
+
+    it("sanitizes direct GPU labels (including U+061C and astral surrogate boundaries) and caps distinct GPUs at 32", () => {
+        const astralBoundaryLabel = `${"A".repeat(MAX_DISPLAY_LABEL_LENGTH - 1)}🔥extra`;
+        const clean = sanitizeDisplayText(`\u061C\u202E${astralBoundaryLabel}\uD800`);
+        expect(clean).not.toBeNull();
+        expect(clean).not.toContain("\u061C");
+        expect(clean).not.toContain("\u202E");
+        expect(Array.from(clean!).length).toBe(MAX_DISPLAY_LABEL_LENGTH);
+        expect(clean!.endsWith("🔥")).toBe(true);
+        expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(clean!)).toBe(false);
+
+        const manyGpus = Array.from({ length: 120 }, (_, i) => ({
+            id: `gpu:${i}`,
+            label: `GPU\u061C\u202E #${i}`,
+            temperatureC: 50,
+        }));
+        manyGpus.push({ id: "gpu:0", label: "Main\u061C RTX 5070 Ti", temperatureC: 65 });
+        const fleet = deriveOrreryTrainingFleet({ experts: [], gpus: manyGpus });
+        expect(fleet.gpus).toHaveLength(MAX_FLEET_GPUS);
+        expect(fleet.gpus[0]).toEqual({
+            id: "gpu:0",
+            label: "Main RTX 5070 Ti",
+            temperature: "65°C / 149°F",
+        });
     });
 
     it.each([null, undefined, -1, Number.NaN, Number.POSITIVE_INFINITY])("does not show an ETA for %s seconds", (input) => {

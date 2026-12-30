@@ -334,7 +334,7 @@ function listTsFiles(dir: string): string[] {
         const full = path.join(dir, entry.name);
         if (entry.isDirectory()) {
             out.push(...listTsFiles(full));
-        } else if (entry.isFile() && entry.name.endsWith(".ts")) {
+        } else if (entry.isFile() && (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx"))) {
             out.push(full);
         }
     }
@@ -1193,7 +1193,13 @@ describe("Wave-16C: ProducersPanel formatting, overflow guard, badges/tooltips, 
 
         for (const f of files) {
             const txt = readFileSync(f, "utf8");
-            const sf = ts.createSourceFile(f, txt, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+            const sf = ts.createSourceFile(
+                f,
+                txt,
+                ts.ScriptTarget.Latest,
+                true,
+                f.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+            );
             const reexportedInFile = new Set<string>();
             const collectReexports = (node: ts.Node): void => {
                 if (ts.isExportSpecifier(node)) {
