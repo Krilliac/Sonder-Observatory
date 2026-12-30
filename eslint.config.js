@@ -7,7 +7,7 @@ export default tseslint.config(
     js.configs.recommended,
     ...tseslint.configs.recommended,
     {
-        files: ["src/**/*.ts", "tests/**/*.ts", "vite.config.ts"],
+        files: ["src/**/*.{ts,tsx}", "tests/**/*.ts", "vite.config.ts"],
         languageOptions: { globals: globals.browser },
     },
     {
